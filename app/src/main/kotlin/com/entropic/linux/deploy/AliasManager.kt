@@ -25,7 +25,7 @@ class AliasManager(
     private val prefs: PrefsStore
 ) {
     fun syncAllAliases(): AliasSyncOutcome {
-        if (EntropicContracts.isSessionProcessRunning(context)) {
+        if (EntropicContracts.isSessionLive(context)) {
             prefs.updateGlobalSettings { it.copy(pendingAliasSync = true) }
             return AliasSyncOutcome.DEFERRED_SESSION_ACTIVE
         }

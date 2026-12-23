@@ -234,7 +234,7 @@ class SystemDiagnosticsRunner(
             sink.section("System Check: ${labelScope.label}")
             sink.detail("Distro : ${distro.displayName} (${distro.mesaAbiKey})")
             sink.detail("Device : ${caps.manufacturer} ${caps.model} • Android ${Build.VERSION.RELEASE} (API ${caps.apiLevel})")
-            sink.verbose("Timestamp=$ts | Rootfs=${rootfsDir?.absolutePath ?: "none"} | SessionActive=${EntropicContracts.isSessionProcessRunning(context)}")
+            sink.verbose("Timestamp=$ts | Rootfs=${rootfsDir?.absolutePath ?: "none"} | SessionActive=${EntropicContracts.isSessionLive(context)}")
 
             for (step in scopes) {
                 val st0 = System.currentTimeMillis()
@@ -559,7 +559,7 @@ class SystemDiagnosticsRunner(
         }
 
         val gates = supervisor.hardwareProbe.evaluateGpuGates(caps, distro.mesaAbiKey, supervisor.vaultManager).associateBy { it.pipe }
-        val sessionRunning = EntropicContracts.isSessionProcessRunning(context)
+        val sessionRunning = EntropicContracts.isSessionLive(context)
 
         for (pipe in GpuPipe.orderedByPriority) {
             val gate = gates[pipe]
@@ -783,24 +783,25 @@ class SystemDiagnosticsRunner(
         val metrics = context.resources.displayMetrics
         sink.detail("Screen: ${metrics.widthPixels}x${metrics.heightPixels} @ ${mode?.refreshRate?.toInt() ?: 60}Hz • Target: ${cfg.displayWidth}x${cfg.displayHeight}")
 
-        val stack = EntropicDisplayBridge.describeDisplayStack(context, rootfsDir)
+        val stack = EntropicDisplayBridge.describeDisplayStack(context, rootfsDir, distro.id)
         if (stack.ready) {
             sink.pass(stack.summary)
         } else {
             sink.warn(stack.summary)
         }
         stack.details.forEach { sink.detail(it) }
-        val rtDir = EntropicContracts.entropicRuntimeDir(context)
-        listOf("hwc-trace.log" to 20, "presentd.log" to 20, "xvfb.log" to 15).forEach { (fname, limit) ->
+        val nodeRt = EntropicContracts.nodeRuntimeDir(context, distro.id)
+        val rtDir = if (nodeRt.listFiles()?.isNotEmpty() == true) nodeRt else EntropicContracts.entropicRuntimeDir(context)
+        listOf("hwc-trace.log" to 20, "presentd.log" to 20, "xvfb.log" to 15, "desktop.log" to 20, "panel-rescue.log" to 15).forEach { (fname, limit) ->
             val f = File(rtDir, fname)
             if (f.isFile && f.length() > 0L) {
                 sink.verbose("[$fname] (${f.length()}B):")
                 runCatching { f.readLines().takeLast(limit).forEach { sink.verbose("  $it") } }
             }
         }
-        if (rootfsDir != null && EntropicContracts.isSessionProcessRunning(context)) {
+        if (rootfsDir != null && EntropicContracts.isSessionLive(context)) {
             val res = runProotCmd(distro.id, rootfsDir, synth, null, false, cfg.prootNoSeccomp, emptyMap(),
-                "DISPLAY=${EntropicContracts.DISPLAY_NUMBER} xrandr 2>&1 | head -n 8", 2500L)
+                "DISPLAY=${EntropicContracts.nodeDisplayString(distro.id)} xrandr 2>&1 | head -n 8", 2500L)
             dumpExecOut(sink, "xrandr", res, maxLiveLines = 4)
         }
     }

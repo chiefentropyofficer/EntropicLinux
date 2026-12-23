@@ -32,14 +32,22 @@ class MediaCodecVaServer(private val context: Context) {
     private var acceptJob: Job? = null
     private var listenerSocket: LocalSocket? = null
     private var serverSocket: LocalServerSocket? = null
+    @Volatile private var activeSockFile: File? = null
 
     fun isRunning(): Boolean = running.get()
     fun activeSessionCount(): Int = activeSessions.get()
 
-    fun start(scope: CoroutineScope, onLog: (String) -> Unit) {
+    fun start(
+        scope: CoroutineScope,
+        onLog: (String) -> Unit,
+        targetRuntimeDir: File = EntropicContracts.entropicRuntimeDir(context)
+    ) {
+        if (running.get()) stop()
         if (!running.compareAndSet(false, true)) return
 
-        val sockFile = File(EntropicContracts.entropicRuntimeDir(context), EntropicContracts.SOCKET_VAAPI)
+        targetRuntimeDir.mkdirs()
+        val sockFile = File(targetRuntimeDir, EntropicContracts.SOCKET_VAAPI)
+        activeSockFile = sockFile
         if (sockFile.exists()) sockFile.delete()
 
         val server = runCatching {
@@ -76,7 +84,8 @@ class MediaCodecVaServer(private val context: Context) {
         runCatching { listenerSocket?.close() }
         serverSocket = null
         listenerSocket = null
-        File(EntropicContracts.entropicRuntimeDir(context), EntropicContracts.SOCKET_VAAPI).delete()
+        runCatching { (activeSockFile ?: File(EntropicContracts.entropicRuntimeDir(context), EntropicContracts.SOCKET_VAAPI)).delete() }
+        activeSockFile = null
     }
 
     private fun handleClient(client: LocalSocket, onLog: (String) -> Unit) {

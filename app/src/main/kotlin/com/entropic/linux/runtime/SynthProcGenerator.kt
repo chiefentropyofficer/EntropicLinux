@@ -28,9 +28,14 @@ class SynthProcGenerator(private val context: Context) {
         abiKey: String = "",
         caps: DeviceCaps? = null,
         ladderResolver: GpuLadderResolver? = null,
-        launchModeOverride: LaunchMode? = null
+        launchModeOverride: LaunchMode? = null,
+        distroId: String? = null
     ): SynthMountFiles {
-        val runtimeDir = EntropicContracts.entropicRuntimeDir(context)
+        val runtimeDir = if (!distroId.isNullOrBlank()) {
+            EntropicContracts.nodeRuntimeDir(context, distroId)
+        } else {
+            EntropicContracts.entropicRuntimeDir(context)
+        }
         val synthDir = File(runtimeDir, "synth_proc").apply { mkdirs() }
         val effectiveCaps = caps ?: HardwareProbe(context).probe()
         val cpuCount = effectiveCaps.totalCpuCount.coerceAtLeast(1)
@@ -50,7 +55,7 @@ class SynthProcGenerator(private val context: Context) {
             writeText(buildLiveResolvConf())
         }
         val displayEnvFile = File(runtimeDir, EntropicContracts.FILE_DISPLAY_ENV).apply {
-            writeText(buildDisplayEnv(config, safeGraphicsOverride, activePipe, abiKey, effectiveCaps, ladderResolver, launchModeOverride))
+            writeText(buildDisplayEnv(config, safeGraphicsOverride, activePipe, abiKey, effectiveCaps, ladderResolver, launchModeOverride, distroId))
         }
 
         return SynthMountFiles(
@@ -69,15 +74,18 @@ class SynthProcGenerator(private val context: Context) {
         abiKey: String = "",
         caps: DeviceCaps? = null,
         ladderResolver: GpuLadderResolver? = null,
-        launchModeOverride: LaunchMode? = null
+        launchModeOverride: LaunchMode? = null,
+        distroId: String? = null
     ): File {
         val effectiveCaps = caps ?: HardwareProbe(context).probe()
-        val displayEnvFile = File(
-            EntropicContracts.entropicRuntimeDir(context),
-            EntropicContracts.FILE_DISPLAY_ENV
-        )
+        val runtimeDir = if (!distroId.isNullOrBlank()) {
+            EntropicContracts.nodeRuntimeDir(context, distroId)
+        } else {
+            EntropicContracts.entropicRuntimeDir(context)
+        }
+        val displayEnvFile = File(runtimeDir, EntropicContracts.FILE_DISPLAY_ENV)
         displayEnvFile.writeText(
-            buildDisplayEnv(config, safeGraphicsOverride, activePipe, abiKey, effectiveCaps, ladderResolver, launchModeOverride)
+            buildDisplayEnv(config, safeGraphicsOverride, activePipe, abiKey, effectiveCaps, ladderResolver, launchModeOverride, distroId)
         )
         return displayEnvFile
     }
@@ -137,11 +145,14 @@ class SynthProcGenerator(private val context: Context) {
         abiKey: String,
         caps: DeviceCaps,
         ladderResolver: GpuLadderResolver?,
-        launchModeOverride: LaunchMode?
+        launchModeOverride: LaunchMode?,
+        distroId: String? = null
     ): String {
         val effectivePipe = if (safeGraphicsOverride) GpuPipe.SOFTWARE else activePipe
         val effectiveMode = launchModeOverride ?: config.launchMode
         val (w, h, dpi) = resolveEffectiveDisplayGeometry(config, effectivePipe)
+        val dispNum = if (!distroId.isNullOrBlank()) EntropicContracts.nodeDisplayNum(distroId) else 0
+        val dispStr = ":$dispNum"
 
         val qtScale = when {
             dpi >= 192 -> "2.0"
@@ -178,7 +189,8 @@ class SynthProcGenerator(private val context: Context) {
         }
 
         return buildString {
-            appendLine("export DISPLAY=\"${EntropicContracts.DISPLAY_NUMBER}\"")
+            appendLine("export DISPLAY=\"$dispStr\"")
+            appendLine("export ENTROPIC_DISPLAY_NUM=\"$dispNum\"")
             appendLine("export ENTROPIC_DISPLAY_WIDTH=\"$w\"")
             appendLine("export ENTROPIC_DISPLAY_HEIGHT=\"$h\"")
             appendLine("export ENTROPIC_DPI=\"$dpi\"")

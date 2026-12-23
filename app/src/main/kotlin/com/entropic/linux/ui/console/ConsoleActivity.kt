@@ -309,7 +309,7 @@ class ConsoleActivity : AppCompatActivity() {
                 sessionReceiverRegistered = true
             }
         }
-        if (prefs.getGlobalSettings().pendingAliasSync && !EntropicContracts.isSessionProcessRunning(this)) {
+        if (prefs.getGlobalSettings().pendingAliasSync && !EntropicContracts.isSessionLive(this)) {
             aliasManager.syncAllAliases()
         }
         checkCrashTombstone()
@@ -471,7 +471,7 @@ class ConsoleActivity : AppCompatActivity() {
     private fun refreshAllUi() {
         val readiness = permissionGate.evaluate()
         val caps = hardwareProbe.probe()
-        val sessionRunning = EntropicContracts.isSessionProcessRunning(this)
+        val sessionRunning = EntropicContracts.isSessionLive(this)
         val sessionPhase = if (sessionRunning) EntropicContracts.readSessionPhase(this) else EntropicSessionService.PHASE_STOPPED
         val showControls = sessionRunning && sessionPhase != EntropicSessionService.PHASE_STOPPED
         btnStopActiveSession.visibility = if (showControls) View.VISIBLE else View.GONE
@@ -1676,10 +1676,13 @@ class ConsoleActivity : AppCompatActivity() {
             makeActionButton("Cam: ${s.cameraLens.uppercase(Locale.US)}", BtnTone.TONAL) {
                 val nextLens = when (s.cameraLens) { "front" -> "back"; "back" -> "off"; else -> "front" }
                 InteractionStore.save(this, s.copy(cameraLens = nextLens))
+                val activeId = prefs.getGlobalSettings().activeDistroId
+                runCatching { File(EntropicContracts.nodeRuntimeDir(this, activeId), "cam.cfg").writeText("$nextLens\n") }
                 runCatching { File(EntropicContracts.entropicRuntimeDir(this), "cam.cfg").writeText("$nextLens\n") }
-                if (EntropicContracts.isSessionProcessRunning(this)) {
+                if (EntropicContracts.isSessionLive(this)) {
                     startService(Intent(this, EntropicSessionService::class.java).apply {
                         action = EntropicContracts.ACTION_UPDATE_CAMERA
+                        putExtra(EntropicContracts.EXTRA_DISTRO_ID, activeId)
                         putExtra(EntropicContracts.EXTRA_CAMERA_LENS, nextLens)
                     })
                 }
@@ -1872,28 +1875,32 @@ class ConsoleActivity : AppCompatActivity() {
         hwPermLauncher.launch(perms.toTypedArray())
     }
 
-    private fun togglePauseFromConsole() {
+    private fun togglePauseFromConsole(targetDistroId: String? = null) {
         val phase = EntropicContracts.readSessionPhase(this)
         val isPaused = (phase == EntropicSessionService.PHASE_PAUSED)
         startService(Intent(this, EntropicSessionService::class.java).apply {
             action = if (isPaused) EntropicContracts.ACTION_RESUME_SESSION else EntropicContracts.ACTION_PAUSE_SESSION
+            if (!targetDistroId.isNullOrBlank()) putExtra(EntropicContracts.EXTRA_DISTRO_ID, targetDistroId)
         })
-        appendShellLine(if (isPaused) "[SYSTEM] Resuming Linux session..." else "[SYSTEM] Pausing Linux session (RAM preserved)...")
+        appendShellLine(if (isPaused) "[SYSTEM] Resuming Linux hydrant..." else "[SYSTEM] Suspending Linux hydrant (RAM preserved, 0% CPU)...")
         window.decorView.postDelayed({ refreshAllUi() }, 350L)
     }
 
-    private fun sendGracefulShutdownFromConsole() {
+    private fun sendGracefulShutdownFromConsole(targetDistroId: String? = null, stopAll: Boolean = false) {
         startService(Intent(this, EntropicSessionService::class.java).apply {
-            action = EntropicContracts.ACTION_GRACEFUL_SHUTDOWN
+            action = if (stopAll) EntropicContracts.ACTION_SHUTDOWN_ALL else EntropicContracts.ACTION_GRACEFUL_SHUTDOWN
+            if (!stopAll && !targetDistroId.isNullOrBlank()) putExtra(EntropicContracts.EXTRA_DISTRO_ID, targetDistroId)
         })
-        appendShellLine("[SYSTEM] Graceful shutdown initiated (syncing guest filesystem)...")
-        Toast.makeText(this, "Shutting down Linux safely...", Toast.LENGTH_SHORT).show()
+        appendShellLine(if (stopAll) "[SYSTEM] Stopping all Linux hydrants safely..." else "[SYSTEM] Graceful shutdown initiated (syncing guest filesystem)...")
+        Toast.makeText(this, if (stopAll) "Stopping all Linux nodes..." else "Shutting down Linux safely...", Toast.LENGTH_SHORT).show()
         window.decorView.postDelayed({ refreshAllUi() }, 800L)
     }
 
     private fun addLiveSessionBar(container: LinearLayout) {
-        if (!EntropicContracts.isSessionProcessRunning(this)) return
-        val stateFile = File(EntropicContracts.entropicRuntimeDir(this), EntropicSessionService.ACTIVE_STATE_FILE)
+        if (!EntropicContracts.isSessionLive(this)) return
+        val rtDir = EntropicContracts.entropicRuntimeDir(this)
+        val nodesFile = File(rtDir, EntropicContracts.FILE_NODES_STATE)
+        val stateFile = File(rtDir, EntropicSessionService.ACTIVE_STATE_FILE)
         val stateObj = if (stateFile.isFile) runCatching { org.json.JSONObject(stateFile.readText()) }.getOrNull() else null
         val phase = stateObj?.optString("session_phase")?.takeIf { it.isNotBlank() } ?: EntropicContracts.readSessionPhase(this)
         if (phase == EntropicSessionService.PHASE_STOPPED) return
@@ -1902,24 +1909,32 @@ class ConsoleActivity : AppCompatActivity() {
         val cfg = def?.let { prefs.getDistroConfig(it.id, it.defaultDe) }
         val label = cfg?.customLabel?.ifBlank { def.displayName } ?: stateObj?.optString("distro_name").orEmpty().ifBlank { distroId }
         val isPaused = (phase == EntropicSessionService.PHASE_PAUSED)
+        val nodeCount = if (nodesFile.isFile) {
+            runCatching { org.json.JSONObject(nodesFile.readText()).optJSONArray("nodes")?.length() ?: 1 }.getOrDefault(1)
+        } else 1
 
         val bar = makeCardLayout()
+        val extraNodes = if (nodeCount > 1) " • $nodeCount hydrants live" else ""
         bar.addView(TextView(this).apply {
-            text = "$label • ${phase.lowercase().replaceFirstChar { it.uppercase() }}"
+            text = "$label • ${phase.lowercase().replaceFirstChar { it.uppercase() }}$extraNodes"
             setTextColor(ContextCompat.getColor(context, if (isPaused) R.color.entropic_amber else R.color.entropic_emerald))
             textSize = 13.5f
             setTypeface(null, Typeface.BOLD)
         })
-        bar.addView(makeScrollableButtonRow(listOf(
+        val buttons = mutableListOf(
             makeActionButton("Open Window", BtnTone.PRIMARY) {
                 startActivity(Intent(this, DesktopActivity::class.java).apply {
                     putExtra(EntropicContracts.EXTRA_DISTRO_ID, distroId)
                     addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
                 })
             },
-            makeActionButton(if (isPaused) "Resume" else "Pause", BtnTone.TONAL) { togglePauseFromConsole() },
-            makeActionButton("Shutdown", BtnTone.DANGER) { sendGracefulShutdownFromConsole() }
-        )))
+            makeActionButton(if (isPaused) "Resume" else "Suspend", BtnTone.TONAL) { togglePauseFromConsole(distroId) },
+            makeActionButton("Stop", BtnTone.DANGER) { sendGracefulShutdownFromConsole(distroId) }
+        )
+        if (nodeCount > 1) {
+            buttons += makeActionButton("Stop All", BtnTone.DANGER) { sendGracefulShutdownFromConsole(stopAll = true) }
+        }
+        bar.addView(makeScrollableButtonRow(buttons))
         container.addView(bar)
     }
 

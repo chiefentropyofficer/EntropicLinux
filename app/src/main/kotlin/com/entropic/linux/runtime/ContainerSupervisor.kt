@@ -257,24 +257,25 @@ class ContainerSupervisor(private val context: Context) {
             null
         }
 
-        val entryScript = File(EntropicContracts.entropicRuntimeDir(context), "entropic-session-entry.sh")
+        val nodeRuntime = EntropicContracts.nodeRuntimeDir(context, distroId).apply { mkdirs() }
+        val entryScript = File(nodeRuntime, "entropic-session-entry.sh")
         context.assets.open("scripts/entropic-session-entry.sh").use { input ->
             entryScript.outputStream().use { output -> input.copyTo(output) }
         }
         runCatching { Os.chmod(entryScript.absolutePath, 0x1ED) }
-        val presentdSrc = File(EntropicContracts.entropicRuntimeDir(context), "entropic-presentd.c")
+        val presentdSrc = File(nodeRuntime, "entropic-presentd.c")
         context.assets.open("scripts/entropic-presentd.c").use { input ->
             presentdSrc.outputStream().use { output -> input.copyTo(output) }
         }
-        val shmSrc = File(EntropicContracts.entropicRuntimeDir(context), "entropic-shm-shim.c")
+        val shmSrc = File(nodeRuntime, "entropic-shm-shim.c")
         context.assets.open("scripts/entropic-shm-shim.c").use { input ->
             shmSrc.outputStream().use { output -> input.copyTo(output) }
         }
-        val v4l2Src = File(EntropicContracts.entropicRuntimeDir(context), "entropic-v4l2-shim.c")
+        val v4l2Src = File(nodeRuntime, "entropic-v4l2-shim.c")
         context.assets.open("scripts/entropic-v4l2-shim.c").use { input ->
             v4l2Src.outputStream().use { output -> input.copyTo(output) }
         }
-        val hookOut = File(EntropicContracts.entropicRuntimeDir(context), "distro-hook.sh")
+        val hookOut = File(nodeRuntime, "distro-hook.sh")
         runCatching { hookOut.delete() }
         runCatching {
             context.assets.open("scripts/distro-hooks/${distroId}.sh").use { input ->
@@ -283,6 +284,7 @@ class ContainerSupervisor(private val context: Context) {
             Os.chmod(hookOut.absolutePath, 0x1ED)
         }
 
+        val dispNum = EntropicContracts.nodeDisplayNum(distroId)
         val effectivePipe = if (safeGraphics) GpuPipe.SOFTWARE else activePipe
         val env = mapOf(
             "ENTROPIC_DISTRO_ID" to distroId,
@@ -291,7 +293,8 @@ class ContainerSupervisor(private val context: Context) {
             "ENTROPIC_LAUNCH_MODE" to launchMode.wireValue,
             "ENTROPIC_ACTIVE_PIPE" to effectivePipe.wireValue,
             "ENTROPIC_SAFE_GRAPHICS" to if (effectivePipe == GpuPipe.SOFTWARE) "1" else "0",
-            "DISPLAY" to EntropicContracts.DISPLAY_NUMBER
+            "ENTROPIC_DISPLAY_NUM" to dispNum.toString(),
+            "DISPLAY" to ":$dispNum"
         )
 
         val pb = buildContainerProcess(
@@ -305,7 +308,8 @@ class ContainerSupervisor(private val context: Context) {
             prootNoSeccomp = config.prootNoSeccomp,
             extraEnv = env,
             command = listOf("/bin/sh", "/tmp/entropic/entropic-session-entry.sh"),
-            workDir = "/home/entropic"
+            workDir = "/home/entropic",
+            isolatedHydrant = true
         )
         return pb.start()
     }
@@ -321,21 +325,35 @@ class ContainerSupervisor(private val context: Context) {
         prootNoSeccomp: Boolean,
         extraEnv: Map<String, String>,
         command: List<String>,
-        workDir: String
+        workDir: String,
+        isolatedHydrant: Boolean = false
     ): ProcessBuilder {
-        val sharedTmp = EntropicContracts.sharedTmpDir(context)
+        val sharedTmp = if (isolatedHydrant) {
+            EntropicContracts.nodeTmpDir(context, distroId).apply { mkdirs() }
+        } else {
+            EntropicContracts.sharedTmpDir(context).apply { mkdirs() }
+        }
+        val runtimeSubdir = if (isolatedHydrant) {
+            EntropicContracts.nodeRuntimeDir(context, distroId).apply { mkdirs() }
+        } else {
+            EntropicContracts.entropicRuntimeDir(context).apply { mkdirs() }
+        }
         val scratchDir = EntropicContracts.scratchDir(context, distroId).apply { mkdirs() }
         val prootTmp = File(sharedTmp, "proot-tmp").apply { mkdirs() }
 
         File(rootfsDir, "opt/entropic/gpu").mkdirs()
         File(rootfsDir, "dev/shm").mkdirs()
         File(rootfsDir, "var/tmp/entropic-cache").mkdirs()
-        val devShmDir = File(context.filesDir, "runtime_shm").apply { mkdirs() }
+        val devShmDir = if (isolatedHydrant) {
+            EntropicContracts.nodeShmDir(context, distroId).apply { mkdirs() }
+        } else {
+            File(context.filesDir, "runtime_shm").apply { mkdirs() }
+        }
         runCatching { Os.chmod(devShmDir.absolutePath, 0x3FF) }
 
         val binds = mutableListOf<String>()
         binds += "/dev"
-        val camNode = File(EntropicContracts.entropicRuntimeDir(context), "video0_node").apply {
+        val camNode = File(runtimeSubdir, "video0_node").apply {
             if (!exists()) runCatching { createNewFile() }
         }
         binds += "${camNode.absolutePath}:/dev/video0"

@@ -50,6 +50,7 @@ object EntropicHwcNative {
 
     @JvmStatic external fun nativeCreate(sockPath: String, initialHz: Int): Long
     @JvmStatic external fun nativeDestroy(handle: Long)
+    @JvmStatic external fun nativeSwitchSocket(handle: Long, newSockPath: String)
     @JvmStatic external fun nativeAttachSurface(
         handle: Long,
         surface: Surface,

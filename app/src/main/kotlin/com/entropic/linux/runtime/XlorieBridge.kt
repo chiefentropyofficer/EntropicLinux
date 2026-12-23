@@ -44,6 +44,47 @@ class XlorieBridge(private val context: Context) {
         }
     }
 
+    fun prepareHydrant(distroId: String, onLog: (String) -> Unit): Boolean {
+        val nodeTmp = EntropicContracts.nodeTmpDir(context, distroId).apply { mkdirs() }
+        val x11Unix = File(nodeTmp, ".X11-unix").apply { mkdirs() }
+        val runtimeDir = EntropicContracts.nodeRuntimeDir(context, distroId).apply { mkdirs() }
+        val devShmDir = EntropicContracts.nodeShmDir(context, distroId).apply { mkdirs() }
+        runCatching { Os.chmod(nodeTmp.absolutePath, 0x3FF) }
+        runCatching { Os.chmod(x11Unix.absolutePath, 0x3FF) }
+        runCatching { Os.chmod(runtimeDir.absolutePath, 0x3FF) }
+        runCatching { Os.chmod(devShmDir.absolutePath, 0x3FF) }
+
+        val dispNum = EntropicContracts.nodeDisplayNum(distroId)
+        File(nodeTmp, ".X$dispNum-lock").delete()
+        File(x11Unix, "X$dispNum").delete()
+        File(runtimeDir, SOCKET_FILE_NAME).delete()
+        File(runtimeDir, DMABUF_SOCKET_FILE_NAME).delete()
+        File(runtimeDir, STATE_HDR_FILE_NAME).delete()
+        File(runtimeDir, RING_FILE_NAME).delete()
+        File(runtimeDir, "Xvfb_screen0").delete()
+        File(devShmDir, "Xvfb_screen0").delete()
+        File(devShmDir, ".entropic_sysv_v2").delete()
+        devShmDir.listFiles()?.forEach { f ->
+            if (f.name.startsWith("entropic_seg_")) f.delete()
+        }
+
+        hostPrepared = true
+        onLog("[DISPLAY] Hydrant '$distroId' ready (DISPLAY=:$dispNum, SCM_RIGHTS + MIT-SHM).")
+        return true
+    }
+
+    fun cleanupHydrant(distroId: String, onLog: (String) -> Unit = {}) {
+        val nodeTmp = EntropicContracts.nodeTmpDir(context, distroId)
+        val runtimeDir = EntropicContracts.nodeRuntimeDir(context, distroId)
+        val dispNum = EntropicContracts.nodeDisplayNum(distroId)
+        runCatching { File(nodeTmp, ".X$dispNum-lock").delete() }
+        runCatching { File(File(nodeTmp, ".X11-unix"), "X$dispNum").delete() }
+        runCatching { File(runtimeDir, SOCKET_FILE_NAME).delete() }
+        runCatching { File(runtimeDir, DMABUF_SOCKET_FILE_NAME).delete() }
+        runCatching { File(runtimeDir, STATE_HDR_FILE_NAME).delete() }
+        onLog("[DISPLAY] Hydrant '$distroId' display endpoints detached.")
+    }
+
     fun startXServerIfAvailable(onLog: (String) -> Unit, distroRootfs: File? = null): Boolean {
         val sharedTmp = EntropicContracts.sharedTmpDir(context).apply { mkdirs() }
         val x11Unix = File(sharedTmp, ".X11-unix").apply { mkdirs() }

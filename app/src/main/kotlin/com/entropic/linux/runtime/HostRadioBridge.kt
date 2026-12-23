@@ -37,11 +37,18 @@ class HostRadioBridge(private val context: Context) {
     private var acceptThread: Thread? = null
     @Volatile private var logger: ((String) -> Unit)? = null
 
-    val socketFile: File
-        get() = File(EntropicContracts.entropicRuntimeDir(context), SOCK_NAME)
+    @Volatile private var activeRuntimeDir: File? = null
 
-    fun start(onLog: (String) -> Unit) {
+    val socketFile: File
+        get() = File(activeRuntimeDir ?: EntropicContracts.entropicRuntimeDir(context), SOCK_NAME)
+
+    fun start(
+        onLog: (String) -> Unit,
+        targetRuntimeDir: File = EntropicContracts.entropicRuntimeDir(context)
+    ) {
         logger = onLog
+        if (running.get()) stop()
+        activeRuntimeDir = targetRuntimeDir.apply { mkdirs() }
         if (!running.compareAndSet(false, true)) return
         acceptThread = Thread({ acceptLoop() }, "entropic-radio-sock").apply {
             isDaemon = true

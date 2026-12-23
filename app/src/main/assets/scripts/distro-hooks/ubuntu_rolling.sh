@@ -9,12 +9,18 @@
 #   5. mate-session systemd-user stall under rootless PRoot (active 3s WM + panel + desktop rescue).
 
 entropic_distro_prepare() {
+    export XDG_SESSION_TYPE="x11"
     export XDG_CURRENT_DESKTOP="MATE"
     export DESKTOP_SESSION="mate"
     export MATE_DESKTOP_SESSION_ID="this-is-deprecated"
     export GTK_OVERLAY_SCROLLING=0
     export NO_AT_BRIDGE=1
     export LIBGL_DRI3_DISABLE=1
+
+    # Isolate Ubuntu 26.04 Resolute's rolling MATE 1.28 shell binaries from the GPU vault
+    # LD_LIBRARY_PATH and LD_PRELOAD so glibc/Mesa skew never silently kills mate-panel or marco.
+    # Terminals and user apps still source /etc/profile.d/entropic-hw.sh for Turnip+Zink acceleration.
+    export ENTROPIC_CLEAN_SESSION_SHELL=1
 
     # Scope GDK_GL=disable strictly to marco (window manager) via /usr/local/bin/marco
     # so user GTK3/GTK4 apps retain full Turnip+Zink GPU acceleration.
@@ -116,7 +122,7 @@ EOF
             HOME="$HOME" XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" \
             gsettings set org.mate.background primary-color '#1A1F2B' 2>/dev/null || true
 
-        _stamp="${HOME}/.config/.entropic-resolute-mate-v2"
+        _stamp="${HOME}/.config/.entropic-resolute-mate-v3"
         if [ ! -f "$_stamp" ]; then
             if command -v dconf >/dev/null 2>&1; then
                 run_clean_display_proc env DISPLAY="$DISPLAY" DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-}" \
@@ -144,52 +150,70 @@ EOF
         xsetroot -solid "#1A1F2B" 2>/dev/null || true
     fi
 
-    # 5. Probe Resolute shell binaries against current GPU vault LD_LIBRARY_PATH & LD_PRELOAD
-    _abi_bad=0
-    for _bin in mate-session /usr/bin/marco mate-panel; do
-        if command -v "$_bin" >/dev/null 2>&1; then
-            if ! "$_bin" --version >/dev/null 2>&1; then
-                printf '[ENTROPIC:HOOK:ubuntu_rolling] %s failed ABI probe under GPU vault; isolating MATE shell\n' "$_bin"
-                _abi_bad=1
-                break
-            fi
-        fi
-    done
-    if [ "$_abi_bad" = "1" ]; then
-        export ENTROPIC_CLEAN_SESSION_SHELL=1
-    fi
-    printf '[ENTROPIC:HOOK:ubuntu_rolling] Ubuntu Rolling Resolute MATE profile ready (clean_shell=%s)\n' "${ENTROPIC_CLEAN_SESSION_SHELL:-0}"
+    printf '[ENTROPIC:HOOK:ubuntu_rolling] Ubuntu Rolling Resolute MATE profile ready (clean_shell=1, bins: ms=%s mc=%s mp=%s)\n' \
+        "$(command -v mate-session || echo NONE)" \
+        "$(command -v /usr/bin/marco || echo NONE)" \
+        "$(command -v mate-panel || echo NONE)"
 }
 
 entropic_distro_watchdog() {
-    # Wait up to 10s (5 x 2s) for cold PRoot mate-session startup; exit immediately once WM + panel are up
+    # Wait up to 6s (3 x 2s) for cold PRoot mate-session startup; verify BOTH process and mapped X11 panel window
     _w=0
-    while [ "$_w" -lt 5 ]; do
+    while [ "$_w" -lt 3 ]; do
         sleep 2
-        if pgrep -x marco >/dev/null 2>&1 && pgrep -x mate-panel >/dev/null 2>&1; then
-            return 0
+        if pgrep -x mate-panel >/dev/null 2>&1; then
+            if ! command -v xwininfo >/dev/null 2>&1 || xwininfo -root -children 2>/dev/null | grep -qi 'mate-panel\|Top Expanded Edge Panel\|Bottom Expanded Edge Panel'; then
+                return 0
+            fi
         fi
         _w=$((_w + 1))
     done
 
+    {
+        printf '[WATCHDOG +6s] mate-panel not mapped. Diagnostics:\n'
+        printf '  bins: mate-session=%s marco=%s mate-panel=%s caja=%s mate-terminal=%s\n' \
+            "$(command -v mate-session || echo NONE)" \
+            "$(command -v /usr/bin/marco || echo NONE)" \
+            "$(command -v mate-panel || echo NONE)" \
+            "$(command -v caja || echo NONE)" \
+            "$(command -v mate-terminal || echo NONE)"
+        ps -ef 2>/dev/null | grep -E 'mate|marco|caja|dbus' | head -n 15 || true
+        printf '--- desktop.log ---\n'
+        tail -n 20 /tmp/entropic/desktop.log 2>/dev/null || true
+    } > /tmp/entropic/panel-rescue.log 2>&1
+
     if ! pgrep -x marco >/dev/null 2>&1 && [ -x /usr/bin/marco ]; then
-        printf '[ENTROPIC:HOOK:ubuntu_rolling] marco still absent after 10s; launching clean marco --no-composite\n'
+        printf '[ENTROPIC:HOOK:ubuntu_rolling] Launching clean marco --no-composite\n'
         run_clean_display_proc env DISPLAY="$DISPLAY" DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-}" \
-            HOME="$HOME" XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" XDG_CURRENT_DESKTOP="MATE" \
-            GDK_GL=disable GSK_RENDERER=cairo NO_AT_BRIDGE=1 \
+            HOME="$HOME" XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" XDG_SESSION_TYPE="x11" XDG_CURRENT_DESKTOP="MATE" \
+            GDK_BACKEND=x11 GDK_GL=disable GSK_RENDERER=cairo NO_AT_BRIDGE=1 \
             /usr/bin/marco --no-composite --replace >/tmp/entropic/wm-rescue.log 2>&1 &
         sleep 0.5
     fi
-    if ! pgrep -x mate-panel >/dev/null 2>&1 && command -v mate-panel >/dev/null 2>&1; then
-        printf '[ENTROPIC:HOOK:ubuntu_rolling] mate-panel still absent after 10s; launching clean mate-panel\n'
+
+    if command -v mate-panel >/dev/null 2>&1; then
+        # Reset layout cleanly and launch mate-panel directly (no invalid --layout flag without --reset)
+        pkill -x mate-panel 2>/dev/null || true
+        sleep 0.2
         run_clean_display_proc env DISPLAY="$DISPLAY" DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-}" \
-            HOME="$HOME" XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" XDG_CURRENT_DESKTOP="MATE" NO_AT_BRIDGE=1 \
-            mate-panel --layout=entropic-resolute >/tmp/entropic/panel-rescue.log 2>&1 &
+            HOME="$HOME" XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" XDG_SESSION_TYPE="x11" XDG_CURRENT_DESKTOP="MATE" \
+            GDK_BACKEND=x11 NO_AT_BRIDGE=1 \
+            mate-panel --reset --layout entropic-resolute >>/tmp/entropic/panel-rescue.log 2>&1 || true
+        run_clean_display_proc env DISPLAY="$DISPLAY" DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-}" \
+            HOME="$HOME" XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" XDG_SESSION_TYPE="x11" XDG_CURRENT_DESKTOP="MATE" \
+            GDK_BACKEND=x11 NO_AT_BRIDGE=1 \
+            mate-panel --replace >>/tmp/entropic/panel-rescue.log 2>&1 &
+    elif command -v mate-terminal >/dev/null 2>&1; then
+        printf '[ENTROPIC:HOOK:ubuntu_rolling] mate-panel missing; opening mate-terminal fallback\n'
+        run_clean_display_proc env DISPLAY="$DISPLAY" DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-}" \
+            HOME="$HOME" XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" GDK_BACKEND=x11 NO_AT_BRIDGE=1 \
+            mate-terminal >>/tmp/entropic/panel-rescue.log 2>&1 &
     fi
+
     if ! pgrep -x caja >/dev/null 2>&1 && command -v caja >/dev/null 2>&1; then
-        printf '[ENTROPIC:HOOK:ubuntu_rolling] caja still absent after 10s; launching clean caja desktop\n'
         run_clean_display_proc env DISPLAY="$DISPLAY" DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-}" \
-            HOME="$HOME" XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" XDG_CURRENT_DESKTOP="MATE" NO_AT_BRIDGE=1 \
+            HOME="$HOME" XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" XDG_SESSION_TYPE="x11" XDG_CURRENT_DESKTOP="MATE" \
+            GDK_BACKEND=x11 NO_AT_BRIDGE=1 \
             caja --force-desktop >/tmp/entropic/caja-rescue.log 2>&1 &
     fi
 }

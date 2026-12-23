@@ -1,6 +1,7 @@
 package com.entropic.linux.runtime
 
 import android.Manifest
+import android.app.ActivityManager
 import android.app.Notification
 import android.app.NotificationManager
 import android.app.PendingIntent
@@ -32,17 +33,53 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedReader
 import java.io.File
 import java.io.FileOutputStream
 import java.io.InputStreamReader
 import java.io.PrintWriter
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
+/**
+ * Multi-Node Stop Valve Session Supervisor (:session process).
+ *
+ * Each deployed Linux distro runs as an isolated Hydrant (dedicated /tmp, /dev/shm, and X11
+ * display slot :10..:15). Exactly ONE hydrant holds the active Android hardware hose at a time
+ * (ASurfaceControl display, AAudio, Camera2, MediaCodec VA-API, Wi-Fi/BT radio). Switching
+ * distros closes the Stop Valve on the outgoing hydrant (SIGSTOP freeze + unplug hardware hoses)
+ * and opens it onto the target hydrant (hot SIGCONT resume in <150ms or cold boot).
+ */
 class EntropicSessionService : Service() {
+
+    private data class DistroNode(
+        val distroId: String,
+        @Volatile var displayLabel: String,
+        val runtimeDir: File,
+        val shmDir: File,
+        val displayNum: Int,
+        @Volatile var phase: String = PHASE_BOOTING,
+        @Volatile var process: Process? = null,
+        @Volatile var sessionJob: Job? = null,
+        @Volatile var shutdownJob: Job? = null,
+        @Volatile var pausedPids: Set<Int> = emptySet(),
+        @Volatile var pipe: GpuPipe = GpuPipe.SOFTWARE,
+        @Volatile var rendererSummary: String = "Adreno GPU",
+        @Volatile var launchMode: LaunchMode = LaunchMode.DESKTOP,
+        @Volatile var engine: RuntimeEngine = RuntimeEngine.PROOT,
+        @Volatile var vaapiOn: Boolean = false,
+        @Volatile var lowSpec720p: Boolean = false,
+        @Volatile var audioBufferMs: Int = 50,
+        @Volatile var vaapiEnabled: Boolean = true,
+        @Volatile var lastActiveMs: Long = System.currentTimeMillis(),
+        val token: AtomicLong = AtomicLong(0L),
+        val shutdownRequested: AtomicBoolean = AtomicBoolean(false)
+    )
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
@@ -56,23 +93,11 @@ class EntropicSessionService : Service() {
     private lateinit var radioBridge: HostRadioBridge
     private lateinit var xlorieBridge: XlorieBridge
 
-    private var wakeLock: PowerManager.WakeLock? = null
-    private var sessionJob: Job? = null
-    private var shutdownJob: Job? = null
-    @Volatile private var activeProcess: Process? = null
-    @Volatile private var activeDistroId: String? = null
-    @Volatile private var activeDistroLabel: String = "Linux"
-    @Volatile private var activeRendererSummary: String = "Adreno GPU"
-    @Volatile private var activePipeInFlight: GpuPipe = GpuPipe.SOFTWARE
-    @Volatile private var activeModeInFlight: LaunchMode? = null
-    @Volatile private var activeEngineInFlight: RuntimeEngine = RuntimeEngine.PROOT
-    @Volatile private var activeVaapiOn: Boolean = false
-    @Volatile private var activeLowSpec720p: Boolean = false
-    @Volatile private var sessionPhase: String = PHASE_STOPPED
-    @Volatile private var pausedPids: Set<Int> = emptySet()
-    private val shutdownRequested = AtomicBoolean(false)
-    private val sessionToken = AtomicLong(0L)
+    private val nodes = ConcurrentHashMap<String, DistroNode>()
+    @Volatile private var attachedDistroId: String? = null
+    @Volatile private var wakeLock: PowerManager.WakeLock? = null
     private var logWriter: PrintWriter? = null
+    private val valveLock = Any()
 
     override fun onCreate() {
         super.onCreate()
@@ -96,61 +121,89 @@ class EntropicSessionService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
-            EntropicContracts.ACTION_STOP_SESSION,
-            EntropicContracts.ACTION_GRACEFUL_SHUTDOWN -> {
-                initiateGracefulShutdown()
+            EntropicContracts.ACTION_SHUTDOWN_ALL -> {
+                shutdownAllNodes()
                 return START_NOT_STICKY
             }
+            EntropicContracts.ACTION_STOP_SESSION,
+            EntropicContracts.ACTION_GRACEFUL_SHUTDOWN -> {
+                val targetId = intent.getStringExtra(EntropicContracts.EXTRA_DISTRO_ID)
+                    ?.takeIf { it.isNotBlank() }
+                    ?: attachedDistroId
+                if (!targetId.isNullOrBlank()) {
+                    shutdownNode(targetId)
+                } else {
+                    shutdownAllNodes()
+                }
+                return START_NOT_STICKY
+            }
+            EntropicContracts.ACTION_SUSPEND_NODE,
             EntropicContracts.ACTION_PAUSE_SESSION -> {
-                pauseActiveSession()
+                val targetId = intent.getStringExtra(EntropicContracts.EXTRA_DISTRO_ID)
+                    ?.takeIf { it.isNotBlank() }
+                    ?: attachedDistroId
+                if (!targetId.isNullOrBlank()) {
+                    closeValveAndSuspend(targetId, keepAttachedSlot = (intent.action == EntropicContracts.ACTION_PAUSE_SESSION))
+                }
                 return START_STICKY
             }
             EntropicContracts.ACTION_RESUME_SESSION -> {
-                resumeActiveSession()
+                val targetId = intent.getStringExtra(EntropicContracts.EXTRA_DISTRO_ID)
+                    ?.takeIf { it.isNotBlank() }
+                    ?: attachedDistroId
+                    ?: nodes.keys.firstOrNull()
+                if (!targetId.isNullOrBlank()) {
+                    openValveAndAttach(targetId, safeGraphics = false, forceProot = false, modeOverride = null)
+                }
                 return START_STICKY
             }
             EntropicContracts.ACTION_UPDATE_CAMERA -> {
                 val lens = intent.getStringExtra(EntropicContracts.EXTRA_CAMERA_LENS).orEmpty().ifBlank { "front" }
-                if (activeDistroId != null) {
-                    bootForeground(activeDistroId!!, buildCurrentNotifText())
+                val active = attachedDistroId
+                if (!active.isNullOrBlank()) {
+                    bootForeground(active, buildCurrentNotifText())
                 }
                 cameraBridge.setPreferredLens(lens, ::logLine)
                 return START_STICKY
             }
             EntropicContracts.ACTION_UPDATE_DISPLAY -> {
-                val id = activeDistroId ?: intent.getStringExtra(EntropicContracts.EXTRA_DISTRO_ID)
+                val id = intent.getStringExtra(EntropicContracts.EXTRA_DISTRO_ID)
+                    ?.takeIf { it.isNotBlank() }
+                    ?: attachedDistroId
                 if (!id.isNullOrBlank()) {
+                    val node = nodes[id]
                     val def = catalog.findById(id)
                     val cfg = prefs.getDistroConfig(id, def?.defaultDe ?: DesktopFlavor.XFCE)
                     val caps = supervisor.hardwareProbe.probe()
+                    val pipe = node?.pipe ?: GpuPipe.SOFTWARE
                     synthGenerator.writeDisplayEnvOnly(
                         config = cfg,
-                        safeGraphicsOverride = (activePipeInFlight == GpuPipe.SOFTWARE),
-                        activePipe = activePipeInFlight,
+                        safeGraphicsOverride = (pipe == GpuPipe.SOFTWARE),
+                        activePipe = pipe,
                         abiKey = def?.mesaAbiKey.orEmpty(),
                         caps = caps,
-                        ladderResolver = supervisor.ladderResolver
+                        ladderResolver = supervisor.ladderResolver,
+                        distroId = id
                     )
-                    logLine("[SESSION] Updated display settings (${cfg.displayWidth}x${cfg.displayHeight} @ ${cfg.displayDpi}dpi)")
+                    logLine("[SESSION] Updated display settings for $id (${cfg.displayWidth}x${cfg.displayHeight} @ ${cfg.displayDpi}dpi)")
                 }
                 return START_STICKY
             }
             EntropicContracts.ACTION_RESTART_SAFE_MODE -> {
                 val distroId = intent.getStringExtra(EntropicContracts.EXTRA_DISTRO_ID)
-                    ?: activeDistroId
+                    ?: attachedDistroId
                     ?: prefs.getGlobalSettings().activeDistroId
                 val def = catalog.findById(distroId)
-                if (def != null && activePipeInFlight != GpuPipe.SOFTWARE) {
+                val existingPipe = nodes[distroId]?.pipe
+                if (def != null && existingPipe != null && existingPipe != GpuPipe.SOFTWARE) {
                     prefs.recordPipeDemotion(
                         distroId = distroId,
-                        pipe = activePipeInFlight,
-                        reason = "Safe 2D Mode requested while running ${activePipeInFlight.displayLabel}",
+                        pipe = existingPipe,
+                        reason = "Safe 2D Mode requested while running ${existingPipe.displayLabel}",
                         defaultDe = def.defaultDe
                     )
                 }
-                shutdownRequested.set(false)
-                bootForeground(distroId, "Starting Safe 2D Mode...")
-                launchDistroSession(distroId, safeGraphics = true, forceProot = true, modeOverride = LaunchMode.DESKTOP)
+                openValveAndAttach(distroId, safeGraphics = true, forceProot = true, modeOverride = LaunchMode.DESKTOP)
                 return START_STICKY
             }
             EntropicContracts.ACTION_START_SESSION, null -> {
@@ -161,41 +214,7 @@ class EntropicSessionService : Service() {
                 val modeOverride = intent?.getStringExtra(EXTRA_LAUNCH_MODE)
                     ?.takeIf { it.isNotBlank() }
                     ?.let { LaunchMode.fromWire(it) }
-                val requestedMode = modeOverride ?: LaunchMode.DESKTOP
-                val procAlive = (activeProcess?.isAlive == true)
-                val displayHealthy = (requestedMode != LaunchMode.DESKTOP) ||
-                    (sessionPhase == PHASE_BOOTING) ||
-                    xlorieBridge.socketFile.exists()
-                val reusingLiveSession = activeDistroId == distroId &&
-                    procAlive &&
-                    displayHealthy &&
-                    !shutdownRequested.get() &&
-                    (sessionPhase == PHASE_BOOTING || sessionPhase == PHASE_RUNNING || sessionPhase == PHASE_PAUSED) &&
-                    (activeModeInFlight == requestedMode || sessionPhase == PHASE_PAUSED) &&
-                    !safeGraphics &&
-                    !forceProot
-                if (reusingLiveSession) {
-                    // Mandatory on Android 14-17: startForegroundService() MUST always call startForeground()
-                    // so a user-dismissed notification is immediately restored without FGS crash.
-                    bootForeground(distroId, buildCurrentNotifText())
-                    if (sessionPhase == PHASE_PAUSED) {
-                        resumeActiveSession()
-                    } else {
-                        writeCurrentSessionJson()
-                        broadcastState()
-                    }
-                    logLine("[SESSION] Reusing active $distroId session (phase=$sessionPhase, notification restored).")
-                    return START_STICKY
-                }
-                shutdownJob?.cancel()
-                shutdownJob = null
-                shutdownRequested.set(false)
-                activeDistroId = distroId
-                activeModeInFlight = requestedMode
-                activeDistroLabel = resolveDisplayLabel(distroId)
-                setSessionPhase(PHASE_BOOTING)
-                bootForeground(distroId, "Starting Linux desktop...")
-                launchDistroSession(distroId, safeGraphics, forceProot, modeOverride)
+                openValveAndAttach(distroId, safeGraphics, forceProot, modeOverride)
                 return START_STICKY
             }
             else -> return START_NOT_STICKY
@@ -208,19 +227,136 @@ class EntropicSessionService : Service() {
         return cfg.customLabel.ifBlank { def.displayName }
     }
 
-    private fun pauseActiveSession() {
-        if (sessionPhase != PHASE_RUNNING && sessionPhase != PHASE_BOOTING) return
-        val proc = activeProcess
+    /**
+     * Opens the Stop Valve onto [distroId]:
+     *   1. If another hydrant currently holds the Android hardware hose, freezes it (SIGSTOP)
+     *      and unplugs all Android bridges from it without killing its process tree.
+     *   2. If [distroId] is already alive & suspended (or running), replugs all Android hoses
+     *      onto its runtime dir and wakes it with SIGCONT (<150ms hot switch).
+     *   3. Otherwise enforces the RAM admission guard and boots [distroId] into its own hydrant.
+     */
+    private fun openValveAndAttach(
+        distroId: String,
+        safeGraphics: Boolean,
+        forceProot: Boolean,
+        modeOverride: LaunchMode?
+    ) {
+        if (logWriter == null) openSessionLog()
+        val requestedMode = modeOverride ?: LaunchMode.DESKTOP
+
+        synchronized(valveLock) {
+            // 1. Suspend outgoing hydrant cleanly so Android hardware hoses are freed
+            val outgoingId = attachedDistroId
+            if (!outgoingId.isNullOrBlank() && outgoingId != distroId) {
+                val outNode = nodes[outgoingId]
+                if (outNode != null && outNode.process?.isAlive == true && !outNode.shutdownRequested.get()) {
+                    closeValveAndSuspendLocked(outNode, keepAttachedSlot = false)
+                } else {
+                    unplugHosesLocked()
+                    attachedDistroId = null
+                }
+            }
+
+            // 2. Check if target hydrant is already alive and healthy -> HOT ATTACH!
+            val existing = nodes[distroId]
+            val procAlive = existing?.process?.isAlive == true
+            val sockHealthy = existing != null && (
+                existing.launchMode != LaunchMode.DESKTOP ||
+                    existing.phase == PHASE_BOOTING ||
+                    File(existing.runtimeDir, XlorieBridge.SOCKET_FILE_NAME).exists()
+                )
+            val canHotAttach = existing != null &&
+                procAlive &&
+                sockHealthy &&
+                !existing.shutdownRequested.get() &&
+                (existing.phase == PHASE_BOOTING || existing.phase == PHASE_RUNNING || existing.phase == PHASE_PAUSED) &&
+                (modeOverride == null || existing.launchMode == requestedMode || existing.phase == PHASE_PAUSED) &&
+                !safeGraphics &&
+                !forceProot
+
+            if (canHotAttach && existing != null) {
+                attachedDistroId = distroId
+                existing.lastActiveMs = System.currentTimeMillis()
+                acquireWakeLock()
+                plugHosesLocked(existing)
+                if (existing.phase == PHASE_PAUSED) {
+                    wakeNodeProcessesLocked(existing)
+                    existing.phase = PHASE_RUNNING
+                    logLine("[VALVE] Hot-attached hoses & resumed hydrant '$distroId' (SIGCONT, DISPLAY=:${existing.displayNum}).")
+                } else {
+                    logLine("[VALVE] Re-attached active hydrant '$distroId' (phase=${existing.phase}, notification restored).")
+                }
+                writeGlobalPhase(existing.phase)
+                writeAllStateFiles()
+                bootForeground(distroId, buildCurrentNotifText())
+                broadcastState(existing.phase, distroId)
+                return
+            }
+
+            // 3. Cold hydrant boot: cancel any lingering shutdown/dead instance of this distro
+            if (existing != null) {
+                existing.shutdownJob?.cancel()
+                existing.shutdownJob = null
+                existing.shutdownRequested.set(false)
+                teardownNodeProcessOnly(existing)
+                nodes.remove(distroId)
+            }
+
+            // RAM admission guard: evict LRU suspended hydrant if free RAM drops below 650 MB
+            enforceRamAdmissionGuardLocked(distroId)
+
+            val node = DistroNode(
+                distroId = distroId,
+                displayLabel = resolveDisplayLabel(distroId),
+                runtimeDir = EntropicContracts.nodeRuntimeDir(this, distroId),
+                shmDir = EntropicContracts.nodeShmDir(this, distroId),
+                displayNum = EntropicContracts.nodeDisplayNum(distroId),
+                phase = PHASE_BOOTING,
+                launchMode = requestedMode,
+                lastActiveMs = System.currentTimeMillis()
+            )
+            nodes[distroId] = node
+            attachedDistroId = distroId
+            writeGlobalPhase(PHASE_BOOTING)
+            writeAllStateFiles()
+            bootForeground(distroId, "Starting ${node.displayLabel}...")
+            broadcastState(PHASE_BOOTING, distroId)
+            launchHydrantNode(node, safeGraphics, forceProot, modeOverride)
+        }
+    }
+
+    private fun closeValveAndSuspend(distroId: String, keepAttachedSlot: Boolean) {
+        synchronized(valveLock) {
+            val node = nodes[distroId] ?: return
+            closeValveAndSuspendLocked(node, keepAttachedSlot)
+            writeAllStateFiles()
+            val notifDistro = attachedDistroId ?: distroId
+            updateNotification(notifDistro, buildCurrentNotifText())
+            broadcastState(if (keepAttachedSlot) PHASE_PAUSED else computeGlobalPhase(), notifDistro)
+        }
+    }
+
+    private fun closeValveAndSuspendLocked(node: DistroNode, keepAttachedSlot: Boolean) {
+        if (node.phase != PHASE_RUNNING && node.phase != PHASE_BOOTING) return
+        val proc = node.process
         if (proc == null || !proc.isAlive) {
-            logLine("[SESSION:WARN] Pause skipped — no live container process.")
+            logLine("[VALVE:WARN] Suspend skipped for ${node.distroId} — no live process.")
             return
         }
-        setSessionPhase(PHASE_PAUSED)
-        cameraBridge.releaseForPause()
+        node.phase = PHASE_PAUSED
 
+        // Sever Android hardware hoses first (Camera2, Audio, VA-API, Radio)
+        if (attachedDistroId == node.distroId) {
+            unplugHosesLocked()
+            if (!keepAttachedSlot) {
+                attachedDistroId = null
+            }
+        }
+
+        // Freeze guest leaf processes first, then PRoot tracer last (0% CPU, 0% GPU, RAM intact)
         val prootPid = extractProcessPid(proc)
         val children = collectDescendantPids(prootPid)
-        val guestFilePids = readGuestPidFile()
+        val guestFilePids = readGuestPidFile(node.runtimeDir)
         val allTargets = LinkedHashSet<Int>()
         allTargets.addAll(children)
         allTargets.addAll(guestFilePids)
@@ -228,7 +364,6 @@ class EntropicSessionService : Service() {
         allTargets.remove(myPid)
         if (prootPid != null) allTargets.remove(prootPid)
 
-        // Freeze guest leaf processes first, then PRoot tracer last
         val frozen = LinkedHashSet<Int>()
         for (pid in allTargets) {
             if (sendPosixSignal(pid, OsConstants.SIGSTOP)) frozen += pid
@@ -236,24 +371,26 @@ class EntropicSessionService : Service() {
         if (prootPid != null && prootPid > 1 && prootPid != myPid) {
             if (sendPosixSignal(prootPid, OsConstants.SIGSTOP)) frozen += prootPid
         }
-        pausedPids = frozen
-        releaseWakeLock()
-        writeCurrentSessionJson()
-        activeDistroId?.let { updateNotification(it, buildCurrentNotifText()) }
-        logLine("[SESSION] Paused ${activeDistroLabel} (${frozen.size} process(es) frozen with SIGSTOP).")
+        node.pausedPids = frozen
+
+        if (keepAttachedSlot) {
+            writeGlobalPhase(PHASE_PAUSED)
+        }
+        if (nodes.values.none { it.phase == PHASE_RUNNING || it.phase == PHASE_BOOTING }) {
+            releaseWakeLock()
+        }
+        logLine("[VALVE] Closed valve & suspended '${node.distroId}' (${frozen.size} proc frozen, Android hoses unplugged).")
     }
 
-    private fun resumeActiveSession() {
-        if (sessionPhase != PHASE_PAUSED) return
-        val proc = activeProcess
+    private fun wakeNodeProcessesLocked(node: DistroNode) {
+        val proc = node.process
         val prootPid = proc?.let { extractProcessPid(it) }
         val myPid = android.os.Process.myPid()
-        val saved = LinkedHashSet<Int>(pausedPids)
-        saved.addAll(readGuestPidFile())
+        val saved = LinkedHashSet<Int>(node.pausedPids)
+        saved.addAll(readGuestPidFile(node.runtimeDir))
         saved.remove(myPid)
 
-        acquireWakeLock()
-        // Wake PRoot tracer first, then guest processes
+        // Wake PRoot tracer first, then guest child processes
         if (prootPid != null && prootPid > 1 && prootPid != myPid) {
             sendPosixSignal(prootPid, OsConstants.SIGCONT)
             saved.remove(prootPid)
@@ -261,143 +398,208 @@ class EntropicSessionService : Service() {
         for (pid in saved) {
             sendPosixSignal(pid, OsConstants.SIGCONT)
         }
-        pausedPids = emptySet()
-        cameraBridge.resumeFromPause()
-        setSessionPhase(PHASE_RUNNING)
-        writeCurrentSessionJson()
-        activeDistroId?.let { updateNotification(it, buildCurrentNotifText()) }
-        logLine("[SESSION] Resumed ${activeDistroLabel} (SIGCONT delivered).")
+        node.pausedPids = emptySet()
     }
 
-    private fun initiateGracefulShutdown() {
-        if (!shutdownRequested.compareAndSet(false, true)) return
-        val myToken = sessionToken.incrementAndGet()
-        setSessionPhase(PHASE_STOPPING)
-        writeCurrentSessionJson()
-        activeDistroId?.let { updateNotification(it, "Shutting down safely...") }
-        logLine("[SESSION] Graceful shutdown requested — flushing guest filesystem...")
+    private fun plugHosesLocked(node: DistroNode) {
+        audioBridge.start(serviceScope, node.audioBufferMs, ::logLine, targetRuntimeDir = node.runtimeDir)
+        if (node.vaapiEnabled) {
+            vaServer.start(serviceScope, ::logLine, targetRuntimeDir = node.runtimeDir)
+        } else {
+            vaServer.stop()
+        }
+        node.vaapiOn = vaServer.isRunning()
+        cameraBridge.start(::logLine, targetRuntimeDir = node.runtimeDir)
+        radioBridge.start(::logLine, targetRuntimeDir = node.runtimeDir)
+    }
 
-        val procToStop = activeProcess
-        val previouslyPaused = pausedPids
-        shutdownJob?.cancel()
-        shutdownJob = serviceScope.launch {
-            // Wake paused processes first so SIGTERM + sync can execute
+    private fun unplugHosesLocked() {
+        audioBridge.stop()
+        vaServer.stop()
+        cameraBridge.stop()
+        radioBridge.stop()
+    }
+
+    private fun enforceRamAdmissionGuardLocked(incomingDistroId: String) {
+        val am = getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager ?: return
+        val memInfo = ActivityManager.MemoryInfo()
+        am.getMemoryInfo(memInfo)
+        val availMb = memInfo.availMem / (1024L * 1024L)
+        if (availMb >= MIN_AVAIL_RAM_MB) return
+
+        val lruSuspended = nodes.values
+            .filter { it.distroId != incomingDistroId && it.phase == PHASE_PAUSED && !it.shutdownRequested.get() }
+            .minByOrNull { it.lastActiveMs }
+            ?: return
+
+        logLine("[VALVE:RAM] Low free RAM (${availMb}MB < ${MIN_AVAIL_RAM_MB}MB) — evicting oldest suspended hydrant '${lruSuspended.distroId}'.")
+        shutdownNode(lruSuspended.distroId)
+    }
+
+    private fun shutdownNode(distroId: String) {
+        val node = nodes[distroId]
+        if (node == null) {
+            if (nodes.isEmpty()) finalizeServiceStopped()
+            return
+        }
+        if (!node.shutdownRequested.compareAndSet(false, true)) {
+            if (node.shutdownJob?.isActive != true) {
+                nodes.remove(distroId)
+                if (attachedDistroId == distroId) {
+                    synchronized(valveLock) { unplugHosesLocked(); attachedDistroId = null }
+                }
+                if (nodes.isEmpty()) finalizeServiceStopped()
+            }
+            return
+        }
+
+        val myToken = node.token.incrementAndGet()
+        node.phase = PHASE_STOPPING
+        if (attachedDistroId == distroId) {
+            writeGlobalPhase(PHASE_STOPPING)
+            updateNotification(distroId, "Shutting down ${node.displayLabel}...")
+        }
+        writeAllStateFiles()
+        broadcastState(PHASE_STOPPING, distroId)
+        logLine("[SESSION] Graceful shutdown requested for hydrant '$distroId' — syncing guest filesystem...")
+
+        val procToStop = node.process
+        val previouslyPaused = node.pausedPids
+        node.shutdownJob?.cancel()
+        node.shutdownJob = serviceScope.launch {
             val prootPid = procToStop?.let { extractProcessPid(it) }
             val myPid = android.os.Process.myPid()
-            if (previouslyPaused.isNotEmpty() || sessionPhase == PHASE_PAUSED) {
+            if (previouslyPaused.isNotEmpty() || node.phase == PHASE_PAUSED) {
                 if (prootPid != null && prootPid > 1 && prootPid != myPid) {
                     sendPosixSignal(prootPid, OsConstants.SIGCONT)
                 }
                 previouslyPaused.forEach { pid -> sendPosixSignal(pid, OsConstants.SIGCONT) }
-                pausedPids = emptySet()
+                node.pausedPids = emptySet()
             }
 
-            // Signal entropic-session-entry.sh trap to exit 0 cleanly after sync
-            val runtimeDir = EntropicContracts.entropicRuntimeDir(this@EntropicSessionService)
-            runCatching { File(runtimeDir, EntropicContracts.FILE_SHUTDOWN_FLAG).writeText("1\n") }
+            runCatching { File(node.runtimeDir, EntropicContracts.FILE_SHUTDOWN_FLAG).writeText("1\n") }
 
             val guestPids = LinkedHashSet<Int>()
-            guestPids.addAll(readGuestPidFile())
+            guestPids.addAll(readGuestPidFile(node.runtimeDir))
             guestPids.addAll(collectDescendantPids(prootPid))
             guestPids.remove(myPid)
 
-            for (pid in guestPids) {
-                sendPosixSignal(pid, OsConstants.SIGTERM)
-            }
+            for (pid in guestPids) sendPosixSignal(pid, OsConstants.SIGTERM)
             if (prootPid != null && prootPid > 1 && prootPid != myPid) {
                 sendPosixSignal(prootPid, OsConstants.SIGTERM)
             } else {
                 runCatching { procToStop?.destroy() }
             }
 
-            // 4.5s cooperative drain watchdog before escalating to SIGKILL
             val deadline = System.currentTimeMillis() + GRACEFUL_WAIT_MS
             while (procToStop != null && procToStop.isAlive && System.currentTimeMillis() < deadline) {
-                runCatching { Thread.sleep(100L) }
+                if (node.token.get() != myToken) return@launch
+                delay(100L)
             }
             if (procToStop != null && procToStop.isAlive) {
-                logLine("[SESSION:WARN] Guest did not exit within 4.5s; escalating to SIGKILL.")
+                logLine("[SESSION:WARN] Hydrant '$distroId' did not exit within 2.0s; escalating to SIGKILL.")
                 val remaining = LinkedHashSet<Int>()
-                remaining.addAll(readGuestPidFile())
+                remaining.addAll(readGuestPidFile(node.runtimeDir))
                 remaining.addAll(collectDescendantPids(prootPid))
                 remaining.remove(myPid)
                 remaining.forEach { pid -> sendPosixSignal(pid, OsConstants.SIGKILL) }
                 runCatching { procToStop.destroyForcibly() }
             } else {
-                logLine("[SESSION] Guest exited cleanly after filesystem sync.")
+                logLine("[SESSION] Hydrant '$distroId' exited cleanly after filesystem sync.")
             }
 
-            sessionJob?.cancel()
-            sessionJob = null
-            activeProcess = null
-            activeModeInFlight = null
-            pausedPids = emptySet()
-            scrubTransientLocks()
-            teardownBridgesOnly()
-            setSessionPhase(PHASE_STOPPED)
-            if (sessionToken.get() == myToken) {
-                stopForeground(STOP_FOREGROUND_REMOVE)
-                stopSelf()
+            if (node.token.get() != myToken) return@launch
+
+            synchronized(valveLock) {
+                node.sessionJob?.cancel()
+                node.sessionJob = null
+                node.process = null
+                node.pausedPids = emptySet()
+                node.shutdownRequested.set(false)
+                nodes.remove(distroId, node)
+                scrubHydrantLocks(distroId)
+                xlorieBridge.cleanupHydrant(distroId, ::logLine)
+
+                if (attachedDistroId == distroId) {
+                    unplugHosesLocked()
+                    attachedDistroId = null
+                }
+
+                if (nodes.isEmpty()) {
+                    supervisor.ladderResolver.stopVirglDaemon()
+                    finalizeServiceStoppedLocked()
+                } else {
+                    // Other suspended hydrants remain alive — stay in low-power suspended state
+                    releaseWakeLock()
+                    val fallbackId = nodes.keys.first()
+                    writeGlobalPhase(PHASE_PAUSED)
+                    writeAllStateFiles()
+                    updateNotification(fallbackId, buildCurrentNotifText())
+                    broadcastState(PHASE_STOPPED, distroId)
+                }
             }
         }
     }
 
-    private fun bootForeground(distroId: String, statusText: String) {
-        val notification = buildNotification(distroId, statusText)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            val hasCamPerm = ContextCompat.checkSelfPermission(
-                this, Manifest.permission.CAMERA
-            ) == PackageManager.PERMISSION_GRANTED
-            val fgsType = if (hasCamPerm) {
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE or ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
-            } else {
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
-            }
-            runCatching {
-                startForeground(EntropicContracts.NOTIF_ID_SESSION, notification, fgsType)
-            }.onFailure {
-                startForeground(EntropicContracts.NOTIF_ID_SESSION, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
-            }
-        } else {
-            startForeground(EntropicContracts.NOTIF_ID_SESSION, notification)
+    private fun shutdownAllNodes() {
+        val ids = nodes.keys.toList()
+        if (ids.isEmpty()) {
+            finalizeServiceStopped()
+            return
         }
-        acquireWakeLock()
+        ids.forEach { shutdownNode(it) }
     }
 
-    private fun launchDistroSession(
-        distroId: String,
+    private fun finalizeServiceStopped() {
+        synchronized(valveLock) { finalizeServiceStoppedLocked() }
+    }
+
+    private fun finalizeServiceStoppedLocked() {
+        unplugHosesLocked()
+        attachedDistroId = null
+        clearActiveSessionState()
+        writeNodesStateJson()
+        writeGlobalPhase(PHASE_STOPPED)
+        releaseWakeLock()
+        closeSessionLog()
+        broadcastState(PHASE_STOPPED, "")
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        stopSelf()
+    }
+
+    private fun launchHydrantNode(
+        node: DistroNode,
         safeGraphics: Boolean,
         forceProot: Boolean,
         modeOverride: LaunchMode?
     ) {
-        teardownContainerOnly()
-        scrubTransientLocks()
-        val myToken = sessionToken.incrementAndGet()
-        openSessionLog()
-        activeDistroId = distroId
-        activeDistroLabel = resolveDisplayLabel(distroId)
+        scrubHydrantLocks(node.distroId)
+        val myToken = node.token.incrementAndGet()
 
-        sessionJob = serviceScope.launch {
-            val def = catalog.findById(distroId)
+        node.sessionJob = serviceScope.launch {
+            val def = catalog.findById(node.distroId)
             if (def == null) {
-                logLine("[SESSION:ERR] Unknown distro ID: $distroId")
-                if (sessionToken.get() == myToken) { setSessionPhase(PHASE_STOPPED); stopSelf() }
+                logLine("[SESSION:ERR] Unknown distro ID: ${node.distroId}")
+                handleNodeTerminated(node, myToken)
                 return@launch
             }
             val caps = supervisor.hardwareProbe.probe()
             if (!caps.canDeploy) {
                 logLine("[SESSION:ERR] Hardware requirement not met: ${caps.hardBlockReason}")
-                if (sessionToken.get() == myToken) { setSessionPhase(PHASE_STOPPED); stopSelf() }
+                handleNodeTerminated(node, myToken)
                 return@launch
             }
             if (!EntropicContracts.isDistroFilesystemReady(this@EntropicSessionService, def.id)) {
                 logLine("[SESSION:ERR] System files for ${def.displayName} are missing.")
-                if (sessionToken.get() == myToken) { setSessionPhase(PHASE_STOPPED); stopSelf() }
+                handleNodeTerminated(node, myToken)
                 return@launch
             }
 
             var cfg = prefs.getDistroConfig(def.id, def.defaultDe)
-            activeDistroLabel = cfg.customLabel.ifBlank { def.displayName }
+            node.displayLabel = cfg.customLabel.ifBlank { def.displayName }
+            node.audioBufferMs = cfg.audioBufferMs
+            node.vaapiEnabled = cfg.vaapiEnabled
+
             val fingerprint = supervisor.hardwareProbe.computeFingerprint(def.mesaAbiKey, supervisor.vaultManager)
             if (cfg.probeFingerprint != fingerprint) {
                 cfg = prefs.clearPipeDemotions(def.id, fingerprint, def.defaultDe)
@@ -410,7 +612,7 @@ class EntropicSessionService : Service() {
             } else {
                 requestedMode
             }
-            activeModeInFlight = effectiveMode
+            node.launchMode = effectiveMode
             val rootfsBase = EntropicContracts.distroBaseDir(this@EntropicSessionService, def.id)
 
             var effectivePipe = GpuPipe.SOFTWARE
@@ -463,34 +665,34 @@ class EntropicSessionService : Service() {
                 rendererSummary = if (effectiveMode == LaunchMode.DESKTOP) "Compatibility 2D" else effectiveMode.displayLabel
             }
 
+            if (node.token.get() != myToken || node.shutdownRequested.get()) return@launch
+
             if (effectiveMode == LaunchMode.DESKTOP) {
-                xlorieBridge.startXServerIfAvailable(::logLine, rootfsBase)
+                xlorieBridge.prepareHydrant(def.id, ::logLine)
             }
-            audioBridge.start(serviceScope, cfg.audioBufferMs, ::logLine)
-            if (cfg.vaapiEnabled) {
-                vaServer.start(serviceScope, ::logLine)
-            } else {
-                vaServer.stop()
+            synchronized(valveLock) {
+                if (attachedDistroId == def.id) {
+                    plugHosesLocked(node)
+                }
             }
-            cameraBridge.start(::logLine)
-            radioBridge.start(::logLine)
 
             val effectiveEngine = supervisor.resolveEffectiveEngine(
                 requested = cfg.runtimeEngine,
                 uprootVerified = cfg.uprootVerified,
                 forceProot = forceProot
             )
-            activeEngineInFlight = effectiveEngine
-            activeRendererSummary = rendererSummary
+            node.engine = effectiveEngine
+            node.rendererSummary = rendererSummary
 
             var attempt = 0
             while (attempt < 2) {
                 attempt++
-                if (sessionToken.get() != myToken || shutdownRequested.get()) break
-                activePipeInFlight = effectivePipe
+                if (node.token.get() != myToken || node.shutdownRequested.get()) break
+                node.pipe = effectivePipe
                 val isLowSpec2D = effectivePipe == GpuPipe.SOFTWARE && !cfg.forceNativeResOnSoftware && effectiveMode == LaunchMode.DESKTOP
-                activeVaapiOn = vaServer.isRunning()
-                activeLowSpec720p = isLowSpec2D
+                node.vaapiOn = vaServer.isRunning()
+                node.lowSpec720p = isLowSpec2D
+
                 val synth = synthGenerator.generateAll(
                     config = cfg,
                     safeGraphicsOverride = (effectivePipe == GpuPipe.SOFTWARE),
@@ -498,13 +700,19 @@ class EntropicSessionService : Service() {
                     abiKey = def.mesaAbiKey,
                     caps = caps,
                     ladderResolver = supervisor.ladderResolver,
-                    launchModeOverride = effectiveMode
+                    launchModeOverride = effectiveMode,
+                    distroId = def.id
                 )
 
-                setSessionPhase(PHASE_RUNNING)
-                writeCurrentSessionJson()
-                updateNotification(def.id, buildCurrentNotifText())
-                logLine("[SESSION] Starting $activeDistroLabel (${buildCurrentNotifText()})")
+                node.phase = PHASE_RUNNING
+                node.lastActiveMs = System.currentTimeMillis()
+                if (attachedDistroId == def.id) {
+                    writeGlobalPhase(PHASE_RUNNING)
+                    writeAllStateFiles()
+                    updateNotification(def.id, buildCurrentNotifText())
+                    broadcastState(PHASE_RUNNING, def.id)
+                }
+                logLine("[SESSION] Starting hydrant ${node.displayLabel} (DISPLAY=:${node.displayNum}, ${buildCurrentNotifText()})")
 
                 val bootMs = System.currentTimeMillis()
                 val tail = ArrayDeque<String>(60)
@@ -520,7 +728,7 @@ class EntropicSessionService : Service() {
                         launchMode = effectiveMode,
                         safeGraphics = (effectivePipe == GpuPipe.SOFTWARE)
                     )
-                    activeProcess = proc
+                    node.process = proc
 
                     BufferedReader(InputStreamReader(proc.inputStream)).use { reader ->
                         var line: String?
@@ -528,24 +736,24 @@ class EntropicSessionService : Service() {
                             val text = line ?: continue
                             if (tail.size >= 60) tail.removeFirst()
                             tail.addLast(text)
-                            logLine(text)
+                            logLine("[${def.id}] $text")
                         }
                     }
                     exitCode = proc.waitFor()
                 } catch (err: Throwable) {
-                    if (sessionToken.get() == myToken && !shutdownRequested.get()) {
-                        logLine("[SESSION:ERR] Container process exception: ${err.message}")
+                    if (node.token.get() == myToken && !node.shutdownRequested.get()) {
+                        logLine("[SESSION:ERR] Hydrant '${def.id}' exception: ${err.message}")
                         tail.addLast(err.stackTraceToString())
                     }
                 } finally {
-                    activeProcess = null
+                    node.process = null
                 }
 
                 val survivedMs = System.currentTimeMillis() - bootMs
-                logLine("[SESSION] Exited code=$exitCode after ${survivedMs}ms (phase=$sessionPhase)")
+                logLine("[SESSION] Hydrant '${def.id}' exited code=$exitCode after ${survivedMs}ms (phase=${node.phase})")
 
-                if (sessionToken.get() != myToken || shutdownRequested.get() || sessionPhase == PHASE_STOPPING || sessionPhase == PHASE_STOPPED) {
-                    logLine("[SESSION] Ignoring intentional/superseded session exit (code=$exitCode).")
+                if (node.token.get() != myToken || node.shutdownRequested.get() || node.phase == PHASE_STOPPING || node.phase == PHASE_STOPPED) {
+                    logLine("[SESSION] Ignoring intentional/superseded exit for '${def.id}' (code=$exitCode).")
                     break
                 }
 
@@ -589,74 +797,159 @@ class EntropicSessionService : Service() {
                 break
             }
 
-            if (sessionToken.get() == myToken && !shutdownRequested.get()) {
-                scrubTransientLocks()
-                teardownBridgesOnly()
-                setSessionPhase(PHASE_STOPPED)
-                stopForeground(STOP_FOREGROUND_REMOVE)
-                stopSelf()
+            handleNodeTerminated(node, myToken)
+        }
+    }
+
+    private fun handleNodeTerminated(node: DistroNode, myToken: Long) {
+        if (node.token.get() != myToken || node.shutdownRequested.get()) return
+        synchronized(valveLock) {
+            if (node.token.get() != myToken) return
+            nodes.remove(node.distroId, node)
+            scrubHydrantLocks(node.distroId)
+            xlorieBridge.cleanupHydrant(node.distroId, ::logLine)
+            if (attachedDistroId == node.distroId) {
+                unplugHosesLocked()
+                attachedDistroId = null
+            }
+            if (nodes.isEmpty()) {
+                finalizeServiceStoppedLocked()
+            } else {
+                releaseWakeLock()
+                val remainingId = nodes.keys.first()
+                writeGlobalPhase(PHASE_PAUSED)
+                writeAllStateFiles()
+                updateNotification(remainingId, buildCurrentNotifText())
+                broadcastState(PHASE_STOPPED, node.distroId)
             }
         }
     }
 
-    private fun setSessionPhase(phase: String) {
-        sessionPhase = phase
-        val f = File(EntropicContracts.entropicRuntimeDir(this), EntropicContracts.FILE_SESSION_PHASE)
-        runCatching { f.writeText("$phase\n") }
-        broadcastState()
+    private fun bootForeground(distroId: String, statusText: String) {
+        val notification = buildNotification(distroId, statusText)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            val hasCamPerm = ContextCompat.checkSelfPermission(
+                this, Manifest.permission.CAMERA
+            ) == PackageManager.PERMISSION_GRANTED
+            val fgsType = if (hasCamPerm) {
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE or ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
+            } else {
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+            }
+            runCatching {
+                startForeground(EntropicContracts.NOTIF_ID_SESSION, notification, fgsType)
+            }.onFailure {
+                startForeground(EntropicContracts.NOTIF_ID_SESSION, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+            }
+        } else {
+            startForeground(EntropicContracts.NOTIF_ID_SESSION, notification)
+        }
+        acquireWakeLock()
     }
 
-    private fun broadcastState() {
-        val id = activeDistroId.orEmpty()
+    private fun computeGlobalPhase(): String {
+        val active = attachedDistroId?.let { nodes[it] }
+        if (active != null) return active.phase
+        return if (nodes.isNotEmpty()) PHASE_PAUSED else PHASE_STOPPED
+    }
+
+    private fun writeGlobalPhase(phase: String) {
+        val f = File(EntropicContracts.entropicRuntimeDir(this), EntropicContracts.FILE_SESSION_PHASE)
+        runCatching { f.writeText("$phase\n") }
+    }
+
+    private fun broadcastState(phase: String, distroId: String) {
         sendBroadcast(
             Intent(EntropicContracts.ACTION_SESSION_STATE_CHANGED)
                 .setPackage(packageName)
-                .putExtra(EntropicContracts.EXTRA_SESSION_PHASE, sessionPhase)
-                .putExtra(EntropicContracts.EXTRA_DISTRO_ID, id)
+                .putExtra(EntropicContracts.EXTRA_SESSION_PHASE, phase)
+                .putExtra(EntropicContracts.EXTRA_DISTRO_ID, distroId)
         )
     }
 
     private fun buildCurrentNotifText(): String {
-        if (sessionPhase == PHASE_PAUSED) return "Paused • Memory preserved • 0% CPU"
-        if (sessionPhase == PHASE_STOPPING) return "Shutting down safely..."
-        val mode = activeModeInFlight ?: LaunchMode.DESKTOP
-        val modeLabel = when {
-            mode == LaunchMode.HEADLESS_WEB -> "Browser Mode"
-            mode == LaunchMode.OFFLOAD -> "Remote Link"
-            activeLowSpec720p -> "2D 720p"
-            else -> activePipeInFlight.displayLabel
+        val suspendedCount = nodes.values.count { it.phase == PHASE_PAUSED && it.distroId != attachedDistroId }
+        val active = attachedDistroId?.let { nodes[it] }
+        if (active == null) {
+            val totalSuspended = nodes.values.count { it.phase == PHASE_PAUSED }
+            return if (totalSuspended > 0) "$totalSuspended suspended system(s) • 0% CPU" else "Ready"
         }
-        return "$modeLabel • Video HW: ${if (activeVaapiOn) "On" else "Off"}"
+        if (active.phase == PHASE_PAUSED) return "Paused • Memory preserved • 0% CPU"
+        if (active.phase == PHASE_STOPPING) return "Shutting down safely..."
+        val modeLabel = when {
+            active.launchMode == LaunchMode.HEADLESS_WEB -> "Browser Mode"
+            active.launchMode == LaunchMode.OFFLOAD -> "Remote Link"
+            active.lowSpec720p -> "2D 720p"
+            else -> active.pipe.displayLabel
+        }
+        val suspSuffix = if (suspendedCount > 0) " • +$suspendedCount suspended" else ""
+        return "$modeLabel • Video HW: ${if (active.vaapiOn) "On" else "Off"}$suspSuffix"
+    }
+
+    private fun writeAllStateFiles() {
+        writeCurrentSessionJson()
+        writeNodesStateJson()
     }
 
     private fun writeCurrentSessionJson() {
-        val id = activeDistroId ?: return
+        val active = attachedDistroId?.let { nodes[it] } ?: nodes.values.firstOrNull()
         val file = File(EntropicContracts.entropicRuntimeDir(this), ACTIVE_STATE_FILE)
+        if (active == null) {
+            runCatching { file.delete() }
+            return
+        }
         val json = JSONObject().apply {
-            put("distro_id", id)
-            put("distro_name", activeDistroLabel)
-            put("pipe", activePipeInFlight.wireValue)
-            put("renderer", activeRendererSummary)
-            put("launch_mode", (activeModeInFlight ?: LaunchMode.DESKTOP).wireValue)
-            put("engine", activeEngineInFlight.wireValue)
-            put("vaapi_on", activeVaapiOn)
-            put("low_spec_720p", activeLowSpec720p)
-            put("session_phase", sessionPhase)
+            put("distro_id", active.distroId)
+            put("distro_name", active.displayLabel)
+            put("display", ":${active.displayNum}")
+            put("pipe", active.pipe.wireValue)
+            put("renderer", active.rendererSummary)
+            put("launch_mode", active.launchMode.wireValue)
+            put("engine", active.engine.wireValue)
+            put("vaapi_on", active.vaapiOn)
+            put("low_spec_720p", active.lowSpec720p)
+            put("session_phase", active.phase)
+            put("suspended_count", nodes.values.count { it.phase == PHASE_PAUSED && it.distroId != active.distroId })
             put("updated_ms", System.currentTimeMillis())
         }
         runCatching { file.writeText(json.toString(2)) }
+    }
+
+    private fun writeNodesStateJson() {
+        val file = File(EntropicContracts.entropicRuntimeDir(this), EntropicContracts.FILE_NODES_STATE)
+        val arr = JSONArray()
+        nodes.values.sortedByDescending { it.lastActiveMs }.forEach { n ->
+            arr.put(JSONObject().apply {
+                put("distro_id", n.distroId)
+                put("distro_name", n.displayLabel)
+                put("phase", n.phase)
+                put("attached", n.distroId == attachedDistroId)
+                put("display", ":${n.displayNum}")
+                put("pipe", n.pipe.wireValue)
+                put("renderer", n.rendererSummary)
+                put("launch_mode", n.launchMode.wireValue)
+                put("last_active_ms", n.lastActiveMs)
+            })
+        }
+        val root = JSONObject().apply {
+            put("attached_distro_id", attachedDistroId.orEmpty())
+            put("nodes", arr)
+            put("updated_ms", System.currentTimeMillis())
+        }
+        runCatching { file.writeText(root.toString(2)) }
     }
 
     private fun clearActiveSessionState() {
         runCatching { File(EntropicContracts.entropicRuntimeDir(this), ACTIVE_STATE_FILE).delete() }
     }
 
-    private fun scrubTransientLocks() {
-        val rt = EntropicContracts.entropicRuntimeDir(this)
-        val tmp = EntropicContracts.sharedTmpDir(this)
-        val shm = File(filesDir, "runtime_shm")
-        runCatching { File(tmp, ".X0-lock").delete() }
-        runCatching { File(File(tmp, ".X11-unix"), "X0").delete() }
+    private fun scrubHydrantLocks(distroId: String) {
+        val tmp = EntropicContracts.nodeTmpDir(this, distroId)
+        val rt = EntropicContracts.nodeRuntimeDir(this, distroId)
+        val shm = EntropicContracts.nodeShmDir(this, distroId)
+        val dispNum = EntropicContracts.nodeDisplayNum(distroId)
+        runCatching { File(tmp, ".X$dispNum-lock").delete() }
+        runCatching { File(File(tmp, ".X11-unix"), "X$dispNum").delete() }
         runCatching { File(rt, EntropicContracts.FILE_SESSION_PIDS).delete() }
         runCatching { File(rt, EntropicContracts.FILE_SHUTDOWN_FLAG).delete() }
         runCatching { File(rt, XlorieBridge.STATE_HDR_FILE_NAME).delete() }
@@ -670,9 +963,10 @@ class EntropicSessionService : Service() {
 
     private fun buildNotification(distroId: String, detail: String): Notification {
         val label = resolveDisplayLabel(distroId)
+        val activeNode = nodes[distroId]
         val openDesktopIntent = Intent(this, DesktopActivity::class.java).apply {
             putExtra(EntropicContracts.EXTRA_DISTRO_ID, distroId)
-            activeModeInFlight?.let { putExtra(EXTRA_LAUNCH_MODE, it.wireValue) }
+            activeNode?.launchMode?.let { putExtra(EXTRA_LAUNCH_MODE, it.wireValue) }
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
         }
         val contentPending = PendingIntent.getActivity(
@@ -680,9 +974,10 @@ class EntropicSessionService : Service() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
-        val isPaused = (sessionPhase == PHASE_PAUSED)
+        val isPaused = (activeNode?.phase == PHASE_PAUSED)
         val toggleIntent = Intent(this, EntropicSessionService::class.java).apply {
             action = if (isPaused) EntropicContracts.ACTION_RESUME_SESSION else EntropicContracts.ACTION_PAUSE_SESSION
+            putExtra(EntropicContracts.EXTRA_DISTRO_ID, distroId)
         }
         val togglePending = PendingIntent.getService(
             this, if (isPaused) 13 else 12, toggleIntent,
@@ -690,22 +985,28 @@ class EntropicSessionService : Service() {
         )
 
         val shutdownIntent = Intent(this, EntropicSessionService::class.java).apply {
-            action = EntropicContracts.ACTION_GRACEFUL_SHUTDOWN
+            action = EntropicContracts.ACTION_SHUTDOWN_ALL
         }
         val shutdownPending = PendingIntent.getService(
             this, 11, shutdownIntent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
+        val title = if (nodes.size > 1) {
+            "Entropic Linux • $label (${nodes.size} nodes)"
+        } else {
+            "Entropic Linux • $label"
+        }
+
         val builder = NotificationCompat.Builder(this, EntropicContracts.CHANNEL_SESSION)
             .setSmallIcon(R.drawable.ic_distro_devuan)
-            .setContentTitle("Entropic Linux • $label")
+            .setContentTitle(title)
             .setContentText(detail)
             .setOngoing(true)
             .setSilent(true)
             .setContentIntent(contentPending)
-            .addAction(0, if (isPaused) "Resume" else "Pause", togglePending)
-            .addAction(0, "Shutdown", shutdownPending)
+            .addAction(0, if (isPaused) "Resume" else "Suspend", togglePending)
+            .addAction(0, if (nodes.size > 1) "Stop All" else "Shutdown", shutdownPending)
 
         val customIcon = AliasManager.customIconFile(this, distroId)
         if (customIcon.isFile) {
@@ -742,8 +1043,8 @@ class EntropicSessionService : Service() {
         if (p > 1) p else null
     }.getOrNull()
 
-    private fun readGuestPidFile(): Set<Int> {
-        val f = File(EntropicContracts.entropicRuntimeDir(this), EntropicContracts.FILE_SESSION_PIDS)
+    private fun readGuestPidFile(runtimeDir: File): Set<Int> {
+        val f = File(runtimeDir, EntropicContracts.FILE_SESSION_PIDS)
         if (!f.isFile) return emptySet()
         val out = LinkedHashSet<Int>()
         runCatching {
@@ -805,17 +1106,16 @@ class EntropicSessionService : Service() {
         logWriter?.println(line)
     }
 
-    private fun teardownContainerOnly() {
-        sessionToken.incrementAndGet()
-        sessionJob?.cancel()
-        sessionJob = null
-        val p = activeProcess
-        activeProcess = null
-        activeModeInFlight = null
-        pausedPids = emptySet()
+    private fun teardownNodeProcessOnly(node: DistroNode) {
+        node.token.incrementAndGet()
+        node.sessionJob?.cancel()
+        node.sessionJob = null
+        val p = node.process
+        node.process = null
+        node.pausedPids = emptySet()
         if (p != null && p.isAlive) {
             runCatching { p.destroy() }
-            val deadline = System.currentTimeMillis() + 800L
+            val deadline = System.currentTimeMillis() + 600L
             while (p.isAlive && System.currentTimeMillis() < deadline) {
                 runCatching { Thread.sleep(50L) }
             }
@@ -823,22 +1123,19 @@ class EntropicSessionService : Service() {
         }
     }
 
-    private fun teardownBridgesOnly() {
-        xlorieBridge.stopServer(::logLine)
-        audioBridge.stop()
-        vaServer.stop()
-        cameraBridge.stop()
-        radioBridge.stop()
-        supervisor.ladderResolver.stopVirglDaemon()
+    override fun onDestroy() {
+        nodes.values.forEach { node ->
+            node.shutdownJob?.cancel()
+            node.shutdownRequested.set(false)
+            teardownNodeProcessOnly(node)
+        }
+        nodes.clear()
+        unplugHosesLocked()
+        attachedDistroId = null
         clearActiveSessionState()
+        writeNodesStateJson()
         releaseWakeLock()
         closeSessionLog()
-    }
-
-    override fun onDestroy() {
-        shutdownJob?.cancel()
-        teardownContainerOnly()
-        teardownBridgesOnly()
         serviceScope.cancel()
         super.onDestroy()
     }
@@ -852,6 +1149,7 @@ class EntropicSessionService : Service() {
         const val PHASE_PAUSED = "PAUSED"
         const val PHASE_STOPPING = "STOPPING"
         private const val SURVIVAL_WINDOW_MS = 15_000L
-        private const val GRACEFUL_WAIT_MS = 4_500L
+        private const val GRACEFUL_WAIT_MS = 2_000L
+        private const val MIN_AVAIL_RAM_MB = 650L
     }
 }

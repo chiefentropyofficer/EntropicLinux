@@ -277,10 +277,12 @@ run_clean_display_proc() {
         "$@"
 }
 
-# 2. Start headless Xvfb :0 isolated from GPU vault, with guarded MIT-SHM LD_PRELOAD fallback
+# 2. Start headless Xvfb on per-hydrant display slot (isolated from GPU vault & other hydrants)
+DISP_NUM="${ENTROPIC_DISPLAY_NUM:-0}"
+DISP_STR=":${DISP_NUM}"
 mkdir -p /tmp/.X11-unix /tmp/entropic /dev/shm
 chmod 1777 /tmp/.X11-unix /tmp/entropic /dev/shm 2>/dev/null || true
-rm -f /tmp/.X0-lock /tmp/.X11-unix/X0 \
+rm -f "/tmp/.X${DISP_NUM}-lock" "/tmp/.X11-unix/X${DISP_NUM}" \
       /tmp/entropic/Xvfb_screen0 /dev/shm/Xvfb_screen0 \
       /tmp/entropic/entropic-fb.ring /tmp/entropic/entropic-display.sock \
       /tmp/entropic/entropic-dmabuf.sock /tmp/entropic/entropic-display.hdr \
@@ -298,15 +300,15 @@ SHM_ACTIVE=0
 
 start_xvfb_attempt() {
     _use_shm="$1"
-    rm -f /tmp/.X0-lock /tmp/.X11-unix/X0 "$XWD_PATH" /tmp/entropic/xvfb.log 2>/dev/null || true
+    rm -f "/tmp/.X${DISP_NUM}-lock" "/tmp/.X11-unix/X${DISP_NUM}" "$XWD_PATH" /tmp/entropic/xvfb.log 2>/dev/null || true
     if [ "$_use_shm" = "1" ] && [ -f "$SHM_SO" ]; then
         run_clean_display_proc env LD_PRELOAD="$SHM_SO" \
-            Xvfb :0 -screen 0 "${DISP_W}x${DISP_H}x24+32" -fbdir "$FB_DIR" -ac -nolisten tcp -noreset \
+            Xvfb "$DISP_STR" -screen 0 "${DISP_W}x${DISP_H}x24+32" -fbdir "$FB_DIR" -ac -nolisten tcp -noreset \
             +extension MIT-SHM +extension GLX +extension RANDR +extension DAMAGE +extension XFIXES +extension XTEST \
             >/tmp/entropic/xvfb.log 2>&1 &
     else
         run_clean_display_proc \
-            Xvfb :0 -screen 0 "${DISP_W}x${DISP_H}x24+32" -fbdir "$FB_DIR" -ac -nolisten tcp -noreset \
+            Xvfb "$DISP_STR" -screen 0 "${DISP_W}x${DISP_H}x24+32" -fbdir "$FB_DIR" -ac -nolisten tcp -noreset \
             +extension GLX +extension RANDR +extension DAMAGE +extension XFIXES +extension XTEST \
             >/tmp/entropic/xvfb.log 2>&1 &
     fi
@@ -317,7 +319,7 @@ start_xvfb_attempt() {
         if ! proc_is_alive "$XVFB_PID"; then
             return 1
         fi
-        if [ -S /tmp/.X11-unix/X0 ] && [ -s "$XWD_PATH" ]; then
+        if [ -S "/tmp/.X11-unix/X${DISP_NUM}" ] && [ -s "$XWD_PATH" ]; then
             return 0
         fi
         sleep 0.1
@@ -341,11 +343,11 @@ else
     fi
     SHM_ACTIVE=0
 fi
-printf '[ENTROPIC:DISPLAY] Xvfb :0 alive (%sx%s, arena=%s, mit_shm=%s, pid=%s)\n' \
-    "$DISP_W" "$DISP_H" "$XWD_PATH" "$SHM_ACTIVE" "$XVFB_PID"
+printf '[ENTROPIC:DISPLAY] Xvfb %s alive (%sx%s, arena=%s, mit_shm=%s, pid=%s)\n' \
+    "$DISP_STR" "$DISP_W" "$DISP_H" "$XWD_PATH" "$SHM_ACTIVE" "$XVFB_PID"
 
 # 3. Start entropic-presentd v2 in clean system env (memfd ctrl arena + SCM_RIGHTS + VSync credits)
-run_clean_display_proc "$PRESENTD_BIN" :0 "$XWD_PATH" /tmp/entropic/entropic-display.sock "$TARGET_FPS" \
+run_clean_display_proc "$PRESENTD_BIN" "$DISP_STR" "$XWD_PATH" /tmp/entropic/entropic-display.sock "$TARGET_FPS" \
     >/tmp/entropic/presentd.log 2>&1 &
 PRESENTD_PID=$!
 
@@ -376,7 +378,7 @@ cleanup_display() {
     [ -n "${PRESENTD_PID:-}" ] && kill -0 "$PRESENTD_PID" 2>/dev/null && kill -KILL "$PRESENTD_PID" 2>/dev/null || true
     [ -n "${XVFB_PID:-}" ] && kill -0 "$XVFB_PID" 2>/dev/null && kill -KILL "$XVFB_PID" 2>/dev/null || true
     sync 2>/dev/null || true
-    rm -f /tmp/.X0-lock /tmp/.X11-unix/X0 \
+    rm -f "/tmp/.X${DISP_NUM}-lock" "/tmp/.X11-unix/X${DISP_NUM}" \
           /tmp/entropic/Xvfb_screen0 /dev/shm/Xvfb_screen0 \
           /tmp/entropic/entropic-fb.ring /tmp/entropic/entropic-display.sock \
           /tmp/entropic/entropic-dmabuf.sock /tmp/entropic/entropic-display.hdr \
@@ -391,7 +393,7 @@ cleanup_display() {
 trap cleanup_display EXIT INT TERM
 
 # 4. Xvfb GPU Gate for desktop clients (Turnip+Zink Rung 1, fifo WSI default for thermal safety)
-export DISPLAY=":0"
+export DISPLAY="$DISP_STR"
 export QT_X11_NO_MITSHM=0
 export GDK_BACKEND=x11
 if [ "${ENTROPIC_SAFE_GRAPHICS:-0}" != "1" ]; then
@@ -516,12 +518,13 @@ if command -v dbus-update-activation-environment >/dev/null 2>&1 && [ -n "${DBUS
         DISPLAY="$DISPLAY" \
         DBUS_SESSION_BUS_ADDRESS="$DBUS_SESSION_BUS_ADDRESS" \
         XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" \
+        XDG_SESSION_TYPE="${XDG_SESSION_TYPE:-x11}" \
         XDG_CURRENT_DESKTOP="${XDG_CURRENT_DESKTOP:-}" \
         DESKTOP_SESSION="${DESKTOP_SESSION:-}" \
         XDG_DATA_DIRS="$XDG_DATA_DIRS" \
         HOME="$HOME" USER="$USER" LANG="${LANG:-C.UTF-8}" NO_AT_BRIDGE="${NO_AT_BRIDGE:-1}" \
         dbus-update-activation-environment \
-        DISPLAY XDG_RUNTIME_DIR XDG_CURRENT_DESKTOP DESKTOP_SESSION XDG_DATA_DIRS HOME USER LANG NO_AT_BRIDGE \
+        DISPLAY XDG_RUNTIME_DIR XDG_SESSION_TYPE XDG_CURRENT_DESKTOP DESKTOP_SESSION XDG_DATA_DIRS HOME USER LANG NO_AT_BRIDGE \
         2>/dev/null || true
 fi
 
@@ -576,6 +579,7 @@ if [ "$ENTROPIC_CLEAN_SESSION_SHELL" = "1" ]; then
         DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-}" \
         HOME="$HOME" USER="$USER" \
         XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" \
+        XDG_SESSION_TYPE="${XDG_SESSION_TYPE:-x11}" \
         XDG_CURRENT_DESKTOP="${XDG_CURRENT_DESKTOP:-}" \
         DESKTOP_SESSION="${DESKTOP_SESSION:-}" \
         XDG_DATA_DIRS="$XDG_DATA_DIRS" \

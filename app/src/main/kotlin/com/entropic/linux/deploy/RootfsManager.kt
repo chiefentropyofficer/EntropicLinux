@@ -369,7 +369,7 @@ class RootfsManager(
 
     suspend fun wipeDistro(distro: DistroDefinition, onLog: (String) -> Unit): Boolean =
         withContext(Dispatchers.IO) {
-            if (EntropicContracts.isSessionProcessRunning(context)) {
+            if (EntropicContracts.isSessionLive(context)) {
                 onLog("[WIPE:WARN] Stop the active :session before wiping a distro.")
                 return@withContext false
             }
@@ -399,7 +399,7 @@ class RootfsManager(
         onLog: (String) -> Unit,
         onStageProgress: (Int, Int, String) -> Unit
     ): DeployOutcome = withContext(Dispatchers.IO) {
-        if (EntropicContracts.isSessionProcessRunning(context)) {
+        if (EntropicContracts.isSessionLive(context)) {
             val msg = "Stop the active desktop session before installing the Workstation Suite."
             onLog("[WORKSUITE:WARN] $msg")
             return@withContext DeployOutcome(false, distro.id, msg)

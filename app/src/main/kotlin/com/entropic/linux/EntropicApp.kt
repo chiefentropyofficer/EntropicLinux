@@ -52,7 +52,11 @@ object EntropicContracts {
     const val FILE_SESSION_PHASE = "session_phase.state"
     const val FILE_SESSION_PIDS = "session.pids"
     const val FILE_SHUTDOWN_FLAG = "shutdown.flag"
+    const val FILE_NODES_STATE = "nodes_state.json"
     const val DISPLAY_NUMBER = ":0"
+
+    const val ACTION_SUSPEND_NODE = "com.entropic.linux.action.SUSPEND_NODE"
+    const val ACTION_SHUTDOWN_ALL = "com.entropic.linux.action.SHUTDOWN_ALL"
 
     fun configDir(context: Context): File = File(context.filesDir, DIR_CONFIG).apply { mkdirs() }
     fun cacheDirRoot(context: Context): File = File(context.filesDir, DIR_CACHE).apply { mkdirs() }
@@ -63,6 +67,29 @@ object EntropicContracts {
     fun entropicRuntimeDir(context: Context): File =
         File(sharedTmpDir(context), REL_ENTROPIC_TMP).apply { mkdirs() }
     fun logsDir(context: Context): File = File(context.filesDir, DIR_LOGS).apply { mkdirs() }
+
+    /** Per-distro isolated hydrant directories (zero /tmp, /dev/shm, or X11 socket collisions) */
+    fun nodeBaseDir(context: Context, distroId: String): File =
+        File(File(context.filesDir, "nodes"), distroId).apply { mkdirs() }
+    fun nodeTmpDir(context: Context, distroId: String): File =
+        File(nodeBaseDir(context, distroId), DIR_TMP).apply { mkdirs() }
+    fun nodeRuntimeDir(context: Context, distroId: String): File =
+        File(nodeTmpDir(context, distroId), REL_ENTROPIC_TMP).apply { mkdirs() }
+    fun nodeShmDir(context: Context, distroId: String): File =
+        File(nodeBaseDir(context, distroId), "shm").apply { mkdirs() }
+
+    /** Unique X11 display slot per distro so Linux abstract sockets @/tmp/.X11-unix/X<N> never collide */
+    fun nodeDisplayNum(distroId: String): Int = when (distroId) {
+        "devuan_excalibur" -> 10
+        "debian_trixie" -> 11
+        "ubuntu_lts" -> 12
+        "debian_testing" -> 13
+        "kali_arm64" -> 14
+        "ubuntu_rolling" -> 15
+        else -> 20 + ((distroId.hashCode() and 0x7FFFFFFF) % 40)
+    }
+
+    fun nodeDisplayString(distroId: String): String = ":${nodeDisplayNum(distroId)}"
 
     fun distroRootDir(context: Context, distroId: String): File = File(distrosDir(context), distroId)
     fun distroBaseDir(context: Context, distroId: String): File = File(distroRootDir(context, distroId), "base")
@@ -94,6 +121,12 @@ object EntropicContracts {
         return runCatching { phaseFile.readText().trim().uppercase() }
             .getOrDefault("STOPPED")
             .ifBlank { "STOPPED" }
+    }
+
+    fun isSessionLive(context: Context): Boolean {
+        if (!isSessionProcessRunning(context)) return false
+        val phase = readSessionPhase(context)
+        return phase != "STOPPED"
     }
 
     fun currentProcessName(context: Context): String {

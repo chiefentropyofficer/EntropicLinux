@@ -48,12 +48,31 @@ class EntropicDisplayBridge(private val context: Context) {
 
     @Volatile private var nativeHandle: Long = 0L
     @Volatile private var currentHz: Int = 60
+    @Volatile private var targetDistroId: String? = null
+
+    private fun activeRuntimeDir(): File {
+        val id = targetDistroId
+        return if (!id.isNullOrBlank()) {
+            EntropicContracts.nodeRuntimeDir(context, id)
+        } else {
+            EntropicContracts.entropicRuntimeDir(context)
+        }
+    }
 
     val socketFile: File
-        get() = File(EntropicContracts.entropicRuntimeDir(context), XlorieBridge.SOCKET_FILE_NAME)
+        get() = File(activeRuntimeDir(), XlorieBridge.SOCKET_FILE_NAME)
 
     val stateHeaderFile: File
-        get() = File(EntropicContracts.entropicRuntimeDir(context), XlorieBridge.STATE_HDR_FILE_NAME)
+        get() = File(activeRuntimeDir(), XlorieBridge.STATE_HDR_FILE_NAME)
+
+    fun setTargetDistro(distroId: String) {
+        val prev = targetDistroId
+        targetDistroId = distroId
+        val h = nativeHandle
+        if (h != 0L && prev != distroId) {
+            EntropicHwcNative.nativeSwitchSocket(h, socketFile.absolutePath)
+        }
+    }
 
     fun start(initialRefreshHz: Int = HardwareProbe(context).queryNativeRefreshHz()) {
         currentHz = initialRefreshHz.coerceIn(30, 240)
@@ -199,7 +218,7 @@ class EntropicDisplayBridge(private val context: Context) {
     companion object {
         const val CTRL_MAGIC = 0x454E5432
 
-        fun describeDisplayStack(context: Context, rootfsDir: File?): DisplayStackReport {
+        fun describeDisplayStack(context: Context, rootfsDir: File?, distroId: String? = null): DisplayStackReport {
             val details = mutableListOf<String>()
             val hasPresentdSrc = runCatching {
                 context.assets.open("scripts/entropic-presentd.c").use { true }
@@ -214,7 +233,14 @@ class EntropicDisplayBridge(private val context: Context) {
             details += "Host HWC engine: ASurfaceControl + AHardwareBuffer + NEON/Vulkan (lib=${if (hasHwcSo) "${hwcSo.length() / 1024}KB" else "MISSING"}, panel=${nativeHz}Hz)"
             details += "Guest sources: presentd-v2=$hasPresentdSrc | MIT-SHM shim=$hasShmShimSrc"
 
-            val hdrFile = File(EntropicContracts.entropicRuntimeDir(context), XlorieBridge.STATE_HDR_FILE_NAME)
+            val hydrantHdr = distroId?.takeIf { it.isNotBlank() }?.let {
+                File(EntropicContracts.nodeRuntimeDir(context, it), XlorieBridge.STATE_HDR_FILE_NAME)
+            }
+            val hdrFile = if (hydrantHdr != null && hydrantHdr.isFile) {
+                hydrantHdr
+            } else {
+                File(EntropicContracts.entropicRuntimeDir(context), XlorieBridge.STATE_HDR_FILE_NAME)
+            }
             if (hdrFile.isFile && hdrFile.length() >= 128L) {
                 runCatching {
                     RandomAccessFile(hdrFile, "r").use { raf ->

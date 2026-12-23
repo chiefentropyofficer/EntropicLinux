@@ -236,6 +236,7 @@ typedef struct {
 
 typedef struct {
     char               sock_path[256];
+    char               pending_sock_path[256];
     char               trace_path[280];
     char               shm_dir[280];
     uint64_t           boot_ns;
@@ -244,6 +245,7 @@ typedef struct {
     atomic_bool        running;
     atomic_bool        paused;
     atomic_bool        socket_connected;
+    atomic_bool        switch_requested;
     atomic_int         host_refresh_hz;
     atomic_int         transport_mode;
     atomic_int         hwc_mode;
@@ -252,14 +254,14 @@ typedef struct {
     pthread_t          worker_thread;
     HwcCallbackShared *cb_shared;
 
-    /* Leaf lock protecting sock_fd + outgoing InputMsg ring */
+    /* Leaf lock protecting sock_fd + outgoing InputMsg ring + pending_sock_path */
     pthread_mutex_t    io_mtx;
     int                sock_fd;
     InputMsg           in_ring[INPUT_RING_CAP];
     uint32_t           in_head;
     uint32_t           in_tail;
 
-    /* Guest shared memory arenas mapped via SCM_RIGHTS or runtime_shm fallback */
+    /* Guest shared memory arenas mapped via SCM_RIGHTS or node shm fallback */
     uint8_t           *fb_map;
     size_t             fb_map_len;
     size_t             fb_pixel_off;
@@ -325,12 +327,17 @@ static void hwc_derive_paths(EntropicHwcCtx *ctx) {
         memcpy(ctx->trace_path, ctx->sock_path, dir_len);
         snprintf(ctx->trace_path + dir_len, sizeof(ctx->trace_path) - dir_len, "/hwc-trace.log");
     }
-    /* sock_path is <filesDir>/tmp/entropic/entropic-display.sock -> strip /tmp/entropic */
+    /* Per-hydrant path: <filesDir>/nodes/<id>/tmp/entropic/entropic-display.sock -> .../nodes/<id>/shm
+     * Legacy path:      <filesDir>/tmp/entropic/entropic-display.sock            -> .../runtime_shm */
     const char *marker = strstr(ctx->sock_path, "/tmp/entropic/");
     if (marker && (size_t)(marker - ctx->sock_path) + 16 < sizeof(ctx->shm_dir)) {
         size_t base_len = (size_t)(marker - ctx->sock_path);
         memcpy(ctx->shm_dir, ctx->sock_path, base_len);
-        snprintf(ctx->shm_dir + base_len, sizeof(ctx->shm_dir) - base_len, "/runtime_shm");
+        if (strstr(ctx->sock_path, "/nodes/") != NULL) {
+            snprintf(ctx->shm_dir + base_len, sizeof(ctx->shm_dir) - base_len, "/shm");
+        } else {
+            snprintf(ctx->shm_dir + base_len, sizeof(ctx->shm_dir) - base_len, "/runtime_shm");
+        }
     }
 }
 
@@ -1969,6 +1976,37 @@ static void *hwc_worker_loop(void *arg) {
     uint64_t last_acked_seq = 0ull;
 
     while (atomic_load_explicit(&ctx->running, memory_order_acquire)) {
+        if (atomic_exchange_explicit(&ctx->switch_requested, false, memory_order_acq_rel)) {
+            pthread_mutex_lock(&ctx->io_mtx);
+            strncpy(ctx->sock_path, ctx->pending_sock_path, sizeof(ctx->sock_path) - 1);
+            ctx->sock_path[sizeof(ctx->sock_path) - 1] = '\0';
+            ctx->in_head = 0;
+            ctx->in_tail = 0;
+            pthread_mutex_unlock(&ctx->io_mtx);
+
+            ctx->last_conn_errno = 0;
+            last_acked_seq = 0ull;
+            pthread_mutex_lock(&ctx->cb_shared->mtx);
+            ctx->cb_shared->completed_seq = 0ull;
+            pthread_mutex_unlock(&ctx->cb_shared->mtx);
+
+            pthread_mutex_lock(&ctx->surf_mtx);
+            for (uint32_t i = 0; i < DESKTOP_SLOTS; i++) {
+                ctx->slots[i].last_seq = 0ull;
+            }
+            for (uint32_t i = 0; i < TILE_HISTORY_DEPTH; i++) {
+                ctx->hist_seqs[i] = 0ull;
+            }
+            pthread_mutex_unlock(&ctx->surf_mtx);
+
+            hwc_derive_paths(ctx);
+            if (ctx->trace_path[0] != '\0') {
+                int tfd = open(ctx->trace_path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
+                if (tfd >= 0) close(tfd);
+            }
+            hwc_trace(ctx, "VALVE_SWITCH sock=%s shm=%s", ctx->sock_path, ctx->shm_dir);
+        }
+
         int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
         if (fd < 0) {
             usleep(200000);
@@ -2012,7 +2050,8 @@ static void *hwc_worker_loop(void *arg) {
         send_or_queue_input(ctx, IN_FULL_REFRESH, 0, 0, 0);
         flush_queued_inputs(ctx);
 
-        while (atomic_load_explicit(&ctx->running, memory_order_acquire)) {
+        while (atomic_load_explicit(&ctx->running, memory_order_acquire) &&
+               !atomic_load_explicit(&ctx->switch_requested, memory_order_acquire)) {
             struct pollfd pfds[3];
             pfds[0].fd = fd;
             pfds[0].events = POLLIN;
@@ -2036,6 +2075,7 @@ static void *hwc_worker_loop(void *arg) {
                 ssize_t r = read(ctx->wake_efd, &v, sizeof(v));
                 (void)r;
                 if (!atomic_load_explicit(&ctx->running, memory_order_acquire)) break;
+                if (atomic_load_explicit(&ctx->switch_requested, memory_order_acquire)) break;
                 flush_queued_inputs(ctx);
             }
 
@@ -2392,16 +2432,47 @@ static void jni_nativePackStats(JNIEnv *env, jclass clazz, jlong handle, jlongAr
     (*env)->SetLongArrayRegion(env, outArr, 0, 12, vals);
 }
 
+static void jni_nativeSwitchSocket(JNIEnv *env, jclass clazz, jlong handle, jstring jNewSockPath) {
+    (void)clazz;
+    EntropicHwcCtx *ctx = (EntropicHwcCtx *)(uintptr_t)handle;
+    if (!ctx || !jNewSockPath) return;
+
+    const char *cpath = (*env)->GetStringUTFChars(env, jNewSockPath, NULL);
+    if (!cpath) return;
+
+    bool changed = false;
+    pthread_mutex_lock(&ctx->io_mtx);
+    if (strncmp(ctx->sock_path, cpath, sizeof(ctx->sock_path) - 1) != 0 ||
+        atomic_load_explicit(&ctx->switch_requested, memory_order_acquire)) {
+        strncpy(ctx->pending_sock_path, cpath, sizeof(ctx->pending_sock_path) - 1);
+        ctx->pending_sock_path[sizeof(ctx->pending_sock_path) - 1] = '\0';
+        ctx->in_head = 0;
+        ctx->in_tail = 0;
+        atomic_store_explicit(&ctx->latest_seq, 0ull, memory_order_release);
+        atomic_store_explicit(&ctx->switch_requested, true, memory_order_release);
+        changed = true;
+    }
+    pthread_mutex_unlock(&ctx->io_mtx);
+    (*env)->ReleaseStringUTFChars(env, jNewSockPath, cpath);
+
+    if (changed && ctx->wake_efd >= 0) {
+        uint64_t one = 1ull;
+        ssize_t w = write(ctx->wake_efd, &one, sizeof(one));
+        (void)w;
+    }
+}
+
 static const JNINativeMethod k_methods[] = {
-    { "nativeCreate",        "(Ljava/lang/String;I)J",                       (void *)jni_nativeCreate },
-    { "nativeDestroy",       "(J)V",                                         (void *)jni_nativeDestroy },
+    { "nativeCreate",        "(Ljava/lang/String;I)J",                          (void *)jni_nativeCreate },
+    { "nativeDestroy",       "(J)V",                                            (void *)jni_nativeDestroy },
+    { "nativeSwitchSocket",  "(JLjava/lang/String;)V",                          (void *)jni_nativeSwitchSocket },
     { "nativeAttachSurface", "(JLandroid/view/Surface;Ljava/lang/Object;III)I", (void *)jni_nativeAttachSurface },
-    { "nativeResizeSurface", "(JIII)V",                                      (void *)jni_nativeResizeSurface },
-    { "nativeDetachSurface", "(J)V",                                         (void *)jni_nativeDetachSurface },
-    { "nativeSetPaused",     "(JZ)V",                                        (void *)jni_nativeSetPaused },
-    { "nativeMoveCursor",    "(JII)V",                                       (void *)jni_nativeMoveCursor },
-    { "nativeSendInput",     "(JIII)V",                                      (void *)jni_nativeSendInput },
-    { "nativePackStats",     "(J[J)V",                                       (void *)jni_nativePackStats },
+    { "nativeResizeSurface", "(JIII)V",                                         (void *)jni_nativeResizeSurface },
+    { "nativeDetachSurface", "(J)V",                                            (void *)jni_nativeDetachSurface },
+    { "nativeSetPaused",     "(JZ)V",                                           (void *)jni_nativeSetPaused },
+    { "nativeMoveCursor",    "(JII)V",                                          (void *)jni_nativeMoveCursor },
+    { "nativeSendInput",     "(JIII)V",                                         (void *)jni_nativeSendInput },
+    { "nativePackStats",     "(J[J)V",                                          (void *)jni_nativePackStats },
 };
 
 JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *vm, void *reserved) {

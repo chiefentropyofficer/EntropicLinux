@@ -70,17 +70,24 @@ class CameraBridgeServer(private val context: Context) {
 
     private val camLock = Any()
 
+    @Volatile private var activeRuntimeDir: File? = null
+
     val ringFile: File
-        get() = File(EntropicContracts.entropicRuntimeDir(context), RING_NAME)
+        get() = File(activeRuntimeDir ?: EntropicContracts.entropicRuntimeDir(context), RING_NAME)
 
     val socketFile: File
-        get() = File(EntropicContracts.entropicRuntimeDir(context), SOCK_NAME)
+        get() = File(activeRuntimeDir ?: EntropicContracts.entropicRuntimeDir(context), SOCK_NAME)
 
     val cfgFile: File
-        get() = File(EntropicContracts.entropicRuntimeDir(context), CFG_NAME)
+        get() = File(activeRuntimeDir ?: EntropicContracts.entropicRuntimeDir(context), CFG_NAME)
 
-    fun start(onLog: (String) -> Unit) {
+    fun start(
+        onLog: (String) -> Unit,
+        targetRuntimeDir: File = EntropicContracts.entropicRuntimeDir(context)
+    ) {
         logger = onLog
+        if (running.get()) stop()
+        activeRuntimeDir = targetRuntimeDir.apply { mkdirs() }
         if (!running.compareAndSet(false, true)) return
         preferredLens = readLensConfig()
         ensureRingMapped(640, 480)

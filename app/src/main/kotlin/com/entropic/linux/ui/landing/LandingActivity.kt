@@ -170,29 +170,87 @@ class LandingActivity : AppCompatActivity() {
         setContentView(rootLayout)
     }
 
+    private data class LiveHydrantInfo(
+        val distroId: String,
+        val distroName: String,
+        val phase: String,
+        val attached: Boolean,
+        val display: String,
+        val renderer: String
+    )
+
+    private fun readLiveHydrants(): List<LiveHydrantInfo> {
+        if (!EntropicContracts.isSessionLive(this)) return emptyList()
+        val f = File(EntropicContracts.entropicRuntimeDir(this), EntropicContracts.FILE_NODES_STATE)
+        if (!f.isFile) {
+            val active = readActiveSessionJson() ?: return emptyList()
+            val id = active.optString("distro_id").orEmpty()
+            val ph = active.optString("session_phase").orEmpty()
+            if (id.isBlank() || ph == EntropicSessionService.PHASE_STOPPED) return emptyList()
+            return listOf(
+                LiveHydrantInfo(
+                    distroId = id,
+                    distroName = active.optString("distro_name").ifBlank { id },
+                    phase = ph,
+                    attached = true,
+                    display = active.optString("display").ifBlank { EntropicContracts.nodeDisplayString(id) },
+                    renderer = active.optString("renderer").orEmpty()
+                )
+            )
+        }
+        return runCatching {
+            val root = JSONObject(f.readText())
+            val arr = root.optJSONArray("nodes") ?: return@runCatching emptyList()
+            buildList {
+                for (i in 0 until arr.length()) {
+                    val o = arr.optJSONObject(i) ?: continue
+                    val id = o.optString("distro_id").orEmpty()
+                    val ph = o.optString("phase").orEmpty()
+                    if (id.isBlank() || ph == EntropicSessionService.PHASE_STOPPED) continue
+                    add(
+                        LiveHydrantInfo(
+                            distroId = id,
+                            distroName = o.optString("distro_name").ifBlank { id },
+                            phase = ph,
+                            attached = o.optBoolean("attached", false),
+                            display = o.optString("display").ifBlank { EntropicContracts.nodeDisplayString(id) },
+                            renderer = o.optString("renderer").orEmpty()
+                        )
+                    )
+                }
+            }
+        }.getOrDefault(emptyList())
+    }
+
     private fun renderLaunchpad() {
         val caps = hardwareProbe.probe()
         val gpuTag = when { caps.kgslRw -> "Adreno GPU"; caps.maliRw -> "Mali GPU"; else -> "2D Mode" }
-        val sessionAlive = EntropicContracts.isSessionProcessRunning(this)
-        if (!sessionAlive) {
+        val sessionLive = EntropicContracts.isSessionLive(this)
+        if (!sessionLive) {
             val rtDir = EntropicContracts.entropicRuntimeDir(this)
             runCatching { File(rtDir, EntropicSessionService.ACTIVE_STATE_FILE).delete() }
+            runCatching { File(rtDir, EntropicContracts.FILE_NODES_STATE).delete() }
             runCatching { File(rtDir, EntropicContracts.FILE_SESSION_PHASE).writeText("${EntropicSessionService.PHASE_STOPPED}\n") }
         }
-        val phase = if (sessionAlive) EntropicContracts.readSessionPhase(this) else EntropicSessionService.PHASE_STOPPED
+        val liveHydrants = readLiveHydrants()
+        val activeCount = liveHydrants.count { it.attached && it.phase != EntropicSessionService.PHASE_PAUSED }
+        val suspendedCount = liveHydrants.count { it.phase == EntropicSessionService.PHASE_PAUSED }
+        val phase = if (sessionLive) EntropicContracts.readSessionPhase(this) else EntropicSessionService.PHASE_STOPPED
         val stateWord = when {
-            !sessionAlive || phase == EntropicSessionService.PHASE_STOPPED -> "Ready"
-            phase == EntropicSessionService.PHASE_PAUSED -> "Paused"
+            liveHydrants.isEmpty() || phase == EntropicSessionService.PHASE_STOPPED -> "Ready"
+            activeCount > 0 && suspendedCount > 0 -> "Running (+$suspendedCount Suspended)"
+            activeCount > 0 -> "Running"
+            suspendedCount > 0 -> "$suspendedCount Suspended"
             phase == EntropicSessionService.PHASE_STOPPING -> "Stopping"
             else -> "Running"
         }
         tvTelemetry.text = "$stateWord • $gpuTag • ${readTempC()}"
 
-        renderLiveSessionBar(sessionAlive, phase)
+        renderLiveSessionBar(liveHydrants)
 
         bodyHost.removeAllViews()
         val isLandscape = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
-        val distrosSection = buildInstalledDistrosSection(sessionAlive && phase != EntropicSessionService.PHASE_STOPPED, phase)
+        val distrosSection = buildInstalledDistrosSection(liveHydrants)
         val padsSection = buildControlPadsSection()
 
         if (isLandscape) {
@@ -210,46 +268,81 @@ class LandingActivity : AppCompatActivity() {
         }
     }
 
-    private fun renderLiveSessionBar(sessionAlive: Boolean, phase: String) {
+    private fun renderLiveSessionBar(liveHydrants: List<LiveHydrantInfo>) {
         sessionBarHost.removeAllViews()
-        if (!sessionAlive || phase == EntropicSessionService.PHASE_STOPPED) return
-        val stateObj = readActiveSessionJson()
-        val distroId = stateObj?.optString("distro_id").orEmpty().ifBlank { prefs.getGlobalSettings().activeDistroId }
-        val def = catalog.findById(distroId)
-        val label = def?.let { prefs.getDistroConfig(it.id, it.defaultDe).customLabel.ifBlank { it.displayName } } ?: distroId
-        val isPaused = (phase == EntropicSessionService.PHASE_PAUSED)
+        if (liveHydrants.isEmpty()) return
 
-        val pill = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            background = cardDrawable(if (isPaused) "#1F1910" else "#0D2229", if (isPaused) "#F59E0B" else "#00E5FF", 16)
-            setPadding(dp(14), dp(10), dp(12), dp(10))
+        liveHydrants.forEachIndexed { idx, node ->
+            val def = catalog.findById(node.distroId)
+            val label = def?.let { prefs.getDistroConfig(it.id, it.defaultDe).customLabel.ifBlank { it.displayName } }
+                ?: node.distroName
+            val isPaused = (node.phase == EntropicSessionService.PHASE_PAUSED)
+            val isAttachedRunning = node.attached && !isPaused
+
+            val pill = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                background = cardDrawable(
+                    if (isAttachedRunning) "#0D2229" else "#1F1910",
+                    if (isAttachedRunning) "#00E5FF" else "#F59E0B",
+                    16
+                )
+                setPadding(dp(14), dp(9), dp(12), dp(9))
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { if (idx > 0) topMargin = dp(6) }
+            }
+            val badgeText = when {
+                node.phase == EntropicSessionService.PHASE_STOPPING -> "Stopping"
+                isAttachedRunning -> "Active ${node.display}"
+                else -> "Suspended ${node.display} • 0% CPU"
+            }
+            pill.addView(TextView(this).apply {
+                text = "${if (isAttachedRunning) "●" else "◐"} $label • $badgeText"
+                textSize = 12.5f
+                setTypeface(null, Typeface.BOLD)
+                setTextColor(Color.parseColor(if (isAttachedRunning) "#7CE8FF" else "#FBBF24"))
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            })
+            pill.addView(miniBtn(if (isAttachedRunning) "Open" else "Attach", "#00E5FF", "#080C12") {
+                if (def != null) launchDistroDirect(def) else openDesktopWindow(node.distroId)
+            })
+            if (isAttachedRunning) {
+                pill.addView(miniBtn("Suspend", "#1E293B", "#FBBF24") {
+                    startService(Intent(this, EntropicSessionService::class.java).apply {
+                        action = EntropicContracts.ACTION_SUSPEND_NODE
+                        putExtra(EntropicContracts.EXTRA_DISTRO_ID, node.distroId)
+                    })
+                })
+            }
+            pill.addView(miniBtn("Stop", "#3B151E", "#FB7185") {
+                startService(Intent(this, EntropicSessionService::class.java).apply {
+                    action = EntropicContracts.ACTION_GRACEFUL_SHUTDOWN
+                    putExtra(EntropicContracts.EXTRA_DISTRO_ID, node.distroId)
+                })
+                Toast.makeText(this, "Stopping $label safely...", Toast.LENGTH_SHORT).show()
+            })
+            sessionBarHost.addView(pill)
         }
-        pill.addView(TextView(this).apply {
-            text = "● $label • ${if (isPaused) "Paused" else "Running"}"
-            textSize = 13f
-            setTypeface(null, Typeface.BOLD)
-            setTextColor(Color.parseColor(if (isPaused) "#FBBF24" else "#7CE8FF"))
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-        })
-        pill.addView(miniBtn("Open", "#00E5FF", "#080C12") {
-            if (def != null) launchDistroDirect(def) else openDesktopWindow(distroId)
-        })
-        pill.addView(miniBtn(if (isPaused) "Resume" else "Pause", "#1E293B", "#FBBF24") {
-            startService(Intent(this, EntropicSessionService::class.java).apply {
-                action = if (isPaused) EntropicContracts.ACTION_RESUME_SESSION else EntropicContracts.ACTION_PAUSE_SESSION
+
+        if (liveHydrants.size > 1) {
+            val footer = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.END
+                setPadding(0, dp(6), 0, 0)
+            }
+            footer.addView(miniBtn("Stop All ${liveHydrants.size} Nodes", "#3B151E", "#FB7185") {
+                startService(Intent(this, EntropicSessionService::class.java).apply {
+                    action = EntropicContracts.ACTION_SHUTDOWN_ALL
+                })
+                Toast.makeText(this, "Stopping all Linux nodes safely...", Toast.LENGTH_SHORT).show()
             })
-        })
-        pill.addView(miniBtn("Shutdown", "#3B151E", "#FB7185") {
-            startService(Intent(this, EntropicSessionService::class.java).apply {
-                action = EntropicContracts.ACTION_GRACEFUL_SHUTDOWN
-            })
-            Toast.makeText(this, "Shutting down safely...", Toast.LENGTH_SHORT).show()
-        })
-        sessionBarHost.addView(pill)
+            sessionBarHost.addView(footer)
+        }
     }
 
-    private fun buildInstalledDistrosSection(sessionAlive: Boolean, phase: String): LinearLayout {
+    private fun buildInstalledDistrosSection(liveHydrants: List<LiveHydrantInfo>): LinearLayout {
         val section = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
@@ -289,7 +382,7 @@ class LandingActivity : AppCompatActivity() {
             return section
         }
 
-        val activeId = readActiveSessionJson()?.optString("distro_id").orEmpty()
+        val hydrantMap = liveHydrants.associateBy { it.distroId }
         var i = 0
         while (i < installed.size) {
             val row = LinearLayout(this).apply {
@@ -298,11 +391,11 @@ class LandingActivity : AppCompatActivity() {
                 layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(10) }
             }
             val first = installed[i]
-            row.addView(buildDistroTile(first, sessionAlive && activeId == first.id, phase),
+            row.addView(buildDistroTile(first, hydrantMap[first.id]),
                 LinearLayout.LayoutParams(dp(152), ViewGroup.LayoutParams.WRAP_CONTENT).apply { if (i + 1 < installed.size) marginEnd = dp(12) })
             if (i + 1 < installed.size) {
                 val second = installed[i + 1]
-                row.addView(buildDistroTile(second, sessionAlive && activeId == second.id, phase),
+                row.addView(buildDistroTile(second, hydrantMap[second.id]),
                     LinearLayout.LayoutParams(dp(152), ViewGroup.LayoutParams.WRAP_CONTENT))
             }
             section.addView(row)
@@ -311,12 +404,14 @@ class LandingActivity : AppCompatActivity() {
         return section
     }
 
-    private fun buildDistroTile(def: DistroDefinition, isActive: Boolean, phase: String): LinearLayout {
+    private fun buildDistroTile(def: DistroDefinition, hydrant: LiveHydrantInfo?): LinearLayout {
         val cfg = prefs.getDistroConfig(def.id, def.defaultDe)
         val label = cfg.customLabel.ifBlank { def.displayName }
+        val isPaused = hydrant?.phase == EntropicSessionService.PHASE_PAUSED
+        val isRunning = hydrant != null && !isPaused
         val stroke = when {
-            isActive && phase == EntropicSessionService.PHASE_PAUSED -> "#F59E0B"
-            isActive -> "#00E5FF"
+            isRunning -> "#00E5FF"
+            isPaused -> "#F59E0B"
             else -> "#1E2D42"
         }
         return LinearLayout(this).apply {
@@ -346,12 +441,16 @@ class LandingActivity : AppCompatActivity() {
             })
             addView(TextView(context).apply {
                 text = when {
-                    isActive && phase == EntropicSessionService.PHASE_PAUSED -> "Paused • Tap to open"
-                    isActive -> "Running • Tap to open"
+                    isRunning -> "Active • Tap to open"
+                    isPaused -> "Suspended • Tap to attach"
                     else -> "Tap to launch"
                 }
                 textSize = 11f
-                setTextColor(Color.parseColor(if (isActive) "#00E5FF" else "#64748B"))
+                setTextColor(Color.parseColor(when {
+                    isRunning -> "#00E5FF"
+                    isPaused -> "#FBBF24"
+                    else -> "#64748B"
+                }))
                 gravity = Gravity.CENTER
             })
         }
@@ -415,24 +514,8 @@ class LandingActivity : AppCompatActivity() {
     }
 
     private fun handleDistroTileTap(def: DistroDefinition) {
-        val sessionAlive = EntropicContracts.isSessionProcessRunning(this)
-        val phase = if (sessionAlive) EntropicContracts.readSessionPhase(this) else EntropicSessionService.PHASE_STOPPED
-        val activeId = readActiveSessionJson()?.optString("distro_id").orEmpty()
-        if (sessionAlive && phase != EntropicSessionService.PHASE_STOPPED && activeId.isNotBlank() && activeId != def.id) {
-            AlertDialog.Builder(this)
-                .setTitle("Switch Active System?")
-                .setMessage("Another Linux system ($activeId) is currently active. Gracefully shut it down and launch ${def.displayName}?")
-                .setPositiveButton("Switch") {
-                    _, _ ->
-                    startService(Intent(this, EntropicSessionService::class.java).apply {
-                        action = EntropicContracts.ACTION_GRACEFUL_SHUTDOWN
-                    })
-                    rootLayout.postDelayed({ launchDistroDirect(def) }, 900L)
-                }
-                .setNegativeButton("Cancel", null)
-                .show()
-            return
-        }
+        // Multi-Node Stop Valve: tapping any distro suspends the outgoing hydrant (SIGSTOP + unplug hoses)
+        // and hot-attaches or cold-boots the tapped distro without killing other running distros.
         launchDistroDirect(def)
     }
 
@@ -470,8 +553,14 @@ class LandingActivity : AppCompatActivity() {
         val g = prefs.getGlobalSettings()
         val inter = InteractionStore.load(this)
         val sessionLog = File(EntropicContracts.logsDir(this), EntropicContracts.FILE_SESSION_LOG)
-        val rtDir = EntropicContracts.entropicRuntimeDir(this)
-        val shmDir = File(filesDir, "runtime_shm")
+        val globalRtDir = EntropicContracts.entropicRuntimeDir(this)
+        val nodesFile = File(globalRtDir, EntropicContracts.FILE_NODES_STATE)
+        val targetDistro = readActiveSessionJson()?.optString("distro_id")?.takeIf { it.isNotBlank() }
+            ?: g.activeDistroId
+        val hydrantRtDir = EntropicContracts.nodeRuntimeDir(this, targetDistro)
+        val rtDir = if (hydrantRtDir.listFiles()?.isNotEmpty() == true) hydrantRtDir else globalRtDir
+        val hydrantShmDir = EntropicContracts.nodeShmDir(this, targetDistro)
+        val shmDir = if (hydrantShmDir.exists()) hydrantShmDir else File(filesDir, "runtime_shm")
         val hwcTrace = File(rtDir, "hwc-trace.log")
         val presentdLog = File(rtDir, "presentd.log")
         val xvfbLog = File(rtDir, "xvfb.log")
@@ -484,12 +573,17 @@ class LandingActivity : AppCompatActivity() {
             appendLine("OnboardingComplete=${g.onboardingComplete} | SaveLogs=${g.saveLogsEnabled} | LogPath=${g.logFolderPath}")
             appendLine("Hardware=${g.hardwareBaselineSummary}")
             appendLine("Interaction=${inter.touchMode.wire} speed=${inter.trackpadSensitivity} 4f=${inter.fourFingerKeyboard} cam=${inter.cameraLens}")
-            appendLine("SessionRunning=${EntropicContracts.isSessionProcessRunning(this@LandingActivity)} | DisplayRunning=${EntropicContracts.isDisplayProcessRunning(this@LandingActivity)} | Phase=${EntropicContracts.readSessionPhase(this@LandingActivity)}")
-            appendLine("--- Runtime Dir (${rtDir.absolutePath}) ---")
+            appendLine("SessionLive=${EntropicContracts.isSessionLive(this@LandingActivity)} | SessionProc=${EntropicContracts.isSessionProcessRunning(this@LandingActivity)} | DisplayRunning=${EntropicContracts.isDisplayProcessRunning(this@LandingActivity)} | Phase=${EntropicContracts.readSessionPhase(this@LandingActivity)}")
+            appendLine("ActiveHydrant=$targetDistro (${EntropicContracts.nodeDisplayString(targetDistro)})")
+            if (nodesFile.isFile) {
+                appendLine("--- Live Hydrants (nodes_state.json) ---")
+                runCatching { appendLine(nodesFile.readText().trim()) }
+            }
+            appendLine("--- Hydrant Runtime Dir (${rtDir.absolutePath}) ---")
             rtDir.listFiles()?.sortedBy { it.name }?.forEach { f ->
                 appendLine("  ${f.name} (${f.length()}B)")
             } ?: appendLine("  (empty)")
-            appendLine("--- SHM Dir (${shmDir.absolutePath}) ---")
+            appendLine("--- Hydrant SHM Dir (${shmDir.absolutePath}) ---")
             shmDir.listFiles()?.sortedBy { it.name }?.forEach { f ->
                 appendLine("  ${f.name} (${f.length()}B)")
             } ?: appendLine("  (empty)")

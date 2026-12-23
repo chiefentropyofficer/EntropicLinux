@@ -25,13 +25,21 @@ class AudioBridgeServer(
     private var readerJob: Job? = null
     private var audioTrack: AudioTrack? = null
 
+    @Volatile private var activeRuntimeDir: File? = null
+
     val fifoFile: File
-        get() = File(EntropicContracts.entropicRuntimeDir(context), "audio.pcm")
+        get() = File(activeRuntimeDir ?: EntropicContracts.entropicRuntimeDir(context), "audio.pcm")
 
     fun isRunning(): Boolean = running.get()
 
-    fun start(scope: CoroutineScope, bufferMs: Int = 50, onLog: (String) -> Unit) {
+    fun start(
+        scope: CoroutineScope,
+        bufferMs: Int = 50,
+        onLog: (String) -> Unit,
+        targetRuntimeDir: File = EntropicContracts.entropicRuntimeDir(context)
+    ) {
         stop()
+        activeRuntimeDir = targetRuntimeDir.apply { mkdirs() }
         val created = ensureFifo(fifoFile, onLog)
         if (!created) {
             onLog("[AUDIO:WARN] Could not create audio.pcm FIFO; Linux audio will be silent.")

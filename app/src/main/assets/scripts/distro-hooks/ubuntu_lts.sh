@@ -160,7 +160,7 @@ entropic_distro_watchdog() {
     if ! pgrep -x mate-panel >/dev/null 2>&1 && command -v mate-panel >/dev/null 2>&1; then
         printf '[ENTROPIC:HOOK:ubuntu_lts] mate-panel still absent after 10s; launching clean mate-panel\n'
         run_clean_display_proc env DISPLAY="$DISPLAY" DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-}" \
-            HOME="$HOME" XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" XDG_CURRENT_DESKTOP="MATE" NO_AT_BRIDGE=1 \
-            mate-panel --layout=entropic-noble >/tmp/entropic/panel-rescue.log 2>&1 &
+            HOME="$HOME" XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" XDG_SESSION_TYPE="x11" XDG_CURRENT_DESKTOP="MATE" NO_AT_BRIDGE=1 \
+            mate-panel --replace >/tmp/entropic/panel-rescue.log 2>&1 &
     fi
 }
