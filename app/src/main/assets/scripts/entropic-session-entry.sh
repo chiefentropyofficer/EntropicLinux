@@ -14,6 +14,10 @@ if [ -f /etc/profile.d/entropic-hw.sh ]; then
     . /etc/profile.d/entropic-hw.sh
 fi
 
+if [ -f /etc/profile.d/entropic-browser.sh ]; then
+    . /etc/profile.d/entropic-browser.sh
+fi
+
 DE_FLAVOR="${ENTROPIC_DE:-xfce}"
 LAUNCH_MODE="${ENTROPIC_LAUNCH_MODE:-desktop}"
 PERF_CORES="${ENTROPIC_PERF_CORES:-}"

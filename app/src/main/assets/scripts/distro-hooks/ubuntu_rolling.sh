@@ -15,9 +15,19 @@ entropic_distro_prepare() {
     export GTK_OVERLAY_SCROLLING=0
     export NO_AT_BRIDGE=1
     export LIBGL_DRI3_DISABLE=1
-    # Prevent Ubuntu 26.04 GTK3/GTK4 shell chrome from dying on Xvfb GLX visuals
-    export GDK_GL=disable
-    export GSK_RENDERER=cairo
+
+    # Scope GDK_GL=disable strictly to marco (window manager) via /usr/local/bin/marco
+    # so user GTK3/GTK4 apps retain full Turnip+Zink GPU acceleration.
+    if [ -x /usr/bin/marco ]; then
+        mkdir -p /usr/local/bin
+        cat << 'EOF' > /usr/local/bin/marco
+#!/bin/sh
+export GDK_GL=disable
+export GSK_RENDERER=cairo
+exec /usr/bin/marco --no-composite "$@"
+EOF
+        chmod 0755 /usr/local/bin/marco
+    fi
 
     # 1. Populate /etc/machine-id + /var/lib/dbus/machine-id
     if [ ! -s /etc/machine-id ]; then
@@ -136,7 +146,7 @@ EOF
 
     # 5. Probe Resolute shell binaries against current GPU vault LD_LIBRARY_PATH & LD_PRELOAD
     _abi_bad=0
-    for _bin in mate-session marco mate-panel; do
+    for _bin in mate-session /usr/bin/marco mate-panel; do
         if command -v "$_bin" >/dev/null 2>&1; then
             if ! "$_bin" --version >/dev/null 2>&1; then
                 printf '[ENTROPIC:HOOK:ubuntu_rolling] %s failed ABI probe under GPU vault; isolating MATE shell\n' "$_bin"
@@ -152,34 +162,34 @@ EOF
 }
 
 entropic_distro_watchdog() {
-    sleep 3
-    _have_wm=0
-    _have_panel=0
-    _have_caja=0
-    pgrep -x marco >/dev/null 2>&1 && _have_wm=1
-    pgrep -x mate-panel >/dev/null 2>&1 && _have_panel=1
-    pgrep -x caja >/dev/null 2>&1 && _have_caja=1
+    # Wait up to 10s (5 x 2s) for cold PRoot mate-session startup; exit immediately once WM + panel are up
+    _w=0
+    while [ "$_w" -lt 5 ]; do
+        sleep 2
+        if pgrep -x marco >/dev/null 2>&1 && pgrep -x mate-panel >/dev/null 2>&1; then
+            return 0
+        fi
+        _w=$((_w + 1))
+    done
 
-    if [ "$_have_wm" = "0" ] && command -v marco >/dev/null 2>&1; then
-        printf '[ENTROPIC:HOOK:ubuntu_rolling] marco not running after 3s; launching clean marco --no-composite\n'
+    if ! pgrep -x marco >/dev/null 2>&1 && [ -x /usr/bin/marco ]; then
+        printf '[ENTROPIC:HOOK:ubuntu_rolling] marco still absent after 10s; launching clean marco --no-composite\n'
         run_clean_display_proc env DISPLAY="$DISPLAY" DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-}" \
             HOME="$HOME" XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" XDG_CURRENT_DESKTOP="MATE" \
             GDK_GL=disable GSK_RENDERER=cairo NO_AT_BRIDGE=1 \
-            marco --no-composite --replace >/tmp/entropic/wm-rescue.log 2>&1 &
+            /usr/bin/marco --no-composite --replace >/tmp/entropic/wm-rescue.log 2>&1 &
         sleep 0.5
     fi
-    if [ "$_have_panel" = "0" ] && command -v mate-panel >/dev/null 2>&1; then
-        printf '[ENTROPIC:HOOK:ubuntu_rolling] mate-panel not running after 3s; launching clean mate-panel\n'
+    if ! pgrep -x mate-panel >/dev/null 2>&1 && command -v mate-panel >/dev/null 2>&1; then
+        printf '[ENTROPIC:HOOK:ubuntu_rolling] mate-panel still absent after 10s; launching clean mate-panel\n'
         run_clean_display_proc env DISPLAY="$DISPLAY" DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-}" \
-            HOME="$HOME" XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" XDG_CURRENT_DESKTOP="MATE" \
-            GDK_GL=disable GSK_RENDERER=cairo NO_AT_BRIDGE=1 \
+            HOME="$HOME" XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" XDG_CURRENT_DESKTOP="MATE" NO_AT_BRIDGE=1 \
             mate-panel --layout=entropic-resolute >/tmp/entropic/panel-rescue.log 2>&1 &
     fi
-    if [ "$_have_caja" = "0" ] && command -v caja >/dev/null 2>&1; then
-        printf '[ENTROPIC:HOOK:ubuntu_rolling] caja not running after 3s; launching clean caja desktop\n'
+    if ! pgrep -x caja >/dev/null 2>&1 && command -v caja >/dev/null 2>&1; then
+        printf '[ENTROPIC:HOOK:ubuntu_rolling] caja still absent after 10s; launching clean caja desktop\n'
         run_clean_display_proc env DISPLAY="$DISPLAY" DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-}" \
-            HOME="$HOME" XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" XDG_CURRENT_DESKTOP="MATE" \
-            GDK_GL=disable GSK_RENDERER=cairo NO_AT_BRIDGE=1 \
+            HOME="$HOME" XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" XDG_CURRENT_DESKTOP="MATE" NO_AT_BRIDGE=1 \
             caja --force-desktop >/tmp/entropic/caja-rescue.log 2>&1 &
     fi
 }

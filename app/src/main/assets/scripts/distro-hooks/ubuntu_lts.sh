@@ -143,19 +143,22 @@ EOF
 }
 
 entropic_distro_watchdog() {
-    sleep 4
-    _need_wm=0
-    _need_panel=0
-    pgrep -x marco >/dev/null 2>&1 || _need_wm=1
-    pgrep -x mate-panel >/dev/null 2>&1 || _need_panel=1
-    if [ "$_need_wm" = "1" ] && command -v marco >/dev/null 2>&1; then
-        printf '[ENTROPIC:HOOK:ubuntu_lts] marco missing after 4s; launching clean marco --no-composite\n'
+    _w=0
+    while [ "$_w" -lt 5 ]; do
+        sleep 2
+        if pgrep -x marco >/dev/null 2>&1 && pgrep -x mate-panel >/dev/null 2>&1; then
+            return 0
+        fi
+        _w=$((_w + 1))
+    done
+    if ! pgrep -x marco >/dev/null 2>&1 && command -v marco >/dev/null 2>&1; then
+        printf '[ENTROPIC:HOOK:ubuntu_lts] marco still absent after 10s; launching clean marco --no-composite\n'
         run_clean_display_proc env DISPLAY="$DISPLAY" DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-}" \
             HOME="$HOME" XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" XDG_CURRENT_DESKTOP="MATE" NO_AT_BRIDGE=1 \
             marco --no-composite --replace >/tmp/entropic/wm-rescue.log 2>&1 &
     fi
-    if [ "$_need_panel" = "1" ] && command -v mate-panel >/dev/null 2>&1; then
-        printf '[ENTROPIC:HOOK:ubuntu_lts] mate-panel missing after 4s; launching clean mate-panel\n'
+    if ! pgrep -x mate-panel >/dev/null 2>&1 && command -v mate-panel >/dev/null 2>&1; then
+        printf '[ENTROPIC:HOOK:ubuntu_lts] mate-panel still absent after 10s; launching clean mate-panel\n'
         run_clean_display_proc env DISPLAY="$DISPLAY" DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-}" \
             HOME="$HOME" XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" XDG_CURRENT_DESKTOP="MATE" NO_AT_BRIDGE=1 \
             mate-panel --layout=entropic-noble >/tmp/entropic/panel-rescue.log 2>&1 &

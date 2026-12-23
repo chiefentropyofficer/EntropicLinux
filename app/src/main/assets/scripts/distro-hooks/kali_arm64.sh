@@ -61,15 +61,22 @@ EOF
 }
 
 entropic_distro_watchdog() {
-    sleep 4
+    _w=0
+    while [ "$_w" -lt 5 ]; do
+        sleep 2
+        if pgrep -x xfwm4 >/dev/null 2>&1 && pgrep -x xfce4-panel >/dev/null 2>&1; then
+            return 0
+        fi
+        _w=$((_w + 1))
+    done
     if ! pgrep -x xfwm4 >/dev/null 2>&1 && command -v xfwm4 >/dev/null 2>&1; then
-        printf '[ENTROPIC:HOOK:kali_arm64] xfwm4 missing after 4s; launching clean xfwm4 --compositor=off\n'
+        printf '[ENTROPIC:HOOK:kali_arm64] xfwm4 still absent after 10s; launching clean xfwm4 --compositor=off\n'
         run_clean_display_proc env DISPLAY="$DISPLAY" DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-}" \
             HOME="$HOME" XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" XDG_CURRENT_DESKTOP="XFCE" NO_AT_BRIDGE=1 \
-            xfwm4 --compositor=off >/tmp/entropic/wm-rescue.log 2>&1 &
+            xfwm4 --compositor=off --replace >/tmp/entropic/wm-rescue.log 2>&1 &
     fi
     if ! pgrep -x xfce4-panel >/dev/null 2>&1 && command -v xfce4-panel >/dev/null 2>&1; then
-        printf '[ENTROPIC:HOOK:kali_arm64] xfce4-panel missing after 4s; launching clean xfce4-panel\n'
+        printf '[ENTROPIC:HOOK:kali_arm64] xfce4-panel still absent after 10s; launching clean xfce4-panel\n'
         run_clean_display_proc env DISPLAY="$DISPLAY" DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-}" \
             HOME="$HOME" XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" XDG_CURRENT_DESKTOP="XFCE" NO_AT_BRIDGE=1 \
             xfce4-panel >/tmp/entropic/panel-rescue.log 2>&1 &

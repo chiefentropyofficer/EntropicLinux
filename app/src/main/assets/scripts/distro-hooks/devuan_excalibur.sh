@@ -26,10 +26,17 @@ EOF
 }
 
 entropic_distro_watchdog() {
-    sleep 5
+    _w=0
+    while [ "$_w" -lt 5 ]; do
+        sleep 2
+        if pgrep -x xfwm4 >/dev/null 2>&1; then
+            return 0
+        fi
+        _w=$((_w + 1))
+    done
     if ! pgrep -x xfwm4 >/dev/null 2>&1 && command -v xfwm4 >/dev/null 2>&1; then
-        printf '[ENTROPIC:HOOK:devuan_excalibur] xfwm4 missing after 5s; launching uncomposited xfwm4\n'
+        printf '[ENTROPIC:HOOK:devuan_excalibur] xfwm4 still absent after 10s; launching uncomposited xfwm4\n'
         run_clean_display_proc env DISPLAY="$DISPLAY" DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-}" \
-            HOME="$HOME" xfwm4 --compositor=off >/tmp/entropic/wm-rescue.log 2>&1 &
+            HOME="$HOME" xfwm4 --compositor=off --replace >/tmp/entropic/wm-rescue.log 2>&1 &
     fi
 }

@@ -50,15 +50,22 @@ EOF
 }
 
 entropic_distro_watchdog() {
-    sleep 4
+    _w=0
+    while [ "$_w" -lt 5 ]; do
+        sleep 2
+        if pgrep -x openbox >/dev/null 2>&1 && pgrep -x lxqt-panel >/dev/null 2>&1; then
+            return 0
+        fi
+        _w=$((_w + 1))
+    done
     if ! pgrep -x openbox >/dev/null 2>&1 && command -v openbox >/dev/null 2>&1; then
-        printf '[ENTROPIC:HOOK:debian_trixie] openbox missing after 4s; launching clean openbox\n'
+        printf '[ENTROPIC:HOOK:debian_trixie] openbox still absent after 10s; launching clean openbox\n'
         run_clean_display_proc env DISPLAY="$DISPLAY" DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-}" \
             HOME="$HOME" XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" \
-            openbox >/tmp/entropic/wm-rescue.log 2>&1 &
+            openbox --replace >/tmp/entropic/wm-rescue.log 2>&1 &
     fi
     if ! pgrep -x lxqt-panel >/dev/null 2>&1 && command -v lxqt-panel >/dev/null 2>&1; then
-        printf '[ENTROPIC:HOOK:debian_trixie] lxqt-panel missing after 4s; launching clean lxqt-panel\n'
+        printf '[ENTROPIC:HOOK:debian_trixie] lxqt-panel still absent after 10s; launching clean lxqt-panel\n'
         run_clean_display_proc env DISPLAY="$DISPLAY" DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-}" \
             HOME="$HOME" XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" XDG_CURRENT_DESKTOP="LXQt" \
             QT_QPA_PLATFORM=xcb QT_XCB_GL_INTEGRATION=none \

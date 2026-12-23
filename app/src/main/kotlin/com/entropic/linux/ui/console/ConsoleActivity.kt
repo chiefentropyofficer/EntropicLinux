@@ -965,7 +965,7 @@ class ConsoleActivity : AppCompatActivity() {
                     "• Browser: $browserNote\n" +
                     "• Office: LibreOffice Writer, Calc & Impress\n" +
                     "• PDF & Media: Evince/Qpdfview, GIMP, VLC\n\n" +
-                    "Stop any running desktop session before installing."
+                    "Unpacking through PRoot takes 3–8 min on first run; .deb caches are cleaned after each stage. Stop any running desktop session first."
             )
             .setPositiveButton("Install") { _, _ ->
                 deployInProgress = true

@@ -12,6 +12,12 @@ export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 export LC_ALL=C.UTF-8
 export LANG=C.UTF-8
 
+cleanup_apt() {
+    apt-get clean 2>/dev/null || true
+    rm -rf /var/lib/apt/lists/* 2>/dev/null || true
+}
+trap cleanup_apt EXIT
+
 log_stage() {
     printf '\n[ENTROPIC:STAGE %s] %s\n' "$1" "$2"
 }
@@ -20,8 +26,17 @@ apt_try() {
     apt-get -o Dpkg::Options::=--force-unsafe-io install -y --no-install-recommends "$@"
 }
 
+write_browser_profile_env() {
+    mkdir -p /etc/profile.d
+    cat << 'EOF' > /etc/profile.d/entropic-browser.sh
+export QTWEBENGINE_DISABLE_SANDBOX=1
+export QTWEBENGINE_CHROMIUM_FLAGS="--no-sandbox --disable-dev-shm-usage --disable-gpu-sandbox"
+EOF
+    chmod 0644 /etc/profile.d/entropic-browser.sh
+}
+
 install_chromium_proot_wrapper() {
-    mkdir -p /etc/chromium.d /usr/local/bin
+    mkdir -p /etc/chromium.d /usr/local/bin /usr/local/share/applications
     cat << 'EOF' > /etc/chromium.d/entropic-proot
 export CHROMIUM_FLAGS="$CHROMIUM_FLAGS --no-sandbox --disable-dev-shm-usage --disable-gpu-sandbox --ozone-platform=x11 --test-type"
 EOF
@@ -33,15 +48,19 @@ exec /usr/bin/chromium --no-sandbox --disable-dev-shm-usage --disable-gpu-sandbo
 EOF
     chmod 0755 /usr/local/bin/chromium
 
+    # Write upgrade-proof .desktop override in /usr/local/share/applications (precedes /usr/share/applications)
     for dfile in /usr/share/applications/chromium.desktop /usr/share/applications/chromium-browser.desktop; do
-        if [ -f "$dfile" ] && ! grep -q -- '--no-sandbox' "$dfile"; then
-            sed -i 's|^Exec=\([^ ]*\)|Exec=\1 --no-sandbox --disable-dev-shm-usage --disable-gpu-sandbox --ozone-platform=x11 --test-type|g' "$dfile" || true
+        if [ -f "$dfile" ]; then
+            _base="$(basename "$dfile")"
+            sed 's|^Exec=[^ ]*|Exec=/usr/local/bin/chromium|g' "$dfile" > "/usr/local/share/applications/${_base}" || true
+            chmod 0644 "/usr/local/share/applications/${_base}" 2>/dev/null || true
         fi
     done
+    write_browser_profile_env
 }
 
 install_falkon_proot_wrapper() {
-    mkdir -p /usr/local/bin
+    mkdir -p /usr/local/bin /usr/local/share/applications
     cat << 'EOF' > /usr/local/bin/falkon
 #!/bin/sh
 export QTWEBENGINE_DISABLE_SANDBOX=1
@@ -50,13 +69,16 @@ exec /usr/bin/falkon --no-sandbox "$@"
 EOF
     chmod 0755 /usr/local/bin/falkon
 
-    if [ -f /usr/share/applications/org.kde.falkon.desktop ] && ! grep -q 'QTWEBENGINE_DISABLE_SANDBOX' /usr/share/applications/org.kde.falkon.desktop; then
-        sed -i 's|^Exec=|Exec=env QTWEBENGINE_DISABLE_SANDBOX=1 |g' /usr/share/applications/org.kde.falkon.desktop || true
+    if [ -f /usr/share/applications/org.kde.falkon.desktop ]; then
+        sed 's|^Exec=[^ ]*|Exec=/usr/local/bin/falkon|g' /usr/share/applications/org.kde.falkon.desktop \
+            > /usr/local/share/applications/org.kde.falkon.desktop || true
+        chmod 0644 /usr/local/share/applications/org.kde.falkon.desktop 2>/dev/null || true
     fi
+    write_browser_profile_env
 }
 
 install_mozilla_firefox_apt_ubuntu() {
-    printf '[WORKSUITE] Configuring official Mozilla non-Snap APT repository for Ubuntu...\n'
+    printf '[WORKSUITE] Configuring official Mozilla non-Snap APT repository (Pin-Priority 1000)...\n'
     apt_try wget gpg ca-certificates || true
     mkdir -p /etc/apt/keyrings
     if wget -q https://packages.mozilla.org/apt/repo-signing-key.gpg -O /etc/apt/keyrings/packages.mozilla.org.asc; then
@@ -90,14 +112,14 @@ case "$DISTRO_ID" in
             || apt_try terminator tmux htop git neovim geany unzip build-essential
         ;;
 esac
+apt-get clean 2>/dev/null || true
 
-log_stage "3/5" "Installing distro-native Web Browser with PRoot sandbox wrapper (${DISTRO_ID})"
+log_stage "3/5" "Installing distro-native Web Browser with upgrade-proof PRoot wrappers (${DISTRO_ID})"
 case "$DISTRO_ID" in
     devuan_excalibur|debian_trixie|debian_testing|kali_arm64)
-        # Real native ARM64 Chromium .deb in main repo
         if apt_try chromium; then
             install_chromium_proot_wrapper
-            printf '[WORKSUITE] Native ARM64 Chromium installed + PRoot wrapper active\n'
+            printf '[WORKSUITE] Native ARM64 Chromium installed + /usr/local/bin & /usr/local/share overrides active\n'
         else
             printf '[WORKSUITE:WARN] chromium unavailable; trying firefox-esr + falkon\n'
             apt_try firefox-esr || true
@@ -106,10 +128,10 @@ case "$DISTRO_ID" in
         ;;
     ubuntu_lts|ubuntu_rolling)
         # Ubuntu's default chromium-browser is a Snap stub (blocked by nosnap.pref).
-        # Install native ARM64 Falkon (Chromium Blink/V8 QtWebEngine) + native Mozilla APT Firefox (.deb).
+        # Install native ARM64 Falkon (QtWebEngine Chromium) + native Mozilla APT Firefox (.deb, pin 1000).
         if apt_try falkon; then
             install_falkon_proot_wrapper
-            printf '[WORKSUITE] Native ARM64 Falkon (Chromium engine) installed + PRoot wrapper active\n'
+            printf '[WORKSUITE] Native ARM64 Falkon (Chromium engine) installed + QTWEBENGINE sandbox wrapper active\n'
         fi
         install_mozilla_firefox_apt_ubuntu || printf '[WORKSUITE:WARN] Mozilla APT unreachable; Falkon ready\n'
         ;;
@@ -121,6 +143,7 @@ case "$DISTRO_ID" in
         fi
         ;;
 esac
+apt-get clean 2>/dev/null || true
 
 log_stage "4/5" "Installing LibreOffice Suite (Writer, Calc, Impress) matched to ${DE_FLAVOR}"
 case "$DE_FLAVOR" in
@@ -133,6 +156,7 @@ case "$DE_FLAVOR" in
             || apt_try libreoffice-writer libreoffice-calc libreoffice-impress
         ;;
 esac
+apt-get clean 2>/dev/null || true
 
 log_stage "5/5" "Installing PDF, Graphics, Media & Archive tools (Evince/Qpdfview, GIMP, VLC)"
 case "$DE_FLAVOR" in
@@ -143,11 +167,11 @@ case "$DE_FLAVOR" in
         apt_try evince gimp vlc file-roller || apt_try evince gimp vlc || true
         ;;
 esac
+apt-get clean 2>/dev/null || true
 
 # Refresh XDG application menus & icon caches
+update-desktop-database /usr/local/share/applications 2>/dev/null || true
 update-desktop-database /usr/share/applications 2>/dev/null || true
 gtk-update-icon-cache -f /usr/share/icons/hicolor 2>/dev/null || true
-apt-get clean
-rm -rf /var/lib/apt/lists/*
 
 printf '\n[ENTROPIC:COMPLETE] Workstation Suite installed cleanly for %s (%s)\n' "$DISTRO_ID" "$DE_FLAVOR"
