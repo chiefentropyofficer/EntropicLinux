@@ -346,11 +346,15 @@ run_clean_display_proc "$PRESENTD_BIN" :0 "$XWD_PATH" /tmp/entropic/entropic-dis
 PRESENTD_PID=$!
 
 DESKTOP_PID=""
+DBUS_PID=""
+WATCHDOG_PID=""
 write_session_pids() {
     {
         printf '%s\n' "$$"
         [ -n "${XVFB_PID:-}" ] && printf '%s\n' "$XVFB_PID"
         [ -n "${PRESENTD_PID:-}" ] && printf '%s\n' "$PRESENTD_PID"
+        [ -n "${DBUS_PID:-}" ] && printf '%s\n' "$DBUS_PID"
+        [ -n "${WATCHDOG_PID:-}" ] && printf '%s\n' "$WATCHDOG_PID"
         [ -n "${DESKTOP_PID:-}" ] && printf '%s\n' "$DESKTOP_PID"
     } > /tmp/entropic/session.pids 2>/dev/null || true
 }
@@ -358,10 +362,13 @@ write_session_pids
 
 cleanup_display() {
     trap - EXIT INT TERM
+    [ -n "${WATCHDOG_PID:-}" ] && kill -TERM "$WATCHDOG_PID" 2>/dev/null || true
     [ -n "${DESKTOP_PID:-}" ] && kill -TERM "$DESKTOP_PID" 2>/dev/null || true
+    [ -n "${DBUS_PID:-}" ] && kill -TERM "$DBUS_PID" 2>/dev/null || true
     [ -n "${PRESENTD_PID:-}" ] && kill -TERM "$PRESENTD_PID" 2>/dev/null || true
     [ -n "${XVFB_PID:-}" ] && kill -TERM "$XVFB_PID" 2>/dev/null || true
     sleep 0.3
+    [ -n "${DBUS_PID:-}" ] && kill -0 "$DBUS_PID" 2>/dev/null && kill -KILL "$DBUS_PID" 2>/dev/null || true
     [ -n "${PRESENTD_PID:-}" ] && kill -0 "$PRESENTD_PID" 2>/dev/null && kill -KILL "$PRESENTD_PID" 2>/dev/null || true
     [ -n "${XVFB_PID:-}" ] && kill -0 "$XVFB_PID" 2>/dev/null && kill -KILL "$XVFB_PID" 2>/dev/null || true
     sync 2>/dev/null || true
@@ -369,6 +376,7 @@ cleanup_display() {
           /tmp/entropic/Xvfb_screen0 /dev/shm/Xvfb_screen0 \
           /tmp/entropic/entropic-fb.ring /tmp/entropic/entropic-display.sock \
           /tmp/entropic/entropic-dmabuf.sock /tmp/entropic/entropic-display.hdr \
+          /tmp/entropic/dbus-session.sock \
           /tmp/entropic/session.pids \
           /dev/shm/.entropic_sysv_v2 /dev/shm/entropic_seg_* 2>/dev/null || true
     if [ -f /tmp/entropic/shutdown.flag ]; then
@@ -446,14 +454,71 @@ else
     exit 1
 fi
 
-# 6. Launch D-Bus + Desktop Environment with MIT-SHM & V4L2 shims preloaded
+# 6. Start isolated session D-Bus + invoke bespoke per-distro hook (/tmp/entropic/distro-hook.sh)
+mkdir -p "${HOME}/.config" "${HOME}/.cache" "${HOME}/.local/share" /tmp/entropic/runtime
+chmod 0700 /tmp/entropic/runtime 2>/dev/null || true
+export XDG_RUNTIME_DIR="/tmp/entropic/runtime"
+export XDG_DATA_DIRS="${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
+
+rm -f /tmp/entropic/dbus-session.sock /tmp/entropic/desktop.log \
+      /tmp/entropic/wm-rescue.log /tmp/entropic/panel-rescue.log /tmp/entropic/caja-rescue.log 2>/dev/null || true
+
 if [ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ]; then
-    eval "$(dbus-launch --sh-syntax)"
-    export DBUS_SESSION_BUS_ADDRESS
+    if command -v dbus-daemon >/dev/null 2>&1; then
+        run_clean_display_proc env HOME="$HOME" XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" \
+            dbus-daemon --session --address="unix:path=/tmp/entropic/dbus-session.sock" --nofork --nopidfile \
+            >/tmp/entropic/dbus.log 2>&1 &
+        DBUS_PID=$!
+        WAIT_D=0
+        while [ "$WAIT_D" -lt 25 ]; do
+            [ -S /tmp/entropic/dbus-session.sock ] && break
+            proc_is_alive "$DBUS_PID" || break
+            sleep 0.1
+            WAIT_D=$((WAIT_D + 1))
+        done
+        if [ -S /tmp/entropic/dbus-session.sock ]; then
+            export DBUS_SESSION_BUS_ADDRESS="unix:path=/tmp/entropic/dbus-session.sock"
+            export DBUS_SESSION_BUS_PID="$DBUS_PID"
+            printf '[ENTROPIC:DBUS] Isolated session bus ready (pid=%s)\n' "$DBUS_PID"
+        else
+            printf '[ENTROPIC:DBUS:WARN] dbus-daemon socket did not bind; falling back to dbus-launch\n'
+            cat /tmp/entropic/dbus.log 2>/dev/null | tail -n 6 || true
+            DBUS_PID=""
+        fi
+    fi
+    if [ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ] && command -v dbus-launch >/dev/null 2>&1; then
+        eval "$(run_clean_display_proc dbus-launch --sh-syntax)"
+        export DBUS_SESSION_BUS_ADDRESS
+        DBUS_PID="${DBUS_SESSION_BUS_PID:-}"
+    fi
 fi
+write_session_pids
 
 if [ -n "$DISP_DPI" ] && command -v xrdb >/dev/null 2>&1; then
     printf 'Xft.dpi: %s\n' "$DISP_DPI" | xrdb -merge 2>/dev/null || true
+fi
+
+# Execute bespoke per-distro hook if staged by ContainerSupervisor
+ENTROPIC_CLEAN_SESSION_SHELL=0
+if [ -f /tmp/entropic/distro-hook.sh ]; then
+    . /tmp/entropic/distro-hook.sh
+    if type entropic_distro_prepare >/dev/null 2>&1; then
+        entropic_distro_prepare || true
+    fi
+fi
+
+if command -v dbus-update-activation-environment >/dev/null 2>&1 && [ -n "${DBUS_SESSION_BUS_ADDRESS:-}" ]; then
+    run_clean_display_proc env \
+        DISPLAY="$DISPLAY" \
+        DBUS_SESSION_BUS_ADDRESS="$DBUS_SESSION_BUS_ADDRESS" \
+        XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" \
+        XDG_CURRENT_DESKTOP="${XDG_CURRENT_DESKTOP:-}" \
+        DESKTOP_SESSION="${DESKTOP_SESSION:-}" \
+        XDG_DATA_DIRS="$XDG_DATA_DIRS" \
+        HOME="$HOME" USER="$USER" LANG="${LANG:-C.UTF-8}" NO_AT_BRIDGE="${NO_AT_BRIDGE:-1}" \
+        dbus-update-activation-environment \
+        DISPLAY XDG_RUNTIME_DIR XDG_CURRENT_DESKTOP DESKTOP_SESSION XDG_DATA_DIRS HOME USER LANG NO_AT_BRIDGE \
+        2>/dev/null || true
 fi
 
 case "$DE_FLAVOR" in
@@ -492,17 +557,41 @@ if [ -n "$PRELOAD_CHAIN" ]; then
     fi
 fi
 
-printf '[ENTROPIC:DESKTOP] Starting %s on DISPLAY=%s (HWC target=%sHz)\n' "$SESSION_CMD" "$DISPLAY" "$TARGET_FPS"
+# Launch per-distro post-boot watchdog (rescuing stalled WM/panel if needed)
+if type entropic_distro_watchdog >/dev/null 2>&1; then
+    entropic_distro_watchdog &
+    WATCHDOG_PID=$!
+fi
+
+printf '[ENTROPIC:DESKTOP] Starting %s on DISPLAY=%s (distro=%s HWC=%sHz clean_shell=%s)\n' \
+    "$SESSION_CMD" "$DISPLAY" "${ENTROPIC_DISTRO_ID:-unknown}" "$TARGET_FPS" "$ENTROPIC_CLEAN_SESSION_SHELL"
 set +e
-if [ "${ENTROPIC_PIN_PERF_CORES:-1}" = "1" ] && [ -n "$PERF_CORES" ] && command -v taskset >/dev/null 2>&1; then
-    taskset -c "$PERF_CORES" $SESSION_CMD &
+if [ "$ENTROPIC_CLEAN_SESSION_SHELL" = "1" ]; then
+    run_clean_display_proc env \
+        DISPLAY="$DISPLAY" \
+        DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-}" \
+        HOME="$HOME" USER="$USER" \
+        XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" \
+        XDG_CURRENT_DESKTOP="${XDG_CURRENT_DESKTOP:-}" \
+        DESKTOP_SESSION="${DESKTOP_SESSION:-}" \
+        XDG_DATA_DIRS="$XDG_DATA_DIRS" \
+        GDK_BACKEND=x11 GDK_GL="${GDK_GL:-}" GSK_RENDERER="${GSK_RENDERER:-}" \
+        QT_QPA_PLATFORM="${QT_QPA_PLATFORM:-xcb}" QT_XCB_GL_INTEGRATION="${QT_XCB_GL_INTEGRATION:-}" \
+        NO_AT_BRIDGE="${NO_AT_BRIDGE:-1}" \
+        "$SESSION_CMD" >/tmp/entropic/desktop.log 2>&1 &
+elif [ "${ENTROPIC_PIN_PERF_CORES:-1}" = "1" ] && [ -n "$PERF_CORES" ] && command -v taskset >/dev/null 2>&1; then
+    taskset -c "$PERF_CORES" "$SESSION_CMD" >/tmp/entropic/desktop.log 2>&1 &
 else
-    $SESSION_CMD &
+    "$SESSION_CMD" >/tmp/entropic/desktop.log 2>&1 &
 fi
 DESKTOP_PID=$!
 write_session_pids
 wait "$DESKTOP_PID"
 WAIT_RC=$?
 set -e
+if [ -s /tmp/entropic/desktop.log ]; then
+    printf '[ENTROPIC:DESKTOP] Session exited rc=%s — desktop.log tail:\n' "$WAIT_RC"
+    tail -n 20 /tmp/entropic/desktop.log 2>/dev/null || true
+fi
 if [ -f /tmp/entropic/shutdown.flag ]; then exit 0; fi
 exit "$WAIT_RC"

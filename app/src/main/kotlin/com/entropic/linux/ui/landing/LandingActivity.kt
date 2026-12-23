@@ -174,6 +174,11 @@ class LandingActivity : AppCompatActivity() {
         val caps = hardwareProbe.probe()
         val gpuTag = when { caps.kgslRw -> "Adreno GPU"; caps.maliRw -> "Mali GPU"; else -> "2D Mode" }
         val sessionAlive = EntropicContracts.isSessionProcessRunning(this)
+        if (!sessionAlive) {
+            val rtDir = EntropicContracts.entropicRuntimeDir(this)
+            runCatching { File(rtDir, EntropicSessionService.ACTIVE_STATE_FILE).delete() }
+            runCatching { File(rtDir, EntropicContracts.FILE_SESSION_PHASE).writeText("${EntropicSessionService.PHASE_STOPPED}\n") }
+        }
         val phase = if (sessionAlive) EntropicContracts.readSessionPhase(this) else EntropicSessionService.PHASE_STOPPED
         val stateWord = when {
             !sessionAlive || phase == EntropicSessionService.PHASE_STOPPED -> "Ready"
@@ -187,7 +192,7 @@ class LandingActivity : AppCompatActivity() {
 
         bodyHost.removeAllViews()
         val isLandscape = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
-        val distrosSection = buildInstalledDistrosSection(sessionAlive, phase)
+        val distrosSection = buildInstalledDistrosSection(sessionAlive && phase != EntropicSessionService.PHASE_STOPPED, phase)
         val padsSection = buildControlPadsSection()
 
         if (isLandscape) {
@@ -227,7 +232,9 @@ class LandingActivity : AppCompatActivity() {
             setTextColor(Color.parseColor(if (isPaused) "#FBBF24" else "#7CE8FF"))
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         })
-        pill.addView(miniBtn("Open", "#00E5FF", "#080C12") { openDesktopWindow(distroId) })
+        pill.addView(miniBtn("Open", "#00E5FF", "#080C12") {
+            if (def != null) launchDistroDirect(def) else openDesktopWindow(distroId)
+        })
         pill.addView(miniBtn(if (isPaused) "Resume" else "Pause", "#1E293B", "#FBBF24") {
             startService(Intent(this, EntropicSessionService::class.java).apply {
                 action = if (isPaused) EntropicContracts.ACTION_RESUME_SESSION else EntropicContracts.ACTION_PAUSE_SESSION
@@ -409,8 +416,9 @@ class LandingActivity : AppCompatActivity() {
 
     private fun handleDistroTileTap(def: DistroDefinition) {
         val sessionAlive = EntropicContracts.isSessionProcessRunning(this)
+        val phase = if (sessionAlive) EntropicContracts.readSessionPhase(this) else EntropicSessionService.PHASE_STOPPED
         val activeId = readActiveSessionJson()?.optString("distro_id").orEmpty()
-        if (sessionAlive && activeId.isNotBlank() && activeId != def.id) {
+        if (sessionAlive && phase != EntropicSessionService.PHASE_STOPPED && activeId.isNotBlank() && activeId != def.id) {
             AlertDialog.Builder(this)
                 .setTitle("Switch Active System?")
                 .setMessage("Another Linux system ($activeId) is currently active. Gracefully shut it down and launch ${def.displayName}?")
@@ -430,6 +438,11 @@ class LandingActivity : AppCompatActivity() {
 
     private fun launchDistroDirect(def: DistroDefinition) {
         prefs.updateGlobalSettings { it.copy(activeDistroId = def.id) }
+        // Seed BOOTING before starting DesktopActivity so :display never races against a stale STOPPED phase
+        runCatching {
+            File(EntropicContracts.entropicRuntimeDir(this), EntropicContracts.FILE_SESSION_PHASE)
+                .writeText("${EntropicSessionService.PHASE_BOOTING}\n")
+        }
         ContextCompat.startForegroundService(this, Intent(this, EntropicSessionService::class.java).apply {
             action = EntropicContracts.ACTION_START_SESSION
             putExtra(EntropicContracts.EXTRA_DISTRO_ID, def.id)
@@ -462,6 +475,10 @@ class LandingActivity : AppCompatActivity() {
         val hwcTrace = File(rtDir, "hwc-trace.log")
         val presentdLog = File(rtDir, "presentd.log")
         val xvfbLog = File(rtDir, "xvfb.log")
+        val desktopLog = File(rtDir, "desktop.log")
+        val dbusLog = File(rtDir, "dbus.log")
+        val wmRescueLog = File(rtDir, "wm-rescue.log")
+        val panelRescueLog = File(rtDir, "panel-rescue.log")
         val text = buildString {
             appendLine("=== ENTROPIC LINUX — PRE-FINAL REVIEW DUMP ===")
             appendLine("OnboardingComplete=${g.onboardingComplete} | SaveLogs=${g.saveLogsEnabled} | LogPath=${g.logFolderPath}")
@@ -482,6 +499,20 @@ class LandingActivity : AppCompatActivity() {
             if (presentdLog.isFile) runCatching { presentdLog.readLines().takeLast(45).forEach { appendLine(it) } } else appendLine("(none)")
             appendLine("--- Xvfb Log (xvfb.log) ---")
             if (xvfbLog.isFile) runCatching { xvfbLog.readLines().takeLast(30).forEach { appendLine(it) } } else appendLine("(none)")
+            appendLine("--- Desktop Log (desktop.log) ---")
+            if (desktopLog.isFile) runCatching { desktopLog.readLines().takeLast(45).forEach { appendLine(it) } } else appendLine("(none)")
+            if (dbusLog.isFile && dbusLog.length() > 0L) {
+                appendLine("--- D-Bus Log (dbus.log) ---")
+                runCatching { dbusLog.readLines().takeLast(20).forEach { appendLine(it) } }
+            }
+            if (wmRescueLog.isFile && wmRescueLog.length() > 0L) {
+                appendLine("--- WM Rescue Log ---")
+                runCatching { wmRescueLog.readLines().takeLast(20).forEach { appendLine(it) } }
+            }
+            if (panelRescueLog.isFile && panelRescueLog.length() > 0L) {
+                appendLine("--- Panel Rescue Log ---")
+                runCatching { panelRescueLog.readLines().takeLast(20).forEach { appendLine(it) } }
+            }
             appendLine("--- Session Log Tail ---")
             if (sessionLog.isFile) sessionLog.readLines().takeLast(80).forEach { appendLine(it) } else appendLine("(none)")
         }

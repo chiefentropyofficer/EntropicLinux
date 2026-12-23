@@ -121,6 +121,8 @@ class DesktopActivity : AppCompatActivity() {
     private var liveFramesReceived = false
     private var lastFrameSeq: Long = 0L
     private var currentPhase: String = EntropicSessionService.PHASE_BOOTING
+    private var launchRequestedAtMs: Long = 0L
+    private var sawLivePhaseThisLaunch: Boolean = false
 
     private val uiHandler = Handler(Looper.getMainLooper())
     private val refreshTask = object : Runnable {
@@ -143,7 +145,7 @@ class DesktopActivity : AppCompatActivity() {
     private val sessionStateReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             val phase = intent?.getStringExtra(EntropicContracts.EXTRA_SESSION_PHASE).orEmpty()
-            if (phase.isNotBlank()) applyPhaseUi(phase)
+            if (phase.isNotBlank()) applyPhaseUi(phase, fromBroadcast = true)
             refreshStatus()
         }
     }
@@ -159,6 +161,8 @@ class DesktopActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        launchRequestedAtMs = android.os.SystemClock.elapsedRealtime()
+        sawLivePhaseThisLaunch = false
         window.decorView.setBackgroundColor(Color.parseColor("#0B0F14"))
         setContentView(R.layout.activity_desktop)
 
@@ -233,7 +237,7 @@ class DesktopActivity : AppCompatActivity() {
             sessionConnection,
             Context.BIND_AUTO_CREATE
         )
-        applyPhaseUi(EntropicContracts.readSessionPhase(this))
+        applyPhaseUi(EntropicContracts.readSessionPhase(this), fromBroadcast = false)
         refreshStatus()
     }
 
@@ -285,10 +289,19 @@ class DesktopActivity : AppCompatActivity() {
     }.getOrNull()
 
     private fun ensureDesktopSessionRunning() {
+        launchRequestedAtMs = android.os.SystemClock.elapsedRealtime()
+        val sessionAlive = EntropicContracts.isSessionProcessRunning(this)
         val phase = EntropicContracts.readSessionPhase(this)
-        if (phase == EntropicSessionService.PHASE_PAUSED || phase == EntropicSessionService.PHASE_STOPPING) {
-            applyPhaseUi(phase)
+        if (sessionAlive && phase == EntropicSessionService.PHASE_STOPPING) {
+            applyPhaseUi(phase, fromBroadcast = false)
             return
+        }
+        // Clear stale STOPPED/PAUSED/STOPPING disk state when :session is dead so DesktopActivity never self-exits
+        if (!sessionAlive || phase == EntropicSessionService.PHASE_STOPPED) {
+            runCatching {
+                File(EntropicContracts.entropicRuntimeDir(this), EntropicContracts.FILE_SESSION_PHASE)
+                    .writeText("${EntropicSessionService.PHASE_BOOTING}\n")
+            }
         }
         val def = catalog.findById(distroId)
         val cfg = prefs.getDistroConfig(distroId, def?.defaultDe ?: DesktopFlavor.XFCE)
@@ -308,10 +321,16 @@ class DesktopActivity : AppCompatActivity() {
         })
     }
 
-    private fun applyPhaseUi(phase: String) {
-        currentPhase = phase
+    private fun applyPhaseUi(phase: String, fromBroadcast: Boolean = false) {
+        if (phase == EntropicSessionService.PHASE_BOOTING ||
+            phase == EntropicSessionService.PHASE_RUNNING ||
+            phase == EntropicSessionService.PHASE_PAUSED
+        ) {
+            sawLivePhaseThisLaunch = true
+        }
         when (phase) {
             EntropicSessionService.PHASE_PAUSED -> {
+                currentPhase = phase
                 glRenderer.setPaused(true)
                 btnHudPause?.text = "Resume"
                 tvPausedTitle?.text = "${displayDistroName()} Paused"
@@ -320,6 +339,7 @@ class DesktopActivity : AppCompatActivity() {
                 desktopFallbackOverlay.visibility = View.GONE
             }
             EntropicSessionService.PHASE_STOPPING -> {
+                currentPhase = phase
                 glRenderer.setPaused(true)
                 tvPausedTitle?.text = "Shutting Down Safely..."
                 tvPausedDetail?.text = "Flushing filesystem buffers before exit."
@@ -327,9 +347,18 @@ class DesktopActivity : AppCompatActivity() {
                 desktopFallbackOverlay.visibility = View.GONE
             }
             EntropicSessionService.PHASE_STOPPED -> {
-                if (isTaskRoot) finishAndRemoveTask() else finish()
+                val elapsedMs = android.os.SystemClock.elapsedRealtime() - launchRequestedAtMs
+                val shouldClose = (fromBroadcast && (sawLivePhaseThisLaunch || elapsedMs > 5_000L)) ||
+                    (!fromBroadcast && sawLivePhaseThisLaunch && elapsedMs > 5_000L && !EntropicContracts.isSessionProcessRunning(this))
+                if (shouldClose) {
+                    currentPhase = phase
+                    if (isTaskRoot) finishAndRemoveTask() else finish()
+                } else {
+                    currentPhase = EntropicSessionService.PHASE_BOOTING
+                }
             }
             else -> {
+                currentPhase = phase
                 glRenderer.setPaused(false)
                 btnHudPause?.text = "Pause"
                 pausedOverlay?.visibility = View.GONE
@@ -346,6 +375,8 @@ class DesktopActivity : AppCompatActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
+        launchRequestedAtMs = android.os.SystemClock.elapsedRealtime()
+        sawLivePhaseThisLaunch = false
         intent.getStringExtra(EntropicContracts.EXTRA_DISTRO_ID)
             ?.takeIf { it.isNotBlank() }
             ?.let { distroId = it }
@@ -391,7 +422,7 @@ class DesktopActivity : AppCompatActivity() {
             displayBridge.start(queryPanelRefreshHz())
             glRenderer.setRefreshHz(queryPanelRefreshHz())
         }
-        applyPhaseUi(EntropicContracts.readSessionPhase(this))
+        applyPhaseUi(EntropicContracts.readSessionPhase(this), fromBroadcast = false)
         uiHandler.post(refreshTask)
     }
 

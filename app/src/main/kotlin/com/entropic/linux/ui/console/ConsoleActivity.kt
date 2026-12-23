@@ -710,6 +710,9 @@ class ConsoleActivity : AppCompatActivity() {
                 buttons += makeActionButton("Check & Fix", BtnTone.TONAL, enabled = !diagInProgress) {
                     runGuidedSystemCheck(def, DiagScope.FULL_ALL)
                 }
+                buttons += makeActionButton("Work Apps", BtnTone.TONAL, enabled = !deployInProgress) {
+                    confirmInstallWorkstationSuite(def)
+                }
                 if (caps.canRunGui) {
                     buttons += makeActionButton("Safe Mode", BtnTone.OUTLINED, enabled = gateReady) {
                         launchDistro(def, safeGraphics = true, forceProot = true, mode = LaunchMode.DESKTOP)
@@ -925,6 +928,10 @@ class ConsoleActivity : AppCompatActivity() {
         mode: LaunchMode
     ) {
         prefs.updateGlobalSettings { it.copy(activeDistroId = def.id) }
+        runCatching {
+            File(EntropicContracts.entropicRuntimeDir(this), EntropicContracts.FILE_SESSION_PHASE)
+                .writeText("${EntropicSessionService.PHASE_BOOTING}\n")
+        }
         val svcIntent = Intent(this, EntropicSessionService::class.java).apply {
             action = EntropicContracts.ACTION_START_SESSION
             putExtra(EntropicContracts.EXTRA_DISTRO_ID, def.id)
@@ -941,6 +948,51 @@ class ConsoleActivity : AppCompatActivity() {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
         }
         startActivity(desktopIntent)
+    }
+
+    private fun confirmInstallWorkstationSuite(def: DistroDefinition) {
+        if (deployInProgress) return
+        val browserNote = if (def.id.startsWith("ubuntu_")) {
+            "Falkon (Chromium engine) + non-Snap Firefox (.deb)"
+        } else {
+            "Native ARM64 Chromium (PRoot-wrapped)"
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Install Workstation Apps in ${def.displayName}?")
+            .setMessage(
+                "Installs distro-tailored desktop work apps (~700 MB):\n" +
+                    "• Terminal & Dev: Tilix, tmux, btop, Neovim, Geany, Git\n" +
+                    "• Browser: $browserNote\n" +
+                    "• Office: LibreOffice Writer, Calc & Impress\n" +
+                    "• PDF & Media: Evince/Qpdfview, GIMP, VLC\n\n" +
+                    "Stop any running desktop session before installing."
+            )
+            .setPositiveButton("Install") { _, _ ->
+                deployInProgress = true
+                prefs.updateGlobalSettings { it.copy(activeDistroId = def.id) }
+                switchTab(NavTab.SHELL)
+                shellAdapter.clear()
+                appendShellLine("[WORKSUITE] Installing Workstation Apps for ${def.displayName}...")
+                lifecycleScope.launch {
+                    val outcome = rootfsManager.installWorkstationSuite(
+                        distro = def,
+                        onLog = { line -> runOnUiThread { appendShellLine(line) } },
+                        onStageProgress = { cur, total, label ->
+                            runOnUiThread {
+                                pbDeployStage.max = total
+                                pbDeployStage.progress = cur
+                                tvShellStage.text = "Work Apps $cur/$total — $label"
+                            }
+                        }
+                    )
+                    deployInProgress = false
+                    tvShellStage.text = outcome.summary
+                    Toast.makeText(this@ConsoleActivity, outcome.summary, Toast.LENGTH_LONG).show()
+                    refreshAllUi()
+                }
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
     }
 
     private fun confirmWipe(def: DistroDefinition) {

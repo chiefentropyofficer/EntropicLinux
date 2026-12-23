@@ -394,6 +394,70 @@ class RootfsManager(
             true
         }
 
+    suspend fun installWorkstationSuite(
+        distro: DistroDefinition,
+        onLog: (String) -> Unit,
+        onStageProgress: (Int, Int, String) -> Unit
+    ): DeployOutcome = withContext(Dispatchers.IO) {
+        if (EntropicContracts.isSessionProcessRunning(context)) {
+            val msg = "Stop the active desktop session before installing the Workstation Suite."
+            onLog("[WORKSUITE:WARN] $msg")
+            return@withContext DeployOutcome(false, distro.id, msg)
+        }
+        val baseDir = EntropicContracts.distroBaseDir(context, distro.id)
+        if (!EntropicContracts.isDistroFilesystemReady(context, distro.id)) {
+            val msg = "${distro.displayName} is not installed yet."
+            onLog("[WORKSUITE:ERR] $msg")
+            return@withContext DeployOutcome(false, distro.id, msg)
+        }
+        val cfg = prefs.getDistroConfig(distro.id, distro.defaultDe)
+        val caps = supervisor.hardwareProbe.probe()
+        val scriptOut = File(EntropicContracts.entropicRuntimeDir(context), "entropic-workstation-suite.sh")
+        runCatching {
+            context.assets.open("scripts/entropic-workstation-suite.sh").use { input ->
+                scriptOut.outputStream().use { output -> input.copyTo(output) }
+            }
+            Os.chmod(scriptOut.absolutePath, 0x1ED)
+        }.onFailure { err ->
+            val msg = "Failed staging workstation installer: ${err.message}"
+            onLog("[WORKSUITE:ERR] $msg")
+            return@withContext DeployOutcome(false, distro.id, msg)
+        }
+
+        onStageProgress(1, 5, "Preparing ${distro.displayName} Workstation Suite")
+        val synth = synthGenerator.generateAll(
+            config = cfg,
+            safeGraphicsOverride = true,
+            abiKey = distro.mesaAbiKey,
+            caps = caps,
+            ladderResolver = supervisor.ladderResolver
+        )
+        val env = mapOf(
+            "ENTROPIC_DISTRO_ID" to distro.id,
+            "ENTROPIC_DE" to cfg.deFlavor.wireValue,
+            "ENTROPIC_USER" to "entropic"
+        )
+        val result = supervisor.runHeadlessCommand(
+            distroId = distro.id,
+            rootfsDir = baseDir,
+            engine = RuntimeEngine.PROOT,
+            synth = synth,
+            extraEnv = env,
+            command = listOf("/bin/sh", "/tmp/entropic/entropic-workstation-suite.sh"),
+            workDir = "/root"
+        ) { line ->
+            onLog(line)
+            parseStageMarker(line)?.let { (st, tot, label) ->
+                onStageProgress(st, tot, label)
+            }
+        }
+        if (result.exitCode == 0) {
+            DeployOutcome(true, distro.id, "Workstation Suite installed cleanly for ${distro.displayName}.")
+        } else {
+            DeployOutcome(false, distro.id, "Workstation Suite exited with code ${result.exitCode}.")
+        }
+    }
+
     private fun downloadResumable(url: String, dest: File, label: String, onLog: (String) -> Unit) {
         val partFile = File(dest.parentFile, "${dest.name}.part")
         var existingBytes = if (partFile.isFile) partFile.length() else 0L

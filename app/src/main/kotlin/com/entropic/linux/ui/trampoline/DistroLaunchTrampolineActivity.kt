@@ -59,6 +59,10 @@ class DistroLaunchTrampolineActivity : Activity() {
         val targetMode = cfg.launchMode
 
         prefs.updateGlobalSettings { it.copy(activeDistroId = distroId) }
+        runCatching {
+            File(EntropicContracts.entropicRuntimeDir(this), EntropicContracts.FILE_SESSION_PHASE)
+                .writeText("${EntropicSessionService.PHASE_BOOTING}\n")
+        }
 
         val serviceIntent = Intent(this, EntropicSessionService::class.java).apply {
             action = EntropicContracts.ACTION_START_SESSION

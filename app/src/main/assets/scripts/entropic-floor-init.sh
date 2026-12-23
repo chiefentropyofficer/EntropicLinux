@@ -91,7 +91,7 @@ case "$DE_FLAVOR" in
         apt-get -o Dpkg::Options::=--force-unsafe-io install -y --no-install-recommends lxqt-core openbox obconf qterminal pcmanfm-qt xdg-user-dirs xdg-utils adwaita-icon-theme || apt-get -o Dpkg::Options::=--force-unsafe-io install -y --no-install-recommends lxqt-core openbox qterminal xdg-user-dirs xdg-utils
         ;;
     mate)
-        apt-get -o Dpkg::Options::=--force-unsafe-io install -y --no-install-recommends mate-desktop-environment-core mate-terminal caja pluma xdg-user-dirs xdg-utils adwaita-icon-theme || apt-get -o Dpkg::Options::=--force-unsafe-io install -y --no-install-recommends mate-desktop-environment-core mate-terminal xdg-user-dirs xdg-utils
+        apt-get -o Dpkg::Options::=--force-unsafe-io install -y --no-install-recommends mate-desktop-environment-core mate-terminal caja pluma dconf-cli xdg-user-dirs xdg-utils adwaita-icon-theme || apt-get -o Dpkg::Options::=--force-unsafe-io install -y --no-install-recommends mate-desktop-environment-core mate-terminal xdg-user-dirs xdg-utils
         ;;
     *)
         log_warn "Unknown DE '${DE_FLAVOR}', falling back to LXQt"
@@ -99,6 +99,14 @@ case "$DE_FLAVOR" in
         apt-get -o Dpkg::Options::=--force-unsafe-io install -y --no-install-recommends lxqt-core openbox qterminal xdg-user-dirs
         ;;
 esac
+
+if [ ! -s /etc/machine-id ]; then
+    dbus-uuidgen --ensure=/etc/machine-id 2>/dev/null || true
+fi
+if [ -s /etc/machine-id ]; then
+    mkdir -p /var/lib/dbus
+    cp -f /etc/machine-id /var/lib/dbus/machine-id 2>/dev/null || true
+fi
 
 log_stage "3/5" "Configuring isolated /opt/entropic/gpu hook (stock /usr/lib untouched)"
 

@@ -162,19 +162,33 @@ class EntropicSessionService : Service() {
                     ?.takeIf { it.isNotBlank() }
                     ?.let { LaunchMode.fromWire(it) }
                 val requestedMode = modeOverride ?: LaunchMode.DESKTOP
-                val inFlightOrAlive = (sessionJob?.isActive == true) || (activeProcess?.isAlive == true)
+                val procAlive = (activeProcess?.isAlive == true)
+                val displayHealthy = (requestedMode != LaunchMode.DESKTOP) ||
+                    (sessionPhase == PHASE_BOOTING) ||
+                    xlorieBridge.socketFile.exists()
                 val reusingLiveSession = activeDistroId == distroId &&
-                    inFlightOrAlive &&
+                    procAlive &&
+                    displayHealthy &&
                     !shutdownRequested.get() &&
                     (sessionPhase == PHASE_BOOTING || sessionPhase == PHASE_RUNNING || sessionPhase == PHASE_PAUSED) &&
                     (activeModeInFlight == requestedMode || sessionPhase == PHASE_PAUSED) &&
                     !safeGraphics &&
                     !forceProot
                 if (reusingLiveSession) {
-                    logLine("[SESSION] Reusing active $distroId session (phase=$sessionPhase, single-instance lock).")
-                    broadcastState()
+                    // Mandatory on Android 14-17: startForegroundService() MUST always call startForeground()
+                    // so a user-dismissed notification is immediately restored without FGS crash.
+                    bootForeground(distroId, buildCurrentNotifText())
+                    if (sessionPhase == PHASE_PAUSED) {
+                        resumeActiveSession()
+                    } else {
+                        writeCurrentSessionJson()
+                        broadcastState()
+                    }
+                    logLine("[SESSION] Reusing active $distroId session (phase=$sessionPhase, notification restored).")
                     return START_STICKY
                 }
+                shutdownJob?.cancel()
+                shutdownJob = null
                 shutdownRequested.set(false)
                 activeDistroId = distroId
                 activeModeInFlight = requestedMode

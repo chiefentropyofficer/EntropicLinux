@@ -274,6 +274,14 @@ class ContainerSupervisor(private val context: Context) {
         context.assets.open("scripts/entropic-v4l2-shim.c").use { input ->
             v4l2Src.outputStream().use { output -> input.copyTo(output) }
         }
+        val hookOut = File(EntropicContracts.entropicRuntimeDir(context), "distro-hook.sh")
+        runCatching { hookOut.delete() }
+        runCatching {
+            context.assets.open("scripts/distro-hooks/${distroId}.sh").use { input ->
+                hookOut.outputStream().use { output -> input.copyTo(output) }
+            }
+            Os.chmod(hookOut.absolutePath, 0x1ED)
+        }
 
         val effectivePipe = if (safeGraphics) GpuPipe.SOFTWARE else activePipe
         val env = mapOf(
