@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.EntropicLinux" parent="Theme.Material3.Dark.NoActionBar">
+        <item name="android:colorBackground">@color/entropic_bg</item>
+        <item name="colorSurface">@color/entropic_surface</item>
+        <item name="colorPrimary">@color/entropic_cyan</item>
+        <item name="colorSecondary">@color/entropic_amber</item>
+        <item name="colorOnPrimary">@color/entropic_bg</item>
+        <item name="colorOnSurface">@color/entropic_text_primary</item>
+        <item name="android:statusBarColor">@color/entropic_bg</item>
+        <item name="android:navigationBarColor">@color/entropic_bg</item>
+    </style>
+
+    <style name="Theme.EntropicLinux.Desktop" parent="Theme.Material3.Dark.NoActionBar">
+        <item name="android:windowFullscreen">true</item>
+        <item name="android:windowLayoutInDisplayCutoutMode">shortEdges</item>
+        <item name="android:colorBackground">#000000</item>
+    </style>
+
+    <style name="Theme.EntropicLinux.Trampoline" parent="Theme.AppCompat.NoActionBar">
+        <item name="android:windowIsTranslucent">true</item>
+        <item name="android:windowBackground">@android:color/transparent</item>
+        <item name="android:windowContentOverlay">@null</item>
+        <item name="android:backgroundDimEnabled">false</item>
+    </style>
+</resources>

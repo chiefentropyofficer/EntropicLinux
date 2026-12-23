@@ -1,0 +1,120 @@
+package com.entropic.linux.ui.trampoline
+
+import android.app.Activity
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.os.Build
+import android.os.Bundle
+import androidx.core.content.ContextCompat
+import com.entropic.linux.EntropicContracts
+import com.entropic.linux.data.DesktopFlavor
+import com.entropic.linux.data.DistroCatalog
+import com.entropic.linux.data.LaunchMode
+import com.entropic.linux.data.PrefsStore
+import com.entropic.linux.deploy.PermissionGate
+import com.entropic.linux.runtime.EntropicDisplayBridge
+import com.entropic.linux.runtime.EntropicSessionService
+import com.entropic.linux.ui.console.ConsoleActivity
+import com.entropic.linux.ui.desktop.DesktopActivity
+import java.io.File
+
+class DistroLaunchTrampolineActivity : Activity() {
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+
+        val prefs = PrefsStore(this)
+        val catalog = DistroCatalog(this)
+        val gate = PermissionGate(this, prefs)
+        val distroId = resolveTargetDistroId(catalog)
+
+        if (distroId.isNullOrBlank()) {
+            routeToConsole(null, openRecovery = false)
+            return
+        }
+
+        val def = catalog.findById(distroId)
+        val cfg = def?.let { prefs.getDistroConfig(it.id, it.defaultDe) }
+        val fsReady = EntropicContracts.isDistroFilesystemReady(this, distroId)
+        val readiness = gate.evaluate()
+        val rootfsBase = EntropicContracts.distroBaseDir(this, distroId)
+        val displayPreflight = EntropicDisplayBridge.describeDisplayStack(this, rootfsBase)
+
+        if (!readiness.allRequiredGranted || def == null || cfg == null || !cfg.isDeployed || !fsReady || !displayPreflight.ready) {
+            routeToConsole(distroId, openRecovery = cfg?.isDeployed == true && !fsReady)
+            return
+        }
+
+        val fixDe = cfg.deFlavor == DesktopFlavor.LXQT &&
+            !File(rootfsBase, "usr/bin/startlxqt").exists() &&
+            File(rootfsBase, "usr/bin/startxfce4").exists()
+        if (cfg.launchMode == LaunchMode.HEADLESS_WEB || fixDe) {
+            prefs.updateDistroConfig(def.id, def.defaultDe) {
+                it.copy(
+                    launchMode = LaunchMode.DESKTOP,
+                    deFlavor = if (fixDe) DesktopFlavor.XFCE else it.deFlavor
+                )
+            }
+        }
+
+        val safeGraphics = intent.getBooleanExtra(EntropicContracts.EXTRA_SAFE_GRAPHICS, false)
+        val forceProot = intent.getBooleanExtra(EntropicContracts.EXTRA_FORCE_PROOT, false)
+
+        prefs.updateGlobalSettings { it.copy(activeDistroId = distroId) }
+
+        val serviceIntent = Intent(this, EntropicSessionService::class.java).apply {
+            action = EntropicContracts.ACTION_START_SESSION
+            putExtra(EntropicContracts.EXTRA_DISTRO_ID, distroId)
+            putExtra(EntropicContracts.EXTRA_SAFE_GRAPHICS, safeGraphics)
+            putExtra(EntropicContracts.EXTRA_FORCE_PROOT, forceProot)
+            putExtra(EntropicSessionService.EXTRA_LAUNCH_MODE, LaunchMode.DESKTOP.wireValue)
+        }
+        ContextCompat.startForegroundService(this, serviceIntent)
+
+        val desktopIntent = Intent(this, DesktopActivity::class.java).apply {
+            putExtra(EntropicContracts.EXTRA_DISTRO_ID, distroId)
+            putExtra(EntropicContracts.EXTRA_SAFE_GRAPHICS, safeGraphics)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+        }
+        startActivity(desktopIntent)
+        finish()
+    }
+
+    private fun resolveTargetDistroId(catalog: DistroCatalog): String? {
+        intent.getStringExtra(EntropicContracts.EXTRA_DISTRO_ID)
+            ?.takeIf { it.isNotBlank() }
+            ?.let { return it }
+
+        // Primary alias match: immune to OEM getActivityInfo resolving target instead of alias
+        val launchedClass = intent.component?.className ?: componentName.className
+        catalog.allDistros().firstOrNull { d ->
+            d.aliasClass.isNotBlank() && (d.aliasClass == launchedClass || launchedClass.endsWith(d.aliasClass))
+        }?.let { return it.id }
+
+        val info = runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                packageManager.getActivityInfo(
+                    componentName,
+                    PackageManager.ComponentInfoFlags.of(PackageManager.GET_META_DATA.toLong())
+                )
+            } else {
+                @Suppress("DEPRECATION")
+                packageManager.getActivityInfo(componentName, PackageManager.GET_META_DATA)
+            }
+        }.getOrNull()
+
+        return info?.metaData?.getString(EntropicContracts.META_DISTRO_ID)
+    }
+
+    private fun routeToConsole(distroId: String?, openRecovery: Boolean) {
+        val consoleIntent = Intent(this, ConsoleActivity::class.java).apply {
+            if (!distroId.isNullOrBlank()) {
+                putExtra(EntropicContracts.EXTRA_DISTRO_ID, distroId)
+            }
+            putExtra(EntropicContracts.EXTRA_OPEN_RECOVERY, openRecovery)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+        }
+        startActivity(consoleIntent)
+        finish()
+    }
+}

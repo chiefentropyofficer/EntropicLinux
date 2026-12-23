@@ -1,0 +1,135 @@
+package com.entropic.linux
+
+import android.app.ActivityManager
+import android.app.Application
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.content.Context
+import android.os.Process
+import java.io.File
+
+object EntropicContracts {
+    const val CHANNEL_SESSION = "entropic_session_channel"
+    const val NOTIF_ID_SESSION = 4101
+
+    const val ACTION_START_SESSION = "com.entropic.linux.action.START_SESSION"
+    const val ACTION_STOP_SESSION = "com.entropic.linux.action.STOP_SESSION"
+    const val ACTION_PAUSE_SESSION = "com.entropic.linux.action.PAUSE_SESSION"
+    const val ACTION_RESUME_SESSION = "com.entropic.linux.action.RESUME_SESSION"
+    const val ACTION_GRACEFUL_SHUTDOWN = "com.entropic.linux.action.GRACEFUL_SHUTDOWN"
+    const val ACTION_SESSION_STATE_CHANGED = "com.entropic.linux.action.SESSION_STATE_CHANGED"
+    const val EXTRA_SESSION_PHASE = "com.entropic.linux.SESSION_PHASE"
+    const val ACTION_RESTART_SAFE_MODE = "com.entropic.linux.action.RESTART_SAFE_MODE"
+    const val ACTION_UPDATE_DISPLAY = "com.entropic.linux.action.UPDATE_DISPLAY"
+    const val ACTION_UPDATE_CAMERA = "com.entropic.linux.action.UPDATE_CAMERA"
+    const val EXTRA_CAMERA_LENS = "com.entropic.linux.CAMERA_LENS"
+
+    const val EXTRA_DISTRO_ID = "com.entropic.linux.DISTRO_ID"
+    const val EXTRA_SAFE_GRAPHICS = "com.entropic.linux.SAFE_GRAPHICS"
+    const val EXTRA_FORCE_PROOT = "com.entropic.linux.FORCE_PROOT"
+    const val EXTRA_OPEN_RECOVERY = "com.entropic.linux.OPEN_RECOVERY"
+    const val EXTRA_START_TAB = "com.entropic.linux.START_TAB"
+
+    const val META_DISTRO_ID = "com.entropic.linux.DISTRO_ID"
+    const val PROVIDER_AUTHORITY = "com.entropic.linux.provider"
+
+    const val DIR_CONFIG = "config"
+    const val DIR_CACHE = "cache"
+    const val DIR_DISTROS = "distros"
+    const val DIR_SCRATCH = "scratch"
+    const val DIR_TMP = "tmp"
+    const val DIR_LOGS = "logs"
+
+    const val FILE_STATE_JSON = "entropic_state.json"
+    const val FILE_REMOTE_REGISTRY = "remote_registry.json"
+    const val FILE_SESSION_LOG = "session_latest.log"
+    const val FILE_TOMBSTONE_JSON = "last_crash.json"
+
+    const val REL_ENTROPIC_TMP = "entropic"
+    const val SOCKET_VAAPI = "termux-va.sock"
+    const val PIPE_AUDIO_PCM = "audio.pcm"
+    const val FILE_DISPLAY_ENV = "display.env"
+    const val FILE_SESSION_PHASE = "session_phase.state"
+    const val FILE_SESSION_PIDS = "session.pids"
+    const val FILE_SHUTDOWN_FLAG = "shutdown.flag"
+    const val DISPLAY_NUMBER = ":0"
+
+    fun configDir(context: Context): File = File(context.filesDir, DIR_CONFIG).apply { mkdirs() }
+    fun cacheDirRoot(context: Context): File = File(context.filesDir, DIR_CACHE).apply { mkdirs() }
+    fun distrosDir(context: Context): File = File(context.filesDir, DIR_DISTROS).apply { mkdirs() }
+    fun scratchDir(context: Context, distroId: String): File =
+        File(File(context.filesDir, DIR_SCRATCH), distroId).apply { mkdirs() }
+    fun sharedTmpDir(context: Context): File = File(context.filesDir, DIR_TMP).apply { mkdirs() }
+    fun entropicRuntimeDir(context: Context): File =
+        File(sharedTmpDir(context), REL_ENTROPIC_TMP).apply { mkdirs() }
+    fun logsDir(context: Context): File = File(context.filesDir, DIR_LOGS).apply { mkdirs() }
+
+    fun distroRootDir(context: Context, distroId: String): File = File(distrosDir(context), distroId)
+    fun distroBaseDir(context: Context, distroId: String): File = File(distroRootDir(context, distroId), "base")
+    fun distroUpperDir(context: Context, distroId: String): File = File(distroRootDir(context, distroId), "upper")
+    fun distroStagingDir(context: Context, distroId: String): File = File(distrosDir(context), "$distroId.staging")
+
+    fun isDistroFilesystemReady(context: Context, distroId: String): Boolean {
+        val base = distroBaseDir(context, distroId)
+        val profileConf = File(base, "etc/entropic/profile.conf")
+        val shellBin = File(base, "bin/sh")
+        return profileConf.isFile && (shellBin.exists() || File(base, "usr/bin/sh").exists())
+    }
+
+    fun isSessionProcessRunning(context: Context): Boolean {
+        val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager ?: return false
+        val targetProcess = "${context.packageName}:session"
+        return am.runningAppProcesses?.any { it.processName == targetProcess } == true
+    }
+
+    fun isDisplayProcessRunning(context: Context): Boolean {
+        val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager ?: return false
+        val targetProcess = "${context.packageName}:display"
+        return am.runningAppProcesses?.any { it.processName == targetProcess } == true
+    }
+
+    fun readSessionPhase(context: Context): String {
+        val phaseFile = File(entropicRuntimeDir(context), FILE_SESSION_PHASE)
+        if (!phaseFile.isFile) return "STOPPED"
+        return runCatching { phaseFile.readText().trim().uppercase() }
+            .getOrDefault("STOPPED")
+            .ifBlank { "STOPPED" }
+    }
+
+    fun currentProcessName(context: Context): String {
+        val pid = Process.myPid()
+        val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+        return am?.runningAppProcesses?.firstOrNull { it.pid == pid }?.processName ?: context.packageName
+    }
+}
+
+class EntropicApp : Application() {
+
+    override fun onCreate() {
+        super.onCreate()
+        bootstrapDirectories()
+        createNotificationChannels()
+    }
+
+    private fun bootstrapDirectories() {
+        EntropicContracts.configDir(this)
+        EntropicContracts.cacheDirRoot(this)
+        EntropicContracts.distrosDir(this)
+        EntropicContracts.sharedTmpDir(this)
+        EntropicContracts.entropicRuntimeDir(this)
+        EntropicContracts.logsDir(this)
+    }
+
+    private fun createNotificationChannels() {
+        val nm = getSystemService(NotificationManager::class.java) ?: return
+        val sessionChannel = NotificationChannel(
+            EntropicContracts.CHANNEL_SESSION,
+            getString(R.string.notif_channel_session_name),
+            NotificationManager.IMPORTANCE_LOW
+        ).apply {
+            description = getString(R.string.notif_channel_session_desc)
+            setShowBadge(false)
+        }
+        nm.createNotificationChannel(sessionChannel)
+    }
+}

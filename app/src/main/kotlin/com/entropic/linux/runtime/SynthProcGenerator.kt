@@ -1,0 +1,196 @@
+package com.entropic.linux.runtime
+
+import android.content.Context
+import android.net.ConnectivityManager
+import android.os.SystemClock
+import com.entropic.linux.EntropicContracts
+import com.entropic.linux.data.DistroRuntimeConfig
+import com.entropic.linux.data.GpuPipe
+import com.entropic.linux.data.LaunchMode
+import java.io.File
+import java.net.Inet4Address
+import java.net.Inet6Address
+
+data class SynthMountFiles(
+    val procStat: File,
+    val procLoadAvg: File,
+    val procUptime: File,
+    val resolvConf: File,
+    val displayEnv: File
+)
+
+class SynthProcGenerator(private val context: Context) {
+
+    fun generateAll(
+        config: DistroRuntimeConfig,
+        safeGraphicsOverride: Boolean,
+        activePipe: GpuPipe = config.gpuPipe,
+        abiKey: String = "",
+        caps: DeviceCaps? = null,
+        ladderResolver: GpuLadderResolver? = null,
+        launchModeOverride: LaunchMode? = null
+    ): SynthMountFiles {
+        val runtimeDir = EntropicContracts.entropicRuntimeDir(context)
+        val synthDir = File(runtimeDir, "synth_proc").apply { mkdirs() }
+        val effectiveCaps = caps ?: HardwareProbe(context).probe()
+        val cpuCount = effectiveCaps.totalCpuCount.coerceAtLeast(1)
+
+        val statFile = File(synthDir, "stat").apply {
+            writeText(buildSyntheticProcStat(cpuCount))
+        }
+        val loadAvgFile = File(synthDir, "loadavg").apply {
+            writeText("0.15 0.12 0.10 1/256 1024\n")
+        }
+        val uptimeSec = SystemClock.elapsedRealtime() / 1000.0
+        val idleSec = uptimeSec * cpuCount * 0.75
+        val uptimeFile = File(synthDir, "uptime").apply {
+            writeText(String.format(java.util.Locale.US, "%.2f %.2f\n", uptimeSec, idleSec))
+        }
+        val resolvFile = File(runtimeDir, "resolv.conf").apply {
+            writeText(buildLiveResolvConf())
+        }
+        val displayEnvFile = File(runtimeDir, EntropicContracts.FILE_DISPLAY_ENV).apply {
+            writeText(buildDisplayEnv(config, safeGraphicsOverride, activePipe, abiKey, effectiveCaps, ladderResolver, launchModeOverride))
+        }
+
+        return SynthMountFiles(
+            procStat = statFile,
+            procLoadAvg = loadAvgFile,
+            procUptime = uptimeFile,
+            resolvConf = resolvFile,
+            displayEnv = displayEnvFile
+        )
+    }
+
+    fun writeDisplayEnvOnly(
+        config: DistroRuntimeConfig,
+        safeGraphicsOverride: Boolean,
+        activePipe: GpuPipe = config.gpuPipe,
+        abiKey: String = "",
+        caps: DeviceCaps? = null,
+        ladderResolver: GpuLadderResolver? = null,
+        launchModeOverride: LaunchMode? = null
+    ): File {
+        val effectiveCaps = caps ?: HardwareProbe(context).probe()
+        val displayEnvFile = File(
+            EntropicContracts.entropicRuntimeDir(context),
+            EntropicContracts.FILE_DISPLAY_ENV
+        )
+        displayEnvFile.writeText(
+            buildDisplayEnv(config, safeGraphicsOverride, activePipe, abiKey, effectiveCaps, ladderResolver, launchModeOverride)
+        )
+        return displayEnvFile
+    }
+
+    fun resolveEffectiveDisplayGeometry(
+        config: DistroRuntimeConfig,
+        effectivePipe: GpuPipe
+    ): Triple<Int, Int, Int> {
+        val isLowSpec2D = effectivePipe == GpuPipe.SOFTWARE && !config.forceNativeResOnSoftware
+        return if (isLowSpec2D) {
+            Triple(1280, 720, 96)
+        } else {
+            Triple(config.displayWidth, config.displayHeight, config.displayDpi)
+        }
+    }
+
+    private fun buildSyntheticProcStat(cpuCount: Int): String = buildString {
+        appendLine("cpu  1000 100 500 50000 100 0 50 0 0 0")
+        for (i in 0 until cpuCount) {
+            appendLine("cpu$i 125 12 62 6250 12 0 6 0 0 0")
+        }
+        appendLine("intr 10000")
+        appendLine("ctxt 50000")
+        appendLine("btime ${(System.currentTimeMillis() - SystemClock.elapsedRealtime()) / 1000L}")
+        appendLine("processes 1024")
+        appendLine("procs_running 1")
+        appendLine("procs_blocked 0")
+    }
+
+    private fun buildLiveResolvConf(): String {
+        val dnsServers = linkedSetOf<String>()
+        runCatching {
+            val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            val network = cm?.activeNetwork
+            val props = if (network != null) cm.getLinkProperties(network) else null
+            props?.dnsServers?.forEach { addr ->
+                val host = addr.hostAddress
+                if (!host.isNullOrBlank() && (addr is Inet4Address || addr is Inet6Address)) {
+                    dnsServers += host.substringBefore('%')
+                }
+            }
+        }
+        if (dnsServers.isEmpty()) {
+            dnsServers += "1.1.1.1"
+            dnsServers += "8.8.8.8"
+        }
+        return buildString {
+            appendLine("# Auto-generated by EntropicLinux SynthProcGenerator")
+            dnsServers.forEach { appendLine("nameserver $it") }
+        }
+    }
+
+    private fun buildDisplayEnv(
+        config: DistroRuntimeConfig,
+        safeGraphicsOverride: Boolean,
+        activePipe: GpuPipe,
+        abiKey: String,
+        caps: DeviceCaps,
+        ladderResolver: GpuLadderResolver?,
+        launchModeOverride: LaunchMode?
+    ): String {
+        val effectivePipe = if (safeGraphicsOverride) GpuPipe.SOFTWARE else activePipe
+        val effectiveMode = launchModeOverride ?: config.launchMode
+        val (w, h, dpi) = resolveEffectiveDisplayGeometry(config, effectivePipe)
+
+        val qtScale = when {
+            dpi >= 192 -> "2.0"
+            dpi >= 144 -> "1.5"
+            dpi >= 120 -> "1.25"
+            else -> "1.0"
+        }
+        val gdkScale = if (dpi >= 168) "2" else "1"
+
+        val pipeEnv = if (ladderResolver != null && abiKey.isNotBlank()) {
+            ladderResolver.buildPipeEnv(effectivePipe, abiKey, config, caps, safeGraphicsOverride)
+        } else {
+            if (effectivePipe == GpuPipe.SOFTWARE) {
+                mapOf(
+                    "LIBGL_ALWAYS_SOFTWARE" to "1",
+                    "GALLIUM_DRIVER" to "llvmpipe",
+                    "GSK_RENDERER" to "cairo",
+                    "QT_QUICK_BACKEND" to "software",
+                    "LP_NUM_THREADS" to caps.perfCoreCount.coerceIn(1, 4).toString()
+                )
+            } else {
+                mapOf("GALLIUM_DRIVER" to "freedreno")
+            }
+        }
+
+        val vaBackend = when (effectivePipe) {
+            GpuPipe.FREEDRENO, GpuPipe.TURNIP_ZINK -> "kgsl"
+            else -> "inline"
+        }
+
+        return buildString {
+            appendLine("export DISPLAY=\"${EntropicContracts.DISPLAY_NUMBER}\"")
+            appendLine("export ENTROPIC_DISPLAY_WIDTH=\"$w\"")
+            appendLine("export ENTROPIC_DISPLAY_HEIGHT=\"$h\"")
+            appendLine("export ENTROPIC_DPI=\"$dpi\"")
+            appendLine("export QT_SCALE_FACTOR=\"$qtScale\"")
+            appendLine("export GDK_SCALE=\"$gdkScale\"")
+            appendLine("export ENTROPIC_ACTIVE_PIPE=\"${effectivePipe.wireValue}\"")
+            appendLine("export ENTROPIC_LAUNCH_MODE=\"${effectiveMode.wireValue}\"")
+            appendLine("export ENTROPIC_SAFE_GRAPHICS=\"${if (effectivePipe == GpuPipe.SOFTWARE) 1 else 0}\"")
+            appendLine("export ENTROPIC_LOW_SPEC_2D=\"${if (effectivePipe == GpuPipe.SOFTWARE && !config.forceNativeResOnSoftware) 1 else 0}\"")
+            // Decoupled from SAFE_GRAPHICS: hardware MediaCodec DSP works even on Rung 6 2D
+            appendLine("export ENTROPIC_VAAPI_ENABLE=\"${if (config.vaapiEnabled) 1 else 0}\"")
+            appendLine("export TERMUX_VA_GPU_BACKEND=\"$vaBackend\"")
+            appendLine("export ENTROPIC_PIN_PERF_CORES=\"${if (config.pinPerfCores) 1 else 0}\"")
+            appendLine("export ENTROPIC_PERF_CORES=\"${caps.perfCoreMask}\"")
+            pipeEnv.forEach { (k, v) ->
+                appendLine("export $k=\"$v\"")
+            }
+        }
+    }
+}

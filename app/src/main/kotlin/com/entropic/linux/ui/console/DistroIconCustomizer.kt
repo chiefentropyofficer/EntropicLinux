@@ -1,0 +1,263 @@
+package com.entropic.linux.ui.console
+
+import android.app.Activity
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.Color
+import android.view.Gravity
+import android.view.ViewGroup
+import android.widget.Button
+import android.widget.EditText
+import android.widget.HorizontalScrollView
+import android.widget.ImageView
+import android.widget.LinearLayout
+import android.widget.ScrollView
+import android.widget.TextView
+import android.widget.Toast
+import androidx.appcompat.app.AlertDialog
+import com.entropic.linux.data.DistroDefinition
+import com.entropic.linux.data.PrefsStore
+import com.entropic.linux.deploy.AliasManager
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import java.io.FileOutputStream
+import java.util.concurrent.TimeUnit
+
+object DistroIconCustomizer {
+
+    private const val CDN_BASE = "https://cdn.jsdelivr.net/gh/homarr-labs/dashboard-icons/png/"
+
+    private val POPULAR_SLUGS = listOf(
+        "linux", "debian", "ubuntu", "kali-linux", "arch-linux", "fedora", "alpine-linux",
+        "gentoo", "linux-mint", "pop-os", "nixos", "manjaro", "opensuse", "elementary-os",
+        "raspberry-pi", "proxmox", "docker", "terminal", "vscode", "blender", "gimp",
+        "kdenlive", "firefox", "chromium", "steam", "retroarch", "kodi", "vlc",
+        "obs-studio", "github", "gitlab", "python", "android", "nextcloud", "plex"
+    )
+
+    private val http = OkHttpClient.Builder()
+        .connectTimeout(8, TimeUnit.SECONDS)
+        .readTimeout(10, TimeUnit.SECONDS)
+        .build()
+
+    fun show(
+        activity: Activity,
+        scope: CoroutineScope,
+        def: DistroDefinition,
+        prefs: PrefsStore,
+        aliasManager: AliasManager,
+        onUpdated: () -> Unit
+    ) {
+        val cfg = prefs.getDistroConfig(def.id, def.defaultDe)
+        val iconFile = AliasManager.customIconFile(activity, def.id)
+        val d = activity.resources.displayMetrics.density
+        fun dp(v: Int) = (v * d).toInt()
+
+        var selectedBitmap: Bitmap? = if (iconFile.isFile) runCatching { BitmapFactory.decodeFile(iconFile.absolutePath) }.getOrNull() else null
+        var selectedUrl: String = cfg.customIconUrl
+        var resetToDefault = false
+
+        val root = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(18), dp(12), dp(18), dp(8))
+        }
+
+        val previewRow = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val previewImg = ImageView(activity).apply {
+            if (selectedBitmap != null) setImageBitmap(selectedBitmap) else setImageResource(def.iconResId)
+            scaleType = ImageView.ScaleType.FIT_CENTER
+            layoutParams = LinearLayout.LayoutParams(dp(56), dp(56)).apply { marginEnd = dp(12) }
+        }
+        val nameInput = EditText(activity).apply {
+            hint = "Custom icon & launcher name"
+            setText(cfg.customLabel.ifBlank { def.displayName })
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        previewRow.addView(previewImg)
+        previewRow.addView(nameInput)
+        root.addView(previewRow)
+
+        val searchRow = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(10) }
+        }
+        val searchInput = EditText(activity).apply {
+            hint = "Search online icon (e.g. debian, blender, terminal) or paste PNG URL"
+            textSize = 13f
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        val searchBtn = Button(activity).apply {
+            text = "Find"
+            isAllCaps = false
+        }
+        searchRow.addView(searchInput)
+        searchRow.addView(searchBtn)
+        root.addView(searchRow)
+
+        val statusTv = TextView(activity).apply {
+            text = "Tap any online icon below to apply it, or paste a direct PNG URL."
+            textSize = 11.5f
+            setTextColor(Color.parseColor("#94A3B8"))
+            setPadding(0, dp(6), 0, dp(6))
+        }
+        root.addView(statusTv)
+
+        val resultsRow = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val resultsScroll = HorizontalScrollView(activity).apply {
+            isHorizontalScrollBarEnabled = false
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(88))
+            addView(resultsRow)
+        }
+        root.addView(resultsScroll)
+
+        fun addCandidateTile(label: String, url: String, bmp: Bitmap) {
+            val tile = LinearLayout(activity).apply {
+                orientation = LinearLayout.VERTICAL
+                gravity = Gravity.CENTER
+                setPadding(dp(8), dp(6), dp(8), dp(6))
+                setBackgroundColor(Color.parseColor("#141D29"))
+                layoutParams = LinearLayout.LayoutParams(dp(74), dp(80)).apply { marginEnd = dp(8) }
+                setOnClickListener {
+                    selectedBitmap = bmp
+                    selectedUrl = url
+                    resetToDefault = false
+                    previewImg.setImageBitmap(bmp)
+                    statusTv.text = "Selected online icon: $label"
+                }
+            }
+            tile.addView(ImageView(activity).apply {
+                setImageBitmap(bmp)
+                scaleType = ImageView.ScaleType.FIT_CENTER
+                layoutParams = LinearLayout.LayoutParams(dp(44), dp(44))
+            })
+            tile.addView(TextView(activity).apply {
+                text = label.take(10)
+                textSize = 10f
+                maxLines = 1
+                setTextColor(Color.parseColor("#CBD5E1"))
+            })
+            resultsRow.addView(tile)
+        }
+
+        fun runOnlineSearch(queryRaw: String) {
+            val q = queryRaw.trim()
+            resultsRow.removeAllViews()
+            statusTv.text = "Loading online icons..."
+            scope.launch(Dispatchers.IO) {
+                val candidates = linkedMapOf<String, String>()
+                if (q.startsWith("http://") || q.startsWith("https://")) {
+                    candidates["custom"] = q
+                } else {
+                    val slug = q.lowercase().replace(Regex("[^a-z0-9-]+"), "-").trim('-')
+                    if (slug.isNotBlank()) {
+                        candidates[slug] = "$CDN_BASE$slug.png"
+                        candidates["$slug-linux"] = "$CDN_BASE$slug-linux.png"
+                        POPULAR_SLUGS.filter { it.contains(slug) }.forEach { s ->
+                            candidates[s] = "$CDN_BASE$s.png"
+                        }
+                    } else {
+                        POPULAR_SLUGS.take(12).forEach { s -> candidates[s] = "$CDN_BASE$s.png" }
+                    }
+                }
+                var found = 0
+                for ((label, url) in candidates.entries.take(12)) {
+                    val bmp = fetchBitmap(url) ?: continue
+                    found++
+                    withContext(Dispatchers.Main) { addCandidateTile(label, url, bmp) }
+                }
+                withContext(Dispatchers.Main) {
+                    statusTv.text = if (found > 0) "Found $found online icon(s). Tap one to select." else "No icon matched '$q'. Try 'debian', 'linux', 'terminal', 'blender', or paste a PNG URL."
+                }
+            }
+        }
+
+        searchBtn.setOnClickListener { runOnlineSearch(searchInput.text.toString()) }
+
+        val extraRow = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(8) }
+        }
+        val btnReset = Button(activity).apply {
+            text = "Reset Icon"
+            isAllCaps = false
+            setOnClickListener {
+                selectedBitmap = null
+                selectedUrl = ""
+                resetToDefault = true
+                previewImg.setImageResource(def.iconResId)
+                statusTv.text = "Reset to built-in ${def.displayName} icon."
+            }
+        }
+        val btnDrawerAlias = Button(activity).apply {
+            text = if (cfg.aliasEnabled) "Hide Drawer Icon" else "Show in App Drawer"
+            isAllCaps = false
+            setOnClickListener {
+                val outcome = aliasManager.setAliasDesiredState(def.id, !cfg.aliasEnabled)
+                Toast.makeText(activity, "App Drawer icon: $outcome", Toast.LENGTH_SHORT).show()
+                onUpdated()
+            }
+        }
+        extraRow.addView(btnReset)
+        extraRow.addView(btnDrawerAlias)
+        root.addView(extraRow)
+
+        val scroll = ScrollView(activity).apply { addView(root) }
+
+        fun persistSelection(): String {
+            val label = nameInput.text.toString().trim().ifBlank { def.displayName }
+            if (resetToDefault) {
+                runCatching { iconFile.delete() }
+            } else if (selectedBitmap != null) {
+                runCatching {
+                    iconFile.parentFile?.mkdirs()
+                    FileOutputStream(iconFile).use { fos ->
+                        selectedBitmap!!.compress(Bitmap.CompressFormat.PNG, 100, fos)
+                    }
+                }
+            }
+            prefs.updateDistroConfig(def.id, def.defaultDe) {
+                it.copy(customLabel = label, customIconUrl = selectedUrl)
+            }
+            onUpdated()
+            return label
+        }
+
+        AlertDialog.Builder(activity)
+            .setTitle("Customize ${def.displayName}")
+            .setView(scroll)
+            .setPositiveButton("Save & Enable Drawer Icon") { _, _ ->
+                val label = persistSelection()
+                val outcome = aliasManager.setAliasDesiredState(def.id, true)
+                Toast.makeText(activity, "Saved '$label' • App Drawer: $outcome", Toast.LENGTH_LONG).show()
+            }
+            .setNeutralButton("Save Only") { _, _ ->
+                persistSelection()
+                Toast.makeText(activity, "Saved custom icon & name.", Toast.LENGTH_SHORT).show()
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+
+        runOnlineSearch("")
+    }
+
+    private fun fetchBitmap(url: String): Bitmap? = runCatching {
+        val req = Request.Builder().url(url).header("User-Agent", "EntropicLinux/1.1").build()
+        http.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) return@use null
+            val bytes = resp.body?.bytes() ?: return@use null
+            if (bytes.isEmpty() || bytes.size > 4 * 1024 * 1024) return@use null
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+        }
+    }.getOrNull()
+}

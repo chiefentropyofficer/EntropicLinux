@@ -1,0 +1,369 @@
+package com.entropic.linux.data
+
+import android.content.Context
+import com.entropic.linux.EntropicContracts
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+import java.io.FileOutputStream
+
+class PrefsStore(private val context: Context) {
+
+    private val stateFile: File
+        get() = File(EntropicContracts.configDir(context), EntropicContracts.FILE_STATE_JSON)
+
+    private fun readRoot(): JSONObject = synchronized(LOCK) {
+        if (!stateFile.isFile || stateFile.length() == 0L) return JSONObject()
+        return runCatching { JSONObject(stateFile.readText()) }.getOrElse { JSONObject() }
+    }
+
+    private fun writeRoot(root: JSONObject) = synchronized(LOCK) {
+        val parent = stateFile.parentFile ?: EntropicContracts.configDir(context)
+        val tmp = File(parent, "${EntropicContracts.FILE_STATE_JSON}.tmp.${android.os.Process.myPid()}")
+        FileOutputStream(tmp).use { fos ->
+            fos.write(root.toString(2).toByteArray(Charsets.UTF_8))
+            fos.fd.sync()
+        }
+        if (!tmp.renameTo(stateFile)) {
+            stateFile.writeText(root.toString(2))
+            tmp.delete()
+        }
+    }
+
+    fun getGlobalSettings(): GlobalSettings {
+        val g = readRoot().optJSONObject("global") ?: return GlobalSettings()
+        return GlobalSettings(
+            customRegistryUrl = g.optString("custom_registry_url", ""),
+            remoteRegistryEtag = g.optString("remote_registry_etag", ""),
+            showExpandableDistros = g.optBoolean("show_expandable_distros", false),
+            pendingAliasSync = g.optBoolean("pending_alias_sync", false),
+            childProcessGuardAck = g.optBoolean("child_process_guard_ack", false),
+            magicOsBatteryAck = g.optBoolean("magicos_battery_ack", false),
+            activeDistroId = g.optString("active_distro_id", "devuan_excalibur"),
+            onboardingComplete = g.optBoolean("onboarding_complete", false),
+            saveLogsEnabled = g.optBoolean("save_logs_enabled", false),
+            logFolderUri = g.optString("log_folder_uri", ""),
+            logFolderPath = g.optString("log_folder_path", ""),
+            hardwareBaselineSummary = g.optString("hw_baseline_summary", "")
+        )
+    }
+
+    fun updateGlobalSettings(transform: (GlobalSettings) -> GlobalSettings): GlobalSettings = synchronized(LOCK) {
+        val root = readRoot()
+        val updated = transform(getGlobalSettings())
+        val g = JSONObject().apply {
+            put("custom_registry_url", updated.customRegistryUrl)
+            put("remote_registry_etag", updated.remoteRegistryEtag)
+            put("show_expandable_distros", updated.showExpandableDistros)
+            put("pending_alias_sync", updated.pendingAliasSync)
+            put("child_process_guard_ack", updated.childProcessGuardAck)
+            put("magicos_battery_ack", updated.magicOsBatteryAck)
+            put("active_distro_id", updated.activeDistroId)
+            put("onboarding_complete", updated.onboardingComplete)
+            put("save_logs_enabled", updated.saveLogsEnabled)
+            put("log_folder_uri", updated.logFolderUri)
+            put("log_folder_path", updated.logFolderPath)
+            put("hw_baseline_summary", updated.hardwareBaselineSummary)
+        }
+        root.put("global", g)
+        writeRoot(root)
+        updated
+    }
+
+    fun getDistroConfig(distroId: String, defaultDe: DesktopFlavor = DesktopFlavor.XFCE): DistroRuntimeConfig {
+        val distrosObj = readRoot().optJSONObject("distros")
+        val d = distrosObj?.optJSONObject(distroId) ?: return DistroRuntimeConfig(
+            distroId = distroId,
+            deFlavor = defaultDe
+        )
+
+        val pipeWire = d.optString("gpu_pipe", "")
+            .ifBlank { d.optString("gpu_backend", GpuPipe.FREEDRENO.wireValue) }
+        val latchedWire = d.optString("latched_pipe", "")
+        val demotedSet = buildSet {
+            val arr = d.optJSONArray("demoted_pipes")
+            if (arr != null) {
+                for (i in 0 until arr.length()) {
+                    val token = arr.optString(i)
+                    if (token.isNotBlank()) add(GpuPipe.fromWire(token))
+                }
+            }
+        }
+
+        val customMounts = buildList {
+            val arr = d.optJSONArray("custom_mounts")
+            if (arr != null) {
+                for (i in 0 until arr.length()) {
+                    val o = arr.optJSONObject(i) ?: continue
+                    val hp = o.optString("host_path", "").trim()
+                    val mn = o.optString("mount_name", "").trim()
+                    if (hp.isNotBlank() && mn.isNotBlank()) {
+                        add(FolderMountRule(hp, MountTargetRoot.fromWire(o.optString("target_root", "mnt")), mn))
+                    }
+                }
+            }
+        }
+
+        return DistroRuntimeConfig(
+            distroId = distroId,
+            isDeployed = d.optBoolean("is_deployed", false),
+            aliasEnabled = d.optBoolean("alias_enabled", false),
+            runtimeEngine = RuntimeEngine.fromWire(d.optString("runtime_engine", RuntimeEngine.PROOT.wireValue)),
+            uprootVerified = d.optBoolean("uproot_verified", false),
+            useOverlayUpper = d.optBoolean("use_overlay_upper", true),
+            deFlavor = DesktopFlavor.fromWire(d.optString("de_flavor", defaultDe.wireValue)),
+            gpuPipe = GpuPipe.fromWire(pipeWire),
+            gpuAutoSelect = d.optBoolean("gpu_auto_select", true),
+            latchedPipe = latchedWire.takeIf { it.isNotBlank() }?.let { GpuPipe.fromWire(it) },
+            demotedPipes = demotedSet,
+            probeFingerprint = d.optString("probe_fingerprint", ""),
+            lastProbeRenderer = d.optString("last_probe_renderer", ""),
+            launchMode = LaunchMode.fromWire(d.optString("launch_mode", LaunchMode.DESKTOP.wireValue)),
+            forceNativeResOnSoftware = d.optBoolean("force_native_res_on_software", false),
+            vaapiEnabled = d.optBoolean("vaapi_enabled", true),
+            pinPerfCores = d.optBoolean("pin_perf_cores", true),
+            dri3DisablePresentWaitFence = d.optBoolean("dri3_disable_wait_fence", false),
+            vkWsiSoftwarePresent = d.optBoolean("vk_wsi_sw_present", false),
+            prootNoSeccomp = d.optBoolean("proot_no_seccomp", false),
+            mesaPinnedTag = d.optString("mesa_pinned_tag", "latest"),
+            installedMesaTag = d.optString("installed_mesa_tag", ""),
+            installedPanvkTag = d.optString("installed_panvk_tag", ""),
+            displayWidth = d.optInt("display_width", 1920),
+            displayHeight = d.optInt("display_height", 1080),
+            displayDpi = d.optInt("display_dpi", 120),
+            audioBufferMs = d.optInt("audio_buffer_ms", 50).coerceIn(30, 120),
+            localRootfsPath = d.optString("local_rootfs_path", ""),
+            localMesaPath = d.optString("local_mesa_path", ""),
+            localPanvkPath = d.optString("local_panvk_path", ""),
+            lastError = d.optString("last_error", ""),
+            customLabel = d.optString("custom_label", ""),
+            customIconUrl = d.optString("custom_icon_url", ""),
+            customMounts = customMounts
+        )
+    }
+
+    fun updateDistroConfig(
+        distroId: String,
+        defaultDe: DesktopFlavor = DesktopFlavor.XFCE,
+        transform: (DistroRuntimeConfig) -> DistroRuntimeConfig
+    ): DistroRuntimeConfig = synchronized(LOCK) {
+        val root = readRoot()
+        val distrosObj = root.optJSONObject("distros") ?: JSONObject().also { root.put("distros", it) }
+        val existingObj = distrosObj.optJSONObject(distroId)
+        val preservedSigkills = existingObj?.optJSONArray("sigkill_timestamps") ?: JSONArray()
+        val preservedHealRules = existingObj?.optJSONArray("heal_attempted_rules") ?: JSONArray()
+        val preservedHealFp = existingObj?.optString("heal_fingerprint", "").orEmpty()
+
+        val updated = transform(getDistroConfig(distroId, defaultDe))
+        val mountsArr = JSONArray().apply {
+            updated.customMounts.forEach { m ->
+                put(JSONObject().apply {
+                    put("host_path", m.hostPath)
+                    put("target_root", m.targetRoot.wire)
+                    put("mount_name", m.safeMountName())
+                })
+            }
+        }
+        val demotedArr = JSONArray().apply {
+            updated.demotedPipes.forEach { put(it.wireValue) }
+        }
+        val d = JSONObject().apply {
+            put("is_deployed", updated.isDeployed)
+            put("alias_enabled", updated.aliasEnabled)
+            put("runtime_engine", updated.runtimeEngine.wireValue)
+            put("uproot_verified", updated.uprootVerified)
+            put("use_overlay_upper", updated.useOverlayUpper)
+            put("de_flavor", updated.deFlavor.wireValue)
+            put("gpu_pipe", updated.gpuPipe.wireValue)
+            put("gpu_backend", updated.gpuPipe.wireValue)
+            put("gpu_auto_select", updated.gpuAutoSelect)
+            put("latched_pipe", updated.latchedPipe?.wireValue.orEmpty())
+            put("demoted_pipes", demotedArr)
+            put("probe_fingerprint", updated.probeFingerprint)
+            put("last_probe_renderer", updated.lastProbeRenderer)
+            put("launch_mode", updated.launchMode.wireValue)
+            put("force_native_res_on_software", updated.forceNativeResOnSoftware)
+            put("vaapi_enabled", updated.vaapiEnabled)
+            put("pin_perf_cores", updated.pinPerfCores)
+            put("dri3_disable_wait_fence", updated.dri3DisablePresentWaitFence)
+            put("vk_wsi_sw_present", updated.vkWsiSoftwarePresent)
+            put("proot_no_seccomp", updated.prootNoSeccomp)
+            put("mesa_pinned_tag", updated.mesaPinnedTag)
+            put("installed_mesa_tag", updated.installedMesaTag)
+            put("installed_panvk_tag", updated.installedPanvkTag)
+            put("display_width", updated.displayWidth)
+            put("display_height", updated.displayHeight)
+            put("display_dpi", updated.displayDpi)
+            put("audio_buffer_ms", updated.audioBufferMs)
+            put("local_rootfs_path", updated.localRootfsPath)
+            put("local_mesa_path", updated.localMesaPath)
+            put("local_panvk_path", updated.localPanvkPath)
+            put("last_error", updated.lastError)
+            put("custom_label", updated.customLabel)
+            put("custom_icon_url", updated.customIconUrl)
+            put("custom_mounts", mountsArr)
+            put("sigkill_timestamps", preservedSigkills)
+            put("heal_attempted_rules", preservedHealRules)
+            put("heal_fingerprint", preservedHealFp)
+        }
+        distrosObj.put(distroId, d)
+        writeRoot(root)
+        updated
+    }
+
+    fun snapshotDistroConfig(distroId: String): String? = synchronized(LOCK) {
+        readRoot().optJSONObject("distros")?.optJSONObject(distroId)?.toString()
+    }
+
+    fun restoreDistroConfig(distroId: String, snapshotJson: String): Boolean = synchronized(LOCK) {
+        val parsed = runCatching { JSONObject(snapshotJson) }.getOrNull() ?: return false
+        val root = readRoot()
+        val distrosObj = root.optJSONObject("distros") ?: JSONObject().also { root.put("distros", it) }
+        distrosObj.put(distroId, parsed)
+        writeRoot(root)
+        true
+    }
+
+    fun getAttemptedHealRules(distroId: String, fingerprint: String): Set<String> = synchronized(LOCK) {
+        val d = readRoot().optJSONObject("distros")?.optJSONObject(distroId) ?: return emptySet()
+        if (d.optString("heal_fingerprint", "") != fingerprint) return emptySet()
+        val arr = d.optJSONArray("heal_attempted_rules") ?: return emptySet()
+        buildSet {
+            for (i in 0 until arr.length()) {
+                val r = arr.optString(i)
+                if (r.isNotBlank()) add(r)
+            }
+        }
+    }
+
+    fun recordAttemptedHealRules(distroId: String, fingerprint: String, ruleIds: Collection<String>) = synchronized(LOCK) {
+        val root = readRoot()
+        val distrosObj = root.optJSONObject("distros") ?: JSONObject().also { root.put("distros", it) }
+        val d = distrosObj.optJSONObject(distroId) ?: JSONObject().also { distrosObj.put(distroId, it) }
+        val existing = if (d.optString("heal_fingerprint", "") == fingerprint) {
+            val prev = d.optJSONArray("heal_attempted_rules")
+            buildSet {
+                if (prev != null) {
+                    for (i in 0 until prev.length()) {
+                        val s = prev.optString(i)
+                        if (s.isNotBlank()) add(s)
+                    }
+                }
+            }
+        } else emptySet()
+        val merged = JSONArray().apply { (existing + ruleIds).forEach { put(it) } }
+        d.put("heal_fingerprint", fingerprint)
+        d.put("heal_attempted_rules", merged)
+        writeRoot(root)
+    }
+
+    fun clearAttemptedHealRules(distroId: String) = synchronized(LOCK) {
+        val root = readRoot()
+        val d = root.optJSONObject("distros")?.optJSONObject(distroId) ?: return@synchronized
+        d.put("heal_attempted_rules", JSONArray())
+        writeRoot(root)
+    }
+
+    fun latchResolvedPipe(
+        distroId: String,
+        pipe: GpuPipe,
+        renderer: String,
+        fingerprint: String,
+        defaultDe: DesktopFlavor = DesktopFlavor.XFCE
+    ): DistroRuntimeConfig = updateDistroConfig(distroId, defaultDe) {
+        it.copy(
+            latchedPipe = pipe,
+            gpuPipe = if (it.gpuAutoSelect) pipe else it.gpuPipe,
+            lastProbeRenderer = renderer,
+            probeFingerprint = fingerprint
+        )
+    }
+
+    fun recordPipeDemotion(
+        distroId: String,
+        pipe: GpuPipe,
+        reason: String,
+        defaultDe: DesktopFlavor = DesktopFlavor.XFCE
+    ): DistroRuntimeConfig = updateDistroConfig(distroId, defaultDe) {
+        it.copy(
+            demotedPipes = if (pipe == GpuPipe.SOFTWARE) it.demotedPipes else it.demotedPipes + pipe,
+            latchedPipe = if (it.latchedPipe == pipe) null else it.latchedPipe,
+            dri3DisablePresentWaitFence = false,
+            vkWsiSoftwarePresent = false,
+            lastError = reason
+        )
+    }
+
+    fun clearPipeDemotions(
+        distroId: String,
+        newFingerprint: String,
+        defaultDe: DesktopFlavor = DesktopFlavor.XFCE
+    ): DistroRuntimeConfig = updateDistroConfig(distroId, defaultDe) {
+        it.copy(
+            demotedPipes = emptySet(),
+            latchedPipe = null,
+            probeFingerprint = newFingerprint
+        )
+    }
+
+    fun recordRecentSigkill(distroId: String, windowMs: Long = 60_000L): Int = synchronized(LOCK) {
+        val now = System.currentTimeMillis()
+        val root = readRoot()
+        val distrosObj = root.optJSONObject("distros") ?: JSONObject().also { root.put("distros", it) }
+        val d = distrosObj.optJSONObject(distroId) ?: JSONObject().also { distrosObj.put(distroId, it) }
+        val prev = d.optJSONArray("sigkill_timestamps") ?: JSONArray()
+        val kept = JSONArray()
+        for (i in 0 until prev.length()) {
+            val ts = prev.optLong(i, 0L)
+            if (ts > 0L && now - ts <= windowMs) kept.put(ts)
+        }
+        kept.put(now)
+        d.put("sigkill_timestamps", kept)
+        writeRoot(root)
+        kept.length()
+    }
+
+    fun recentSigkillCount(distroId: String, windowMs: Long = 60_000L): Int = synchronized(LOCK) {
+        val now = System.currentTimeMillis()
+        val arr = readRoot().optJSONObject("distros")
+            ?.optJSONObject(distroId)
+            ?.optJSONArray("sigkill_timestamps") ?: return 0
+        var count = 0
+        for (i in 0 until arr.length()) {
+            val ts = arr.optLong(i, 0L)
+            if (ts > 0L && now - ts <= windowMs) count++
+        }
+        count
+    }
+
+    fun clearRecentSigkills(distroId: String) = synchronized(LOCK) {
+        val root = readRoot()
+        val d = root.optJSONObject("distros")?.optJSONObject(distroId) ?: return@synchronized
+        d.put("sigkill_timestamps", JSONArray())
+        writeRoot(root)
+    }
+
+    fun recordCrashTombstone(distroId: String, engine: RuntimeEngine, exitCode: Int, stderrTail: String) {
+        val file = File(EntropicContracts.logsDir(context), EntropicContracts.FILE_TOMBSTONE_JSON)
+        val obj = JSONObject().apply {
+            put("distro_id", distroId)
+            put("engine", engine.wireValue)
+            put("exit_code", exitCode)
+            put("timestamp_ms", System.currentTimeMillis())
+            put("stderr_tail", stderrTail.takeLast(4000))
+        }
+        runCatching { file.writeText(obj.toString(2)) }
+    }
+
+    fun consumeCrashTombstone(): JSONObject? {
+        val file = File(EntropicContracts.logsDir(context), EntropicContracts.FILE_TOMBSTONE_JSON)
+        if (!file.isFile) return null
+        val parsed = runCatching { JSONObject(file.readText()) }.getOrNull()
+        file.delete()
+        return parsed
+    }
+
+    companion object {
+        private val LOCK = Any()
+    }
+}

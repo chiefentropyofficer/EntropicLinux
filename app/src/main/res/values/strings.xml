@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">EntropicLinux</string>
+    <string name="distro_devuan_excalibur">Devuan 6</string>
+    <string name="distro_debian_trixie">Debian 13</string>
+    <string name="distro_ubuntu_lts">Ubuntu LTS</string>
+    <string name="distro_debian_testing">Debian Testing</string>
+    <string name="distro_kali_arm64">Kali Linux</string>
+    <string name="distro_ubuntu_rolling">Ubuntu Rolling</string>
+    <string name="notif_channel_session_name">Linux Desktop Session</string>
+    <string name="notif_channel_session_desc">Keeps active Linux containers, hardware codecs, and exports alive.</string>
+</resources>

@@ -1,0 +1,339 @@
+package com.entropic.linux.runtime
+
+import android.app.ActivityManager
+import android.content.Context
+import android.content.pm.PackageManager
+import android.os.Build
+import android.os.StatFs
+import android.system.Os
+import android.system.OsConstants
+import com.entropic.linux.data.DesktopFlavor
+import com.entropic.linux.data.GpuPipe
+import com.entropic.linux.data.LaunchMode
+import java.io.File
+import java.security.MessageDigest
+import java.util.Locale
+
+enum class OemProfile(val label: String) {
+    SAMSUNG("Samsung One UI"),
+    HONOR_HUAWEI("Honor / Huawei"),
+    XIAOMI_POCO("Xiaomi / Poco"),
+    GENERIC("Android")
+}
+
+enum class RamTier(val label: String) {
+    HARD_BLOCK_LOW("Low memory (Browser Mode)"),
+    CONSTRAINED_LXQT("Compact (Light Desktop)"),
+    STANDARD_DESKTOP("Standard Desktop"),
+    HEADROOM_PRO("High Memory (Full Speed)")
+}
+
+data class GpuPipeGate(
+    val pipe: GpuPipe,
+    val unlocked: Boolean,
+    val blockerReason: String?
+)
+
+data class DeviceCaps(
+    val manufacturer: String,
+    val model: String,
+    val apiLevel: Int,
+    val oemProfile: OemProfile,
+    val hasArm64: Boolean,
+    val totalRamBytes: Long,
+    val availRamBytes: Long,
+    val freeStorageBytes: Long,
+    val ramTier: RamTier,
+    val totalCpuCount: Int,
+    val perfCoreMask: String,
+    val perfCoreCount: Int,
+    val kgslExists: Boolean,
+    val kgslRw: Boolean,
+    val maliExists: Boolean,
+    val maliRw: Boolean,
+    val hasVulkan11: Boolean,
+    val vulkanVersionHex: String,
+    val glesVersionMajor: Int,
+    val hasGles30: Boolean,
+    val hasVirglServer: Boolean,
+    val hasXlorie: Boolean,
+    val hasProotStack: Boolean,
+    val hasUproot: Boolean,
+    val hasBsdtar: Boolean,
+    val hasBusybox: Boolean,
+    val hardBlockReason: String?,
+    val guiBlockReason: String?
+) {
+    val canDeploy: Boolean get() = hardBlockReason == null
+    val canRunGui: Boolean get() = hardBlockReason == null && guiBlockReason == null
+
+    val recommendedDefaultDe: DesktopFlavor
+        get() = when (ramTier) {
+            RamTier.HARD_BLOCK_LOW, RamTier.CONSTRAINED_LXQT -> DesktopFlavor.LXQT
+            RamTier.STANDARD_DESKTOP, RamTier.HEADROOM_PRO -> DesktopFlavor.XFCE
+        }
+
+    val recommendedLaunchMode: LaunchMode
+        get() = if (canRunGui) LaunchMode.DESKTOP else LaunchMode.HEADLESS_WEB
+
+    val totalRamGb: Double get() = totalRamBytes / (1024.0 * 1024.0 * 1024.0)
+    val availRamGb: Double get() = availRamBytes / (1024.0 * 1024.0 * 1024.0)
+    val freeStorageGb: Double get() = freeStorageBytes / (1024.0 * 1024.0 * 1024.0)
+}
+
+class HardwareProbe(private val context: Context) {
+
+    fun probe(): DeviceCaps {
+        val mfg = Build.MANUFACTURER.orEmpty()
+        val model = Build.MODEL.orEmpty()
+        val api = Build.VERSION.SDK_INT
+        val hasArm64 = Build.SUPPORTED_ABIS.any { it == "arm64-v8a" }
+
+        val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+        val memInfo = ActivityManager.MemoryInfo()
+        am?.getMemoryInfo(memInfo)
+        val totalRam = memInfo.totalMem
+        val availRam = memInfo.availMem
+
+        val freeStorage = runCatching {
+            StatFs(context.filesDir.absolutePath).availableBytes
+        }.getOrDefault(0L)
+
+        val ramTier = when {
+            totalRam < MIN_GUI_USABLE_RAM_BYTES -> RamTier.HARD_BLOCK_LOW
+            totalRam < CONSTRAINED_RAM_CEILING_BYTES -> RamTier.CONSTRAINED_LXQT
+            totalRam < PRO_RAM_FLOOR_BYTES -> RamTier.STANDARD_DESKTOP
+            else -> RamTier.HEADROOM_PRO
+        }
+
+        val cpuCount = Runtime.getRuntime().availableProcessors().coerceAtLeast(1)
+        val (perfMask, perfCount) = detectPerfCoreCluster(cpuCount)
+
+        val kgslFile = File("/dev/kgsl-3d0")
+        val kgslRw = isNodeReadWritable(kgslFile)
+        val kgslExists = kgslRw || kgslFile.exists()
+
+        val maliFile = File("/dev/mali0")
+        val maliRw = isNodeReadWritable(maliFile)
+        val maliExists = maliRw || maliFile.exists()
+
+        val vulkanVer = queryVulkanFeatureVersion()
+        val hasVulkan11 = vulkanVer >= VULKAN_1_1_VERSION
+        val glesRaw = am?.deviceConfigurationInfo?.reqGlEsVersion ?: 0
+        val glesMajor = (glesRaw shr 16) and 0xFFFF
+        val hasGles30 = glesRaw >= 0x00030000
+
+        val nativeDir = File(context.applicationInfo.nativeLibraryDir)
+        val hasProot = File(nativeDir, "libproot.so").let { it.isFile && it.canExecute() }
+        val hasProotLoader = File(nativeDir, "libproot-loader.so").let { it.isFile && it.canExecute() }
+        val hasUproot = File(nativeDir, "libuproot.so").let { it.isFile && it.canExecute() }
+        val hasBsdtar = File(nativeDir, "libbsdtar.so").let { it.isFile && it.canExecute() }
+        val hasBusybox = File(nativeDir, "libbusybox.so").let { it.isFile && it.canExecute() }
+        val hasXlorie = true
+        val hasVirglServer = File(nativeDir, "libvirglserver.so").let { it.isFile && it.canExecute() }
+
+        val hardBlock = when {
+            !hasArm64 -> "64-bit ARM phone required."
+            api < 30 -> "Android 11 or newer required."
+            freeStorage < MIN_FREE_STORAGE_BYTES ->
+                String.format(Locale.US, "Only %.1f GB free. At least 4.5 GB is needed.", freeStorage / (1024.0 * 1024.0 * 1024.0))
+            else -> null
+        }
+
+        val guiBlock = when {
+            ramTier == RamTier.HARD_BLOCK_LOW -> "Not enough memory for Full Desktop. Browser Mode will be used."
+            !hasXlorie -> "Desktop display library missing from app package."
+            else -> null
+        }
+
+        return DeviceCaps(
+            manufacturer = mfg,
+            model = model,
+            apiLevel = api,
+            oemProfile = detectOemProfile(mfg, Build.BRAND.orEmpty()),
+            hasArm64 = hasArm64,
+            totalRamBytes = totalRam,
+            availRamBytes = availRam,
+            freeStorageBytes = freeStorage,
+            ramTier = ramTier,
+            totalCpuCount = cpuCount,
+            perfCoreMask = perfMask,
+            perfCoreCount = perfCount,
+            kgslExists = kgslExists,
+            kgslRw = kgslRw,
+            maliExists = maliExists,
+            maliRw = maliRw,
+            hasVulkan11 = hasVulkan11,
+            vulkanVersionHex = "0x${vulkanVer.toString(16)}",
+            glesVersionMajor = glesMajor,
+            hasGles30 = hasGles30,
+            hasVirglServer = hasVirglServer,
+            hasXlorie = hasXlorie,
+            hasProotStack = hasProot && hasProotLoader,
+            hasUproot = hasUproot,
+            hasBsdtar = hasBsdtar,
+            hasBusybox = hasBusybox,
+            hardBlockReason = hardBlock,
+            guiBlockReason = guiBlock
+        )
+    }
+
+    fun evaluateGpuGates(
+        caps: DeviceCaps,
+        abiKey: String,
+        vaultManager: GpuVaultManager
+    ): List<GpuPipeGate> {
+        val hasKgslVault = vaultManager.isVaultReady(abiKey, "kgsl")
+        val hasPanvkVault = vaultManager.isVaultReady(abiKey, "panvk")
+
+        return GpuPipe.orderedByPriority.map { pipe ->
+            when (pipe) {
+                GpuPipe.FREEDRENO, GpuPipe.TURNIP_ZINK -> when {
+                    !caps.kgslExists -> GpuPipeGate(pipe, false, "Requires Snapdragon Adreno chip")
+                    !caps.kgslRw -> GpuPipeGate(pipe, false, "Adreno GPU access blocked by Android")
+                    !hasKgslVault -> GpuPipeGate(pipe, false, "Adreno driver pack not downloaded yet")
+                    else -> GpuPipeGate(pipe, true, null)
+                }
+                GpuPipe.PANVK_ZINK -> when {
+                    !caps.maliExists -> GpuPipeGate(pipe, false, "Requires ARM Mali chip")
+                    !caps.maliRw -> GpuPipeGate(pipe, false, "Mali GPU access blocked by Android")
+                    !hasPanvkVault -> GpuPipeGate(pipe, false, "Mali driver pack not downloaded yet")
+                    else -> GpuPipeGate(pipe, true, null)
+                }
+                GpuPipe.VENUS_ZINK -> when {
+                    !caps.hasVulkan11 -> GpuPipeGate(pipe, false, "Requires Android Vulkan 1.1+")
+                    !caps.hasVirglServer -> GpuPipeGate(pipe, false, "Universal 3D bridge not included")
+                    else -> GpuPipeGate(pipe, true, null)
+                }
+                GpuPipe.VIRGL -> when {
+                    !caps.hasGles30 -> GpuPipeGate(pipe, false, "Requires OpenGL ES 3.0+")
+                    !caps.hasVirglServer -> GpuPipeGate(pipe, false, "Universal 3D bridge not included")
+                    else -> GpuPipeGate(pipe, true, null)
+                }
+                GpuPipe.SOFTWARE -> GpuPipeGate(pipe, true, null)
+            }
+        }
+    }
+
+    fun computeFingerprint(abiKey: String, vaultManager: GpuVaultManager): String {
+        val nativeDir = File(context.applicationInfo.nativeLibraryDir)
+        val virglLen = File(nativeDir, "libvirglserver.so").takeIf { it.isFile }?.length() ?: 0L
+        val xlorieLen = 1L
+        val kgslTag = vaultManager.getVaultTag(abiKey, "kgsl").orEmpty()
+        val panvkTag = vaultManager.getVaultTag(abiKey, "panvk").orEmpty()
+        val raw = "${Build.FINGERPRINT}|$abiKey|$kgslTag|$panvkTag|$virglLen|$xlorieLen"
+        val md = MessageDigest.getInstance("SHA-256")
+        return md.digest(raw.toByteArray(Charsets.UTF_8))
+            .take(8)
+            .joinToString("") { "%02x".format(it) }
+    }
+
+    fun formatReport(
+        caps: DeviceCaps,
+        abiKey: String,
+        vaultManager: GpuVaultManager
+    ): String {
+        val gates = evaluateGpuGates(caps, abiKey, vaultManager)
+        val gpuChip = when {
+            caps.kgslRw -> "Snapdragon Adreno (Direct access ready)"
+            caps.maliRw -> "ARM Mali (Direct access ready)"
+            caps.kgslExists -> "Snapdragon Adreno (Restricted)"
+            caps.maliExists -> "ARM Mali (Restricted)"
+            else -> "Standard Android Graphics"
+        }
+        return buildString {
+            appendLine("Phone: ${caps.manufacturer} ${caps.model} • Android ${Build.VERSION.RELEASE}")
+            appendLine(String.format(Locale.US, "Memory: %.1f GB total (%.1f GB free) — %s", caps.totalRamGb, caps.availRamGb, caps.ramTier.label))
+            appendLine(String.format(Locale.US, "Storage: %.1f GB free", caps.freeStorageGb))
+            appendLine("Graphics Chip: $gpuChip")
+            appendLine("Fast CPU Cores: ${caps.perfCoreCount} of ${caps.totalCpuCount} (cores ${caps.perfCoreMask})")
+            if (caps.hardBlockReason != null) appendLine("Blocker: ${caps.hardBlockReason}")
+            if (caps.guiBlockReason != null) appendLine("Notice: ${caps.guiBlockReason}")
+            appendLine("")
+            appendLine("Available Graphics Modes:")
+            gates.forEach { g ->
+                val state = if (g.unlocked) "Ready" else "Locked"
+                val reason = g.blockerReason?.let { " — $it" } ?: ""
+                appendLine("  • ${g.pipe.displayLabel}: $state$reason")
+            }
+        }.trimEnd()
+    }
+
+    private fun detectOemProfile(mfg: String, brand: String): OemProfile {
+        val id = "$mfg $brand".lowercase(Locale.US)
+        return when {
+            id.contains("samsung") -> OemProfile.SAMSUNG
+            id.contains("honor") || id.contains("huawei") -> OemProfile.HONOR_HUAWEI
+            id.contains("xiaomi") || id.contains("poco") || id.contains("redmi") -> OemProfile.XIAOMI_POCO
+            else -> OemProfile.GENERIC
+        }
+    }
+
+    private fun isNodeReadWritable(file: File): Boolean = runCatching {
+        Os.access(file.absolutePath, OsConstants.R_OK or OsConstants.W_OK)
+    }.getOrElse {
+        file.canRead() && file.canWrite()
+    }
+
+    private fun queryVulkanFeatureVersion(): Int {
+        val features = context.packageManager.systemAvailableFeatures
+        val vk = features.firstOrNull { it.name == PackageManager.FEATURE_VULKAN_HARDWARE_VERSION }
+        return vk?.version ?: 0
+    }
+
+    private fun detectPerfCoreCluster(cpuCount: Int): Pair<String, Int> {
+        val freqs = mutableListOf<Pair<Int, Long>>()
+        val cpuRoot = File("/sys/devices/system/cpu")
+        val cpuRegex = Regex("^cpu(\\d+)$")
+
+        cpuRoot.listFiles()?.forEach { dir ->
+            val m = cpuRegex.matchEntire(dir.name) ?: return@forEach
+            val idx = m.groupValues[1].toIntOrNull() ?: return@forEach
+            val maxFreqFile = File(dir, "cpufreq/cpuinfo_max_freq")
+            val freqKhz = runCatching { maxFreqFile.readText().trim().toLong() }.getOrNull()
+            if (freqKhz != null && freqKhz > 0L) freqs += idx to freqKhz
+        }
+
+        if (freqs.size < 2) {
+            return "0-${(cpuCount - 1).coerceAtLeast(0)}" to cpuCount.coerceAtMost(4)
+        }
+
+        val minFreq = freqs.minOf { it.second }
+        val maxFreq = freqs.maxOf { it.second }
+        if (minFreq == maxFreq) {
+            return "0-${cpuCount - 1}" to cpuCount.coerceAtMost(4)
+        }
+
+        val perfIndices = freqs.filter { it.second > minFreq }.map { it.first }.sorted()
+        if (perfIndices.isEmpty()) {
+            return "0-${cpuCount - 1}" to cpuCount.coerceAtMost(4)
+        }
+        return formatCoreMask(perfIndices) to perfIndices.size
+    }
+
+    private fun formatCoreMask(sortedCores: List<Int>): String {
+        val parts = mutableListOf<String>()
+        var start = sortedCores.first()
+        var prev = start
+        for (i in 1 until sortedCores.size) {
+            val cur = sortedCores[i]
+            if (cur == prev + 1) {
+                prev = cur
+            } else {
+                parts += if (start == prev) "$start" else "$start-$prev"
+                start = cur
+                prev = cur
+            }
+        }
+        parts += if (start == prev) "$start" else "$start-$prev"
+        return parts.joinToString(",")
+    }
+
+    companion object {
+        const val MIN_FREE_STORAGE_BYTES = 4_500_000_000L
+        const val MIN_GUI_USABLE_RAM_BYTES = 2_600_000_000L
+        const val CONSTRAINED_RAM_CEILING_BYTES = 4_400_000_000L
+        const val PRO_RAM_FLOOR_BYTES = 7_700_000_000L
+        private const val VULKAN_1_1_VERSION = 0x401000
+    }
+}

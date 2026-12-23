@@ -1,0 +1,195 @@
+import java.io.File;
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+
+public class Main {
+
+    // Flip to true to restore the latest turn13-backup/<runId>/manifest.txt snapshot.
+    private static final boolean UNDO = false;
+
+    private static final String[] CANDIDATE_ROOTS = new String[] {
+        "/storage/emulated/0/Android/data/com.tyron.code/files/codeassist/projects/entropiclinux",
+        "/storage/emulated/0/Android/data/com.tyron.code/files/codeassist/projects/EntropicLinux"
+    };
+
+    private static final String BACKUP_ROOT = "turn13-backup";
+    private static int written = 0;
+
+    public static void main(String[] args) {
+        try {
+            File root = resolveRoot();
+            if (root == null) {
+                System.out.println("[FATAL] Project root not found.");
+                System.exit(1);
+                return;
+            }
+            if (UNDO) {
+                runLatestUndo(root);
+            } else {
+                applyHomeIconPatch(root);
+            }
+        } catch (Throwable t) {
+            System.out.println("[FAIL] " + t);
+            t.printStackTrace();
+            System.exit(1);
+        }
+    }
+
+    private static void applyHomeIconPatch(File root) throws IOException {
+        String runId = String.valueOf(System.currentTimeMillis());
+        File runBackup = root.toPath().resolve(BACKUP_ROOT).resolve(runId).toFile();
+        List<String> touched = new ArrayList<>();
+
+        System.out.println("=== ENTROPIC//LINUX — CONSOLE RAIL ICON -> HOME / BACK ===");
+
+        patchConsoleToggleIcon(root, runBackup, touched);
+
+        if (!touched.isEmpty()) {
+            Path manifest = runBackup.toPath().resolve("manifest.txt");
+            Files.createDirectories(manifest.getParent());
+            Files.write(manifest, String.join("\n", touched).getBytes(StandardCharsets.UTF_8));
+        }
+
+        System.out.println("\n[DONE] Applied " + written + " file updates (backup=" + runId + ").");
+    }
+
+    private static void patchConsoleToggleIcon(File root, File bak, List<String> touched) throws IOException {
+        String rel = "app/src/main/kotlin/com/entropic/linux/ui/console/ConsoleActivity.kt";
+        File f = requireFile(root, rel);
+        String src = readUtf8(f);
+        String updated = src;
+
+        // Swap the rail toggle button's drawable/tint and accessibility label in bindViews/onCreate.
+        String bindAnchor = "btnRailToggle = findViewById(R.id.btnRailToggle)";
+        if (updated.contains(bindAnchor) && !updated.contains("ic_menu_revert")) {
+            String iconPatch = bindAnchor + "\n"
+                + "        btnRailToggle.setImageResource(android.R.drawable.ic_menu_revert)\n"
+                + "        btnRailToggle.contentDescription = \"Back to Landing\"";
+            updated = updated.replaceFirst(Pattern.quote(bindAnchor), Matcher.quoteReplacement(iconPatch));
+        }
+
+        // If a layout XML uses app:srcCompat or android:src on btnRailToggle, patch it safely too.
+        File layoutFile = new File(root, "app/src/main/res/layout/activity_console.xml");
+        if (layoutFile.isFile()) {
+            String layoutSrc = readUtf8(layoutFile);
+            Matcher m = Pattern.compile(
+                "(?s)(<ImageButton\\b[^>]*android:id=\"@\\+id/btnRailToggle\"[^>]*?)(?:android:src|app:srcCompat)=\"[^\"]+\""
+            ).matcher(layoutSrc);
+            String layoutUpdated = layoutSrc;
+            if (m.find()) {
+                layoutUpdated = m.replaceFirst(
+                    Matcher.quoteReplacement(m.group(1) + "android:src=\"@android:drawable/ic_menu_revert\"")
+                );
+            } else {
+                Matcher tagM = Pattern.compile(
+                    "(?s)(<ImageButton\\b[^>]*android:id=\"@\\+id/btnRailToggle\"[^>/]*)(/?>)"
+                ).matcher(layoutSrc);
+                if (tagM.find() && !tagM.group(0).contains("ic_menu_revert")) {
+                    String close = tagM.group(2);
+                    String attr = "\n        android:src=\"@android:drawable/ic_menu_revert\""
+                        + "\n        android:contentDescription=\"Back to Landing\"";
+                    layoutUpdated = tagM.replaceFirst(Matcher.quoteReplacement(tagM.group(1) + attr + close));
+                }
+            }
+            if (!layoutUpdated.equals(layoutSrc)) {
+                savePatched(root, bak, touched, "app/src/main/res/layout/activity_console.xml", layoutSrc, layoutUpdated);
+            }
+        }
+
+        if (updated.equals(src)) {
+            System.out.println("[SKIP] ConsoleActivity.kt icon already updated or anchor not found");
+        }
+        savePatched(root, bak, touched, rel, src, updated);
+    }
+
+    private static File pickLatestRun(File[] runs) {
+        File best = null;
+        long bestEpoch = Long.MIN_VALUE;
+        for (File r : runs) {
+            try {
+                long epoch = Long.parseLong(r.getName());
+                if (epoch > bestEpoch) {
+                    bestEpoch = epoch;
+                    best = r;
+                }
+            } catch (NumberFormatException ignored) {
+            }
+        }
+        return best;
+    }
+
+    private static File requireFile(File root, String rel) throws IOException {
+        File f = new File(root, rel);
+        if (!f.isFile()) throw new IOException("Required file missing: " + rel);
+        return f;
+    }
+
+    private static void savePatched(File root, File bak, List<String> touched, String rel, String oldSrc, String newSrc) throws IOException {
+        if (newSrc.equals(oldSrc)) {
+            System.out.println("[SKIP] " + rel + " unchanged");
+            return;
+        }
+        File srcFile = new File(root, rel);
+        Path bakPath = bak.toPath().resolve(rel);
+        if (!Files.exists(bakPath)) {
+            Files.createDirectories(bakPath.getParent());
+            Files.write(bakPath, Files.readAllBytes(srcFile.toPath()));
+            touched.add(rel);
+        }
+        Path dst = srcFile.toPath();
+        Files.createDirectories(dst.getParent());
+        Files.write(dst, newSrc.getBytes(StandardCharsets.UTF_8));
+        written++;
+        System.out.println("[PATCH] " + rel);
+    }
+
+    private static void runLatestUndo(File root) throws IOException {
+        File base = new File(root, BACKUP_ROOT);
+        File[] runs = base.listFiles(dir -> dir.isDirectory() && new File(dir, "manifest.txt").isFile());
+        if (runs == null || runs.length == 0) {
+            System.out.println("[WARN] No valid backup manifests in " + BACKUP_ROOT);
+            return;
+        }
+        File latest = pickLatestRun(runs);
+        if (latest == null) {
+            System.out.println("[WARN] No timestamped backup runs in " + BACKUP_ROOT);
+            return;
+        }
+        File manifest = new File(latest, "manifest.txt");
+        int restored = 0;
+        for (String rel : readUtf8(manifest).split("\\r?\\n")) {
+            if (rel.isBlank()) continue;
+            File src = new File(latest, rel);
+            if (src.isFile()) {
+                Path dst = new File(root, rel).toPath();
+                Files.createDirectories(dst.getParent());
+                Files.write(dst, Files.readAllBytes(src.toPath()));
+                restored++;
+            } else {
+                System.out.println("[WARN] Backup entry missing: " + rel);
+            }
+        }
+        System.out.println("[UNDO] Restored " + restored + " files from " + latest.getName());
+    }
+
+    private static File resolveRoot() {
+        for (String p : CANDIDATE_ROOTS) {
+            File f = new File(p);
+            if (new File(f, "app/src/main").isDirectory()) {
+                System.out.println("[ROOT] " + f.getAbsolutePath());
+                return f;
+            }
+        }
+        return null;
+    }
+
+    private static String readUtf8(File f) throws IOException {
+        return new String(Files.readAllBytes(f.toPath()), StandardCharsets.UTF_8);
+    }
+}

@@ -1,0 +1,1881 @@
+package com.entropic.linux.ui.console
+
+import android.Manifest
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.content.res.ColorStateList
+import android.graphics.Color
+import android.graphics.Typeface
+import android.os.BatteryManager
+import android.os.Build
+import android.os.Bundle
+import android.os.Environment
+import android.view.Gravity
+import android.view.View
+import android.widget.CheckBox
+import android.widget.EditText
+import android.widget.HorizontalScrollView
+import android.widget.ImageButton
+import android.widget.ImageView
+import android.widget.LinearLayout
+import android.widget.ProgressBar
+import android.widget.TextView
+import android.widget.Toast
+import androidx.activity.OnBackPressedCallback
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.appcompat.app.AlertDialog
+import androidx.appcompat.app.AppCompatActivity
+import androidx.core.content.ContextCompat
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.lifecycle.lifecycleScope
+import androidx.recyclerview.widget.LinearLayoutManager
+import androidx.recyclerview.widget.RecyclerView
+import com.entropic.linux.EntropicContracts
+import com.entropic.linux.R
+import com.entropic.linux.data.DesktopFlavor
+import com.entropic.linux.data.DistroCatalog
+import com.entropic.linux.data.DistroDefinition
+import com.entropic.linux.data.GpuPipe
+import com.entropic.linux.data.LaunchMode
+import com.entropic.linux.data.PrefsStore
+import com.entropic.linux.data.RegistryResolver
+import com.entropic.linux.data.RuntimeEngine
+import com.entropic.linux.deploy.AliasManager
+import com.entropic.linux.deploy.PermissionGate
+import com.entropic.linux.deploy.PermissionGateId
+import com.entropic.linux.deploy.RootfsManager
+import com.entropic.linux.runtime.AutoHealEngine
+import com.entropic.linux.runtime.ContainerSupervisor
+import com.entropic.linux.runtime.DeviceCaps
+import com.entropic.linux.runtime.DiagRunResult
+import com.entropic.linux.runtime.DiagScope
+import com.entropic.linux.runtime.EntropicSessionService
+import com.entropic.linux.runtime.HardwareProbe
+import com.entropic.linux.runtime.HealAssessment
+import com.entropic.linux.runtime.HealVerdictType
+import com.entropic.linux.runtime.SynthProcGenerator
+import com.entropic.linux.runtime.SystemDiagnosticsRunner
+import com.entropic.linux.runtime.UprootBinaryRole
+import android.graphics.BitmapFactory
+import android.net.Uri
+import android.provider.DocumentsContract
+import com.entropic.linux.data.FolderMountRule
+import com.entropic.linux.data.MountTargetRoot
+import com.entropic.linux.runtime.HostRadioBridge
+import com.entropic.linux.runtime.InteractionStore
+import com.entropic.linux.runtime.TouchControlMode
+import com.entropic.linux.ui.desktop.DesktopActivity
+import com.google.android.material.button.MaterialButton
+import kotlinx.coroutines.launch
+import java.io.File
+import java.util.Locale
+
+class ConsoleActivity : AppCompatActivity() {
+
+    private lateinit var rootConsole: LinearLayout
+    private lateinit var topTelemetryBar: LinearLayout
+    private lateinit var btnRailToggle: ImageButton
+    private lateinit var tvTelemetryStatus: TextView
+    private lateinit var btnStopActiveSession: MaterialButton
+    private var btnPauseActiveSession: MaterialButton? = null
+    private var sessionReceiverRegistered = false
+    private val sessionStateReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            refreshAllUi()
+        }
+    }
+
+    private lateinit var btnRailPermissions: ImageButton
+    private lateinit var btnRailDistros: ImageButton
+    private lateinit var btnRailShell: ImageButton
+    private lateinit var btnRailHardware: ImageButton
+    private lateinit var btnRailSettings: ImageButton
+    private lateinit var viewGateLed: View
+    private lateinit var tvGateMini: TextView
+
+    private lateinit var drawerScrim: View
+    private lateinit var navOverlayDrawer: LinearLayout
+    private lateinit var btnDrawerClose: ImageButton
+    private lateinit var btnDrawerPermissions: MaterialButton
+    private lateinit var btnDrawerDistros: MaterialButton
+    private lateinit var btnDrawerShell: MaterialButton
+    private lateinit var btnDrawerHardware: MaterialButton
+    private lateinit var btnDrawerSettings: MaterialButton
+    private lateinit var tvReadinessBadge: TextView
+
+    private lateinit var panePermissions: View
+    private lateinit var containerPermissions: LinearLayout
+    private lateinit var paneDistros: View
+    private lateinit var containerDistros: LinearLayout
+    private lateinit var paneShell: View
+    private lateinit var tvShellStage: TextView
+    private lateinit var btnFilterAll: MaterialButton
+    private lateinit var btnFilterWarn: MaterialButton
+    private lateinit var btnFilterErr: MaterialButton
+    private lateinit var btnClearLog: MaterialButton
+    private lateinit var btnExportLog: MaterialButton
+    private lateinit var pbDeployStage: ProgressBar
+    private lateinit var rvShellLogs: RecyclerView
+    private lateinit var etRecoveryCmd: EditText
+    private lateinit var btnRunRecoveryCmd: MaterialButton
+    private lateinit var paneHardware: View
+    private lateinit var tvHardwareReport: TextView
+    private lateinit var btnRefreshHardware: MaterialButton
+    private lateinit var btnLoadSessionLog: MaterialButton
+    private lateinit var paneSettings: View
+    private lateinit var containerSettings: LinearLayout
+
+    private lateinit var prefs: PrefsStore
+    private lateinit var catalog: DistroCatalog
+    private lateinit var resolver: RegistryResolver
+    private lateinit var permissionGate: PermissionGate
+    private lateinit var aliasManager: AliasManager
+    private lateinit var supervisor: ContainerSupervisor
+    private lateinit var hardwareProbe: HardwareProbe
+    private lateinit var synthGenerator: SynthProcGenerator
+    private lateinit var rootfsManager: RootfsManager
+    private lateinit var autoHealEngine: AutoHealEngine
+
+    private val shellAdapter = ShellLogAdapter()
+    private val expandedPermissionIds = mutableSetOf<PermissionGateId>()
+    private var activeTab = NavTab.DISTROS
+    private var drawerOpen = false
+    private var showTechDetails = false
+    private var deployInProgress = false
+    private var vaultPullInProgress = false
+    private var diagInProgress = false
+
+    private enum class NavTab { PERMISSIONS, DISTROS, SHELL, HARDWARE, SETTINGS }
+    private enum class BtnTone { PRIMARY, TONAL, OUTLINED, DANGER }
+
+    private val notifPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { refreshAllUi() }
+
+    private val folderPickerLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenDocumentTree()
+    ) { uri -> if (uri != null) handlePickedFolderUri(uri) }
+
+    private val hwPermLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) { refreshAllUi() }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        WindowCompat.setDecorFitsSystemWindows(window, false)
+        setContentView(R.layout.activity_console)
+        bindViews()
+        applyEdgeToEdgeInsets()
+
+        prefs = PrefsStore(this)
+        catalog = DistroCatalog(this)
+        resolver = RegistryResolver(this, catalog, prefs)
+        permissionGate = PermissionGate(this, prefs)
+        aliasManager = AliasManager(this, catalog, prefs)
+        supervisor = ContainerSupervisor(this)
+        hardwareProbe = supervisor.hardwareProbe
+        synthGenerator = SynthProcGenerator(this)
+        rootfsManager = RootfsManager(
+            this, catalog, prefs, resolver, supervisor, synthGenerator, aliasManager
+        )
+        autoHealEngine = AutoHealEngine(this, supervisor, prefs, rootfsManager, synthGenerator)
+
+        setupShellRecycler()
+        setupNavControls()
+        setupShellControls()
+        setupHardwareControls()
+
+        onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
+            override fun handleOnBackPressed() {
+                if (drawerOpen) {
+                    setDrawerOpen(false)
+                } else {
+                    isEnabled = false
+                    onBackPressedDispatcher.onBackPressed()
+                }
+            }
+        })
+
+        intent.getStringExtra(EntropicContracts.EXTRA_DISTRO_ID)?.takeIf { it.isNotBlank() }?.let { id ->
+            prefs.updateGlobalSettings { it.copy(activeDistroId = id) }
+        }
+
+        val requestedTab = intent.getStringExtra(EntropicContracts.EXTRA_START_TAB)?.uppercase()
+        val readiness = permissionGate.evaluate()
+        when {
+            requestedTab == "SETTINGS" -> switchTab(NavTab.SETTINGS)
+            requestedTab == "HARDWARE" -> switchTab(NavTab.HARDWARE)
+            requestedTab == "SHELL" -> switchTab(NavTab.SHELL)
+            requestedTab == "PERMISSIONS" -> switchTab(NavTab.PERMISSIONS)
+            requestedTab == "DISTROS" -> switchTab(NavTab.DISTROS)
+            !readiness.allRequiredGranted -> switchTab(NavTab.PERMISSIONS)
+            intent.getBooleanExtra(EntropicContracts.EXTRA_OPEN_RECOVERY, false) -> {
+                switchTab(NavTab.HARDWARE)
+                appendShellLine("[RECOVERY] System needs checking before opening.")
+            }
+            else -> switchTab(NavTab.DISTROS)
+        }
+    }
+
+    private fun bindViews() {
+        rootConsole = findViewById(R.id.rootConsole)
+        topTelemetryBar = findViewById(R.id.topTelemetryBar)
+        btnRailToggle = findViewById(R.id.btnRailToggle)
+        btnRailToggle.setImageResource(android.R.drawable.ic_menu_revert)
+        btnRailToggle.contentDescription = "Back to Landing"
+        tvTelemetryStatus = findViewById(R.id.tvTelemetryStatus)
+        btnStopActiveSession = findViewById(R.id.btnStopActiveSession)
+
+        btnRailPermissions = findViewById(R.id.btnRailPermissions)
+        btnRailDistros = findViewById(R.id.btnRailDistros)
+        btnRailShell = findViewById(R.id.btnRailShell)
+        btnRailHardware = findViewById(R.id.btnRailHardware)
+        btnRailSettings = findViewById(R.id.btnRailSettings)
+        viewGateLed = findViewById(R.id.viewGateLed)
+        tvGateMini = findViewById(R.id.tvGateMini)
+
+        drawerScrim = findViewById(R.id.drawerScrim)
+        navOverlayDrawer = findViewById(R.id.navOverlayDrawer)
+        btnDrawerClose = findViewById(R.id.btnDrawerClose)
+        btnDrawerPermissions = findViewById(R.id.btnDrawerPermissions)
+        btnDrawerDistros = findViewById(R.id.btnDrawerDistros)
+        btnDrawerShell = findViewById(R.id.btnDrawerShell)
+        btnDrawerHardware = findViewById(R.id.btnDrawerHardware)
+        btnDrawerSettings = findViewById(R.id.btnDrawerSettings)
+        tvReadinessBadge = findViewById(R.id.tvReadinessBadge)
+
+        panePermissions = findViewById(R.id.panePermissions)
+        containerPermissions = findViewById(R.id.containerPermissions)
+        paneDistros = findViewById(R.id.paneDistros)
+        containerDistros = findViewById(R.id.containerDistros)
+        paneShell = findViewById(R.id.paneShell)
+        tvShellStage = findViewById(R.id.tvShellStage)
+        btnFilterAll = findViewById(R.id.btnFilterAll)
+        btnFilterWarn = findViewById(R.id.btnFilterWarn)
+        btnFilterErr = findViewById(R.id.btnFilterErr)
+        btnClearLog = findViewById(R.id.btnClearLog)
+        btnExportLog = findViewById(R.id.btnExportLog)
+        pbDeployStage = findViewById(R.id.pbDeployStage)
+        rvShellLogs = findViewById(R.id.rvShellLogs)
+        etRecoveryCmd = findViewById(R.id.etRecoveryCmd)
+        btnRunRecoveryCmd = findViewById(R.id.btnRunRecoveryCmd)
+        paneHardware = findViewById(R.id.paneHardware)
+        tvHardwareReport = findViewById(R.id.tvHardwareReport)
+        btnRefreshHardware = findViewById(R.id.btnRefreshHardware)
+        btnLoadSessionLog = findViewById(R.id.btnLoadSessionLog)
+        paneSettings = findViewById(R.id.paneSettings)
+        containerSettings = findViewById(R.id.containerSettings)
+    }
+
+    private fun applyEdgeToEdgeInsets() {
+        val barPadStart = topTelemetryBar.paddingStart
+        val barPadTop = topTelemetryBar.paddingTop
+        val barPadEnd = topTelemetryBar.paddingEnd
+        val barPadBottom = topTelemetryBar.paddingBottom
+
+        ViewCompat.setOnApplyWindowInsetsListener(rootConsole) { view, insets ->
+            val sysBars = insets.getInsets(
+                WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout()
+            )
+            val imeBottom = insets.getInsets(WindowInsetsCompat.Type.ime()).bottom
+            val bottomInset = maxOf(sysBars.bottom, imeBottom)
+
+            topTelemetryBar.setPaddingRelative(
+                barPadStart + sysBars.left,
+                barPadTop + sysBars.top,
+                barPadEnd + sysBars.right,
+                barPadBottom
+            )
+            view.setPadding(0, 0, 0, bottomInset)
+            insets
+        }
+        ViewCompat.requestApplyInsets(rootConsole)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        if (!sessionReceiverRegistered) {
+            runCatching {
+                ContextCompat.registerReceiver(
+                    this,
+                    sessionStateReceiver,
+                    IntentFilter(EntropicContracts.ACTION_SESSION_STATE_CHANGED),
+                    ContextCompat.RECEIVER_NOT_EXPORTED
+                )
+                sessionReceiverRegistered = true
+            }
+        }
+        if (prefs.getGlobalSettings().pendingAliasSync && !EntropicContracts.isSessionProcessRunning(this)) {
+            aliasManager.syncAllAliases()
+        }
+        checkCrashTombstone()
+        refreshAllUi()
+    }
+
+    override fun onPause() {
+        if (sessionReceiverRegistered) {
+            runCatching { unregisterReceiver(sessionStateReceiver) }
+            sessionReceiverRegistered = false
+        }
+        super.onPause()
+    }
+
+    private fun setupShellRecycler() {
+        rvShellLogs.layoutManager = LinearLayoutManager(this).apply { stackFromEnd = true }
+        rvShellLogs.adapter = shellAdapter
+    }
+
+    private fun setupNavControls() {
+        btnRailToggle.setOnClickListener {
+            if (drawerOpen) {
+                setDrawerOpen(false)
+            } else {
+                startActivity(Intent(this, com.entropic.linux.ui.landing.LandingActivity::class.java).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                })
+                finish()
+            }
+        }
+        btnDrawerClose.setOnClickListener { setDrawerOpen(false) }
+        drawerScrim.setOnClickListener { setDrawerOpen(false) }
+
+        btnRailPermissions.setOnClickListener { switchTab(NavTab.PERMISSIONS) }
+        btnRailDistros.setOnClickListener { switchTab(NavTab.DISTROS) }
+        btnRailShell.setOnClickListener { switchTab(NavTab.SHELL) }
+        btnRailHardware.setOnClickListener { switchTab(NavTab.HARDWARE) }
+        btnRailSettings.setOnClickListener { switchTab(NavTab.SETTINGS) }
+
+        btnDrawerPermissions.setOnClickListener { switchTab(NavTab.PERMISSIONS); setDrawerOpen(false) }
+        btnDrawerDistros.setOnClickListener { switchTab(NavTab.DISTROS); setDrawerOpen(false) }
+        btnDrawerShell.setOnClickListener { switchTab(NavTab.SHELL); setDrawerOpen(false) }
+        btnDrawerHardware.setOnClickListener { switchTab(NavTab.HARDWARE); setDrawerOpen(false) }
+        btnDrawerSettings.setOnClickListener { switchTab(NavTab.SETTINGS); setDrawerOpen(false) }
+
+        btnStopActiveSession.text = "Shutdown"
+        btnStopActiveSession.setOnClickListener { sendGracefulShutdownFromConsole() }
+        val stopIdx = topTelemetryBar.indexOfChild(btnStopActiveSession).coerceAtLeast(0)
+        val pBtn = makeActionButton("Pause", BtnTone.OUTLINED) { togglePauseFromConsole() }.apply {
+            minHeight = dp(32)
+            minimumHeight = dp(32)
+            textSize = 11.5f
+            visibility = View.GONE
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { marginEnd = dp(6) }
+        }
+        topTelemetryBar.addView(pBtn, stopIdx)
+        btnPauseActiveSession = pBtn
+    }
+
+    private fun setDrawerOpen(open: Boolean) {
+        drawerOpen = open
+        val vis = if (open) View.VISIBLE else View.GONE
+        drawerScrim.visibility = vis
+        navOverlayDrawer.visibility = vis
+    }
+
+    private fun updateNavSelectionHighlight() {
+        val railPairs = listOf(
+            NavTab.PERMISSIONS to btnRailPermissions,
+            NavTab.DISTROS to btnRailDistros,
+            NavTab.SHELL to btnRailShell,
+            NavTab.HARDWARE to btnRailHardware,
+            NavTab.SETTINGS to btnRailSettings
+        )
+        val cyan = ContextCompat.getColor(this, R.color.entropic_cyan)
+        val muted = ContextCompat.getColor(this, R.color.entropic_text_secondary)
+        val cyanDim = ContextCompat.getColor(this, R.color.entropic_cyan_dim)
+
+        for ((tab, btn) in railPairs) {
+            val selected = (tab == activeTab)
+            btn.setBackgroundResource(if (selected) R.drawable.bg_rail_active else 0)
+            btn.imageTintList = ColorStateList.valueOf(if (selected) cyan else muted)
+        }
+
+        val drawerPairs = listOf(
+            NavTab.PERMISSIONS to btnDrawerPermissions,
+            NavTab.DISTROS to btnDrawerDistros,
+            NavTab.SHELL to btnDrawerShell,
+            NavTab.HARDWARE to btnDrawerHardware,
+            NavTab.SETTINGS to btnDrawerSettings
+        )
+        for ((tab, btn) in drawerPairs) {
+            val selected = (tab == activeTab)
+            btn.backgroundTintList = ColorStateList.valueOf(if (selected) cyanDim else Color.TRANSPARENT)
+            btn.setTextColor(if (selected) cyan else ContextCompat.getColor(this, R.color.entropic_text_primary))
+            btn.iconTint = ColorStateList.valueOf(if (selected) cyan else muted)
+        }
+    }
+
+    private fun setupShellControls() {
+        btnFilterAll.setOnClickListener { shellAdapter.setFilter(LogFilter.ALL) }
+        btnFilterWarn.setOnClickListener { shellAdapter.setFilter(LogFilter.WARN_AND_ERR) }
+        btnFilterErr.setOnClickListener { shellAdapter.setFilter(LogFilter.ERR_ONLY) }
+        btnClearLog.setOnClickListener { shellAdapter.clear() }
+
+        btnExportLog.setOnClickListener {
+            val targetDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+            val file = File(targetDir, "entropic-log-${System.currentTimeMillis()}.txt")
+            runCatching {
+                file.writeText(shellAdapter.dumpPlainText())
+                Toast.makeText(this, "Saved to Downloads/${file.name}", Toast.LENGTH_LONG).show()
+            }.onFailure { err ->
+                Toast.makeText(this, "Could not save log: ${err.message}", Toast.LENGTH_LONG).show()
+            }
+        }
+
+        btnRunRecoveryCmd.setOnClickListener {
+            val cmd = etRecoveryCmd.text?.toString()?.trim().orEmpty()
+            if (cmd.isBlank()) return@setOnClickListener
+            etRecoveryCmd.setText("")
+            runInteractiveDiagnosticCommand(cmd)
+        }
+    }
+
+    private fun setupHardwareControls() {
+        btnRefreshHardware.setOnClickListener { renderHardwarePane() }
+        btnLoadSessionLog.setOnClickListener {
+            val logFile = File(EntropicContracts.logsDir(this), EntropicContracts.FILE_SESSION_LOG)
+            switchTab(NavTab.SHELL)
+            if (!logFile.isFile) {
+                appendShellLine("[INFO] No desktop session has run yet.")
+            } else {
+                appendShellLine("--- Recent Session Log ---")
+                logFile.readLines().takeLast(120).forEach { appendShellLine(it) }
+                appendShellLine("--- End Session Log ---")
+            }
+        }
+    }
+
+    private fun switchTab(tab: NavTab) {
+        activeTab = tab
+        panePermissions.visibility = if (tab == NavTab.PERMISSIONS) View.VISIBLE else View.GONE
+        paneDistros.visibility = if (tab == NavTab.DISTROS) View.VISIBLE else View.GONE
+        paneShell.visibility = if (tab == NavTab.SHELL) View.VISIBLE else View.GONE
+        paneHardware.visibility = if (tab == NavTab.HARDWARE) View.VISIBLE else View.GONE
+        paneSettings.visibility = if (tab == NavTab.SETTINGS) View.VISIBLE else View.GONE
+        updateNavSelectionHighlight()
+        refreshAllUi()
+    }
+
+    private fun activeDistroDef(): DistroDefinition {
+        val activeId = prefs.getGlobalSettings().activeDistroId
+        return catalog.findById(activeId) ?: catalog.allDistros().first()
+    }
+
+    private fun refreshAllUi() {
+        val readiness = permissionGate.evaluate()
+        val caps = hardwareProbe.probe()
+        val sessionRunning = EntropicContracts.isSessionProcessRunning(this)
+        val sessionPhase = if (sessionRunning) EntropicContracts.readSessionPhase(this) else EntropicSessionService.PHASE_STOPPED
+        val showControls = sessionRunning && sessionPhase != EntropicSessionService.PHASE_STOPPED
+        btnStopActiveSession.visibility = if (showControls) View.VISIBLE else View.GONE
+        btnPauseActiveSession?.visibility = if (showControls) View.VISIBLE else View.GONE
+        btnPauseActiveSession?.text = if (sessionPhase == EntropicSessionService.PHASE_PAUSED) "Resume" else "Pause"
+
+        val gateOk = readiness.allRequiredGranted && caps.canDeploy
+        val gateColor = ContextCompat.getColor(
+            this,
+            if (gateOk) R.color.entropic_emerald else R.color.entropic_amber
+        )
+        tvReadinessBadge.text = when {
+            !caps.canDeploy -> "Hardware limit"
+            readiness.allRequiredGranted -> "Setup: Complete"
+            else -> "Setup: ${readiness.missingRequiredCount} left"
+        }
+        tvReadinessBadge.setTextColor(gateColor)
+        viewGateLed.backgroundTintList = ColorStateList.valueOf(gateColor)
+        tvGateMini.text = when {
+            !caps.canDeploy -> "HW"
+            readiness.allRequiredGranted -> "OK"
+            else -> "${readiness.missingRequiredCount}M"
+        }
+        tvGateMini.setTextColor(gateColor)
+
+        val gpuBrief = when {
+            caps.kgslRw -> "Adreno GPU"
+            caps.maliRw -> "Mali GPU"
+            else -> "2D Mode"
+        }
+        val stateWord = when {
+            !sessionRunning -> "Ready"
+            sessionPhase == EntropicSessionService.PHASE_PAUSED -> "Paused"
+            sessionPhase == EntropicSessionService.PHASE_STOPPING -> "Stopping"
+            sessionPhase == EntropicSessionService.PHASE_BOOTING -> "Starting"
+            else -> "Running"
+        }
+        tvTelemetryStatus.text = "$stateWord • $gpuBrief • ${readBatteryOrSocTempC()}"
+
+        when (activeTab) {
+            NavTab.PERMISSIONS -> renderPermissionsPane()
+            NavTab.DISTROS -> renderDistrosPane(readiness.allRequiredGranted, caps)
+            NavTab.HARDWARE -> renderHardwarePane()
+            NavTab.SETTINGS -> renderSettingsPane(caps)
+            NavTab.SHELL -> Unit
+        }
+    }
+
+    private fun renderPermissionsPane() {
+        val container = containerPermissions
+        container.removeAllViews()
+        container.addView(sectionHeader("Phone Setup Checklist"))
+        container.addView(TextView(this).apply {
+            text = "Finish the required steps below once so Linux can access your files and stay running smoothly."
+            setTextColor(ContextCompat.getColor(context, R.color.entropic_text_secondary))
+            textSize = 12.5f
+            setPadding(0, 0, 0, dp(10))
+        })
+
+        val report = permissionGate.evaluate()
+        for (item in report.items) {
+            val card = makeCardLayout()
+            val isExpanded = !item.granted || item.id in expandedPermissionIds
+
+            val headerRow = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            val titleTv = TextView(this).apply {
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                val badge = when {
+                    item.granted -> "✓ "
+                    item.required -> "• "
+                    else -> "Optional: "
+                }
+                text = "$badge${item.title}"
+                setTextColor(
+                    ContextCompat.getColor(
+                        context,
+                        if (item.granted) R.color.entropic_emerald else R.color.entropic_amber
+                    )
+                )
+                textSize = 13.5f
+                setTypeface(null, Typeface.BOLD)
+            }
+            headerRow.addView(titleTv)
+
+            if (item.granted) {
+                headerRow.addView(TextView(this).apply {
+                    text = if (isExpanded) "▴" else "▾"
+                    setTextColor(ContextCompat.getColor(context, R.color.entropic_text_muted))
+                    textSize = 14f
+                    setPadding(dp(8), 0, dp(2), 0)
+                })
+                headerRow.setOnClickListener {
+                    if (item.id in expandedPermissionIds) expandedPermissionIds.remove(item.id)
+                    else expandedPermissionIds.add(item.id)
+                    renderPermissionsPane()
+                }
+            }
+            card.addView(headerRow)
+
+            if (isExpanded) {
+                card.addView(TextView(this).apply {
+                    text = item.rationale
+                    setTextColor(ContextCompat.getColor(context, R.color.entropic_text_secondary))
+                    textSize = 12.5f
+                    setPadding(0, dp(6), 0, dp(10))
+                })
+
+                val actions = mutableListOf<View>()
+                actions += makeActionButton(
+                    item.actionLabel,
+                    if (item.granted) BtnTone.OUTLINED else BtnTone.PRIMARY
+                ) { handlePermissionAction(item.id) }
+
+                if (item.supportsManualAck) {
+                    actions += makeActionButton(
+                        if (item.granted) "Undo" else "Done",
+                        BtnTone.TONAL
+                    ) {
+                        prefs.updateGlobalSettings { g ->
+                            if (item.id == PermissionGateId.MAGICOS_APP_LAUNCH) {
+                                g.copy(magicOsBatteryAck = !item.granted)
+                            } else {
+                                g.copy(childProcessGuardAck = !item.granted)
+                            }
+                        }
+                        if (!item.granted) expandedPermissionIds.remove(item.id)
+                        refreshAllUi()
+                    }
+                }
+                card.addView(makeScrollableButtonRow(actions))
+            }
+            container.addView(card)
+        }
+    }
+
+    private fun handlePermissionAction(id: PermissionGateId) {
+        if (id == PermissionGateId.NOTIFICATIONS && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            notifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            return
+        }
+        runCatching { startActivity(permissionGate.buildSettingsIntent(id)) }
+            .onFailure { Toast.makeText(this, "Could not open phone settings: ${it.message}", Toast.LENGTH_LONG).show() }
+    }
+
+    private fun renderDistrosPane(gateReady: Boolean, caps: DeviceCaps) {
+        val container = containerDistros
+        container.removeAllViews()
+
+        addLiveSessionBar(container)
+        if (!caps.canDeploy) {
+            container.addView(bannerText("Cannot install: ${caps.hardBlockReason}", R.color.entropic_crimson))
+        } else if (!caps.canRunGui) {
+            container.addView(bannerText("Note: ${caps.guiBlockReason}", R.color.entropic_amber))
+        } else if (!gateReady) {
+            container.addView(bannerText("Finish the Setup checklist first to install or open Linux.", R.color.entropic_amber))
+        }
+
+        val global = prefs.getGlobalSettings()
+        val distros = catalog.visibleDistros(includeExpandable = global.showExpandableDistros)
+
+        for (def in distros) {
+            val cfg = prefs.getDistroConfig(def.id, def.defaultDe)
+            val fsReady = EntropicContracts.isDistroFilesystemReady(this, def.id)
+            val deployed = cfg.isDeployed && fsReady
+            val activePipe = cfg.latchedPipe ?: cfg.gpuPipe
+
+            val card = makeCardLayout()
+            val topRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+            topRow.addView(ImageView(this).apply {
+                val customIcon = AliasManager.customIconFile(this@ConsoleActivity, def.id)
+                val bmp = if (customIcon.isFile) runCatching { BitmapFactory.decodeFile(customIcon.absolutePath) }.getOrNull() else null
+                if (bmp != null) setImageBitmap(bmp) else setImageResource(def.iconResId)
+                scaleType = ImageView.ScaleType.FIT_CENTER
+                layoutParams = LinearLayout.LayoutParams(dp(46), dp(46)).apply { marginEnd = dp(12) }
+                setOnClickListener { openDistroCustomizer(def) }
+            })
+
+            val metaCol = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            }
+            metaCol.addView(TextView(this).apply {
+                text = cfg.customLabel.ifBlank { def.displayName }
+                setTextColor(ContextCompat.getColor(context, R.color.entropic_text_primary))
+                textSize = 15f
+                setTypeface(null, Typeface.BOLD)
+            })
+            metaCol.addView(TextView(this).apply {
+                text = if (deployed) {
+                    "Ready • ${cfg.deFlavor.displayLabel} • ${activePipe.displayLabel}"
+                } else {
+                    "Not installed yet"
+                }
+                setTextColor(
+                    ContextCompat.getColor(
+                        context,
+                        if (deployed) R.color.entropic_emerald else R.color.entropic_text_secondary
+                    )
+                )
+                textSize = 12f
+            })
+            metaCol.addView(TextView(this).apply {
+                text = def.summary
+                setTextColor(ContextCompat.getColor(context, R.color.entropic_text_muted))
+                textSize = 12f
+                setPadding(0, dp(4), 0, dp(6))
+            })
+
+            if (cfg.lastError.isNotBlank()) {
+                metaCol.addView(TextView(this).apply {
+                    text = "Last issue: ${cfg.lastError}"
+                    setTextColor(ContextCompat.getColor(context, R.color.entropic_crimson))
+                    textSize = 12f
+                    setPadding(0, 0, 0, dp(6))
+                })
+            }
+
+            topRow.addView(metaCol)
+            card.addView(topRow)
+
+            val buttons = mutableListOf<View>()
+            if (deployed) {
+                val primaryLabel = when {
+                    !caps.canRunGui -> "Open Browser Mode"
+                    cfg.launchMode == LaunchMode.HEADLESS_WEB -> "Open Browser Mode"
+                    cfg.launchMode == LaunchMode.OFFLOAD -> "Open Remote Link"
+                    else -> "Open Desktop"
+                }
+                val targetMode = if (!caps.canRunGui) LaunchMode.HEADLESS_WEB else cfg.launchMode
+                buttons += makeActionButton(primaryLabel, BtnTone.PRIMARY, enabled = gateReady && caps.canDeploy) {
+                    launchDistro(def, safeGraphics = false, forceProot = false, mode = targetMode)
+                }
+                buttons += makeActionButton("Check & Fix", BtnTone.TONAL, enabled = !diagInProgress) {
+                    runGuidedSystemCheck(def, DiagScope.FULL_ALL)
+                }
+                if (caps.canRunGui) {
+                    buttons += makeActionButton("Safe Mode", BtnTone.OUTLINED, enabled = gateReady) {
+                        launchDistro(def, safeGraphics = true, forceProot = true, mode = LaunchMode.DESKTOP)
+                    }
+                }
+                buttons += makeActionButton("Icon & Name", BtnTone.OUTLINED) {
+                    openDistroCustomizer(def)
+                }
+                buttons += makeActionButton("Uninstall", BtnTone.DANGER) { confirmWipe(def) }
+            } else {
+                buttons += makeActionButton(
+                    if (deployInProgress) "Installing..." else "Install System",
+                    BtnTone.PRIMARY,
+                    enabled = gateReady && caps.canDeploy && !deployInProgress
+                ) { startDeployment(def) }
+            }
+            card.addView(makeScrollableButtonRow(buttons))
+            container.addView(card)
+        }
+    }
+
+    private fun startDeployment(def: DistroDefinition) {
+        if (deployInProgress) return
+        deployInProgress = true
+        prefs.updateGlobalSettings { it.copy(activeDistroId = def.id) }
+        switchTab(NavTab.SHELL)
+        shellAdapter.clear()
+        appendShellLine("[INSTALL] Setting up ${def.displayName}...")
+
+        lifecycleScope.launch {
+            val outcome = rootfsManager.deployDistro(
+                distro = def,
+                onLog = { line -> runOnUiThread { appendShellLine(line) } },
+                onStageProgress = { cur, total, label ->
+                    runOnUiThread {
+                        pbDeployStage.max = total
+                        pbDeployStage.progress = cur
+                        tvShellStage.text = "Step $cur of $total — $label"
+                    }
+                }
+            )
+            deployInProgress = false
+            tvShellStage.text = if (outcome.success) "Installed — ${def.displayName} is ready" else "Install stopped — see details below"
+            refreshAllUi()
+            if (outcome.success) {
+                runGuidedSystemCheck(def, DiagScope.FULL_ALL)
+            } else {
+                Toast.makeText(this@ConsoleActivity, outcome.summary, Toast.LENGTH_LONG).show()
+            }
+        }
+    }
+
+    private fun runGuidedSystemCheck(def: DistroDefinition, scope: DiagScope) {
+        if (diagInProgress) return
+        diagInProgress = true
+        prefs.updateGlobalSettings { it.copy(activeDistroId = def.id) }
+        switchTab(NavTab.SHELL)
+        pbDeployStage.isIndeterminate = true
+        tvShellStage.text = "Checking ${scope.label}..."
+        appendShellLine("[DIAG:SECTION] Starting ${scope.label} for ${def.displayName}...")
+
+        lifecycleScope.launch {
+            val runner = SystemDiagnosticsRunner(this@ConsoleActivity, supervisor, prefs)
+            val result = runCatching {
+                runner.run(scope, def) { line -> runOnUiThread { appendShellLine(line) } }
+            }.getOrElse { err ->
+                diagInProgress = false
+                pbDeployStage.isIndeterminate = false
+                tvShellStage.text = "Check failed"
+                appendShellLine("[DIAG:FAIL] ${err.message}")
+                refreshAllUi()
+                return@launch
+            }
+            diagInProgress = false
+            pbDeployStage.isIndeterminate = false
+            tvShellStage.text = "${scope.label} finished — ${result.passCount} passed, ${result.failCount} issue(s)"
+            refreshAllUi()
+
+            val assessment = autoHealEngine.analyze(def, result)
+            showHealPopup(def, result, assessment)
+        }
+    }
+
+    private fun runRecursiveAutoFixFlow(def: DistroDefinition, initialDiag: DiagRunResult) {
+        if (diagInProgress) return
+        diagInProgress = true
+        switchTab(NavTab.SHELL)
+        pbDeployStage.isIndeterminate = true
+        tvShellStage.text = "Fixing issues automatically..."
+
+        lifecycleScope.launch {
+            val outcome = runCatching {
+                autoHealEngine.runRecursiveAutoHeal(
+                    distro = def,
+                    initialDiag = initialDiag,
+                    onProgress = { msg -> runOnUiThread { tvShellStage.text = msg } },
+                    onLog = { line -> runOnUiThread { appendShellLine(line) } }
+                )
+            }.getOrElse { err ->
+                diagInProgress = false
+                pbDeployStage.isIndeterminate = false
+                tvShellStage.text = "Auto-Fix stopped"
+                appendShellLine("[DIAG:FAIL] Auto-Fix error: ${err.message}")
+                refreshAllUi()
+                return@launch
+            }
+
+            diagInProgress = false
+            pbDeployStage.isIndeterminate = false
+            tvShellStage.text = "Optimization finished (${outcome.cyclesRun} pass(es))"
+            refreshAllUi()
+            showHealPopup(def, outcome.finalDiag, outcome.assessment)
+        }
+    }
+
+    private fun showHealPopup(
+        def: DistroDefinition,
+        diag: DiagRunResult,
+        assessment: HealAssessment
+    ) {
+        val builder = AlertDialog.Builder(this)
+            .setTitle(assessment.title)
+            .setMessage(assessment.message)
+
+        when (assessment.verdict) {
+            HealVerdictType.NOT_INSTALLED -> {
+                builder.setPositiveButton("Go to Systems") { _, _ -> switchTab(NavTab.DISTROS) }
+                if (assessment.guidedSteps.any { it.permissionTarget != null }) {
+                    builder.setNeutralButton("Open Setup") { _, _ -> switchTab(NavTab.PERMISSIONS) }
+                }
+                builder.setNegativeButton("Close", null)
+            }
+            HealVerdictType.FIXES_AVAILABLE -> {
+                builder.setPositiveButton("Fix Automatically") { _, _ ->
+                    runRecursiveAutoFixFlow(def, diag)
+                }
+                builder.setNegativeButton("Not Now", null)
+            }
+            HealVerdictType.OPTIMAL_READY -> {
+                val setup = assessment.proposedSetup
+                if (setup != null) {
+                    builder.setPositiveButton("Apply Setup") { _, _ ->
+                        autoHealEngine.applyProposedSetup(def, setup)
+                        Toast.makeText(this, "Applied: ${setup.tierHeadline}", Toast.LENGTH_LONG).show()
+                        refreshAllUi()
+                    }
+                    if (EntropicContracts.isDistroFilesystemReady(this, def.id) && permissionGate.evaluate().allRequiredGranted) {
+                        builder.setNeutralButton("Apply & Open") { _, _ ->
+                            autoHealEngine.applyProposedSetup(def, setup)
+                            refreshAllUi()
+                            launchDistro(def, safeGraphics = (setup.gpuPipe == GpuPipe.SOFTWARE), forceProot = false, mode = setup.launchMode)
+                        }
+                    }
+                } else {
+                    builder.setPositiveButton("OK", null)
+                }
+                val snap = assessment.snapshotBefore
+                if (snap != null && assessment.appliedSummary.isNotEmpty()) {
+                    builder.setNegativeButton("Undo Changes") { _, _ ->
+                        prefs.restoreDistroConfig(def.id, snap)
+                        Toast.makeText(this, "Previous settings restored.", Toast.LENGTH_SHORT).show()
+                        refreshAllUi()
+                    }
+                } else {
+                    builder.setNegativeButton("Close", null)
+                }
+            }
+            HealVerdictType.ACTION_NEEDED -> {
+                val firstTarget = assessment.guidedSteps.firstOrNull { it.permissionTarget != null }?.permissionTarget
+                if (firstTarget != null) {
+                    builder.setPositiveButton("Open Phone Setting") { _, _ ->
+                        handlePermissionAction(firstTarget)
+                    }
+                } else {
+                    builder.setPositiveButton("OK", null)
+                }
+                val setup = assessment.proposedSetup
+                if (setup != null) {
+                    builder.setNeutralButton("Apply Working Setup") { _, _ ->
+                        autoHealEngine.applyProposedSetup(def, setup)
+                        Toast.makeText(this, "Applied: ${setup.tierHeadline}", Toast.LENGTH_LONG).show()
+                        refreshAllUi()
+                    }
+                }
+                builder.setNegativeButton("Close", null)
+            }
+        }
+        builder.show()
+    }
+
+    private fun triggerVaultPull(def: DistroDefinition, vaultId: String) {
+        if (vaultPullInProgress) return
+        vaultPullInProgress = true
+        prefs.updateGlobalSettings { it.copy(activeDistroId = def.id) }
+        switchTab(NavTab.SHELL)
+        tvShellStage.text = "Downloading ${if (vaultId == "kgsl") "Adreno" else "Mali"} graphics drivers..."
+
+        lifecycleScope.launch {
+            val res = rootfsManager.pullAndInstallVault(def, vaultId) { line ->
+                runOnUiThread { appendShellLine(line) }
+            }
+            vaultPullInProgress = false
+            tvShellStage.text = if (res.success) "Graphics drivers installed" else "Driver download failed"
+            Toast.makeText(this@ConsoleActivity, res.summary, Toast.LENGTH_LONG).show()
+            refreshAllUi()
+        }
+    }
+
+    private fun launchDistro(
+        def: DistroDefinition,
+        safeGraphics: Boolean,
+        forceProot: Boolean,
+        mode: LaunchMode
+    ) {
+        prefs.updateGlobalSettings { it.copy(activeDistroId = def.id) }
+        val svcIntent = Intent(this, EntropicSessionService::class.java).apply {
+            action = EntropicContracts.ACTION_START_SESSION
+            putExtra(EntropicContracts.EXTRA_DISTRO_ID, def.id)
+            putExtra(EntropicContracts.EXTRA_SAFE_GRAPHICS, safeGraphics)
+            putExtra(EntropicContracts.EXTRA_FORCE_PROOT, forceProot)
+            putExtra(EntropicSessionService.EXTRA_LAUNCH_MODE, mode.wireValue)
+        }
+        ContextCompat.startForegroundService(this, svcIntent)
+
+        val desktopIntent = Intent(this, DesktopActivity::class.java).apply {
+            putExtra(EntropicContracts.EXTRA_DISTRO_ID, def.id)
+            putExtra(EntropicContracts.EXTRA_SAFE_GRAPHICS, safeGraphics)
+            putExtra(EntropicSessionService.EXTRA_LAUNCH_MODE, mode.wireValue)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+        }
+        startActivity(desktopIntent)
+    }
+
+    private fun confirmWipe(def: DistroDefinition) {
+        AlertDialog.Builder(this)
+            .setTitle("Uninstall ${def.displayName}?")
+            .setMessage("This removes ${def.displayName} from the app. Your photos, videos, and Downloads on the phone are not touched.")
+            .setPositiveButton("Uninstall") { _, _ ->
+                lifecycleScope.launch {
+                    rootfsManager.wipeDistro(def) { line -> runOnUiThread { appendShellLine(line) } }
+                    refreshAllUi()
+                }
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun runInteractiveDiagnosticCommand(commandLine: String) {
+        val def = activeDistroDef()
+        val cfg = prefs.getDistroConfig(def.id, def.defaultDe)
+        val rootfs = if (EntropicContracts.isDistroFilesystemReady(this, def.id)) {
+            EntropicContracts.distroBaseDir(this, def.id)
+        } else {
+            EntropicContracts.distroStagingDir(this, def.id)
+        }
+        if (!rootfs.isDirectory) {
+            appendShellLine("[INFO] Install ${def.displayName} first before running commands.")
+            return
+        }
+
+        appendShellLine("$ $commandLine")
+        lifecycleScope.launch {
+            val caps = hardwareProbe.probe()
+            val pipe = cfg.latchedPipe ?: cfg.gpuPipe
+            val synth = synthGenerator.generateAll(
+                config = cfg,
+                safeGraphicsOverride = (pipe == GpuPipe.SOFTWARE),
+                activePipe = pipe,
+                abiKey = def.mesaAbiKey,
+                caps = caps,
+                ladderResolver = supervisor.ladderResolver
+            )
+            val result = runCatching {
+                supervisor.runHeadlessCommand(
+                    distroId = def.id,
+                    rootfsDir = rootfs,
+                    engine = RuntimeEngine.PROOT,
+                    synth = synth,
+                    extraEnv = emptyMap(),
+                    command = listOf("/bin/sh", "-c", "[ -f /etc/profile.d/entropic-hw.sh ] && . /etc/profile.d/entropic-hw.sh; $commandLine"),
+                    workDir = "/root",
+                    activePipe = pipe,
+                    abiKey = def.mesaAbiKey,
+                    prootNoSeccomp = cfg.prootNoSeccomp
+                ) { line -> runOnUiThread { appendShellLine(line) } }
+            }.getOrElse { err ->
+                appendShellLine("[ERR] ${err.message}")
+                return@launch
+            }
+            appendShellLine("[DONE] exit=${result.exitCode}")
+        }
+    }
+
+    private fun renderHardwarePane() {
+        val def = activeDistroDef()
+        val cfg = prefs.getDistroConfig(def.id, def.defaultDe)
+        val caps = hardwareProbe.probe()
+
+        if (showTechDetails) {
+            tvHardwareReport.typeface = Typeface.MONOSPACE
+            tvHardwareReport.textSize = 11.5f
+            tvHardwareReport.text = hardwareProbe.formatReport(caps, def.mesaAbiKey, supervisor.vaultManager)
+        } else {
+            tvHardwareReport.typeface = Typeface.SANS_SERIF
+            tvHardwareReport.textSize = 13f
+            val activePipe = cfg.latchedPipe ?: cfg.gpuPipe
+            val gpuDesc = if (cfg.lastProbeRenderer.isNotBlank()) {
+                "${activePipe.displayLabel} (${cfg.lastProbeRenderer})"
+            } else {
+                activePipe.displayLabel
+            }
+            tvHardwareReport.text = buildString {
+                appendLine("Phone: ${caps.manufacturer} ${caps.model} (Android ${Build.VERSION.RELEASE})")
+                appendLine(String.format(Locale.US, "Memory: %.1f GB total • Storage: %.1f GB free", caps.totalRamGb, caps.freeStorageGb))
+                appendLine("Active System: ${def.displayName}")
+                appendLine("Graphics: $gpuDesc")
+                append("Video & Sound: Hardware video ${if (cfg.vaapiEnabled) "On" else "Off"} • Standard audio ready")
+            }
+        }
+
+        val parent = tvHardwareReport.parent as? LinearLayout ?: return
+        parent.findViewWithTag<View>("hw_extra_actions")?.let { parent.removeView(it) }
+        parent.findViewWithTag<View>("hw_diag_panel")?.let { parent.removeView(it) }
+
+        val panel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            tag = "hw_diag_panel"
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(12) }
+        }
+
+        val checkCard = makeCardLayout()
+        checkCard.addView(sectionHeader("Automatic Optimizer"))
+        checkCard.addView(TextView(this).apply {
+            text = "Tests your phone, repairs common issues automatically, and picks the fastest stable graphics and sound settings."
+            setTextColor(ContextCompat.getColor(context, R.color.entropic_text_secondary))
+            textSize = 12.5f
+            setPadding(0, 0, 0, dp(10))
+        })
+
+        val masterBtn = makeActionButton(
+            if (diagInProgress) "Checking System..." else "Check & Optimize System",
+            BtnTone.PRIMARY,
+            enabled = !diagInProgress
+        ) { runGuidedSystemCheck(def, DiagScope.FULL_ALL) }.apply {
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(10) }
+        }
+        checkCard.addView(masterBtn)
+
+        checkCard.addView(makeScrollableButtonRow(listOf(
+            makeActionButton(
+                if (showTechDetails) "Simple View" else "Technical Details",
+                BtnTone.OUTLINED
+            ) {
+                showTechDetails = !showTechDetails
+                renderHardwarePane()
+            },
+            makeActionButton("Save Report", BtnTone.TONAL) { exportLastDiagFile() }
+        )))
+        panel.addView(checkCard)
+
+        val singleCard = makeCardLayout()
+        singleCard.addView(sectionHeader("Check One Area"))
+        singleCard.addView(TextView(this).apply {
+            text = "Tap any single item below if you only want to test or fix one feature."
+            setTextColor(ContextCompat.getColor(context, R.color.entropic_text_secondary))
+            textSize = 12f
+            setPadding(0, 0, 0, dp(10))
+        })
+
+        val standaloneButtons = listOf(
+            makeActionButton("Phone Hardware", BtnTone.TONAL, enabled = !diagInProgress) { runGuidedSystemCheck(def, DiagScope.HOST_HW) },
+            makeActionButton("Linux Engine", BtnTone.TONAL, enabled = !diagInProgress) { runGuidedSystemCheck(def, DiagScope.PROOT) },
+            makeActionButton("Installed System", BtnTone.TONAL, enabled = !diagInProgress) { runGuidedSystemCheck(def, DiagScope.ROOTFS_DE) },
+            makeActionButton("Graphics", BtnTone.OUTLINED, enabled = !diagInProgress) { runGuidedSystemCheck(def, DiagScope.GPU) },
+            makeActionButton("Sound", BtnTone.OUTLINED, enabled = !diagInProgress) { runGuidedSystemCheck(def, DiagScope.AUDIO) },
+            makeActionButton("Video Hardware", BtnTone.OUTLINED, enabled = !diagInProgress) { runGuidedSystemCheck(def, DiagScope.VAAPI_VIDEO) },
+            makeActionButton("Display Bridge", BtnTone.OUTLINED, enabled = !diagInProgress) { runGuidedSystemCheck(def, DiagScope.X11_DISPLAY) },
+            makeActionButton("Internet & DNS", BtnTone.OUTLINED, enabled = !diagInProgress) { runGuidedSystemCheck(def, DiagScope.NET_IPC) }
+        )
+        singleCard.addView(makeTwoColumnGrid(standaloneButtons))
+        panel.addView(singleCard)
+        parent.addView(panel)
+    }
+
+    private fun exportLastDiagFile() {
+        val src = File(EntropicContracts.logsDir(this), SystemDiagnosticsRunner.LATEST_DIAG_FILE)
+        if (!src.isFile) {
+            Toast.makeText(this, "Run a system check first to save a report.", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val dlDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+        val dst = File(dlDir, "entropic-report-${System.currentTimeMillis()}.txt")
+        runCatching {
+            src.copyTo(dst, overwrite = true)
+            Toast.makeText(this, "Saved to Downloads/${dst.name}", Toast.LENGTH_LONG).show()
+        }.onFailure { err ->
+            Toast.makeText(this, "Could not save report: ${err.message}", Toast.LENGTH_LONG).show()
+        }
+    }
+
+    private fun renderSettingsPane(caps: DeviceCaps) {
+        val container = containerSettings
+        container.removeAllViews()
+
+        val global = prefs.getGlobalSettings()
+        val activeDef = activeDistroDef()
+        val activeCfg = prefs.getDistroConfig(activeDef.id, activeDef.defaultDe)
+        val gates = hardwareProbe.evaluateGpuGates(caps, activeDef.mesaAbiKey, supervisor.vaultManager)
+        val canUseUproot = supervisor.detectUprootRole() == UprootBinaryRole.CONTAINER_ENGINE
+
+        addInteractionAndRadioCard(container, caps)
+        addFolderMountsCard(container, activeDef, caps)
+
+        val gpuCard = makeCardLayout()
+        gpuCard.addView(sectionHeader("Graphics Mode (${activeDef.displayName})"))
+        gpuCard.addView(CheckBox(this).apply {
+            text = "Pick the fastest working graphics automatically"
+            isChecked = activeCfg.gpuAutoSelect
+            setTextColor(ContextCompat.getColor(context, R.color.entropic_text_primary))
+            textSize = 13f
+            setOnCheckedChangeListener { _, checked ->
+                prefs.updateDistroConfig(activeDef.id, activeDef.defaultDe) { it.copy(gpuAutoSelect = checked) }
+                renderSettingsPane(caps)
+            }
+        })
+
+        for (gate in gates) {
+            val isDemoted = gate.pipe in activeCfg.demotedPipes
+            val isLatched = activeCfg.latchedPipe == gate.pipe
+            val isSelected = activeCfg.gpuPipe == gate.pipe
+            val pipeCard = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                setBackgroundColor(ContextCompat.getColor(context, R.color.entropic_bg))
+                setPadding(dp(10), dp(8), dp(10), dp(8))
+                alpha = if (gate.unlocked) 1.0f else 0.45f
+                isEnabled = gate.unlocked
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { topMargin = dp(6) }
+            }
+            val badge = when {
+                isLatched -> "Active"
+                isSelected && !activeCfg.gpuAutoSelect -> "Selected"
+                isDemoted -> "Skipped"
+                gate.unlocked -> "Available"
+                else -> "Unavailable"
+            }
+            pipeCard.addView(TextView(this).apply {
+                text = "${gate.pipe.displayLabel}  •  $badge"
+                setTextColor(
+                    ContextCompat.getColor(
+                        context,
+                        when {
+                            isLatched || (isSelected && gate.unlocked) -> R.color.entropic_cyan
+                            isDemoted -> R.color.entropic_amber
+                            gate.unlocked -> R.color.entropic_emerald
+                            else -> R.color.entropic_text_muted
+                        }
+                    )
+                )
+                textSize = 12.5f
+                setTypeface(null, Typeface.BOLD)
+            })
+            val subText = when {
+                !gate.unlocked -> gate.blockerReason ?: "Not supported on this phone"
+                isLatched && activeCfg.lastProbeRenderer.isNotBlank() -> activeCfg.lastProbeRenderer
+                isDemoted -> "Had an issue earlier. Run Graphics Check to test again."
+                else -> "Tap to use this graphics mode."
+            }
+            pipeCard.addView(TextView(this).apply {
+                text = subText
+                setTextColor(ContextCompat.getColor(context, R.color.entropic_text_secondary))
+                textSize = 11.5f
+            })
+            if (gate.unlocked) {
+                pipeCard.setOnClickListener {
+                    prefs.updateDistroConfig(activeDef.id, activeDef.defaultDe) {
+                        it.copy(gpuPipe = gate.pipe, gpuAutoSelect = false, latchedPipe = null)
+                    }
+                    Toast.makeText(this, "Selected: ${gate.pipe.displayLabel}", Toast.LENGTH_SHORT).show()
+                    renderSettingsPane(caps)
+                }
+            }
+            gpuCard.addView(pipeCard)
+        }
+
+        gpuCard.addView(makeScrollableButtonRow(listOf(
+            makeActionButton("Test Graphics", BtnTone.PRIMARY, enabled = !diagInProgress) {
+                runGuidedSystemCheck(activeDef, DiagScope.GPU)
+            },
+            makeActionButton("Adreno Drivers", BtnTone.TONAL, enabled = !vaultPullInProgress) {
+                triggerVaultPull(activeDef, "kgsl")
+            },
+            makeActionButton("Mali Drivers", BtnTone.OUTLINED, enabled = !vaultPullInProgress) {
+                triggerVaultPull(activeDef, "panvk")
+            }
+        )))
+        container.addView(gpuCard)
+
+        val tuneCard = makeCardLayout()
+        tuneCard.addView(sectionHeader("Display & Performance"))
+
+        tuneCard.addView(makeScrollableButtonRow(LaunchMode.entries.map { mode ->
+            val allowed = mode != LaunchMode.DESKTOP || caps.canRunGui
+            val selected = activeCfg.launchMode == mode
+            makeActionButton(
+                mode.displayLabel,
+                if (selected) BtnTone.PRIMARY else BtnTone.OUTLINED,
+                enabled = allowed
+            ) {
+                prefs.updateDistroConfig(activeDef.id, activeDef.defaultDe) { it.copy(launchMode = mode) }
+                renderSettingsPane(caps)
+            }
+        }))
+
+        tuneCard.addView(makeScrollableButtonRow(listOf(
+            makeActionButton("Desktop: ${activeCfg.deFlavor.wireValue.uppercase()}", BtnTone.TONAL) {
+                val values = DesktopFlavor.entries
+                val next = values[(values.indexOf(activeCfg.deFlavor) + 1) % values.size]
+                prefs.updateDistroConfig(activeDef.id, activeDef.defaultDe) { it.copy(deFlavor = next) }
+                renderSettingsPane(caps)
+            },
+            makeActionButton("720p (Sharp & Fast)", BtnTone.OUTLINED) {
+                prefs.updateDistroConfig(activeDef.id, activeDef.defaultDe) {
+                    it.copy(displayWidth = 1280, displayHeight = 720, displayDpi = 96)
+                }
+                Toast.makeText(this, "Screen set to 1280x720", Toast.LENGTH_SHORT).show()
+            },
+            makeActionButton("1080p (TV / Monitor)", BtnTone.OUTLINED) {
+                prefs.updateDistroConfig(activeDef.id, activeDef.defaultDe) {
+                    it.copy(displayWidth = 1920, displayHeight = 1080, displayDpi = 120)
+                }
+                Toast.makeText(this, "Screen set to 1920x1080", Toast.LENGTH_SHORT).show()
+            },
+            makeActionButton("Phone Native", BtnTone.OUTLINED) {
+                prefs.updateDistroConfig(activeDef.id, activeDef.defaultDe) {
+                    it.copy(displayWidth = 2664, displayHeight = 1200, displayDpi = 168)
+                }
+                Toast.makeText(this, "Screen set to 2664x1200", Toast.LENGTH_SHORT).show()
+            }
+        )))
+
+        if (canUseUproot) {
+            tuneCard.addView(CheckBox(this).apply {
+                text = "Use Fast Engine (automatically falls back if unsupported)"
+                isChecked = activeCfg.runtimeEngine == RuntimeEngine.UPROOT
+                setTextColor(ContextCompat.getColor(context, R.color.entropic_text_primary))
+                textSize = 12.5f
+                setOnCheckedChangeListener { _, checked ->
+                    prefs.updateDistroConfig(activeDef.id, activeDef.defaultDe) {
+                        it.copy(runtimeEngine = if (checked) RuntimeEngine.UPROOT else RuntimeEngine.PROOT)
+                    }
+                }
+            })
+        }
+
+        tuneCard.addView(CheckBox(this).apply {
+            text = "Hardware video playback & encoding"
+            isChecked = activeCfg.vaapiEnabled
+            setTextColor(ContextCompat.getColor(context, R.color.entropic_text_primary))
+            textSize = 12.5f
+            setOnCheckedChangeListener { _, checked ->
+                prefs.updateDistroConfig(activeDef.id, activeDef.defaultDe) { it.copy(vaapiEnabled = checked) }
+            }
+        })
+        tuneCard.addView(CheckBox(this).apply {
+            text = "Run desktop on fastest CPU cores"
+            isChecked = activeCfg.pinPerfCores
+            setTextColor(ContextCompat.getColor(context, R.color.entropic_text_primary))
+            textSize = 12.5f
+            setOnCheckedChangeListener { _, checked ->
+                prefs.updateDistroConfig(activeDef.id, activeDef.defaultDe) { it.copy(pinPerfCores = checked) }
+            }
+        })
+        tuneCard.addView(CheckBox(this).apply {
+            text = "Smoother screen updates (disable frame wait fence)"
+            isChecked = activeCfg.dri3DisablePresentWaitFence
+            setTextColor(ContextCompat.getColor(context, R.color.entropic_text_primary))
+            textSize = 12.5f
+            setOnCheckedChangeListener { _, checked ->
+                prefs.updateDistroConfig(activeDef.id, activeDef.defaultDe) { it.copy(dri3DisablePresentWaitFence = checked) }
+            }
+        })
+        tuneCard.addView(CheckBox(this).apply {
+            text = "Safe Vulkan screen presentation (if screen stays black)"
+            isChecked = activeCfg.vkWsiSoftwarePresent
+            setTextColor(ContextCompat.getColor(context, R.color.entropic_text_primary))
+            textSize = 12.5f
+            setOnCheckedChangeListener { _, checked ->
+                prefs.updateDistroConfig(activeDef.id, activeDef.defaultDe) { it.copy(vkWsiSoftwarePresent = checked) }
+            }
+        })
+        tuneCard.addView(CheckBox(this).apply {
+            text = "Android seccomp compatibility bypass (only if engine fails)"
+            isChecked = activeCfg.prootNoSeccomp
+            setTextColor(ContextCompat.getColor(context, R.color.entropic_text_primary))
+            textSize = 12.5f
+            setOnCheckedChangeListener { _, checked ->
+                prefs.updateDistroConfig(activeDef.id, activeDef.defaultDe) { it.copy(prootNoSeccomp = checked) }
+            }
+        })
+        tuneCard.addView(CheckBox(this).apply {
+            text = "Keep full resolution in 2D Compatibility Mode"
+            isChecked = activeCfg.forceNativeResOnSoftware
+            setTextColor(ContextCompat.getColor(context, R.color.entropic_text_primary))
+            textSize = 12.5f
+            setOnCheckedChangeListener { _, checked ->
+                prefs.updateDistroConfig(activeDef.id, activeDef.defaultDe) { it.copy(forceNativeResOnSoftware = checked) }
+            }
+        })
+        container.addView(tuneCard)
+
+        val catalogCard = makeCardLayout()
+        catalogCard.addView(sectionHeader("More Systems & Offline Files"))
+        catalogCard.addView(CheckBox(this).apply {
+            text = "Show extra Linux systems (Debian Testing, Kali, Ubuntu Rolling)"
+            isChecked = global.showExpandableDistros
+            setTextColor(ContextCompat.getColor(context, R.color.entropic_text_primary))
+            textSize = 12.5f
+            setOnCheckedChangeListener { _, checked ->
+                prefs.updateGlobalSettings { it.copy(showExpandableDistros = checked) }
+            }
+        })
+        val regInput = EditText(this).apply {
+            hint = "Custom catalog URL (optional)"
+            setText(global.customRegistryUrl)
+            setTextColor(ContextCompat.getColor(context, R.color.entropic_text_primary))
+            setHintTextColor(ContextCompat.getColor(context, R.color.entropic_text_muted))
+            textSize = 12f
+        }
+        val localRootfsInput = EditText(this).apply {
+            hint = "Offline system archive path (optional)"
+            setText(activeCfg.localRootfsPath)
+            setTextColor(ContextCompat.getColor(context, R.color.entropic_text_primary))
+            setHintTextColor(ContextCompat.getColor(context, R.color.entropic_text_muted))
+            textSize = 12f
+        }
+        val localMesaInput = EditText(this).apply {
+            hint = "Offline Adreno driver archive path (optional)"
+            setText(activeCfg.localMesaPath)
+            setTextColor(ContextCompat.getColor(context, R.color.entropic_text_primary))
+            setHintTextColor(ContextCompat.getColor(context, R.color.entropic_text_muted))
+            textSize = 12f
+        }
+        val localPanvkInput = EditText(this).apply {
+            hint = "Offline Mali driver archive path (optional)"
+            setText(activeCfg.localPanvkPath)
+            setTextColor(ContextCompat.getColor(context, R.color.entropic_text_primary))
+            setHintTextColor(ContextCompat.getColor(context, R.color.entropic_text_muted))
+            textSize = 12f
+        }
+        catalogCard.addView(regInput)
+        catalogCard.addView(localRootfsInput)
+        catalogCard.addView(localMesaInput)
+        catalogCard.addView(localPanvkInput)
+        catalogCard.addView(makeScrollableButtonRow(listOf(
+            makeActionButton("Save Paths", BtnTone.TONAL) {
+                prefs.updateGlobalSettings { it.copy(customRegistryUrl = regInput.text.toString().trim()) }
+                prefs.updateDistroConfig(activeDef.id, activeDef.defaultDe) {
+                    it.copy(
+                        localRootfsPath = localRootfsInput.text.toString().trim(),
+                        localMesaPath = localMesaInput.text.toString().trim(),
+                        localPanvkPath = localPanvkInput.text.toString().trim()
+                    )
+                }
+                Toast.makeText(this, "Saved.", Toast.LENGTH_SHORT).show()
+            },
+            makeActionButton("Re-run Setup Wizard", BtnTone.OUTLINED) {
+                prefs.updateGlobalSettings { it.copy(onboardingComplete = false) }
+                startActivity(Intent(this, com.entropic.linux.ui.landing.OnboardingActivity::class.java))
+                finish()
+            },
+            makeActionButton("Refresh Catalog", BtnTone.OUTLINED) {
+                prefs.updateGlobalSettings { it.copy(customRegistryUrl = regInput.text.toString().trim()) }
+                lifecycleScope.launch {
+                    val res = resolver.refreshRemoteRegistry { line -> runOnUiThread { appendShellLine(line) } }
+                    Toast.makeText(this@ConsoleActivity, res.getOrElse { "Update failed: ${it.message}" }, Toast.LENGTH_LONG).show()
+                }
+            }
+        )))
+        container.addView(catalogCard)
+    }
+
+    private fun checkCrashTombstone() {
+        val tombstone = prefs.consumeCrashTombstone() ?: return
+        val distroId = tombstone.optString("distro_id")
+        val code = tombstone.optInt("exit_code")
+        val curPhase = EntropicContracts.readSessionPhase(this)
+        if (code == 0 || curPhase == EntropicSessionService.PHASE_STOPPING || curPhase == EntropicSessionService.PHASE_PAUSED) return
+        val tail = tombstone.optString("stderr_tail")
+        val def = catalog.findById(distroId)
+
+        appendShellLine("[NOTICE] Desktop closed unexpectedly (code $code)")
+        tail.lines().takeLast(12).forEach { appendShellLine(it) }
+
+        AlertDialog.Builder(this)
+            .setTitle("Linux Closed Unexpectedly")
+            .setMessage("The last desktop session stopped early (code $code). Run System Check to find and fix the issue automatically, or open in Safe Mode.")
+            .setPositiveButton("Check & Fix") { _, _ ->
+                def?.let { runGuidedSystemCheck(it, DiagScope.FULL_ALL) }
+            }
+            .setNeutralButton("Open Safe Mode") { _, _ ->
+                def?.let { launchDistro(it, safeGraphics = true, forceProot = true, mode = LaunchMode.DESKTOP) }
+            }
+            .setNegativeButton("Dismiss", null)
+            .show()
+    }
+
+    private fun appendShellLine(line: String) {
+        shellAdapter.appendLine(line)
+        val count = shellAdapter.itemCount
+        if (count > 0) rvShellLogs.scrollToPosition(count - 1)
+    }
+
+    private fun bannerText(msg: String, colorRes: Int): TextView = TextView(this).apply {
+        text = msg
+        setTextColor(ContextCompat.getColor(context, colorRes))
+        setBackgroundResource(R.drawable.bg_card_surface)
+        setPadding(dp(12), dp(10), dp(12), dp(10))
+        textSize = 12.5f
+        layoutParams = LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { bottomMargin = dp(12) }
+    }
+
+    private fun makeActionButton(
+        label: String,
+        tone: BtnTone,
+        enabled: Boolean = true,
+        onClick: () -> Unit
+    ): MaterialButton {
+        val cyan = ContextCompat.getColor(this, R.color.entropic_cyan)
+        val bgDark = ContextCompat.getColor(this, R.color.entropic_bg)
+        val surfaceHigh = ContextCompat.getColor(this, R.color.entropic_surface_elevated)
+        val border = ContextCompat.getColor(this, R.color.entropic_border)
+        val primaryText = ContextCompat.getColor(this, R.color.entropic_text_primary)
+        val crimson = ContextCompat.getColor(this, R.color.entropic_crimson)
+
+        return MaterialButton(this).apply {
+            text = label
+            isAllCaps = false
+            isEnabled = enabled
+            textSize = 12.5f
+            insetTop = 0
+            insetBottom = 0
+            minWidth = 0
+            minimumWidth = 0
+            minHeight = dp(38)
+            minimumHeight = dp(38)
+            cornerRadius = dp(10)
+            setPadding(dp(12), dp(6), dp(12), dp(6))
+            when (tone) {
+                BtnTone.PRIMARY -> {
+                    backgroundTintList = ColorStateList.valueOf(cyan)
+                    setTextColor(bgDark)
+                    strokeWidth = 0
+                }
+                BtnTone.TONAL -> {
+                    backgroundTintList = ColorStateList.valueOf(surfaceHigh)
+                    setTextColor(primaryText)
+                    strokeColor = ColorStateList.valueOf(border)
+                    strokeWidth = dp(1)
+                }
+                BtnTone.OUTLINED -> {
+                    backgroundTintList = ColorStateList.valueOf(Color.TRANSPARENT)
+                    setTextColor(cyan)
+                    strokeColor = ColorStateList.valueOf(border)
+                    strokeWidth = dp(1)
+                }
+                BtnTone.DANGER -> {
+                    backgroundTintList = ColorStateList.valueOf(Color.TRANSPARENT)
+                    setTextColor(crimson)
+                    strokeColor = ColorStateList.valueOf(crimson)
+                    strokeWidth = dp(1)
+                }
+            }
+            if (!enabled) alpha = 0.45f
+            setOnClickListener { onClick() }
+        }
+    }
+
+    private fun makeScrollableButtonRow(buttons: List<View>): HorizontalScrollView {
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        buttons.forEachIndexed { idx, btn ->
+            val lp = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { if (idx < buttons.lastIndex) marginEnd = dp(8) }
+            row.addView(btn, lp)
+        }
+        return HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(8) }
+            addView(row)
+        }
+    }
+
+    private fun makeTwoColumnGrid(buttons: List<View>): LinearLayout {
+        val grid = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+        }
+        var i = 0
+        while (i < buttons.size) {
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { bottomMargin = dp(8) }
+            }
+            row.addView(buttons[i], LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginEnd = dp(4)
+            })
+            if (i + 1 < buttons.size) {
+                row.addView(buttons[i + 1], LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    marginStart = dp(4)
+                })
+            } else {
+                row.addView(View(this), LinearLayout.LayoutParams(0, 1, 1f).apply {
+                    marginStart = dp(4)
+                })
+            }
+            grid.addView(row)
+            i += 2
+        }
+        return grid
+    }
+
+    private fun makeCardLayout(): LinearLayout = LinearLayout(this).apply {
+        orientation = LinearLayout.VERTICAL
+        setBackgroundResource(R.drawable.bg_card_surface)
+        setPadding(dp(14), dp(12), dp(14), dp(12))
+        layoutParams = LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { bottomMargin = dp(12) }
+    }
+
+    private fun sectionHeader(label: String): TextView = TextView(this).apply {
+        text = label
+        setTextColor(ContextCompat.getColor(context, R.color.entropic_cyan))
+        textSize = 14.5f
+        setTypeface(null, Typeface.BOLD)
+        setPadding(0, 0, 0, dp(8))
+    }
+
+    private fun openDistroCustomizer(def: DistroDefinition) {
+        DistroIconCustomizer.show(
+            activity = this,
+            scope = lifecycleScope,
+            def = def,
+            prefs = prefs,
+            aliasManager = aliasManager,
+            onUpdated = { refreshAllUi() }
+        )
+    }
+
+    private fun addInteractionAndRadioCard(container: LinearLayout, caps: DeviceCaps) {
+        val s = InteractionStore.load(this)
+        val card = makeCardLayout()
+        card.addView(sectionHeader("Interaction, Camera & Radio Pass-Through"))
+        card.addView(TextView(this).apply {
+            text = "Pointer: ${s.touchMode.label} • Speed: ${String.format(Locale.US, "%.2fx", s.trackpadSensitivity)} • Webcam: ${s.cameraLens.uppercase(Locale.US)}"
+            setTextColor(ContextCompat.getColor(context, R.color.entropic_text_secondary))
+            textSize = 12f
+            setPadding(0, 0, 0, dp(6))
+        })
+        card.addView(TextView(this).apply {
+            text = s.touchMode.summary
+            setTextColor(ContextCompat.getColor(context, R.color.entropic_text_muted))
+            textSize = 11.5f
+            setPadding(0, 0, 0, dp(8))
+        })
+
+        card.addView(makeScrollableButtonRow(TouchControlMode.entries.map { mode ->
+            makeActionButton(mode.label, if (s.touchMode == mode) BtnTone.PRIMARY else BtnTone.OUTLINED) {
+                InteractionStore.save(this, s.copy(touchMode = mode))
+                renderSettingsPane(caps)
+            }
+        }))
+
+        card.addView(makeScrollableButtonRow(listOf(
+            makeActionButton("Speed: ${String.format(Locale.US, "%.2fx", s.trackpadSensitivity)}", BtnTone.TONAL) {
+                val next = when {
+                    s.trackpadSensitivity < 1.1f -> 1.35f
+                    s.trackpadSensitivity < 1.5f -> 1.65f
+                    s.trackpadSensitivity < 2.0f -> 2.20f
+                    s.trackpadSensitivity < 2.7f -> 2.85f
+                    else -> 0.95f
+                }
+                InteractionStore.save(this, s.copy(trackpadSensitivity = next))
+                renderSettingsPane(caps)
+            },
+            makeActionButton("Cam: ${s.cameraLens.uppercase(Locale.US)}", BtnTone.TONAL) {
+                val nextLens = when (s.cameraLens) { "front" -> "back"; "back" -> "off"; else -> "front" }
+                InteractionStore.save(this, s.copy(cameraLens = nextLens))
+                runCatching { File(EntropicContracts.entropicRuntimeDir(this), "cam.cfg").writeText("$nextLens\n") }
+                if (EntropicContracts.isSessionProcessRunning(this)) {
+                    startService(Intent(this, EntropicSessionService::class.java).apply {
+                        action = EntropicContracts.ACTION_UPDATE_CAMERA
+                        putExtra(EntropicContracts.EXTRA_CAMERA_LENS, nextLens)
+                    })
+                }
+                renderSettingsPane(caps)
+            },
+            makeActionButton("Grant Cam/Wi-Fi/BT", BtnTone.OUTLINED) { requestHardwarePermissions() },
+            makeActionButton("Wi-Fi Sheet", BtnTone.OUTLINED) { HostRadioBridge.openWifiPanel(this) },
+            makeActionButton("Bluetooth", BtnTone.OUTLINED) { HostRadioBridge.openBluetoothSettings(this) }
+        )))
+
+        card.addView(CheckBox(this).apply {
+            text = "4-finger bonk toggles keyboard (never auto-pops on text boxes)"
+            isChecked = s.fourFingerKeyboard
+            setTextColor(ContextCompat.getColor(context, R.color.entropic_text_primary))
+            textSize = 12.5f
+            setOnCheckedChangeListener { _, checked ->
+                InteractionStore.save(this@ConsoleActivity, InteractionStore.load(this@ConsoleActivity).copy(fourFingerKeyboard = checked))
+            }
+        })
+        card.addView(CheckBox(this).apply {
+            text = "Show ESC / TAB / CTRL / ALT / Arrow strip above keyboard"
+            isChecked = s.showModifierStrip
+            setTextColor(ContextCompat.getColor(context, R.color.entropic_text_primary))
+            textSize = 12.5f
+            setOnCheckedChangeListener { _, checked ->
+                InteractionStore.save(this@ConsoleActivity, InteractionStore.load(this@ConsoleActivity).copy(showModifierStrip = checked))
+            }
+        })
+        card.addView(CheckBox(this).apply {
+            text = "Natural 2-finger scrolling"
+            isChecked = s.naturalScroll
+            setTextColor(ContextCompat.getColor(context, R.color.entropic_text_primary))
+            textSize = 12.5f
+            setOnCheckedChangeListener { _, checked ->
+                InteractionStore.save(this@ConsoleActivity, InteractionStore.load(this@ConsoleActivity).copy(naturalScroll = checked))
+            }
+        })
+        card.addView(CheckBox(this).apply {
+            text = "Single-finger tap to click"
+            isChecked = s.tapToClick
+            setTextColor(ContextCompat.getColor(context, R.color.entropic_text_primary))
+            textSize = 12.5f
+            setOnCheckedChangeListener { _, checked ->
+                InteractionStore.save(this@ConsoleActivity, InteractionStore.load(this@ConsoleActivity).copy(tapToClick = checked))
+            }
+        })
+        container.addView(card)
+    }
+
+    private fun addFolderMountsCard(container: LinearLayout, activeDef: DistroDefinition, caps: DeviceCaps) {
+        val cfg = prefs.getDistroConfig(activeDef.id, activeDef.defaultDe)
+        val card = makeCardLayout()
+        card.addView(sectionHeader("Android Folder Mounts (${cfg.customLabel.ifBlank { activeDef.displayName }})"))
+        card.addView(TextView(this).apply {
+            text = "Expose specific Android folders straight into Home (/home/entropic) or /mnt via PRoot bind mounts. Changes apply on next desktop start."
+            setTextColor(ContextCompat.getColor(context, R.color.entropic_text_secondary))
+            textSize = 12f
+            setPadding(0, 0, 0, dp(8))
+        })
+
+        if (cfg.customMounts.isEmpty()) {
+            card.addView(TextView(this).apply {
+                text = "No custom folders added yet (default /sdcard mount remains active)."
+                setTextColor(ContextCompat.getColor(context, R.color.entropic_text_muted))
+                textSize = 12f
+                setPadding(0, 0, 0, dp(8))
+            })
+        } else {
+            cfg.customMounts.forEachIndexed { idx, rule ->
+                val row = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    setBackgroundColor(ContextCompat.getColor(context, R.color.entropic_bg))
+                    setPadding(dp(10), dp(6), dp(8), dp(6))
+                    layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(6) }
+                }
+                row.addView(TextView(this).apply {
+                    layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                    text = "${rule.hostPath}\n  -> ${rule.guestPath()}"
+                    setTextColor(ContextCompat.getColor(context, R.color.entropic_text_primary))
+                    textSize = 11.5f
+                })
+                row.addView(makeActionButton("Remove", BtnTone.DANGER) {
+                    prefs.updateDistroConfig(activeDef.id, activeDef.defaultDe) { cur ->
+                        cur.copy(customMounts = cur.customMounts.filterIndexed { i, _ -> i != idx })
+                    }
+                    renderSettingsPane(caps)
+                })
+                card.addView(row)
+            }
+        }
+
+        card.addView(makeScrollableButtonRow(listOf(
+            makeActionButton("Pick Android Folder", BtnTone.PRIMARY) {
+                runCatching { folderPickerLauncher.launch(null) }
+                    .onFailure { promptManualFolderPath() }
+            },
+            makeActionButton("Type Path", BtnTone.OUTLINED) { promptManualFolderPath() }
+        )))
+        container.addView(card)
+    }
+
+    private fun handlePickedFolderUri(uri: Uri) {
+        val docId = runCatching { DocumentsContract.getTreeDocumentId(uri) }.getOrNull().orEmpty()
+        val resolvedPath = when {
+            docId.startsWith("primary:") -> {
+                val sub = docId.removePrefix("primary:").trim('/')
+                if (sub.isEmpty()) "/storage/emulated/0" else "/storage/emulated/0/$sub"
+            }
+            docId.contains(":") -> {
+                val vol = docId.substringBefore(':')
+                val sub = docId.substringAfter(':').trim('/')
+                if (sub.isEmpty()) "/storage/$vol" else "/storage/$vol/$sub"
+            }
+            else -> ""
+        }
+        if (resolvedPath.isBlank() || !File(resolvedPath).isDirectory) {
+            Toast.makeText(this, "Could not map folder URI directly; enter path manually.", Toast.LENGTH_LONG).show()
+            promptManualFolderPath(resolvedPath)
+            return
+        }
+        promptMountDestination(resolvedPath)
+    }
+
+    private fun promptManualFolderPath(prefill: String = "/storage/emulated/0/Download") {
+        val input = EditText(this).apply {
+            setText(prefill)
+            hint = "/storage/emulated/0/Projects"
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Android Folder Path")
+            .setView(input)
+            .setPositiveButton("Next") { _, _ ->
+                val p = input.text.toString().trim()
+                if (p.isNotBlank() && File(p).isDirectory) {
+                    promptMountDestination(p)
+                } else {
+                    Toast.makeText(this, "Folder not found: $p", Toast.LENGTH_LONG).show()
+                }
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun promptMountDestination(hostPath: String) {
+        val activeDef = activeDistroDef()
+        val defaultName = File(hostPath).name.ifBlank { "android" }
+        val layout = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(12), dp(20), dp(4))
+        }
+        layout.addView(TextView(this).apply {
+            text = "Source: $hostPath"
+            textSize = 12f
+        })
+        val nameInput = EditText(this).apply {
+            hint = "Folder name inside Linux"
+            setText(defaultName)
+        }
+        layout.addView(nameInput)
+        AlertDialog.Builder(this)
+            .setTitle("Where Should This Mount?")
+            .setView(layout)
+            .setPositiveButton("Mount in Home") { _, _ ->
+                saveFolderMount(activeDef, hostPath, MountTargetRoot.HOME, nameInput.text.toString())
+            }
+            .setNeutralButton("Mount in /mnt") { _, _ ->
+                saveFolderMount(activeDef, hostPath, MountTargetRoot.MNT, nameInput.text.toString())
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun saveFolderMount(def: DistroDefinition, hostPath: String, root: MountTargetRoot, rawName: String) {
+        val rule = FolderMountRule(hostPath = hostPath, targetRoot = root, mountName = rawName.ifBlank { File(hostPath).name })
+        prefs.updateDistroConfig(def.id, def.defaultDe) { cur ->
+            val filtered = cur.customMounts.filterNot { it.hostPath == rule.hostPath && it.targetRoot == rule.targetRoot }
+            cur.copy(customMounts = filtered + rule)
+        }
+        Toast.makeText(this, "Added mount -> ${rule.guestPath()}", Toast.LENGTH_LONG).show()
+        refreshAllUi()
+    }
+
+    private fun requestHardwarePermissions() {
+        val perms = mutableListOf(Manifest.permission.CAMERA, Manifest.permission.ACCESS_FINE_LOCATION)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            perms += Manifest.permission.BLUETOOTH_CONNECT
+            perms += Manifest.permission.BLUETOOTH_SCAN
+        }
+        hwPermLauncher.launch(perms.toTypedArray())
+    }
+
+    private fun togglePauseFromConsole() {
+        val phase = EntropicContracts.readSessionPhase(this)
+        val isPaused = (phase == EntropicSessionService.PHASE_PAUSED)
+        startService(Intent(this, EntropicSessionService::class.java).apply {
+            action = if (isPaused) EntropicContracts.ACTION_RESUME_SESSION else EntropicContracts.ACTION_PAUSE_SESSION
+        })
+        appendShellLine(if (isPaused) "[SYSTEM] Resuming Linux session..." else "[SYSTEM] Pausing Linux session (RAM preserved)...")
+        window.decorView.postDelayed({ refreshAllUi() }, 350L)
+    }
+
+    private fun sendGracefulShutdownFromConsole() {
+        startService(Intent(this, EntropicSessionService::class.java).apply {
+            action = EntropicContracts.ACTION_GRACEFUL_SHUTDOWN
+        })
+        appendShellLine("[SYSTEM] Graceful shutdown initiated (syncing guest filesystem)...")
+        Toast.makeText(this, "Shutting down Linux safely...", Toast.LENGTH_SHORT).show()
+        window.decorView.postDelayed({ refreshAllUi() }, 800L)
+    }
+
+    private fun addLiveSessionBar(container: LinearLayout) {
+        if (!EntropicContracts.isSessionProcessRunning(this)) return
+        val stateFile = File(EntropicContracts.entropicRuntimeDir(this), EntropicSessionService.ACTIVE_STATE_FILE)
+        val stateObj = if (stateFile.isFile) runCatching { org.json.JSONObject(stateFile.readText()) }.getOrNull() else null
+        val phase = stateObj?.optString("session_phase")?.takeIf { it.isNotBlank() } ?: EntropicContracts.readSessionPhase(this)
+        if (phase == EntropicSessionService.PHASE_STOPPED) return
+        val distroId = stateObj?.optString("distro_id").orEmpty().ifBlank { prefs.getGlobalSettings().activeDistroId }
+        val def = catalog.findById(distroId)
+        val cfg = def?.let { prefs.getDistroConfig(it.id, it.defaultDe) }
+        val label = cfg?.customLabel?.ifBlank { def.displayName } ?: stateObj?.optString("distro_name").orEmpty().ifBlank { distroId }
+        val isPaused = (phase == EntropicSessionService.PHASE_PAUSED)
+
+        val bar = makeCardLayout()
+        bar.addView(TextView(this).apply {
+            text = "$label • ${phase.lowercase().replaceFirstChar { it.uppercase() }}"
+            setTextColor(ContextCompat.getColor(context, if (isPaused) R.color.entropic_amber else R.color.entropic_emerald))
+            textSize = 13.5f
+            setTypeface(null, Typeface.BOLD)
+        })
+        bar.addView(makeScrollableButtonRow(listOf(
+            makeActionButton("Open Window", BtnTone.PRIMARY) {
+                startActivity(Intent(this, DesktopActivity::class.java).apply {
+                    putExtra(EntropicContracts.EXTRA_DISTRO_ID, distroId)
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                })
+            },
+            makeActionButton(if (isPaused) "Resume" else "Pause", BtnTone.TONAL) { togglePauseFromConsole() },
+            makeActionButton("Shutdown", BtnTone.DANGER) { sendGracefulShutdownFromConsole() }
+        )))
+        container.addView(bar)
+    }
+
+    private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
+
+    private fun readBatteryOrSocTempC(): String = runCatching {
+        val intent = registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+        val tenths = intent?.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, -1) ?: -1
+        if (tenths > 0) "${tenths / 10.0}°C" else "N/A"
+    }.getOrDefault("N/A")
+}

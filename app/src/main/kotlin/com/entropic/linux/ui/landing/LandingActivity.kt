@@ -1,0 +1,506 @@
+package com.entropic.linux.ui.landing
+
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.content.res.Configuration
+import android.graphics.BitmapFactory
+import android.graphics.Color
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
+import android.os.BatteryManager
+import android.os.Bundle
+import android.os.Environment
+import android.view.Gravity
+import android.view.View
+import android.view.ViewGroup
+import android.widget.ImageView
+import android.widget.LinearLayout
+import android.widget.ScrollView
+import android.widget.TextView
+import android.widget.Toast
+import androidx.appcompat.app.AlertDialog
+import androidx.appcompat.app.AppCompatActivity
+import androidx.core.content.ContextCompat
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.lifecycle.lifecycleScope
+import com.entropic.linux.EntropicContracts
+import com.entropic.linux.data.DistroCatalog
+import com.entropic.linux.data.DistroDefinition
+import com.entropic.linux.data.LaunchMode
+import com.entropic.linux.data.PrefsStore
+import com.entropic.linux.deploy.AliasManager
+import com.entropic.linux.runtime.EntropicSessionService
+import com.entropic.linux.runtime.HardwareProbe
+import com.entropic.linux.runtime.InteractionStore
+import com.entropic.linux.ui.console.ConsoleActivity
+import com.entropic.linux.ui.console.DistroIconCustomizer
+import com.entropic.linux.ui.desktop.DesktopActivity
+import org.json.JSONObject
+import java.io.File
+
+class LandingActivity : AppCompatActivity() {
+
+    private lateinit var prefs: PrefsStore
+    private lateinit var catalog: DistroCatalog
+    private lateinit var aliasManager: AliasManager
+    private lateinit var hardwareProbe: HardwareProbe
+
+    private lateinit var rootLayout: LinearLayout
+    private lateinit var bodyHost: LinearLayout
+    private lateinit var tvTelemetry: TextView
+    private lateinit var sessionBarHost: LinearLayout
+
+    private var receiverRegistered = false
+    private val sessionReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) { renderLaunchpad() }
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        WindowCompat.setDecorFitsSystemWindows(window, false)
+        prefs = PrefsStore(this)
+        catalog = DistroCatalog(this)
+        aliasManager = AliasManager(this, catalog, prefs)
+        hardwareProbe = HardwareProbe(this)
+
+        if (!prefs.getGlobalSettings().onboardingComplete) {
+            startActivity(Intent(this, OnboardingActivity::class.java))
+            finish()
+            return
+        }
+
+        buildShell()
+        renderLaunchpad()
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        renderLaunchpad()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        if (!receiverRegistered) {
+            runCatching {
+                ContextCompat.registerReceiver(
+                    this, sessionReceiver,
+                    IntentFilter(EntropicContracts.ACTION_SESSION_STATE_CHANGED),
+                    ContextCompat.RECEIVER_NOT_EXPORTED
+                )
+                receiverRegistered = true
+            }
+        }
+        renderLaunchpad()
+    }
+
+    override fun onPause() {
+        if (receiverRegistered) {
+            runCatching { unregisterReceiver(sessionReceiver) }
+            receiverRegistered = false
+        }
+        super.onPause()
+    }
+
+    private fun buildShell() {
+        rootLayout = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Color.parseColor("#080C12"))
+        }
+
+        val header = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(20), dp(14), dp(20), dp(10))
+        }
+        val titleCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        titleCol.addView(TextView(this).apply {
+            text = "ENTROPIC LINUX"
+            textSize = 18f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Color.parseColor("#F8FAFC"))
+        })
+        tvTelemetry = TextView(this).apply {
+            textSize = 12f
+            setTextColor(Color.parseColor("#00E5FF"))
+        }
+        titleCol.addView(tvTelemetry)
+        header.addView(titleCol)
+
+        // Temporary Review Dump pill for final pre-release check (stripped in final build)
+        header.addView(TextView(this).apply {
+            text = "Review Dump"
+            textSize = 11f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Color.parseColor("#94A3B8"))
+            background = cardDrawable("#121A26", "#24354D", 14)
+            setPadding(dp(10), dp(6), dp(10), dp(6))
+            setOnClickListener { exportReviewDump() }
+        })
+        rootLayout.addView(header)
+
+        sessionBarHost = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), 0, dp(20), dp(6))
+        }
+        rootLayout.addView(sessionBarHost)
+
+        bodyHost = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            setPadding(dp(20), dp(8), dp(20), dp(24))
+        }
+        val scroll = ScrollView(this).apply {
+            isFillViewport = true
+            addView(bodyHost)
+        }
+        rootLayout.addView(scroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+
+        ViewCompat.setOnApplyWindowInsetsListener(rootLayout) { v, insets ->
+            val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout())
+            v.setPadding(bars.left, bars.top, bars.right, bars.bottom)
+            insets
+        }
+        setContentView(rootLayout)
+    }
+
+    private fun renderLaunchpad() {
+        val caps = hardwareProbe.probe()
+        val gpuTag = when { caps.kgslRw -> "Adreno GPU"; caps.maliRw -> "Mali GPU"; else -> "2D Mode" }
+        val sessionAlive = EntropicContracts.isSessionProcessRunning(this)
+        val phase = if (sessionAlive) EntropicContracts.readSessionPhase(this) else EntropicSessionService.PHASE_STOPPED
+        val stateWord = when {
+            !sessionAlive || phase == EntropicSessionService.PHASE_STOPPED -> "Ready"
+            phase == EntropicSessionService.PHASE_PAUSED -> "Paused"
+            phase == EntropicSessionService.PHASE_STOPPING -> "Stopping"
+            else -> "Running"
+        }
+        tvTelemetry.text = "$stateWord • $gpuTag • ${readTempC()}"
+
+        renderLiveSessionBar(sessionAlive, phase)
+
+        bodyHost.removeAllViews()
+        val isLandscape = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
+        val distrosSection = buildInstalledDistrosSection(sessionAlive, phase)
+        val padsSection = buildControlPadsSection()
+
+        if (isLandscape) {
+            val split = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+            }
+            split.addView(distrosSection, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.05f).apply { marginEnd = dp(16) })
+            split.addView(padsSection, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+            bodyHost.addView(split)
+        } else {
+            bodyHost.addView(distrosSection, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(18) })
+            bodyHost.addView(padsSection, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        }
+    }
+
+    private fun renderLiveSessionBar(sessionAlive: Boolean, phase: String) {
+        sessionBarHost.removeAllViews()
+        if (!sessionAlive || phase == EntropicSessionService.PHASE_STOPPED) return
+        val stateObj = readActiveSessionJson()
+        val distroId = stateObj?.optString("distro_id").orEmpty().ifBlank { prefs.getGlobalSettings().activeDistroId }
+        val def = catalog.findById(distroId)
+        val label = def?.let { prefs.getDistroConfig(it.id, it.defaultDe).customLabel.ifBlank { it.displayName } } ?: distroId
+        val isPaused = (phase == EntropicSessionService.PHASE_PAUSED)
+
+        val pill = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = cardDrawable(if (isPaused) "#1F1910" else "#0D2229", if (isPaused) "#F59E0B" else "#00E5FF", 16)
+            setPadding(dp(14), dp(10), dp(12), dp(10))
+        }
+        pill.addView(TextView(this).apply {
+            text = "● $label • ${if (isPaused) "Paused" else "Running"}"
+            textSize = 13f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Color.parseColor(if (isPaused) "#FBBF24" else "#7CE8FF"))
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        })
+        pill.addView(miniBtn("Open", "#00E5FF", "#080C12") { openDesktopWindow(distroId) })
+        pill.addView(miniBtn(if (isPaused) "Resume" else "Pause", "#1E293B", "#FBBF24") {
+            startService(Intent(this, EntropicSessionService::class.java).apply {
+                action = if (isPaused) EntropicContracts.ACTION_RESUME_SESSION else EntropicContracts.ACTION_PAUSE_SESSION
+            })
+        })
+        pill.addView(miniBtn("Shutdown", "#3B151E", "#FB7185") {
+            startService(Intent(this, EntropicSessionService::class.java).apply {
+                action = EntropicContracts.ACTION_GRACEFUL_SHUTDOWN
+            })
+            Toast.makeText(this, "Shutting down safely...", Toast.LENGTH_SHORT).show()
+        })
+        sessionBarHost.addView(pill)
+    }
+
+    private fun buildInstalledDistrosSection(sessionAlive: Boolean, phase: String): LinearLayout {
+        val section = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+        }
+        section.addView(TextView(this).apply {
+            text = "INSTALLED SYSTEMS"
+            textSize = 11.5f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Color.parseColor("#64748B"))
+            gravity = Gravity.CENTER
+            setPadding(0, 0, 0, dp(10))
+        })
+
+        val installed = catalog.allDistros().filter { def ->
+            val cfg = prefs.getDistroConfig(def.id, def.defaultDe)
+            cfg.isDeployed && EntropicContracts.isDistroFilesystemReady(this, def.id)
+        }
+
+        if (installed.isEmpty()) {
+            val emptyCard = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                gravity = Gravity.CENTER
+                background = cardDrawable("#111824", "#1E2D42", 18)
+                setPadding(dp(20), dp(22), dp(20), dp(22))
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+                setOnClickListener { openConsole("DISTROS") }
+            }
+            emptyCard.addView(TextView(this).apply {
+                text = "No Linux System Installed Yet"
+                textSize = 15f; setTypeface(null, Typeface.BOLD); setTextColor(Color.parseColor("#F8FAFC")); gravity = Gravity.CENTER
+            })
+            emptyCard.addView(TextView(this).apply {
+                text = "Tap here or open Distros below to install Devuan 6 or Debian 13."
+                textSize = 12.5f; setTextColor(Color.parseColor("#94A3B8")); gravity = Gravity.CENTER; setPadding(0, dp(4), 0, 0)
+            })
+            section.addView(emptyCard)
+            return section
+        }
+
+        val activeId = readActiveSessionJson()?.optString("distro_id").orEmpty()
+        var i = 0
+        while (i < installed.size) {
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_HORIZONTAL
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(10) }
+            }
+            val first = installed[i]
+            row.addView(buildDistroTile(first, sessionAlive && activeId == first.id, phase),
+                LinearLayout.LayoutParams(dp(152), ViewGroup.LayoutParams.WRAP_CONTENT).apply { if (i + 1 < installed.size) marginEnd = dp(12) })
+            if (i + 1 < installed.size) {
+                val second = installed[i + 1]
+                row.addView(buildDistroTile(second, sessionAlive && activeId == second.id, phase),
+                    LinearLayout.LayoutParams(dp(152), ViewGroup.LayoutParams.WRAP_CONTENT))
+            }
+            section.addView(row)
+            i += 2
+        }
+        return section
+    }
+
+    private fun buildDistroTile(def: DistroDefinition, isActive: Boolean, phase: String): LinearLayout {
+        val cfg = prefs.getDistroConfig(def.id, def.defaultDe)
+        val label = cfg.customLabel.ifBlank { def.displayName }
+        val stroke = when {
+            isActive && phase == EntropicSessionService.PHASE_PAUSED -> "#F59E0B"
+            isActive -> "#00E5FF"
+            else -> "#1E2D42"
+        }
+        return LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            background = cardDrawable("#111824", stroke, 20)
+            setPadding(dp(14), dp(16), dp(14), dp(14))
+            setOnClickListener { handleDistroTileTap(def) }
+            setOnLongClickListener {
+                DistroIconCustomizer.show(this@LandingActivity, lifecycleScope, def, prefs, aliasManager) { renderLaunchpad() }
+                true
+            }
+            addView(ImageView(context).apply {
+                val customIcon = AliasManager.customIconFile(context, def.id)
+                val bmp = if (customIcon.isFile) runCatching { BitmapFactory.decodeFile(customIcon.absolutePath) }.getOrNull() else null
+                if (bmp != null) setImageBitmap(bmp) else setImageResource(def.iconResId)
+                scaleType = ImageView.ScaleType.FIT_CENTER
+                layoutParams = LinearLayout.LayoutParams(dp(50), dp(50)).apply { bottomMargin = dp(8) }
+            })
+            addView(TextView(context).apply {
+                text = label
+                textSize = 13.5f
+                setTypeface(null, Typeface.BOLD)
+                setTextColor(Color.parseColor("#F8FAFC"))
+                gravity = Gravity.CENTER
+                maxLines = 1
+            })
+            addView(TextView(context).apply {
+                text = when {
+                    isActive && phase == EntropicSessionService.PHASE_PAUSED -> "Paused • Tap to open"
+                    isActive -> "Running • Tap to open"
+                    else -> "Tap to launch"
+                }
+                textSize = 11f
+                setTextColor(Color.parseColor(if (isActive) "#00E5FF" else "#64748B"))
+                gravity = Gravity.CENTER
+            })
+        }
+    }
+
+    private fun buildControlPadsSection(): LinearLayout {
+        val section = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+        }
+        section.addView(TextView(this).apply {
+            text = "CONTROL PADS"
+            textSize = 11.5f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Color.parseColor("#64748B"))
+            gravity = Gravity.CENTER
+            setPadding(0, 0, 0, dp(10))
+        })
+
+        val s = InteractionStore.load(this)
+        val row1 = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(10) }
+        }
+        row1.addView(controlPad("⬡", "Distros", "Install, Icons & Drawer", "#00E5FF") { openConsole("DISTROS") },
+            LinearLayout.LayoutParams(0, dp(96), 1f).apply { marginEnd = dp(10) })
+        row1.addView(controlPad("◎", "Interaction", "${s.touchMode.label} • Cam • Net", "#38BDF8") { openConsole("SETTINGS") },
+            LinearLayout.LayoutParams(0, dp(96), 1f))
+        section.addView(row1)
+
+        val row2 = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        }
+        row2.addView(controlPad("⚡", "Health & Logs", "Optimizer & Shell", "#10B981") { openConsole("HARDWARE") },
+            LinearLayout.LayoutParams(0, dp(96), 1f).apply { marginEnd = dp(10) })
+        row2.addView(controlPad("⚙", "Settings", "GPU, Display & Mounts", "#A78BFA") { openConsole("SETTINGS") },
+            LinearLayout.LayoutParams(0, dp(96), 1f))
+        section.addView(row2)
+        return section
+    }
+
+    private fun controlPad(glyph: String, title: String, sub: String, accentHex: String, onClick: () -> Unit): LinearLayout {
+        return LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = cardDrawable("#111824", "#1E2D42", 18)
+            setPadding(dp(16), dp(14), dp(14), dp(14))
+            setOnClickListener { onClick() }
+            addView(TextView(context).apply {
+                text = glyph; textSize = 18f; setTextColor(Color.parseColor(accentHex))
+            })
+            addView(TextView(context).apply {
+                text = title; textSize = 14.5f; setTypeface(null, Typeface.BOLD); setTextColor(Color.parseColor("#F8FAFC"))
+                setPadding(0, dp(4), 0, dp(2))
+            })
+            addView(TextView(context).apply {
+                text = sub; textSize = 11f; setTextColor(Color.parseColor("#94A3B8")); maxLines = 1
+            })
+        }
+    }
+
+    private fun handleDistroTileTap(def: DistroDefinition) {
+        val sessionAlive = EntropicContracts.isSessionProcessRunning(this)
+        val activeId = readActiveSessionJson()?.optString("distro_id").orEmpty()
+        if (sessionAlive && activeId.isNotBlank() && activeId != def.id) {
+            AlertDialog.Builder(this)
+                .setTitle("Switch Active System?")
+                .setMessage("Another Linux system ($activeId) is currently active. Gracefully shut it down and launch ${def.displayName}?")
+                .setPositiveButton("Switch") {
+                    _, _ ->
+                    startService(Intent(this, EntropicSessionService::class.java).apply {
+                        action = EntropicContracts.ACTION_GRACEFUL_SHUTDOWN
+                    })
+                    rootLayout.postDelayed({ launchDistroDirect(def) }, 900L)
+                }
+                .setNegativeButton("Cancel", null)
+                .show()
+            return
+        }
+        launchDistroDirect(def)
+    }
+
+    private fun launchDistroDirect(def: DistroDefinition) {
+        prefs.updateGlobalSettings { it.copy(activeDistroId = def.id) }
+        ContextCompat.startForegroundService(this, Intent(this, EntropicSessionService::class.java).apply {
+            action = EntropicContracts.ACTION_START_SESSION
+            putExtra(EntropicContracts.EXTRA_DISTRO_ID, def.id)
+            putExtra(EntropicSessionService.EXTRA_LAUNCH_MODE, LaunchMode.DESKTOP.wireValue)
+        })
+        openDesktopWindow(def.id)
+    }
+
+    private fun openDesktopWindow(distroId: String) {
+        startActivity(Intent(this, DesktopActivity::class.java).apply {
+            putExtra(EntropicContracts.EXTRA_DISTRO_ID, distroId)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+        })
+    }
+
+    private fun openConsole(startTab: String) {
+        startActivity(Intent(this, ConsoleActivity::class.java).apply {
+            putExtra(EntropicContracts.EXTRA_START_TAB, startTab)
+            addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP)
+        })
+    }
+
+    private fun exportReviewDump() {
+        val out = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "entropic-final-review.txt")
+        val g = prefs.getGlobalSettings()
+        val inter = InteractionStore.load(this)
+        val sessionLog = File(EntropicContracts.logsDir(this), EntropicContracts.FILE_SESSION_LOG)
+        val text = buildString {
+            appendLine("=== ENTROPIC LINUX — PRE-FINAL REVIEW DUMP ===")
+            appendLine("OnboardingComplete=${g.onboardingComplete} | SaveLogs=${g.saveLogsEnabled} | LogPath=${g.logFolderPath}")
+            appendLine("Hardware=${g.hardwareBaselineSummary}")
+            appendLine("Interaction=${inter.touchMode.wire} speed=${inter.trackpadSensitivity} 4f=${inter.fourFingerKeyboard} cam=${inter.cameraLens}")
+            appendLine("SessionRunning=${EntropicContracts.isSessionProcessRunning(this@LandingActivity)} | DisplayRunning=${EntropicContracts.isDisplayProcessRunning(this@LandingActivity)} | Phase=${EntropicContracts.readSessionPhase(this@LandingActivity)}")
+            appendLine("--- Session Log Tail ---")
+            if (sessionLog.isFile) sessionLog.readLines().takeLast(60).forEach { appendLine(it) } else appendLine("(none)")
+        }
+        runCatching {
+            out.writeText(text)
+            Toast.makeText(this, "Saved Downloads/entropic-final-review.txt", Toast.LENGTH_LONG).show()
+        }.onFailure {
+            Toast.makeText(this, "Dump failed: ${it.message}", Toast.LENGTH_LONG).show()
+        }
+    }
+
+    private fun readActiveSessionJson(): JSONObject? {
+        val f = File(EntropicContracts.entropicRuntimeDir(this), EntropicSessionService.ACTIVE_STATE_FILE)
+        if (!f.isFile) return null
+        return runCatching { JSONObject(f.readText()) }.getOrNull()
+    }
+
+    private fun miniBtn(label: String, bgHex: String, fgHex: String, onClick: () -> Unit): TextView = TextView(this).apply {
+        text = label; textSize = 11.5f; setTypeface(null, Typeface.BOLD)
+        setTextColor(Color.parseColor(fgHex))
+        background = cardDrawable(bgHex, bgHex, 10)
+        setPadding(dp(10), dp(6), dp(10), dp(6))
+        layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { marginStart = dp(6) }
+        setOnClickListener { onClick() }
+    }
+
+    private fun cardDrawable(fillHex: String, strokeHex: String, radiusDp: Int) = GradientDrawable().apply {
+        shape = GradientDrawable.RECTANGLE
+        cornerRadius = dp(radiusDp).toFloat()
+        setColor(Color.parseColor(fillHex))
+        setStroke(dp(1), Color.parseColor(strokeHex))
+    }
+
+    private fun readTempC(): String = runCatching {
+        val intent = registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+        val tenths = intent?.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, -1) ?: -1
+        if (tenths > 0) "${tenths / 10.0}°C" else "N/A"
+    }.getOrDefault("N/A")
+
+    private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
+}

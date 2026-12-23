@@ -1,0 +1,941 @@
+package com.entropic.linux.ui.desktop
+
+import android.Manifest
+import android.app.ActivityManager
+import android.content.BroadcastReceiver
+import android.content.ComponentName
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.content.ServiceConnection
+import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.PixelFormat
+import android.graphics.Typeface
+import android.os.Build
+import android.os.Bundle
+import android.os.Handler
+import android.os.IBinder
+import android.os.Looper
+import android.view.Gravity
+import android.view.KeyEvent
+import android.view.SurfaceHolder
+import android.view.SurfaceView
+import android.view.View
+import android.view.ViewGroup
+import android.view.WindowInsets
+import android.view.WindowInsetsController
+import android.view.inputmethod.InputMethodManager
+import android.widget.Button
+import android.widget.FrameLayout
+import android.widget.LinearLayout
+import android.widget.TextView
+import android.widget.Toast
+import androidx.appcompat.app.AlertDialog
+import androidx.appcompat.app.AppCompatActivity
+import androidx.core.app.ActivityCompat
+import androidx.core.content.ContextCompat
+import com.entropic.linux.EntropicContracts
+import com.entropic.linux.R
+import com.entropic.linux.data.DesktopFlavor
+import com.entropic.linux.data.DistroCatalog
+import com.entropic.linux.data.GpuPipe
+import com.entropic.linux.data.LaunchMode
+import com.entropic.linux.data.PrefsStore
+import com.entropic.linux.deploy.AliasManager
+import com.entropic.linux.runtime.EntropicDisplayBridge
+import com.entropic.linux.runtime.EntropicGlRenderer
+import com.entropic.linux.runtime.EntropicImeSinkView
+import com.entropic.linux.runtime.EntropicPointerEngine
+import com.entropic.linux.runtime.EntropicSessionService
+import com.entropic.linux.runtime.HostRadioBridge
+import com.entropic.linux.runtime.InteractionSettings
+import com.entropic.linux.runtime.InteractionStore
+import com.entropic.linux.runtime.TouchControlMode
+import com.entropic.linux.runtime.X11KeyTranslator
+import com.entropic.linux.ui.console.ConsoleActivity
+import org.json.JSONObject
+import java.io.File
+
+class DesktopActivity : AppCompatActivity() {
+
+    private lateinit var desktopSurfaceHost: FrameLayout
+    private lateinit var desktopFallbackOverlay: LinearLayout
+    private lateinit var tvFallbackTitle: TextView
+    private lateinit var tvFallbackDetail: TextView
+    private lateinit var hudTriggerZone: View
+    private lateinit var desktopHudBar: LinearLayout
+    private lateinit var tvHudDistro: TextView
+    private lateinit var btnHudDpiCycle: Button
+    private lateinit var btnHudSafeReboot: Button
+    private lateinit var btnHudConsole: Button
+    private lateinit var btnHudShutdown: Button
+
+    private lateinit var prefs: PrefsStore
+    private lateinit var catalog: DistroCatalog
+    private lateinit var displayBridge: EntropicDisplayBridge
+    private lateinit var glRenderer: EntropicGlRenderer
+    private lateinit var pointerEngine: EntropicPointerEngine
+    private lateinit var imeSink: EntropicImeSinkView
+
+    private var interaction: InteractionSettings = InteractionSettings()
+    private var surfaceView: SurfaceView? = null
+    private var btnHudInput: Button? = null
+    private var btnHudCam: Button? = null
+    private var btnHudKb: Button? = null
+    private var btnHudPause: Button? = null
+    private var pausedOverlay: LinearLayout? = null
+    private var tvPausedTitle: TextView? = null
+    private var tvPausedDetail: TextView? = null
+    private var imeModifierBar: LinearLayout? = null
+    private var oneHandPill: LinearLayout? = null
+    private var btnModCtrl: Button? = null
+    private var btnModAlt: Button? = null
+
+    private var stickyCtrl = false
+    private var stickyAlt = false
+    private var imeCurrentlyVisible = false
+    private var serviceBound = false
+    private var stateReceiverRegistered = false
+    private var distroId: String = "devuan_excalibur"
+    private var lastTriggerTapMs: Long = 0L
+    private var liveFramesReceived = false
+    private var lastFrameSeq: Long = 0L
+    private var currentPhase: String = EntropicSessionService.PHASE_BOOTING
+
+    private val uiHandler = Handler(Looper.getMainLooper())
+    private val refreshTask = object : Runnable {
+        override fun run() {
+            refreshStatus()
+            uiHandler.postDelayed(this, 1000L)
+        }
+    }
+
+    private val sessionStateReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            val phase = intent?.getStringExtra(EntropicContracts.EXTRA_SESSION_PHASE).orEmpty()
+            if (phase.isNotBlank()) applyPhaseUi(phase)
+            refreshStatus()
+        }
+    }
+
+    private val sessionConnection = object : ServiceConnection {
+        override fun onServiceConnected(name: ComponentName?, service: IBinder?) {
+            refreshStatus()
+        }
+        override fun onServiceDisconnected(name: ComponentName?) {
+            refreshStatus()
+        }
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        window.decorView.setBackgroundColor(Color.parseColor("#0B0F14"))
+        setContentView(R.layout.activity_desktop)
+
+        desktopSurfaceHost = findViewById(R.id.desktopSurfaceHost)
+        desktopFallbackOverlay = findViewById(R.id.desktopFallbackOverlay)
+        tvFallbackTitle = findViewById(R.id.tvFallbackTitle)
+        tvFallbackDetail = findViewById(R.id.tvFallbackDetail)
+        hudTriggerZone = findViewById(R.id.hudTriggerZone)
+        desktopHudBar = findViewById(R.id.desktopHudBar)
+        tvHudDistro = findViewById(R.id.tvHudDistro)
+        btnHudDpiCycle = findViewById(R.id.btnHudDpiCycle)
+        btnHudSafeReboot = findViewById(R.id.btnHudSafeReboot)
+        btnHudConsole = findViewById(R.id.btnHudConsole)
+        btnHudShutdown = findViewById(R.id.btnHudShutdown)
+
+        prefs = PrefsStore(this)
+        catalog = DistroCatalog(this)
+        interaction = InteractionStore.load(this)
+        distroId = intent.getStringExtra(EntropicContracts.EXTRA_DISTRO_ID)
+        ?.takeIf { it.isNotBlank() }
+        ?: prefs.getGlobalSettings().activeDistroId
+
+        updateTaskDescription()
+
+        displayBridge = EntropicDisplayBridge(this)
+        glRenderer = EntropicGlRenderer(
+            bridge = displayBridge,
+            onFirstFrame = { w, h ->
+                uiHandler.post {
+                    liveFramesReceived = true
+                    if (currentPhase != EntropicSessionService.PHASE_PAUSED && currentPhase != EntropicSessionService.PHASE_STOPPING) {
+                        desktopFallbackOverlay.visibility = View.GONE
+                    }
+                    val pace = if (glRenderer.duplicateOddTicks) "30->60" else "30Hz"
+                    tvHudDistro.text = "${displayDistroName()} • ${w}x${h} • $pace"
+                }
+            },
+            onStats = { seq, _, _ -> lastFrameSeq = seq }
+        )
+
+        pointerEngine = EntropicPointerEngine(this, object : EntropicPointerEngine.Callbacks {
+                override fun mapViewToFb(vx: Float, vy: Float): Pair<Int, Int> =
+                glRenderer.mapViewToFramebuffer(vx, vy)
+                override fun getViewSize(): Pair<Float, Float> =
+                glRenderer.viewWidth to glRenderer.viewHeight
+                override fun getFbSize(): Pair<Int, Int> =
+                glRenderer.lastFbWidth to glRenderer.lastFbHeight
+                override fun getCursorPos(): Pair<Float, Float> =
+                glRenderer.pointerX to glRenderer.pointerY
+                override fun onCursorMove(fx: Int, fy: Int) {
+                    glRenderer.pointerX = fx.toFloat()
+                    glRenderer.pointerY = fy.toFloat()
+                    glRenderer.pointerActive = true
+                    displayBridge.sendMouseMove(fx, fy)
+                }
+                override fun onMouseButton(button: Int, down: Boolean) {
+                    displayBridge.sendMouseButton(button, down)
+                }
+                override fun onFourFingerBonk() {
+                    uiHandler.post { toggleSoftKeyboard() }
+                }
+                override fun onOneHandActionMenu(viewX: Float, viewY: Float) {
+                    uiHandler.post { showOneHandPill(viewX, viewY) }
+                }
+        }).apply { settings = interaction }
+
+        enterImmersiveDesktopMode()
+        mountDisplaySurface()
+        mountImeSinkAndOverlays()
+        setupHudControls()
+        ensureDesktopSessionRunning()
+        serviceBound = bindService(
+            Intent(this, EntropicSessionService::class.java),
+            sessionConnection,
+            Context.BIND_AUTO_CREATE
+        )
+        applyPhaseUi(EntropicContracts.readSessionPhase(this))
+        refreshStatus()
+    }
+
+    private fun displayDistroName(): String {
+        val def = catalog.findById(distroId) ?: return distroId
+        return prefs.getDistroConfig(def.id, def.defaultDe).customLabel.ifBlank { def.displayName }
+    }
+
+    private fun updateTaskDescription() {
+        val def = catalog.findById(distroId)
+        val label = displayDistroName()
+        val customIcon = AliasManager.customIconFile(this, distroId)
+        val bmp = if (customIcon.isFile) {
+            runCatching { BitmapFactory.decodeFile(customIcon.absolutePath) }.getOrNull()
+        } else {
+            drawableToBitmap(def?.iconResId ?: R.drawable.ic_distro_devuan)
+        }
+        val bg = Color.parseColor("#0B0F14")
+        @Suppress("DEPRECATION")
+        val desc = ActivityManager.TaskDescription(label, bmp, bg)
+        setTaskDescription(desc)
+    }
+
+    private fun drawableToBitmap(resId: Int): Bitmap? = runCatching {
+        val dr = ContextCompat.getDrawable(this, resId) ?: return null
+        val w = dr.intrinsicWidth.coerceAtLeast(128)
+        val h = dr.intrinsicHeight.coerceAtLeast(128)
+        val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(bmp)
+        dr.setBounds(0, 0, canvas.width, canvas.height)
+        dr.draw(canvas)
+        bmp
+    }.getOrNull()
+
+    private fun ensureDesktopSessionRunning() {
+        val phase = EntropicContracts.readSessionPhase(this)
+        if (phase == EntropicSessionService.PHASE_PAUSED || phase == EntropicSessionService.PHASE_STOPPING) {
+            applyPhaseUi(phase)
+            return
+        }
+        val def = catalog.findById(distroId)
+        val cfg = prefs.getDistroConfig(distroId, def?.defaultDe ?: DesktopFlavor.XFCE)
+        val rootfsBase = EntropicContracts.distroBaseDir(this, distroId)
+        val fixDe = cfg.deFlavor == DesktopFlavor.LXQT &&
+        !File(rootfsBase, "usr/bin/startlxqt").exists() &&
+        File(rootfsBase, "usr/bin/startxfce4").exists()
+        if (cfg.launchMode == LaunchMode.HEADLESS_WEB || fixDe) {
+            prefs.updateDistroConfig(distroId, def?.defaultDe ?: DesktopFlavor.XFCE) {
+                it.copy(
+                    launchMode = LaunchMode.DESKTOP,
+                    deFlavor = if (fixDe) DesktopFlavor.XFCE else it.deFlavor
+                )
+            }
+        }
+        ContextCompat.startForegroundService(this, Intent(this, EntropicSessionService::class.java).apply {
+                action = EntropicContracts.ACTION_START_SESSION
+                putExtra(EntropicContracts.EXTRA_DISTRO_ID, distroId)
+                putExtra(EntropicSessionService.EXTRA_LAUNCH_MODE, LaunchMode.DESKTOP.wireValue)
+        })
+    }
+
+    private fun applyPhaseUi(phase: String) {
+        currentPhase = phase
+        when (phase) {
+            EntropicSessionService.PHASE_PAUSED -> {
+                glRenderer.setPaused(true)
+                btnHudPause?.text = "Resume"
+                tvPausedTitle?.text = "${displayDistroName()} Paused"
+                tvPausedDetail?.text = "Open apps & RAM state are preserved at ~0% CPU."
+                pausedOverlay?.visibility = View.VISIBLE
+                desktopFallbackOverlay.visibility = View.GONE
+            }
+            EntropicSessionService.PHASE_STOPPING -> {
+                glRenderer.setPaused(true)
+                tvPausedTitle?.text = "Shutting Down Safely..."
+                tvPausedDetail?.text = "Flushing filesystem buffers before exit."
+                pausedOverlay?.visibility = View.VISIBLE
+                desktopFallbackOverlay.visibility = View.GONE
+            }
+            EntropicSessionService.PHASE_STOPPED -> {
+                if (isTaskRoot) finishAndRemoveTask() else finish()
+            }
+            else -> {
+                glRenderer.setPaused(false)
+                btnHudPause?.text = "Pause"
+                pausedOverlay?.visibility = View.GONE
+                if (liveFramesReceived) {
+                    desktopFallbackOverlay.visibility = View.GONE
+                    displayBridge.requestFullRefresh()
+                }
+            }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        intent.getStringExtra(EntropicContracts.EXTRA_DISTRO_ID)
+        ?.takeIf { it.isNotBlank() }
+        ?.let { distroId = it }
+        updateTaskDescription()
+        ensureDesktopSessionRunning()
+        refreshStatus()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        interaction = InteractionStore.load(this)
+        pointerEngine.settings = interaction
+        btnHudInput?.text = "Input: ${interaction.touchMode.label}"
+        btnHudCam?.text = formatCamLabel(interaction.cameraLens)
+        updateTaskDescription()
+        if (!stateReceiverRegistered) {
+            runCatching {
+                ContextCompat.registerReceiver(
+                    this,
+                    sessionStateReceiver,
+                    IntentFilter(EntropicContracts.ACTION_SESSION_STATE_CHANGED),
+                    ContextCompat.RECEIVER_NOT_EXPORTED
+                )
+                stateReceiverRegistered = true
+            }
+        }
+        displayBridge.start()
+        applyPhaseUi(EntropicContracts.readSessionPhase(this))
+        uiHandler.post(refreshTask)
+    }
+
+    override fun onPause() {
+        uiHandler.removeCallbacks(refreshTask)
+        if (stateReceiverRegistered) {
+            runCatching { unregisterReceiver(sessionStateReceiver) }
+            stateReceiverRegistered = false
+        }
+        pointerEngine.releaseAllButtons()
+        hideSoftKeyboard()
+        super.onPause()
+    }
+
+    override fun onDestroy() {
+        uiHandler.removeCallbacks(refreshTask)
+        if (stateReceiverRegistered) {
+            runCatching { unregisterReceiver(sessionStateReceiver) }
+            stateReceiverRegistered = false
+        }
+        pointerEngine.releaseAllButtons()
+        glRenderer.detach()
+        displayBridge.stop()
+        if (serviceBound) {
+            runCatching { unbindService(sessionConnection) }
+            serviceBound = false
+        }
+        super.onDestroy()
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus && !imeCurrentlyVisible) enterImmersiveDesktopMode()
+    }
+
+    private fun enterImmersiveDesktopMode() {
+        window.insetsController?.let { controller ->
+            controller.hide(WindowInsets.Type.statusBars() or WindowInsets.Type.navigationBars())
+            controller.systemBarsBehavior = WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+        }
+    }
+
+    private fun mountDisplaySurface() {
+        val sv = SurfaceView(this).apply {
+            isFocusable = false
+            isFocusableInTouchMode = false
+            holder.setFormat(PixelFormat.RGBA_8888)
+            holder.addCallback(object : SurfaceHolder.Callback {
+                    override fun surfaceCreated(holder: SurfaceHolder) {
+                        val r = holder.surfaceFrame
+                        glRenderer.attach(holder.surface, r.width().coerceAtLeast(1), r.height().coerceAtLeast(1))
+                    }
+                    override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
+                        glRenderer.resize(width, height)
+                    }
+                    override fun surfaceDestroyed(holder: SurfaceHolder) {
+                        glRenderer.detach()
+                    }
+            })
+            setOnTouchListener { _, ev ->
+                hideOneHandPill()
+                pointerEngine.handleTouchEvent(ev)
+            }
+            setOnGenericMotionListener { _, ev -> pointerEngine.handleGenericMotion(ev) }
+        }
+        surfaceView = sv
+        desktopSurfaceHost.removeAllViews()
+        desktopSurfaceHost.addView(
+            sv,
+            FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT)
+        )
+        desktopFallbackOverlay.visibility = if (liveFramesReceived) View.GONE else View.VISIBLE
+    }
+
+    private fun mountImeSinkAndOverlays() {
+        imeSink = EntropicImeSinkView(
+            context = this,
+            onCommitString = { text -> sendCommittedText(text) },
+            onBackspaceCount = { count -> repeat(count) { pulseEvdev(X11KeyTranslator.EVDEV_BACKSPACE) } },
+            onImeKeyEvent = { ev -> forwardKeyEventToX11(ev) }
+        )
+        desktopSurfaceHost.addView(imeSink, FrameLayout.LayoutParams(1, 1))
+
+        val rootFrame = desktopSurfaceHost.parent as? FrameLayout ?: return
+        val d = resources.displayMetrics.density
+
+        // Translucent Paused / Shutting-down overlay with 1-tap Resume & Shutdown
+        val pOverlay = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            setBackgroundColor(Color.parseColor("#D80B0F14"))
+            setPadding((28 * d).toInt(), (24 * d).toInt(), (28 * d).toInt(), (24 * d).toInt())
+            visibility = View.GONE
+            isClickable = true
+            isFocusable = true
+        }
+        val pTitle = TextView(this).apply {
+            text = "${displayDistroName()} Paused"
+            textSize = 18f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Color.parseColor("#7CE8FF"))
+            gravity = Gravity.CENTER
+        }
+        val pDetail = TextView(this).apply {
+            text = "Open apps & RAM state are preserved at ~0% CPU."
+            textSize = 13f
+            setTextColor(Color.parseColor("#CBD5E1"))
+            gravity = Gravity.CENTER
+            setPadding(0, (8 * d).toInt(), 0, (18 * d).toInt())
+        }
+        val pBtns = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+        }
+        fun makeOverlayBtn(label: String, bgHex: String, fgHex: String, act: () -> Unit): Button = Button(this).apply {
+            text = label
+            isAllCaps = false
+            textSize = 13f
+            setBackgroundColor(Color.parseColor(bgHex))
+            setTextColor(Color.parseColor(fgHex))
+            setPadding((18 * d).toInt(), (8 * d).toInt(), (18 * d).toInt(), (8 * d).toInt())
+            setOnClickListener { act() }
+        }
+        pBtns.addView(makeOverlayBtn("Resume", "#00E5FF", "#0B0F14") { sendResume() },
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { marginEnd = (12 * d).toInt() })
+        pBtns.addView(makeOverlayBtn("Manager", "#1E293B", "#E2E8F0") { openManager() },
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { marginEnd = (12 * d).toInt() })
+        pBtns.addView(makeOverlayBtn("Shutdown", "#3B151E", "#FB7185") { sendGracefulShutdown() })
+        pOverlay.addView(pTitle)
+        pOverlay.addView(pDetail)
+        pOverlay.addView(pBtns)
+        rootFrame.addView(pOverlay, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        pausedOverlay = pOverlay
+        tvPausedTitle = pTitle
+        tvPausedDetail = pDetail
+
+        // Floating IME modifier strip above soft keyboard
+        val modBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setBackgroundColor(Color.parseColor("#EE111822"))
+            setPadding((6 * d).toInt(), (4 * d).toInt(), (6 * d).toInt(), (4 * d).toInt())
+            visibility = View.GONE
+        }
+        fun makeModBtn(label: String, onClick: () -> Unit): Button = Button(this).apply {
+            text = label
+            textSize = 11f
+            isAllCaps = false
+            minWidth = 0
+            minimumWidth = 0
+            setTextColor(Color.parseColor("#DCE8F5"))
+            setBackgroundColor(Color.parseColor("#223041"))
+            setPadding((10 * d).toInt(), (2 * d).toInt(), (10 * d).toInt(), (2 * d).toInt())
+            setOnClickListener { onClick() }
+        }
+        val btnLp = { LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, (32 * d).toInt()).apply { marginEnd = (5 * d).toInt() } }
+
+        modBar.addView(makeModBtn("ESC") { pulseEvdev(X11KeyTranslator.EVDEV_ESC) }, btnLp())
+        modBar.addView(makeModBtn("TAB") { pulseEvdev(X11KeyTranslator.EVDEV_TAB) }, btnLp())
+        val ctrlB = makeModBtn("CTRL") {
+            stickyCtrl = !stickyCtrl
+            refreshModifierColors()
+        }
+        btnModCtrl = ctrlB
+        modBar.addView(ctrlB, btnLp())
+        val altB = makeModBtn("ALT") {
+            stickyAlt = !stickyAlt
+            refreshModifierColors()
+        }
+        btnModAlt = altB
+        modBar.addView(altB, btnLp())
+        modBar.addView(makeModBtn("←") { pulseEvdev(X11KeyTranslator.EVDEV_LEFT) }, btnLp())
+        modBar.addView(makeModBtn("↓") { pulseEvdev(X11KeyTranslator.EVDEV_DOWN) }, btnLp())
+        modBar.addView(makeModBtn("↑") { pulseEvdev(X11KeyTranslator.EVDEV_UP) }, btnLp())
+        modBar.addView(makeModBtn("→") { pulseEvdev(X11KeyTranslator.EVDEV_RIGHT) }, btnLp())
+        modBar.addView(makeModBtn("HIDE") { hideSoftKeyboard() }, btnLp())
+
+        val modLp = FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+            gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+        }
+        rootFrame.addView(modBar, modLp)
+        imeModifierBar = modBar
+
+        window.decorView.setOnApplyWindowInsetsListener { v, insets ->
+            val imeVisible = insets.isVisible(WindowInsets.Type.ime())
+            val imeBottom = insets.getInsets(WindowInsets.Type.ime()).bottom
+            if (imeVisible) {
+                imeCurrentlyVisible = true
+                if (interaction.showModifierStrip) {
+                    val lp = modBar.layoutParams as FrameLayout.LayoutParams
+                    lp.bottomMargin = imeBottom + (6 * d).toInt()
+                    modBar.layoutParams = lp
+                    modBar.visibility = View.VISIBLE
+                }
+            } else if (imeCurrentlyVisible) {
+                imeCurrentlyVisible = false
+                imeSink.imeArmed = false
+                imeSink.clearFocus()
+                clearStickyModifiers()
+                modBar.visibility = View.GONE
+                enterImmersiveDesktopMode()
+            }
+            v.onApplyWindowInsets(insets)
+        }
+    }
+
+    private fun sendPause() {
+        toggleHud(forceHide = true)
+        startService(Intent(this, EntropicSessionService::class.java).apply {
+                action = EntropicContracts.ACTION_PAUSE_SESSION
+        })
+    }
+
+    private fun sendResume() {
+        toggleHud(forceHide = true)
+        startService(Intent(this, EntropicSessionService::class.java).apply {
+                action = EntropicContracts.ACTION_RESUME_SESSION
+        })
+    }
+
+    private fun sendGracefulShutdown() {
+        toggleHud(forceHide = true)
+        applyPhaseUi(EntropicSessionService.PHASE_STOPPING)
+        startService(Intent(this, EntropicSessionService::class.java).apply {
+                action = EntropicContracts.ACTION_GRACEFUL_SHUTDOWN
+        })
+        uiHandler.postDelayed({ finishAndRemoveTask() }, 1200L)
+    }
+
+    private fun openManager() {
+        toggleHud(forceHide = true)
+        startActivity(Intent(this, ConsoleActivity::class.java).apply {
+                putExtra(EntropicContracts.EXTRA_DISTRO_ID, distroId)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+        })
+    }
+
+    private fun toggleSoftKeyboard() {
+        if (imeCurrentlyVisible || imeSink.imeArmed) hideSoftKeyboard() else showSoftKeyboard()
+    }
+
+    private fun showSoftKeyboard() {
+        imeSink.imeArmed = true
+        imeSink.requestFocus()
+        uiHandler.postDelayed({
+                if (!imeSink.imeArmed) return@postDelayed
+                val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+                imm?.showSoftInput(imeSink, InputMethodManager.SHOW_IMPLICIT)
+                window.insetsController?.show(WindowInsets.Type.ime())
+            }, 40L)
+    }
+
+    private fun hideSoftKeyboard() {
+        imeSink.imeArmed = false
+        imeCurrentlyVisible = false
+        imeSink.clearFocus()
+        clearStickyModifiers()
+        imeModifierBar?.visibility = View.GONE
+        val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+        imm?.hideSoftInputFromWindow(imeSink.windowToken, 0)
+        window.insetsController?.hide(WindowInsets.Type.ime())
+        enterImmersiveDesktopMode()
+    }
+
+    private fun refreshModifierColors() {
+        btnModCtrl?.setBackgroundColor(Color.parseColor(if (stickyCtrl) "#0097A7" else "#223041"))
+        btnModAlt?.setBackgroundColor(Color.parseColor(if (stickyAlt) "#0097A7" else "#223041"))
+    }
+
+    private fun clearStickyModifiers() {
+        stickyCtrl = false
+        stickyAlt = false
+        refreshModifierColors()
+    }
+
+    private fun sendCommittedText(text: String) {
+        for (ch in text) {
+            val mapped = X11KeyTranslator.charToEvdev(ch) ?: continue
+            val (needShift, evdev) = mapped
+            val useCtrl = stickyCtrl
+            val useAlt = stickyAlt
+            if (useCtrl) displayBridge.sendKeyEvent(X11KeyTranslator.EVDEV_CTRL_L + 8, true)
+            if (useAlt) displayBridge.sendKeyEvent(X11KeyTranslator.EVDEV_ALT_L + 8, true)
+            if (needShift) displayBridge.sendKeyEvent(X11KeyTranslator.EVDEV_SHIFT_L + 8, true)
+            displayBridge.sendKeyEvent(evdev + 8, true)
+            displayBridge.sendKeyEvent(evdev + 8, false)
+            if (needShift) displayBridge.sendKeyEvent(X11KeyTranslator.EVDEV_SHIFT_L + 8, false)
+            if (useAlt) displayBridge.sendKeyEvent(X11KeyTranslator.EVDEV_ALT_L + 8, false)
+            if (useCtrl) displayBridge.sendKeyEvent(X11KeyTranslator.EVDEV_CTRL_L + 8, false)
+            if (useCtrl || useAlt) uiHandler.post { clearStickyModifiers() }
+        }
+    }
+
+    private fun pulseEvdev(evdev: Int) {
+        val useCtrl = stickyCtrl
+        val useAlt = stickyAlt
+        if (useCtrl) displayBridge.sendKeyEvent(X11KeyTranslator.EVDEV_CTRL_L + 8, true)
+        if (useAlt) displayBridge.sendKeyEvent(X11KeyTranslator.EVDEV_ALT_L + 8, true)
+        displayBridge.sendKeyEvent(evdev + 8, true)
+        displayBridge.sendKeyEvent(evdev + 8, false)
+        if (useAlt) displayBridge.sendKeyEvent(X11KeyTranslator.EVDEV_ALT_L + 8, false)
+        if (useCtrl) displayBridge.sendKeyEvent(X11KeyTranslator.EVDEV_CTRL_L + 8, false)
+        if (useCtrl || useAlt) uiHandler.post { clearStickyModifiers() }
+    }
+
+    private fun showOneHandPill(viewX: Float, viewY: Float) {
+        hideOneHandPill()
+        val rootFrame = desktopSurfaceHost.parent as? FrameLayout ?: return
+        val d = resources.displayMetrics.density
+        val pill = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setBackgroundColor(Color.parseColor("#F0121B26"))
+            setPadding((8 * d).toInt(), (6 * d).toInt(), (8 * d).toInt(), (6 * d).toInt())
+        }
+        fun addPillBtn(text: String, act: () -> Unit) {
+            val b = Button(this).apply {
+                this.text = text
+                textSize = 11f
+                isAllCaps = false
+                minWidth = 0
+                minimumWidth = 0
+                setTextColor(Color.parseColor("#8CEBFF"))
+                setBackgroundColor(Color.parseColor("#1D2A3A"))
+                setPadding((10 * d).toInt(), (4 * d).toInt(), (10 * d).toInt(), (4 * d).toInt())
+                setOnClickListener { hideOneHandPill(); act() }
+            }
+            pill.addView(b, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, (34 * d).toInt()).apply {
+                    marginEnd = (6 * d).toInt()
+            })
+        }
+        addPillBtn(if (pointerEngine.dragLockActive) "Drop" else "Drag") { pointerEngine.toggleDragLock() }
+        addPillBtn("Right") { displayBridge.sendMouseButton(3, true); displayBridge.sendMouseButton(3, false) }
+        addPillBtn("Mid") { displayBridge.sendMouseButton(2, true); displayBridge.sendMouseButton(2, false) }
+        addPillBtn("KB") { toggleSoftKeyboard() }
+        addPillBtn("✕") {}
+
+        val lp = FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+            gravity = Gravity.TOP or Gravity.START
+            leftMargin = (viewX - 110 * d).toInt().coerceIn((12 * d).toInt(), (rootFrame.width - 260 * d).toInt().coerceAtLeast(12))
+            topMargin = (viewY - 96 * d).toInt().coerceIn((16 * d).toInt(), (rootFrame.height - 80 * d).toInt().coerceAtLeast(16))
+        }
+        rootFrame.addView(pill, lp)
+        oneHandPill = pill
+    }
+
+    private fun hideOneHandPill() {
+        val pill = oneHandPill ?: return
+        (pill.parent as? ViewGroup)?.removeView(pill)
+        oneHandPill = null
+    }
+
+    private fun openInteractionDialog() {
+        toggleHud(forceHide = true)
+        val s = interaction
+        val modes = TouchControlMode.entries.toTypedArray()
+        val items = arrayOf(
+            "Pointer Mode: ${s.touchMode.label}",
+            "Trackpad Speed: ${String.format(java.util.Locale.US, "%.2fx", s.trackpadSensitivity)}",
+            "Natural 2-Finger Scroll: ${if (s.naturalScroll) "On" else "Off"}",
+            "4-Finger Bonk Keyboard: ${if (s.fourFingerKeyboard) "On" else "Off"}",
+            "Keyboard Modifier Strip (ESC/CTRL/ALT): ${if (s.showModifierStrip) "On" else "Off"}",
+            "Tap-to-Click: ${if (s.tapToClick) "On" else "Off"}",
+            "Webcam Lens: ${formatCamLabel(s.cameraLens)}",
+            "Toggle Keyboard Now",
+            "Wi-Fi Network Sheet",
+            "Bluetooth Devices"
+        )
+        AlertDialog.Builder(this)
+        .setTitle("Interaction & Controls")
+        .setItems(items) { _, which ->
+            when (which) {
+                0 -> {
+                    val labels = modes.map { "${it.label} — ${it.summary}" }.toTypedArray()
+                    AlertDialog.Builder(this)
+                    .setTitle("Select Pointer Control Style")
+                    .setSingleChoiceItems(labels, modes.indexOf(s.touchMode)) { dlg, idx ->
+                        updateInteraction(s.copy(touchMode = modes[idx]))
+                        dlg.dismiss()
+                        Toast.makeText(this, "Pointer: ${modes[idx].label}", Toast.LENGTH_SHORT).show()
+                    }
+                    .show()
+                }
+                1 -> {
+                    val next = when {
+                        s.trackpadSensitivity < 1.1f -> 1.35f
+                        s.trackpadSensitivity < 1.5f -> 1.65f
+                        s.trackpadSensitivity < 2.0f -> 2.20f
+                        s.trackpadSensitivity < 2.7f -> 2.85f
+                        else -> 0.95f
+                    }
+                    updateInteraction(s.copy(trackpadSensitivity = next))
+                    openInteractionDialog()
+                }
+                2 -> { updateInteraction(s.copy(naturalScroll = !s.naturalScroll)); openInteractionDialog() }
+                3 -> { updateInteraction(s.copy(fourFingerKeyboard = !s.fourFingerKeyboard)); openInteractionDialog() }
+                4 -> { updateInteraction(s.copy(showModifierStrip = !s.showModifierStrip)); openInteractionDialog() }
+                5 -> { updateInteraction(s.copy(tapToClick = !s.tapToClick)); openInteractionDialog() }
+                6 -> { cycleCameraLens() }
+                7 -> { toggleSoftKeyboard() }
+                8 -> { HostRadioBridge.openWifiPanel(this) }
+                9 -> { HostRadioBridge.openBluetoothSettings(this) }
+            }
+        }
+        .setNegativeButton("Close", null)
+        .show()
+    }
+
+    private fun updateInteraction(next: InteractionSettings) {
+        interaction = next
+        pointerEngine.settings = next
+        InteractionStore.save(this, next)
+        btnHudInput?.text = "Input: ${next.touchMode.label}"
+        btnHudCam?.text = formatCamLabel(next.cameraLens)
+    }
+
+    private fun readActiveSessionJson(): JSONObject? {
+        val file = File(EntropicContracts.entropicRuntimeDir(this), EntropicSessionService.ACTIVE_STATE_FILE)
+        if (!file.isFile) return null
+        return runCatching { JSONObject(file.readText()) }.getOrNull()
+    }
+
+    private fun refreshStatus() {
+        val def = catalog.findById(distroId)
+        val cfg = prefs.getDistroConfig(distroId, def?.defaultDe ?: DesktopFlavor.XFCE)
+        val state = readActiveSessionJson()
+        val phase = state?.optString("session_phase")?.takeIf { it.isNotBlank() } ?: EntropicContracts.readSessionPhase(this)
+        if (phase != currentPhase && (phase == EntropicSessionService.PHASE_PAUSED || phase == EntropicSessionService.PHASE_RUNNING || phase == EntropicSessionService.PHASE_STOPPING)) {
+            applyPhaseUi(phase)
+        }
+        val name = displayDistroName()
+        val pipe = state?.optString("pipe")?.takeIf { it.isNotBlank() }?.let { GpuPipe.fromWire(it) }
+        ?: (cfg.latchedPipe ?: cfg.gpuPipe)
+        val renderer = state?.optString("renderer").orEmpty().ifBlank { pipe.displayLabel }
+        val snap = displayBridge.readSnapshot()
+        val hasFrames = snap != null && snap.frameSeq > 0L
+        if (hasFrames && !liveFramesReceived) {
+            liveFramesReceived = true
+            if (currentPhase != EntropicSessionService.PHASE_PAUSED && currentPhase != EntropicSessionService.PHASE_STOPPING) {
+                desktopFallbackOverlay.visibility = View.GONE
+            }
+        }
+
+        val paceLabel = if (glRenderer.duplicateOddTicks) "30->60" else "30Hz"
+        tvHudDistro.text = "$name • $renderer • $paceLabel"
+        btnHudDpiCycle.text = "DPI: ${cfg.displayDpi}"
+        if (!liveFramesReceived && currentPhase != EntropicSessionService.PHASE_PAUSED && currentPhase != EntropicSessionService.PHASE_STOPPING) {
+            tvFallbackTitle.text = "$name Baremetal Display Starting..."
+            tvFallbackDetail.text = buildString {
+                appendLine("Graphics: $renderer")
+                appendLine("Pointer: ${interaction.touchMode.label} • 4-Finger Bonk = Keyboard")
+                appendLine("Socket: ${if (displayBridge.isSocketConnected()) "Connected" else "Connecting"} • Seq: ${snap?.frameSeq ?: lastFrameSeq}")
+                appendLine("Double-tap top center for toolbar.")
+            }.trimEnd()
+        }
+    }
+
+    private fun setupHudControls() {
+        val d = resources.displayMetrics.density
+        fun makeHudBtn(label: String, colorHex: String, onClick: () -> Unit): Button = Button(this).apply {
+            text = label
+            textSize = 11f
+            isAllCaps = false
+            minWidth = 0
+            minimumWidth = 0
+            setTextColor(Color.parseColor(colorHex))
+            setBackgroundColor(Color.parseColor("#1B2430"))
+            setPadding((10 * d).toInt(), (2 * d).toInt(), (10 * d).toInt(), (2 * d).toInt())
+            setOnClickListener { onClick() }
+        }
+        val hudLp = { LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, (34 * d).toInt()).apply { marginEnd = (6 * d).toInt() } }
+
+        val inBtn = makeHudBtn("Input: ${interaction.touchMode.label}", "#8CEBFF") { openInteractionDialog() }
+        desktopHudBar.addView(inBtn, 1, hudLp())
+        btnHudInput = inBtn
+
+        val kbBtn = makeHudBtn("KB", "#DCE8F5") { toggleHud(forceHide = true); toggleSoftKeyboard() }
+        desktopHudBar.addView(kbBtn, 2, hudLp())
+        btnHudKb = kbBtn
+
+        val camBtn = makeHudBtn(formatCamLabel(interaction.cameraLens), "#7CE8FF") { cycleCameraLens() }
+        desktopHudBar.addView(camBtn, 3, hudLp())
+        btnHudCam = camBtn
+
+        val pauseBtn = makeHudBtn("Pause", "#FBBF24") {
+            if (currentPhase == EntropicSessionService.PHASE_PAUSED) sendResume() else sendPause()
+        }
+        val shutdownIdx = desktopHudBar.indexOfChild(btnHudShutdown).coerceAtLeast(0)
+        desktopHudBar.addView(pauseBtn, shutdownIdx, hudLp())
+        btnHudPause = pauseBtn
+
+        hudTriggerZone.setOnClickListener {
+            val now = System.currentTimeMillis()
+            if (now - lastTriggerTapMs < 450L) toggleHud()
+            lastTriggerTapMs = now
+        }
+        tvHudDistro.setOnClickListener {
+            glRenderer.duplicateOddTicks = !glRenderer.duplicateOddTicks
+            refreshStatus()
+        }
+        btnHudDpiCycle.setOnClickListener {
+            val def = catalog.findById(distroId)
+            val cfg = prefs.getDistroConfig(distroId, def?.defaultDe ?: DesktopFlavor.XFCE)
+            val nextDpi = when (cfg.displayDpi) { 96 -> 120; 120 -> 144; 144 -> 168; else -> 96 }
+            prefs.updateDistroConfig(distroId, def?.defaultDe ?: DesktopFlavor.XFCE) { it.copy(displayDpi = nextDpi) }
+            startService(Intent(this, EntropicSessionService::class.java).apply {
+                    action = EntropicContracts.ACTION_UPDATE_DISPLAY
+                    putExtra(EntropicContracts.EXTRA_DISTRO_ID, distroId)
+            })
+            refreshStatus()
+        }
+        btnHudSafeReboot.setOnClickListener {
+            toggleHud(forceHide = true)
+            liveFramesReceived = false
+            desktopFallbackOverlay.visibility = View.VISIBLE
+            ContextCompat.startForegroundService(this, Intent(this, EntropicSessionService::class.java).apply {
+                    action = EntropicContracts.ACTION_RESTART_SAFE_MODE
+                    putExtra(EntropicContracts.EXTRA_DISTRO_ID, distroId)
+            })
+        }
+        btnHudConsole.setOnClickListener { openManager() }
+        btnHudShutdown.setOnClickListener { sendGracefulShutdown() }
+    }
+
+    private fun toggleHud(forceHide: Boolean = false) {
+        desktopHudBar.visibility = if (forceHide || desktopHudBar.visibility == View.VISIBLE) View.GONE else View.VISIBLE
+    }
+
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (event.action == KeyEvent.ACTION_DOWN && event.keyCode == KeyEvent.KEYCODE_E && event.isCtrlPressed && event.isAltPressed && event.isShiftPressed) {
+            toggleHud()
+            return true
+        }
+        if (forwardKeyEventToX11(event)) return true
+        return super.dispatchKeyEvent(event)
+    }
+
+    private fun forwardKeyEventToX11(event: KeyEvent): Boolean {
+        if (event.action == KeyEvent.ACTION_MULTIPLE) {
+            val chars = event.characters
+            if (!chars.isNullOrEmpty()) {
+                sendCommittedText(chars)
+                return true
+            }
+            return false
+        }
+        if (event.action != KeyEvent.ACTION_DOWN && event.action != KeyEvent.ACTION_UP) return false
+        val down = event.action == KeyEvent.ACTION_DOWN
+        if (event.scanCode > 0) {
+            displayBridge.sendKeyEvent(event.scanCode + 8, down)
+            return true
+        }
+        val evdev = X11KeyTranslator.androidKeyToEvdev(event.keyCode)
+        if (evdev > 0) {
+            if (down && (stickyCtrl || stickyAlt)) {
+                pulseEvdev(evdev)
+                return true
+            }
+            displayBridge.sendKeyEvent(evdev + 8, down)
+            return true
+        }
+        if (down && event.unicodeChar > 0) {
+            sendCommittedText(event.unicodeChar.toChar().toString())
+            return true
+        }
+        return false
+    }
+
+    private fun formatCamLabel(lens: String): String = when (lens) {
+        "back" -> "Cam: Rear"
+        "off" -> "Cam: Off"
+        else -> "Cam: Front"
+    }
+
+    private fun cycleCameraLens() {
+        val hasPerm = ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
+        if (!hasPerm) {
+            ActivityCompat.requestPermissions(this, arrayOf(Manifest.permission.CAMERA), 9104)
+            return
+        }
+        val nextLens = when (interaction.cameraLens) {
+            "front" -> "back"
+            "back" -> "off"
+            else -> "front"
+        }
+        updateInteraction(interaction.copy(cameraLens = nextLens))
+        applyCameraLens(nextLens)
+    }
+
+    private fun applyCameraLens(lens: String) {
+        runCatching { File(EntropicContracts.entropicRuntimeDir(this), "cam.cfg").writeText("$lens\n") }
+        btnHudCam?.text = formatCamLabel(lens)
+        ContextCompat.startForegroundService(this, Intent(this, EntropicSessionService::class.java).apply {
+                action = EntropicContracts.ACTION_UPDATE_CAMERA
+                putExtra(EntropicContracts.EXTRA_CAMERA_LENS, lens)
+        })
+    }
+
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == 9104 && grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
+            applyCameraLens(interaction.cameraLens)
+        }
+    }
+}

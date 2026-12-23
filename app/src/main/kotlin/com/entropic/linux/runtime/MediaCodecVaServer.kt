@@ -1,0 +1,351 @@
+@file:Suppress("DEPRECATION")
+package com.entropic.linux.runtime
+
+import android.content.Context
+import android.media.MediaCodec
+import android.media.MediaCodecInfo
+import android.media.MediaFormat
+import android.net.LocalServerSocket
+import android.net.LocalSocket
+import android.net.LocalSocketAddress
+import android.system.Os
+import com.entropic.linux.EntropicContracts
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import java.io.BufferedInputStream
+import java.io.BufferedOutputStream
+import java.io.DataInputStream
+import java.io.DataOutputStream
+import java.io.EOFException
+import java.io.File
+import java.nio.ByteBuffer
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+
+class MediaCodecVaServer(private val context: Context) {
+
+    private val running = AtomicBoolean(false)
+    private val activeSessions = AtomicInteger(0)
+    private var acceptJob: Job? = null
+    private var listenerSocket: LocalSocket? = null
+    private var serverSocket: LocalServerSocket? = null
+
+    fun isRunning(): Boolean = running.get()
+    fun activeSessionCount(): Int = activeSessions.get()
+
+    fun start(scope: CoroutineScope, onLog: (String) -> Unit) {
+        if (!running.compareAndSet(false, true)) return
+
+        val sockFile = File(EntropicContracts.entropicRuntimeDir(context), EntropicContracts.SOCKET_VAAPI)
+        if (sockFile.exists()) sockFile.delete()
+
+        val server = runCatching {
+            val raw = LocalSocket(LocalSocket.SOCKET_STREAM)
+            raw.bind(LocalSocketAddress(sockFile.absolutePath, LocalSocketAddress.Namespace.FILESYSTEM))
+            Os.chmod(sockFile.absolutePath, 0x1B6)
+            Os.listen(raw.fileDescriptor, 16)
+            listenerSocket = raw
+            LocalServerSocket(raw.fileDescriptor)
+        }.getOrElse { err ->
+            running.set(false)
+            onLog("[VAAPI:ERR] Failed to bind ${sockFile.absolutePath}: ${err.message}")
+            return
+        }
+
+        serverSocket = server
+        onLog("[VAAPI] MediaCodec DMD v3 bridge listening at /tmp/entropic/${EntropicContracts.SOCKET_VAAPI}")
+
+        acceptJob = scope.launch(Dispatchers.IO) {
+            while (isActive && running.get()) {
+                val client = runCatching { server.accept() }.getOrNull() ?: break
+                launch(Dispatchers.IO) {
+                    handleClient(client, onLog)
+                }
+            }
+        }
+    }
+
+    fun stop() {
+        running.set(false)
+        acceptJob?.cancel()
+        acceptJob = null
+        runCatching { serverSocket?.close() }
+        runCatching { listenerSocket?.close() }
+        serverSocket = null
+        listenerSocket = null
+        File(EntropicContracts.entropicRuntimeDir(context), EntropicContracts.SOCKET_VAAPI).delete()
+    }
+
+    private fun handleClient(client: LocalSocket, onLog: (String) -> Unit) {
+        val sessionNum = activeSessions.incrementAndGet()
+        var codec: MediaCodec? = null
+        try {
+            val input = DataInputStream(BufferedInputStream(client.inputStream, 65536))
+            val output = DataOutputStream(BufferedOutputStream(client.outputStream, 65536))
+
+            val magic = input.readInt()
+            if (magic != HELLO_MAGIC) {
+                onLog("[VAAPI:WARN] Session #$sessionNum invalid magic 0x${magic.toString(16)}")
+                return
+            }
+            val version = input.readInt()
+            val mode = input.readInt()
+            val codecId = input.readInt()
+            val width = input.readInt().coerceIn(64, 4096)
+            val height = input.readInt().coerceIn(64, 2160)
+
+            val mime = mapCodecMime(codecId)
+            if (mime == null) {
+                writeHandshakeReply(output, STATUS_UNSUPPORTED, XFER_INLINE, width, height)
+                return
+            }
+
+            codec = if (mode == MODE_ENCODE) {
+                configureEncoder(mime, width, height)
+            } else {
+                configureDecoder(mime, width, height)
+            }
+
+            if (codec == null) {
+                writeHandshakeReply(output, STATUS_INIT_FAIL, XFER_INLINE, width, height)
+                return
+            }
+
+            codec.start()
+            writeHandshakeReply(output, STATUS_OK, XFER_INLINE, width, height)
+            onLog("[VAAPI] Session #$sessionNum active: ${if (mode == MODE_ENCODE) "ENC" else "DEC"} $mime ${width}x${height} (v$version inline)")
+
+            if (mode == MODE_ENCODE) {
+                runEncodeLoop(codec, input, output, width, height)
+            } else {
+                runDecodeLoop(codec, input, output, width, height)
+            }
+        } catch (_: EOFException) {
+            // Normal client disconnect
+        } catch (err: Throwable) {
+            if (running.get()) {
+                onLog("[VAAPI:WARN] Session #$sessionNum ended: ${err.message}")
+            }
+        } finally {
+            runCatching { codec?.stop() }
+            runCatching { codec?.release() }
+            runCatching { client.close() }
+            activeSessions.decrementAndGet()
+        }
+    }
+
+    private fun writeHandshakeReply(
+        output: DataOutputStream,
+        status: Int,
+        actualXfer: Int,
+        width: Int,
+        height: Int
+    ) {
+        output.writeInt(HELLO_MAGIC)
+        output.writeInt(PROTOCOL_VERSION)
+        output.writeInt(status)
+        output.writeInt(actualXfer)
+        output.writeInt(width)
+        output.writeInt(height)
+        output.flush()
+    }
+
+    private fun configureDecoder(mime: String, width: Int, height: Int): MediaCodec? = runCatching {
+        val decoder = MediaCodec.createDecoderByType(mime)
+        val format = MediaFormat.createVideoFormat(mime, width, height).apply {
+            setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible)
+            setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
+        }
+        decoder.configure(format, null, null, 0)
+        decoder
+    }.getOrNull()
+
+    private fun configureEncoder(mime: String, width: Int, height: Int): MediaCodec? = runCatching {
+        val encoder = MediaCodec.createEncoderByType(mime)
+        val bitrate = (width * height * 6).coerceIn(2_000_000, 24_000_000)
+        val format = MediaFormat.createVideoFormat(mime, width, height).apply {
+            setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420SemiPlanar)
+            setInteger(MediaFormat.KEY_BIT_RATE, bitrate)
+            setInteger(MediaFormat.KEY_FRAME_RATE, 30)
+            setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2)
+        }
+        encoder.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+        encoder
+    }.getOrNull()
+
+    private fun runDecodeLoop(
+        codec: MediaCodec,
+        input: DataInputStream,
+        output: DataOutputStream,
+        reqWidth: Int,
+        reqHeight: Int
+    ) {
+        val bufferInfo = MediaCodec.BufferInfo()
+        var outWidth = reqWidth
+        var outHeight = reqHeight
+        var outStride = reqWidth
+        var outSliceHeight = reqHeight
+
+        while (running.get()) {
+            val packetLen = input.readInt()
+            if (packetLen < 0) break
+            val ptsUs = input.readLong()
+            val payload = ByteArray(packetLen)
+            if (packetLen > 0) input.readFully(payload)
+
+            val inIndex = codec.dequeueInputBuffer(TIMEOUT_US)
+            if (inIndex >= 0) {
+                val inBuf = codec.getInputBuffer(inIndex)
+                inBuf?.clear()
+                if (packetLen > 0) inBuf?.put(payload)
+                val flags = if (packetLen == 0) MediaCodec.BUFFER_FLAG_END_OF_STREAM else 0
+                codec.queueInputBuffer(inIndex, 0, packetLen, ptsUs, flags)
+            }
+
+            val outIndex = codec.dequeueOutputBuffer(bufferInfo, TIMEOUT_US)
+            when {
+                outIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
+                    val fmt = codec.outputFormat
+                    outWidth = fmt.getInteger(MediaFormat.KEY_WIDTH)
+                    outHeight = fmt.getInteger(MediaFormat.KEY_HEIGHT)
+                    outStride = if (fmt.containsKey(MediaFormat.KEY_STRIDE)) fmt.getInteger(MediaFormat.KEY_STRIDE) else outWidth
+                    outSliceHeight = if (fmt.containsKey(MediaFormat.KEY_SLICE_HEIGHT)) fmt.getInteger(MediaFormat.KEY_SLICE_HEIGHT) else outHeight
+                    output.writeInt(0)
+                    output.writeLong(ptsUs)
+                    output.flush()
+                }
+                outIndex >= 0 -> {
+                    val outBuf = codec.getOutputBuffer(outIndex)
+                    val nv12 = if (outBuf != null && bufferInfo.size > 0) {
+                        extractLinearNv12(outBuf, bufferInfo.offset, outWidth, outHeight, outStride, outSliceHeight)
+                    } else {
+                        ByteArray(0)
+                    }
+                    codec.releaseOutputBuffer(outIndex, false)
+                    output.writeInt(nv12.size)
+                    output.writeLong(bufferInfo.presentationTimeUs)
+                    if (nv12.isNotEmpty()) output.write(nv12)
+                    output.flush()
+                }
+                else -> {
+                    output.writeInt(0)
+                    output.writeLong(ptsUs)
+                    output.flush()
+                }
+            }
+        }
+    }
+
+    private fun runEncodeLoop(
+        codec: MediaCodec,
+        input: DataInputStream,
+        output: DataOutputStream,
+        width: Int,
+        height: Int
+    ) {
+        val bufferInfo = MediaCodec.BufferInfo()
+        val expectedNv12Size = (width * height * 3) / 2
+
+        while (running.get()) {
+            val frameLen = input.readInt()
+            if (frameLen < 0) break
+            val ptsUs = input.readLong()
+            val payload = ByteArray(frameLen)
+            if (frameLen > 0) input.readFully(payload)
+
+            val inIndex = codec.dequeueInputBuffer(TIMEOUT_US)
+            if (inIndex >= 0) {
+                val inBuf = codec.getInputBuffer(inIndex)
+                inBuf?.clear()
+                val copyLen = minOf(frameLen, expectedNv12Size, inBuf?.capacity() ?: 0)
+                if (copyLen > 0) inBuf?.put(payload, 0, copyLen)
+                val flags = if (frameLen == 0) MediaCodec.BUFFER_FLAG_END_OF_STREAM else 0
+                codec.queueInputBuffer(inIndex, 0, copyLen, ptsUs, flags)
+            }
+
+            val outIndex = codec.dequeueOutputBuffer(bufferInfo, TIMEOUT_US)
+            if (outIndex >= 0) {
+                val outBuf = codec.getOutputBuffer(outIndex)
+                val encoded = ByteArray(bufferInfo.size)
+                if (outBuf != null && bufferInfo.size > 0) {
+                    outBuf.position(bufferInfo.offset)
+                    outBuf.limit(bufferInfo.offset + bufferInfo.size)
+                    outBuf.get(encoded)
+                }
+                codec.releaseOutputBuffer(outIndex, false)
+                output.writeInt(encoded.size)
+                output.writeLong(bufferInfo.presentationTimeUs)
+                if (encoded.isNotEmpty()) output.write(encoded)
+                output.flush()
+            } else {
+                output.writeInt(0)
+                output.writeLong(ptsUs)
+                output.flush()
+            }
+        }
+    }
+
+    private fun extractLinearNv12(
+        src: ByteBuffer,
+        offset: Int,
+        width: Int,
+        height: Int,
+        stride: Int,
+        sliceHeight: Int
+    ): ByteArray {
+        val effectiveStride = stride.coerceAtLeast(width)
+        val effectiveSlice = sliceHeight.coerceAtLeast(height)
+        val ySize = width * height
+        val uvHeight = height / 2
+        val dst = ByteArray(ySize + width * uvHeight)
+
+        var dstPos = 0
+        for (row in 0 until height) {
+            val srcPos = offset + row * effectiveStride
+            if (srcPos + width > src.limit()) break
+            src.position(srcPos)
+            src.get(dst, dstPos, width)
+            dstPos += width
+        }
+
+        val uvBase = offset + effectiveStride * effectiveSlice
+        for (row in 0 until uvHeight) {
+            val srcPos = uvBase + row * effectiveStride
+            if (srcPos + width > src.limit()) break
+            src.position(srcPos)
+            src.get(dst, dstPos, width)
+            dstPos += width
+        }
+        return dst
+    }
+
+    private fun mapCodecMime(codecId: Int): String? = when (codecId) {
+        CODEC_H264 -> MediaFormat.MIMETYPE_VIDEO_AVC
+        CODEC_HEVC -> MediaFormat.MIMETYPE_VIDEO_HEVC
+        CODEC_VP9 -> MediaFormat.MIMETYPE_VIDEO_VP9
+        CODEC_AV1 -> MediaFormat.MIMETYPE_VIDEO_AV1
+        else -> null
+    }
+
+    companion object {
+        private const val HELLO_MAGIC = 0x444D4400
+        private const val PROTOCOL_VERSION = 3
+        private const val MODE_DECODE = 0
+        private const val MODE_ENCODE = 1
+        private const val XFER_INLINE = 0
+
+        private const val STATUS_OK = 0
+        private const val STATUS_UNSUPPORTED = 1
+        private const val STATUS_INIT_FAIL = 2
+
+        private const val CODEC_H264 = 0
+        private const val CODEC_HEVC = 1
+        private const val CODEC_VP9 = 2
+        private const val CODEC_AV1 = 3
+
+        private const val TIMEOUT_US = 15_000L
+    }
+}
