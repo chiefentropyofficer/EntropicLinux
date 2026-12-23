@@ -65,6 +65,8 @@ if ! command -v Xvfb >/dev/null 2>&1 || [ ! -x "$PRESENTD_BIN" ]; then
     NEED_BUILD=1
 elif [ -n "$SRC_HASH" ] && [ "$(cat "$PRESENTD_VER" 2>/dev/null || true)" != "$SRC_HASH" ]; then
     NEED_BUILD=1
+elif [ "$("$PRESENTD_BIN" --version 2>/dev/null || true)" != "entropic-presentd-v2" ]; then
+    NEED_BUILD=1
 fi
 
 if [ "$NEED_BUILD" = "1" ]; then
@@ -93,9 +95,9 @@ if [ "$NEED_BUILD" = "1" ]; then
                 break
             fi
         done
-        if [ ! -x "$PRESENTD_BIN" ] || [ "$(cat "$PRESENTD_VER" 2>/dev/null || true)" != "$SRC_HASH" ]; then
+        if [ ! -x "$PRESENTD_BIN" ] || [ "$(cat "$PRESENTD_VER" 2>/dev/null || true)" != "$SRC_HASH" ] || [ "$("$PRESENTD_BIN" --version 2>/dev/null || true)" != "entropic-presentd-v2" ]; then
             TMP_OUT="${PRESENTD_BIN}.tmp.$$"
-            gcc -O2 -Wall -Wextra "$PRESENTD_SRC" -o "$TMP_OUT" \
+            env -u LD_LIBRARY_PATH -u LD_PRELOAD gcc -O2 -Wall -Wextra "$PRESENTD_SRC" -o "$TMP_OUT" \
                 -lX11 -lXext -lXdamage -lXfixes -lXtst -lXrandr
             mv -f "$TMP_OUT" "$PRESENTD_BIN"
             chmod 0755 "$PRESENTD_BIN"
@@ -125,7 +127,7 @@ if [ -f "$SHM_SRC" ] && command -v gcc >/dev/null 2>&1; then
         done
         if [ ! -f "$SHM_SO" ] || [ "$(cat "$SHM_VER" 2>/dev/null || true)" != "$SHM_HASH" ]; then
             mkdir -p /usr/local/lib /usr/local/share
-            if gcc -O2 -shared -fPIC -Wall -Wextra "$SHM_SRC" -o "${SHM_SO}.tmp.$$" -lpthread 2>/tmp/entropic/shm-build.log; then
+            if env -u LD_LIBRARY_PATH -u LD_PRELOAD gcc -O2 -shared -fPIC -Wall -Wextra "$SHM_SRC" -o "${SHM_SO}.tmp.$$" -lpthread 2>/tmp/entropic/shm-build.log; then
                 mv -f "${SHM_SO}.tmp.$$" "$SHM_SO"
                 chmod 0755 "$SHM_SO"
                 printf '%s\n' "$SHM_HASH" > "$SHM_VER"
@@ -155,7 +157,7 @@ if [ -f "$V4L2_SRC" ] && command -v gcc >/dev/null 2>&1; then
         done
         if [ ! -f "$V4L2_SO" ] || [ "$(cat "$V4L2_VER" 2>/dev/null || true)" != "$V4L2_HASH" ]; then
             mkdir -p /usr/local/lib /usr/local/share
-            if gcc -O2 -shared -fPIC -Wall -Wextra "$V4L2_SRC" -o "${V4L2_SO}.tmp.$$" -ldl -lpthread 2>/tmp/entropic/v4l2-build.log; then
+            if env -u LD_LIBRARY_PATH -u LD_PRELOAD gcc -O2 -shared -fPIC -Wall -Wextra "$V4L2_SRC" -o "${V4L2_SO}.tmp.$$" -ldl -lpthread 2>/tmp/entropic/v4l2-build.log; then
                 mv -f "${V4L2_SO}.tmp.$$" "$V4L2_SO"
                 chmod 0755 "$V4L2_SO"
                 printf '%s\n' "$V4L2_HASH" > "$V4L2_VER"
@@ -238,13 +240,47 @@ finally:
 EBTEOF
 chmod 0755 /usr/local/bin/entropic-bt 2>/dev/null || true
 
-# 2. Start headless Xvfb :0 with zero-disk unlinked RAM arena + MIT-SHM direct shim
+# Helper: true alive check (rejects Linux zombie 'Z' state that fools kill -0)
+proc_is_alive() {
+    _pid="$1"
+    [ -n "$_pid" ] || return 1
+    kill -0 "$_pid" 2>/dev/null || return 1
+    if [ -r "/proc/${_pid}/stat" ]; then
+        _st="$(awk '{for(i=1;i<=NF;i++) if($i ~ /\)$/) {print $(i+1); exit}}' "/proc/${_pid}/stat" 2>/dev/null || true)"
+        [ "$_st" = "Z" ] && return 1
+        [ "$_st" = "X" ] && return 1
+    fi
+    return 0
+}
+
+# Clean env runner for Xvfb and entropic-presentd so host X server NEVER loads Turnip/Zink GPU vault
+run_clean_display_proc() {
+    env -u LD_LIBRARY_PATH \
+        -u MESA_LOADER_DRIVER_OVERRIDE \
+        -u GALLIUM_DRIVER \
+        -u VK_ICD_FILENAMES \
+        -u VK_DRIVER_FILES \
+        -u LIBGL_DRIVERS_PATH \
+        -u LIBVA_DRIVERS_PATH \
+        -u __EGL_VENDOR_LIBRARY_DIRS \
+        -u FD_DEV_FEATURES \
+        -u TU_DEBUG \
+        -u ZINK_DESCRIPTORS \
+        -u MESA_VK_WSI_DEBUG \
+        -u MESA_VK_WSI_PRESENT_MODE \
+        -u LD_PRELOAD \
+        LIBGL_ALWAYS_SOFTWARE=1 \
+        "$@"
+}
+
+# 2. Start headless Xvfb :0 isolated from GPU vault, with guarded MIT-SHM LD_PRELOAD fallback
 mkdir -p /tmp/.X11-unix /tmp/entropic /dev/shm
 chmod 1777 /tmp/.X11-unix /tmp/entropic /dev/shm 2>/dev/null || true
 rm -f /tmp/.X0-lock /tmp/.X11-unix/X0 \
       /tmp/entropic/Xvfb_screen0 /dev/shm/Xvfb_screen0 \
       /tmp/entropic/entropic-fb.ring /tmp/entropic/entropic-display.sock \
       /tmp/entropic/entropic-dmabuf.sock /tmp/entropic/entropic-display.hdr \
+      /tmp/entropic/presentd.log /tmp/entropic/xvfb.log \
       /tmp/entropic/session.pids /tmp/entropic/shutdown.flag \
       /tmp/entropic/.presentd-build.lock /tmp/entropic/.shm-build.lock /tmp/entropic/.v4l2-build.lock \
       /dev/shm/.entropic_sysv_v2 /dev/shm/entropic_seg_* 2>/dev/null || true
@@ -254,41 +290,58 @@ if [ ! -d "$FB_DIR" ] || [ ! -w "$FB_DIR" ]; then
     FB_DIR="/tmp/entropic"
 fi
 XWD_PATH="${FB_DIR}/Xvfb_screen0"
+SHM_ACTIVE=0
 
-if [ -f "$SHM_SO" ]; then
-    LD_PRELOAD="$SHM_SO" Xvfb :0 -screen 0 "${DISP_W}x${DISP_H}x24+32" -fbdir "$FB_DIR" -ac -nolisten tcp -noreset \
-        +extension MIT-SHM +extension GLX +extension RANDR +extension DAMAGE +extension XFIXES +extension XTEST \
-        >/tmp/entropic/xvfb.log 2>&1 &
+start_xvfb_attempt() {
+    _use_shm="$1"
+    rm -f /tmp/.X0-lock /tmp/.X11-unix/X0 "$XWD_PATH" /tmp/entropic/xvfb.log 2>/dev/null || true
+    if [ "$_use_shm" = "1" ] && [ -f "$SHM_SO" ]; then
+        run_clean_display_proc env LD_PRELOAD="$SHM_SO" \
+            Xvfb :0 -screen 0 "${DISP_W}x${DISP_H}x24+32" -fbdir "$FB_DIR" -ac -nolisten tcp -noreset \
+            +extension MIT-SHM +extension GLX +extension RANDR +extension DAMAGE +extension XFIXES +extension XTEST \
+            >/tmp/entropic/xvfb.log 2>&1 &
+    else
+        run_clean_display_proc \
+            Xvfb :0 -screen 0 "${DISP_W}x${DISP_H}x24+32" -fbdir "$FB_DIR" -ac -nolisten tcp -noreset \
+            +extension GLX +extension RANDR +extension DAMAGE +extension XFIXES +extension XTEST \
+            >/tmp/entropic/xvfb.log 2>&1 &
+    fi
+    XVFB_PID=$!
+
+    WAIT_I=0
+    while [ "$WAIT_I" -lt 40 ]; do
+        if ! proc_is_alive "$XVFB_PID"; then
+            return 1
+        fi
+        if [ -S /tmp/.X11-unix/X0 ] && [ -s "$XWD_PATH" ]; then
+            return 0
+        fi
+        sleep 0.1
+        WAIT_I=$((WAIT_I + 1))
+    done
+    return 1
+}
+
+if [ -f "$SHM_SO" ] && start_xvfb_attempt 1; then
+    SHM_ACTIVE=1
 else
-    Xvfb :0 -screen 0 "${DISP_W}x${DISP_H}x24+32" -fbdir "$FB_DIR" -ac -nolisten tcp -noreset \
-        +extension MIT-SHM +extension GLX +extension RANDR +extension DAMAGE +extension XFIXES +extension XTEST \
-        >/tmp/entropic/xvfb.log 2>&1 &
-fi
-XVFB_PID=$!
-
-WAIT_I=0
-while [ "$WAIT_I" -lt 60 ]; do
-    if ! kill -0 "$XVFB_PID" 2>/dev/null; then
-        printf '[ENTROPIC:DISPLAY:ERR] Xvfb exited early:\n'
+    if [ -f "$SHM_SO" ]; then
+        printf '[ENTROPIC:DISPLAY:WARN] Xvfb with MIT-SHM preload failed; retrying clean Xvfb:\n'
+        cat /tmp/entropic/xvfb.log 2>/dev/null | tail -n 10 || true
+        kill -KILL "${XVFB_PID:-0}" 2>/dev/null || true
+    fi
+    if ! start_xvfb_attempt 0; then
+        printf '[ENTROPIC:DISPLAY:ERR] Xvfb failed to start:\n'
         cat /tmp/entropic/xvfb.log 2>/dev/null || true
         exit 1
     fi
-    if [ -S /tmp/.X11-unix/X0 ] && [ -s "$XWD_PATH" ]; then
-        break
-    fi
-    sleep 0.1
-    WAIT_I=$((WAIT_I + 1))
-done
-if [ ! -S /tmp/.X11-unix/X0 ] || [ ! -s "$XWD_PATH" ]; then
-    printf '[ENTROPIC:DISPLAY:ERR] Xvfb socket or %s did not appear.\n' "$XWD_PATH"
-    cat /tmp/entropic/xvfb.log 2>/dev/null || true
-    exit 1
+    SHM_ACTIVE=0
 fi
-printf '[ENTROPIC:DISPLAY] Xvfb :0 alive (%sx%s, arena=%s, mit_shm=%s)\n' \
-    "$DISP_W" "$DISP_H" "$XWD_PATH" "$([ -f "$SHM_SO" ] && echo 1 || echo 0)"
+printf '[ENTROPIC:DISPLAY] Xvfb :0 alive (%sx%s, arena=%s, mit_shm=%s, pid=%s)\n' \
+    "$DISP_W" "$DISP_H" "$XWD_PATH" "$SHM_ACTIVE" "$XVFB_PID"
 
-# 3. Start entropic-presentd v2 (unlinks XWD immediately -> zero UFS writeback, SCM_RIGHTS fd handoff, VSync-paced)
-"$PRESENTD_BIN" :0 "$XWD_PATH" /tmp/entropic/entropic-display.sock "$TARGET_FPS" \
+# 3. Start entropic-presentd v2 in clean system env (memfd ctrl arena + SCM_RIGHTS + VSync credits)
+run_clean_display_proc "$PRESENTD_BIN" :0 "$XWD_PATH" /tmp/entropic/entropic-display.sock "$TARGET_FPS" \
     >/tmp/entropic/presentd.log 2>&1 &
 PRESENTD_PID=$!
 
@@ -325,14 +378,14 @@ cleanup_display() {
 }
 trap cleanup_display EXIT INT TERM
 
-# 4. Xvfb GPU Gate: Turnip+Zink is Rung 1 (sysmem+gmem dynamic, mailbox WSI, zero-socket-copy MIT-SHM)
+# 4. Xvfb GPU Gate for desktop clients (Turnip+Zink Rung 1, fifo WSI default for thermal safety)
 export DISPLAY=":0"
 export QT_X11_NO_MITSHM=0
 export GDK_BACKEND=x11
 if [ "${ENTROPIC_SAFE_GRAPHICS:-0}" != "1" ]; then
     export LIBGL_DRI3_DISABLE=1
     export MESA_VK_WSI_DEBUG="${MESA_VK_WSI_DEBUG:-sw}"
-    export MESA_VK_WSI_PRESENT_MODE="${MESA_VK_WSI_PRESENT_MODE:-mailbox}"
+    export MESA_VK_WSI_PRESENT_MODE="${MESA_VK_WSI_PRESENT_MODE:-fifo}"
     if [ "${ENTROPIC_ACTIVE_PIPE:-}" = "freedreno" ]; then
         GLX_OUT="$(glxinfo -B 2>&1 || true)"
         GLX_REND="$(printf '%s\n' "$GLX_OUT" | grep -i 'OpenGL renderer string' | head -n 1 || true)"
@@ -354,30 +407,42 @@ if [ "${ENTROPIC_SAFE_GRAPHICS:-0}" != "1" ]; then
             fi
         fi
     else
-        printf '[ENTROPIC:GPU:GATE] Active pipe=%s target=%sHz (mailbox WSI + MIT-SHM)\n' \
-            "${ENTROPIC_ACTIVE_PIPE:-unknown}" "$TARGET_FPS"
+        printf '[ENTROPIC:GPU:GATE] Active pipe=%s target=%sHz (wsi=%s mit_shm=%s)\n' \
+            "${ENTROPIC_ACTIVE_PIPE:-unknown}" "$TARGET_FPS" "$MESA_VK_WSI_PRESENT_MODE" "$SHM_ACTIVE"
     fi
 fi
 
-# 5. Verify entropic-presentd v2 display socket came online
+# 5. Verify entropic-presentd v2 display socket came online (zombie-safe + full forensic dump on fail)
 WAIT_P=0
-while [ "$WAIT_P" -lt 40 ]; do
-    if ! kill -0 "$PRESENTD_PID" 2>/dev/null; then
-        printf '[ENTROPIC:DISPLAY:ERR] entropic-presentd exited early:\n'
-        cat /tmp/entropic/presentd.log 2>/dev/null || true
-        exit 1
-    fi
+PRESENTD_DIED=0
+while [ "$WAIT_P" -lt 60 ]; do
     if [ -S /tmp/entropic/entropic-display.sock ]; then
         break
     fi
-    sleep 0.05
+    if ! proc_is_alive "$PRESENTD_PID"; then
+        PRESENTD_DIED=1
+        break
+    fi
+    sleep 0.1
     WAIT_P=$((WAIT_P + 1))
 done
-if kill -0 "$PRESENTD_PID" 2>/dev/null && [ -S /tmp/entropic/entropic-display.sock ]; then
-    cat /tmp/entropic/presentd.log 2>/dev/null | head -n 12 || true
+if proc_is_alive "$PRESENTD_PID" && [ -S /tmp/entropic/entropic-display.sock ]; then
+    cat /tmp/entropic/presentd.log 2>/dev/null | head -n 20 || true
 else
-    printf '[ENTROPIC:DISPLAY:ERR] entropic-presentd failed to open display socket:\n'
-    cat /tmp/entropic/presentd.log 2>/dev/null || true
+    printf '[ENTROPIC:DISPLAY:ERR] entropic-presentd failed (died=%s wait_ticks=%s xvfb_alive=%s):\n' \
+        "$PRESENTD_DIED" "$WAIT_P" "$(proc_is_alive "$XVFB_PID" && echo 1 || echo 0)"
+    if [ "$PRESENTD_DIED" = "1" ]; then
+        set +e
+        wait "$PRESENTD_PID"
+        printf '[ENTROPIC:DISPLAY:ERR] presentd exit_code=%s\n' "$?"
+        set -e
+    fi
+    printf '[ENTROPIC:DISPLAY:ERR] --- presentd.log ---\n'
+    cat /tmp/entropic/presentd.log 2>/dev/null || printf '(empty)\n'
+    printf '[ENTROPIC:DISPLAY:ERR] --- xvfb.log ---\n'
+    cat /tmp/entropic/xvfb.log 2>/dev/null | tail -n 15 || printf '(empty)\n'
+    printf '[ENTROPIC:DISPLAY:ERR] --- runtime ls ---\n'
+    ls -la /tmp/entropic /dev/shm /tmp/.X11-unix 2>&1 | head -n 30 || true
     exit 1
 fi
 
@@ -407,7 +472,7 @@ if ! command -v "$SESSION_CMD" >/dev/null 2>&1; then
 fi
 
 PRELOAD_CHAIN=""
-if [ -f "$SHM_SO" ]; then
+if [ "$SHM_ACTIVE" = "1" ] && [ -f "$SHM_SO" ]; then
     PRELOAD_CHAIN="$SHM_SO"
     printf '[ENTROPIC:SHM] Zero-socket-copy MIT-SHM LD_PRELOAD active\n'
 fi

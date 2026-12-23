@@ -129,7 +129,7 @@ fi
 
 export QT_X11_NO_MITSHM=0
 export GDK_BACKEND=x11
-export MESA_VK_WSI_PRESENT_MODE="${MESA_VK_WSI_PRESENT_MODE:-mailbox}"
+export MESA_VK_WSI_PRESENT_MODE="${MESA_VK_WSI_PRESENT_MODE:-fifo}"
 if [ -f /usr/local/lib/libentropic_shm.so ]; then
     case ":${LD_PRELOAD:-}:" in
         *:/usr/local/lib/libentropic_shm.so:*) ;;

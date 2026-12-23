@@ -953,12 +953,21 @@ class DesktopActivity : AppCompatActivity() {
 
         tvHudDistro.text = "$name • $renderer • ${st.transportBadge()} ${st.refreshHz}Hz"
         if (!liveFramesReceived && currentPhase != EntropicSessionService.PHASE_PAUSED && currentPhase != EntropicSessionService.PHASE_STOPPING) {
+            val rtDir = EntropicContracts.entropicRuntimeDir(this)
+            val hwcLast = runCatching {
+                File(rtDir, "hwc-trace.log").takeIf { it.isFile }?.readLines()?.lastOrNull { it.isNotBlank() }
+            }.getOrNull()
+            val presLast = runCatching {
+                File(rtDir, "presentd.log").takeIf { it.isFile }?.readLines()?.lastOrNull { it.isNotBlank() }
+            }.getOrNull()
             tvFallbackTitle.text = "$name Direct HWC Display Starting..."
             tvFallbackDetail.text = buildString {
                 appendLine("Graphics: $renderer")
                 appendLine("Display: ${st.transportBadge()} @ ${st.refreshHz}Hz (MIT-SHM + ASurfaceControl)")
                 appendLine("Pointer: ${interaction.touchMode.label} • 4-Finger Bonk = Keyboard")
                 appendLine("Socket: ${if (st.socketConnected) "Connected" else "Connecting"} • Seq: ${st.frameSeq.coerceAtLeast(lastFrameSeq)}")
+                if (!hwcLast.isNullOrBlank()) appendLine("HWC: ${hwcLast.take(86)}")
+                if (!presLast.isNullOrBlank()) appendLine("Guest: ${presLast.take(86)}")
                 appendLine("Double-tap top center for toolbar.")
             }.trimEnd()
         }

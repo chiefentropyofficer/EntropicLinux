@@ -167,7 +167,7 @@ class SynthProcGenerator(private val context: Context) {
                     "MESA_LOADER_DRIVER_OVERRIDE" to "zink",
                     "GALLIUM_DRIVER" to "zink",
                     "TU_DEBUG" to "noconform",
-                    "MESA_VK_WSI_PRESENT_MODE" to "mailbox"
+                    "MESA_VK_WSI_PRESENT_MODE" to "fifo"
                 )
             }
         }

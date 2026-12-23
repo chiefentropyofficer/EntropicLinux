@@ -9,6 +9,7 @@
 #include <jni.h>
 #include <poll.h>
 #include <pthread.h>
+#include <stdarg.h>
 #include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -235,6 +236,10 @@ typedef struct {
 
 typedef struct {
     char               sock_path[256];
+    char               trace_path[280];
+    char               shm_dir[280];
+    uint64_t           boot_ns;
+    int                last_conn_errno;
     int                wake_efd;
     atomic_bool        running;
     atomic_bool        paused;
@@ -254,7 +259,7 @@ typedef struct {
     uint32_t           in_head;
     uint32_t           in_tail;
 
-    /* Guest shared memory arenas mapped via SCM_RIGHTS */
+    /* Guest shared memory arenas mapped via SCM_RIGHTS or runtime_shm fallback */
     uint8_t           *fb_map;
     size_t             fb_map_len;
     size_t             fb_pixel_off;
@@ -303,6 +308,54 @@ typedef struct {
 
     VkDmabufBridge     vk;
 } EntropicHwcCtx;
+
+static uint64_t hwc_now_ns(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+}
+
+static void hwc_derive_paths(EntropicHwcCtx *ctx) {
+    ctx->trace_path[0] = '\0';
+    ctx->shm_dir[0] = '\0';
+    const char *last_slash = strrchr(ctx->sock_path, '/');
+    if (!last_slash) return;
+    size_t dir_len = (size_t)(last_slash - ctx->sock_path);
+    if (dir_len > 0 && dir_len + 16 < sizeof(ctx->trace_path)) {
+        memcpy(ctx->trace_path, ctx->sock_path, dir_len);
+        snprintf(ctx->trace_path + dir_len, sizeof(ctx->trace_path) - dir_len, "/hwc-trace.log");
+    }
+    /* sock_path is <filesDir>/tmp/entropic/entropic-display.sock -> strip /tmp/entropic */
+    const char *marker = strstr(ctx->sock_path, "/tmp/entropic/");
+    if (marker && (size_t)(marker - ctx->sock_path) + 16 < sizeof(ctx->shm_dir)) {
+        size_t base_len = (size_t)(marker - ctx->sock_path);
+        memcpy(ctx->shm_dir, ctx->sock_path, base_len);
+        snprintf(ctx->shm_dir + base_len, sizeof(ctx->shm_dir) - base_len, "/runtime_shm");
+    }
+}
+
+static void hwc_trace(const EntropicHwcCtx *ctx, const char *fmt, ...) {
+    char msg[384];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(msg, sizeof(msg), fmt, ap);
+    va_end(ap);
+
+    uint64_t ms = (ctx && ctx->boot_ns > 0ull) ? ((hwc_now_ns() - ctx->boot_ns) / 1000000ull) : 0ull;
+    ALOGI("[+%llums] %s", (unsigned long long)ms, msg);
+
+    if (!ctx || ctx->trace_path[0] == '\0') return;
+    char line[448];
+    int n = snprintf(line, sizeof(line), "[HWC +%llums] %s\n", (unsigned long long)ms, msg);
+    if (n <= 0) return;
+    size_t len = ((size_t)n < sizeof(line)) ? (size_t)n : (sizeof(line) - 1u);
+    int fd = open(ctx->trace_path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
+    if (fd >= 0) {
+        ssize_t w = write(fd, line, len);
+        (void)w;
+        close(fd);
+    }
+}
 
 static void cb_shared_retain(HwcCallbackShared *s) {
     atomic_fetch_add_explicit(&s->refs, 1, memory_order_relaxed);
@@ -1130,25 +1183,22 @@ static bool ensure_ahb_slots_locked(EntropicHwcCtx *ctx, uint32_t w, uint32_t h)
         AHARDWAREBUFFER_FORMAT_R8G8B8X8_UNORM,
         AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM
     };
-    static const uint64_t k_usages[4] = {
-        AHARDWAREBUFFER_USAGE_COMPOSER_OVERLAY |
-            AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE |
-            AHARDWAREBUFFER_USAGE_GPU_COLOR_OUTPUT |
-            AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN,
+    static const uint64_t k_usages[3] = {
         AHARDWAREBUFFER_USAGE_COMPOSER_OVERLAY |
             AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE |
             AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN,
         AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE |
-            AHARDWAREBUFFER_USAGE_GPU_COLOR_OUTPUT |
             AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN,
-        AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE |
+        AHARDWAREBUFFER_USAGE_COMPOSER_OVERLAY |
+            AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE |
+            AHARDWAREBUFFER_USAGE_GPU_COLOR_OUTPUT |
             AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN
     };
 
     uint32_t chosen_fmt = 0;
     uint64_t chosen_usage = 0;
     for (size_t fi = 0; fi < 2 && chosen_fmt == 0; fi++) {
-        for (size_t ui = 0; ui < 4; ui++) {
+        for (size_t ui = 0; ui < 3; ui++) {
             AHardwareBuffer_Desc probe;
             memset(&probe, 0, sizeof(probe));
             probe.width = w;
@@ -1178,8 +1228,10 @@ static bool ensure_ahb_slots_locked(EntropicHwcCtx *ctx, uint32_t w, uint32_t h)
         desc.usage = chosen_usage;
 
         AHardwareBuffer *ahb = NULL;
-        if (AHardwareBuffer_allocate(&desc, &ahb) != 0 || ahb == NULL) {
-            ALOGW("AHardwareBuffer_allocate(%ux%u) failed on slot %u", w, h, i);
+        int rc = AHardwareBuffer_allocate(&desc, &ahb);
+        if (rc != 0 || ahb == NULL) {
+            hwc_trace(ctx, "AHB_ALLOC_FAIL slot=%u %ux%u fmt=%u usage=0x%llx rc=%d",
+                      i, w, h, chosen_fmt, (unsigned long long)chosen_usage, rc);
             free_ahb_slots_locked(ctx);
             return false;
         }
@@ -1195,9 +1247,10 @@ static bool ensure_ahb_slots_locked(EntropicHwcCtx *ctx, uint32_t w, uint32_t h)
 
     ctx->alloc_w = w;
     ctx->alloc_h = h;
-    ALOGI("Allocated %u triple-buffered AHardwareBuffers (%ux%u fmt=%u overlay=%d)",
-          DESKTOP_SLOTS, w, h, chosen_fmt,
-          (chosen_usage & AHARDWAREBUFFER_USAGE_COMPOSER_OVERLAY) ? 1 : 0);
+    hwc_trace(ctx, "AHB_ALLOC slots=%u %ux%u fmt=%u usage=0x%llx stride_px=%u overlay=%d",
+              DESKTOP_SLOTS, w, h, chosen_fmt, (unsigned long long)chosen_usage,
+              ctx->slots[0].stride_pixels,
+              (chosen_usage & AHARDWAREBUFFER_USAGE_COMPOSER_OVERLAY) ? 1 : 0);
     return true;
 }
 
@@ -1513,19 +1566,10 @@ static void apply_desktop_slot_tx_locked(
         ctx->view_top + ctx->view_h
     };
 
-    ARect dmg_rects[MAX_DAMAGE_TILES];
-    uint32_t dmg_cnt = (damage->count <= MAX_DAMAGE_TILES) ? damage->count : MAX_DAMAGE_TILES;
-    for (uint32_t i = 0; i < dmg_cnt; i++) {
-        dmg_rects[i].left   = (int32_t)damage->tiles[i].x1;
-        dmg_rects[i].top    = (int32_t)damage->tiles[i].y1;
-        dmg_rects[i].right  = (int32_t)damage->tiles[i].x2;
-        dmg_rects[i].bottom = (int32_t)damage->tiles[i].y2;
-    }
-
     ASurfaceTransaction_setBuffer(tx, ctx->desktop_sc, ctx->slots[slot_idx].ahb, acquire_fence_fd);
-    if (dmg_cnt > 0) {
-        ASurfaceTransaction_setDamageRegion(tx, ctx->desktop_sc, dmg_rects, dmg_cnt);
-    }
+    /* Pass full-buffer damage (NULL, 0) to SurfaceFlinger to avoid OEM HWC partial-damage
+     * artifacts on scaled triple-buffered overlays while keeping partial NEON tile copies. */
+    ASurfaceTransaction_setDamageRegion(tx, ctx->desktop_sc, NULL, 0);
     ASurfaceTransaction_setGeometry(tx, ctx->desktop_sc, &src_rect, &dst_rect, 0);
     ASurfaceTransaction_setBufferTransparency(tx, ctx->desktop_sc, ASURFACE_TRANSACTION_TRANSPARENCY_OPAQUE);
     ASurfaceTransaction_setBufferDataSpace(tx, ctx->desktop_sc, ADATASPACE_SRGB);
@@ -1558,13 +1602,25 @@ static void apply_desktop_slot_tx_locked(
     ctx->next_slot = (slot_idx + 1) % (int)DESKTOP_SLOTS;
     atomic_store_explicit(&ctx->latest_seq, seq, memory_order_release);
     atomic_store_explicit(&ctx->hwc_mode, hwc_mode_tag, memory_order_release);
+
+    if (seq == 1ull || seq == 5ull || seq == 30ull || (seq % 600ull) == 0ull) {
+        hwc_trace(ctx, "FRAME_TX seq=%llu slot=%d tiles=%u mode=%d dst=%d,%d+%dx%d",
+                  (unsigned long long)seq, slot_idx, damage ? damage->count : 0u, hwc_mode_tag,
+                  ctx->view_left, ctx->view_top, ctx->view_w, ctx->view_h);
+    }
 }
 
 static void handle_shm_frame_commit(EntropicHwcCtx *ctx, const PresentPacket *pkt) {
     if (atomic_load_explicit(&ctx->paused, memory_order_acquire)) return;
     if (!ctx->fb_map || pkt->width == 0 || pkt->height == 0 || pkt->stride < pkt->width * 4u) return;
     size_t needed = ctx->fb_pixel_off + (size_t)pkt->stride * (size_t)pkt->height;
-    if (needed > ctx->fb_map_len) return;
+    if (needed > ctx->fb_map_len) {
+        if (pkt->seq <= 3ull) {
+            hwc_trace(ctx, "SHM_BOUNDS_ERR seq=%llu needed=%zu map_len=%zu off=%zu",
+                      (unsigned long long)pkt->seq, needed, ctx->fb_map_len, ctx->fb_pixel_off);
+        }
+        return;
+    }
     const uint8_t *src_pixels = ctx->fb_map + ctx->fb_pixel_off;
 
     pthread_mutex_lock(&ctx->surf_mtx);
@@ -1579,6 +1635,9 @@ static void handle_shm_frame_commit(EntropicHwcCtx *ctx, const PresentPacket *pk
 
     if (!ctx->desktop_sc || !ensure_ahb_slots_locked(ctx, pkt->width, pkt->height)) {
         if (present_via_anw_fallback_locked(ctx, src_pixels, pkt->stride, pkt->format)) {
+            if (pkt->seq == 1ull || pkt->seq == 5ull || (pkt->seq % 600ull) == 0ull) {
+                hwc_trace(ctx, "FRAME_ANW seq=%llu %ux%u", (unsigned long long)pkt->seq, pkt->width, pkt->height);
+            }
             atomic_store_explicit(&ctx->latest_seq, pkt->seq, memory_order_release);
             pthread_mutex_unlock(&ctx->surf_mtx);
             send_or_queue_input(ctx, IN_FRAME_ACK, (int32_t)(pkt->seq & 0xFFFFFFFFull), (int32_t)(pkt->seq >> 32), 0);
@@ -1619,10 +1678,21 @@ static void handle_shm_frame_commit(EntropicHwcCtx *ctx, const PresentPacket *pk
         void *vaddr = NULL;
         if (AHardwareBuffer_lock(ahb, AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN, -1, &lock_rect, &vaddr) == 0 && vaddr != NULL) {
             dst_base = (uint8_t *)vaddr;
+        } else if (AHardwareBuffer_lock(ahb, AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN, -1, NULL, &vaddr) == 0 && vaddr != NULL) {
+            dst_base = (uint8_t *)vaddr;
         }
     }
 
     if (!dst_base) {
+        hwc_trace(ctx, "AHB_LOCK_FAIL seq=%llu slot=%d rect=%d,%d-%d,%d -> trying ANW fallback",
+                  (unsigned long long)pkt->seq, slot,
+                  lock_rect.left, lock_rect.top, lock_rect.right, lock_rect.bottom);
+        if (present_via_anw_fallback_locked(ctx, src_pixels, pkt->stride, pkt->format)) {
+            atomic_store_explicit(&ctx->latest_seq, pkt->seq, memory_order_release);
+            pthread_mutex_unlock(&ctx->surf_mtx);
+            send_or_queue_input(ctx, IN_FRAME_ACK, (int32_t)(pkt->seq & 0xFFFFFFFFull), (int32_t)(pkt->seq >> 32), 0);
+            return;
+        }
         pthread_mutex_unlock(&ctx->surf_mtx);
         return;
     }
@@ -1768,42 +1838,108 @@ static int recv_packet_and_fds(int sock_fd, PresentPacket *out_pkt, int out_fds[
     return 1;
 }
 
+static uint8_t *mmap_fd_readonly(int fd, size_t max_len, size_t *out_len, int *out_err) {
+    *out_len = 0;
+    *out_err = 0;
+    if (fd < 0) {
+        *out_err = EBADF;
+        return NULL;
+    }
+    struct stat st;
+    if (fstat(fd, &st) != 0) {
+        *out_err = errno;
+        return NULL;
+    }
+    if (st.st_size <= 0) {
+        *out_err = ENODATA;
+        return NULL;
+    }
+    size_t len = (size_t)st.st_size;
+    if (max_len > 0 && len > max_len) len = max_len;
+    void *p = mmap(NULL, len, PROT_READ, MAP_SHARED, fd, 0);
+    if (p == MAP_FAILED) {
+        *out_err = errno;
+        return NULL;
+    }
+    *out_len = len;
+    return (uint8_t *)p;
+}
+
 static bool map_hello_fds(EntropicHwcCtx *ctx, const PresentPacket *pkt, int fds[2], int fd_cnt) {
     unmap_guest_arenas(ctx);
-    if (fd_cnt < 2 || fds[0] < 0 || fds[1] < 0) {
-        for (int i = 0; i < fd_cnt; i++) if (fds[i] >= 0) close(fds[i]);
-        return false;
-    }
-    int fb_fd = fds[0];
-    int ctrl_fd = fds[1];
+    int fb_fd = (fd_cnt >= 1) ? fds[0] : -1;
+    int ctrl_fd = (fd_cnt >= 2) ? fds[1] : -1;
+    hwc_trace(ctx, "HELLO_FDS fd_cnt=%d fb_fd=%d ctrl_fd=%d %ux%u stride=%u fmt=%u",
+              fd_cnt, fb_fd, ctrl_fd, pkt->width, pkt->height, pkt->stride, pkt->format);
 
-    struct stat cst, fst;
-    if (fstat(ctrl_fd, &cst) != 0 || (size_t)cst.st_size < sizeof(CtrlHeader) ||
-        fstat(fb_fd, &fst) != 0 || fst.st_size <= 0) {
-        close(fb_fd);
-        close(ctrl_fd);
-        return false;
-    }
+    const char *ctrl_src = "scm_rights";
+    const char *fb_src = "scm_rights";
+    size_t clen = 0, flen = 0;
+    int cerr = 0, ferr = 0;
 
-    size_t clen = ((size_t)cst.st_size < CTRL_TOTAL_BYTES) ? (size_t)cst.st_size : CTRL_TOTAL_BYTES;
-    uint8_t *cmap = (uint8_t *)mmap(NULL, clen, PROT_READ, MAP_SHARED, ctrl_fd, 0);
-    close(ctrl_fd);
-    if (cmap == MAP_FAILED) {
-        close(fb_fd);
+    uint8_t *cmap = mmap_fd_readonly(ctrl_fd, CTRL_TOTAL_BYTES, &clen, &cerr);
+    if (ctrl_fd >= 0) close(ctrl_fd);
+    if (!cmap && ctx->shm_dir[0] != '\0') {
+        char alt[320];
+        snprintf(alt, sizeof(alt), "%s/.entropic_ctrl_arena", ctx->shm_dir);
+        int afd = open(alt, O_RDONLY | O_CLOEXEC);
+        if (afd >= 0) {
+            cmap = mmap_fd_readonly(afd, CTRL_TOTAL_BYTES, &clen, &cerr);
+            close(afd);
+            if (cmap) ctrl_src = "shm_fallback";
+        }
+    }
+    if (!cmap) {
+        /* Fallback to static CtrlHeader snapshot written by entropic-presentd */
+        const char *slash = strrchr(ctx->sock_path, '/');
+        if (slash) {
+            char hdr_path[320];
+            size_t dlen = (size_t)(slash - ctx->sock_path);
+            if (dlen + 24 < sizeof(hdr_path)) {
+                memcpy(hdr_path, ctx->sock_path, dlen);
+                snprintf(hdr_path + dlen, sizeof(hdr_path) - dlen, "/entropic-display.hdr");
+                int hfd = open(hdr_path, O_RDONLY | O_CLOEXEC);
+                if (hfd >= 0) {
+                    cmap = mmap_fd_readonly(hfd, CTRL_TOTAL_BYTES, &clen, &cerr);
+                    close(hfd);
+                    if (cmap) ctrl_src = "hdr_fallback";
+                }
+            }
+        }
+    }
+    if (!cmap || clen < sizeof(CtrlHeader)) {
+        hwc_trace(ctx, "HELLO_CTRL_FAIL err=%d (%s) clen=%zu", cerr, strerror(cerr), clen);
+        if (cmap) munmap(cmap, clen);
+        if (fb_fd >= 0) close(fb_fd);
         return false;
     }
 
     const CtrlHeader *hdr = (const CtrlHeader *)cmap;
     if (hdr->magic != CTRL_MAGIC) {
+        hwc_trace(ctx, "HELLO_BAD_MAGIC got=0x%08x expect=0x%08x src=%s", hdr->magic, CTRL_MAGIC, ctrl_src);
         munmap(cmap, clen);
-        close(fb_fd);
+        if (fb_fd >= 0) close(fb_fd);
         return false;
     }
 
-    size_t flen = (size_t)fst.st_size;
-    uint8_t *fmap = (uint8_t *)mmap(NULL, flen, PROT_READ, MAP_SHARED, fb_fd, 0);
-    close(fb_fd);
-    if (fmap == MAP_FAILED) {
+    uint8_t *fmap = mmap_fd_readonly(fb_fd, 0, &flen, &ferr);
+    if (fb_fd >= 0) close(fb_fd);
+    if (!fmap && ctx->shm_dir[0] != '\0') {
+        hwc_trace(ctx, "HELLO_FB_SCM_FAIL err=%d (%s) -> trying %s/Xvfb_screen0",
+                  ferr, strerror(ferr), ctx->shm_dir);
+        char alt[320];
+        snprintf(alt, sizeof(alt), "%s/Xvfb_screen0", ctx->shm_dir);
+        int afd = open(alt, O_RDONLY | O_CLOEXEC);
+        if (afd >= 0) {
+            fmap = mmap_fd_readonly(afd, 0, &flen, &ferr);
+            close(afd);
+            if (fmap) fb_src = "shm_fallback";
+        } else {
+            ferr = errno;
+        }
+    }
+    if (!fmap) {
+        hwc_trace(ctx, "HELLO_FB_FAIL err=%d (%s)", ferr, strerror(ferr));
         munmap(cmap, clen);
         return false;
     }
@@ -1823,8 +1959,8 @@ static bool map_hello_fds(EntropicHwcCtx *ctx, const PresentPacket *pkt, int fds
     upload_cursor_sprite_locked(ctx);
     pthread_mutex_unlock(&ctx->surf_mtx);
 
-    ALOGI("Mapped zero-disk SCM_RIGHTS guest arena (%ux%u stride=%u pix_off=%zu)",
-          pkt->width, pkt->height, pkt->stride, ctx->fb_pixel_off);
+    hwc_trace(ctx, "HELLO_MAPPED %ux%u stride=%u fb_len=%zu pix_off=%zu ctrl_len=%zu fb_src=%s ctrl_src=%s",
+              pkt->width, pkt->height, pkt->stride, flen, ctx->fb_pixel_off, clen, fb_src, ctrl_src);
     return true;
 }
 
@@ -1844,7 +1980,12 @@ static void *hwc_worker_loop(void *arg) {
         strncpy(addr.sun_path, ctx->sock_path, sizeof(addr.sun_path) - 1);
 
         if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+            int ce = errno;
             close(fd);
+            if (ce != ctx->last_conn_errno) {
+                ctx->last_conn_errno = ce;
+                hwc_trace(ctx, "CONNECT_WAIT errno=%d (%s) path=%s", ce, strerror(ce), ctx->sock_path);
+            }
             struct pollfd wp = { ctx->wake_efd, POLLIN, 0 };
             (void)poll(&wp, 1, 150);
             if (wp.revents & POLLIN) {
@@ -1855,6 +1996,7 @@ static void *hwc_worker_loop(void *arg) {
             continue;
         }
 
+        ctx->last_conn_errno = 0;
         int fl = fcntl(fd, F_GETFL, 0);
         if (fl >= 0) fcntl(fd, F_SETFL, fl | O_NONBLOCK);
 
@@ -1862,6 +2004,7 @@ static void *hwc_worker_loop(void *arg) {
         ctx->sock_fd = fd;
         pthread_mutex_unlock(&ctx->io_mtx);
         atomic_store_explicit(&ctx->socket_connected, true, memory_order_release);
+        hwc_trace(ctx, "CONNECT_OK fd=%d path=%s", fd, ctx->sock_path);
 
         int hz = atomic_load_explicit(&ctx->host_refresh_hz, memory_order_relaxed);
         send_or_queue_input(ctx, IN_HIDE_CURSOR, 1, 0, 0);
@@ -1884,6 +2027,7 @@ static void *hwc_worker_loop(void *arg) {
             int pr = poll(pfds, 3, -1);
             if (pr < 0) {
                 if (errno == EINTR) continue;
+                hwc_trace(ctx, "POLL_ERR errno=%d (%s)", errno, strerror(errno));
                 break;
             }
 
@@ -1905,6 +2049,9 @@ static void *hwc_worker_loop(void *arg) {
                 pthread_mutex_unlock(&ctx->cb_shared->mtx);
                 if (cseq > last_acked_seq) {
                     last_acked_seq = cseq;
+                    if (cseq == 1ull || cseq == 5ull || cseq == 30ull || (cseq % 600ull) == 0ull) {
+                        hwc_trace(ctx, "TX_COMPLETE seq=%llu", (unsigned long long)cseq);
+                    }
                     send_or_queue_input(
                         ctx,
                         IN_FRAME_ACK,
@@ -1924,7 +2071,11 @@ static void *hwc_worker_loop(void *arg) {
                     int rc = recv_packet_and_fds(fd, &pkt, fds, &fd_cnt);
                     if (rc == -2) break; /* EAGAIN */
                     if (rc <= 0) {
+                        int re = errno;
                         for (int i = 0; i < fd_cnt; i++) if (fds[i] >= 0) close(fds[i]);
+                        hwc_trace(ctx, "PEER_DROP rc=%d errno=%d (%s) revents=0x%x last_seq=%llu",
+                                  rc, re, strerror(re), pfds[0].revents,
+                                  (unsigned long long)atomic_load_explicit(&ctx->latest_seq, memory_order_relaxed));
                         peer_dead = true;
                         break;
                     }
@@ -1979,6 +2130,12 @@ static jlong jni_nativeCreate(JNIEnv *env, jclass clazz, jstring jSockPath, jint
 
     strncpy(ctx->sock_path, cpath, sizeof(ctx->sock_path) - 1);
     (*env)->ReleaseStringUTFChars(env, jSockPath, cpath);
+    ctx->boot_ns = hwc_now_ns();
+    hwc_derive_paths(ctx);
+    if (ctx->trace_path[0] != '\0') {
+        int tfd = open(ctx->trace_path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+        if (tfd >= 0) close(tfd);
+    }
 
     ctx->cb_shared = (HwcCallbackShared *)calloc(1, sizeof(HwcCallbackShared));
     if (!ctx->cb_shared) {
@@ -2014,7 +2171,10 @@ static jlong jni_nativeCreate(JNIEnv *env, jclass clazz, jstring jSockPath, jint
     pthread_mutex_init(&ctx->io_mtx, NULL);
     pthread_mutex_init(&ctx->surf_mtx, NULL);
 
+    hwc_trace(ctx, "CREATE pid=%d hz=%d sock=%s shm=%s", (int)getpid(), hz, ctx->sock_path, ctx->shm_dir);
+
     if (pthread_create(&ctx->worker_thread, NULL, hwc_worker_loop, ctx) != 0) {
+        hwc_trace(ctx, "CREATE_THREAD_FAIL errno=%d", errno);
         if (ctx->wake_efd >= 0) close(ctx->wake_efd);
         cb_shared_release(ctx->cb_shared);
         pthread_mutex_destroy(&ctx->io_mtx);
@@ -2031,6 +2191,9 @@ static void jni_nativeDestroy(JNIEnv *env, jclass clazz, jlong handle) {
     (void)clazz;
     EntropicHwcCtx *ctx = (EntropicHwcCtx *)(uintptr_t)handle;
     if (!ctx) return;
+
+    hwc_trace(ctx, "DESTROY last_seq=%llu",
+              (unsigned long long)atomic_load_explicit(&ctx->latest_seq, memory_order_relaxed));
 
     atomic_store_explicit(&ctx->running, false, memory_order_release);
     atomic_store_explicit(&ctx->cb_shared->alive, false, memory_order_release);
@@ -2102,12 +2265,16 @@ static jint jni_nativeAttachSurface(
         mode = HWC_MODE_ANW_DIRECT;
         atomic_store_explicit(&ctx->hwc_mode, mode, memory_order_release);
     }
+    bool has_root = (ctx->root_sc != NULL);
+    bool has_desk = (ctx->desktop_sc != NULL);
+    bool has_cur = (ctx->cursor_sc != NULL);
     pthread_mutex_unlock(&ctx->surf_mtx);
 
     send_or_queue_input(ctx, IN_SET_REFRESH_HZ, hz, 0, 0);
     send_or_queue_input(ctx, IN_FULL_REFRESH, 0, 0, 0);
-    ALOGI("Attached display surface %dx%d @ %dHz (hwc_mode=%d api34_sc=%d)",
-          (int)width, (int)height, hz, mode, (g_pfn_sc_from_java != NULL && jSurfaceControl != NULL));
+    hwc_trace(ctx, "ATTACH %dx%d @ %dHz mode=%d root_sc=%d desktop_sc=%d cursor_sc=%d api34_sc=%d",
+              (int)width, (int)height, hz, mode, has_root ? 1 : 0, has_desk ? 1 : 0, has_cur ? 1 : 0,
+              (g_pfn_sc_from_java != NULL && jSurfaceControl != NULL) ? 1 : 0);
     return (jint)mode;
 }
 
@@ -2151,6 +2318,7 @@ static void jni_nativeDetachSurface(JNIEnv *env, jclass clazz, jlong handle) {
     (void)clazz;
     EntropicHwcCtx *ctx = (EntropicHwcCtx *)(uintptr_t)handle;
     if (!ctx) return;
+    hwc_trace(ctx, "DETACH");
     pthread_mutex_lock(&ctx->surf_mtx);
     release_surface_locked(ctx);
     pthread_mutex_unlock(&ctx->surf_mtx);

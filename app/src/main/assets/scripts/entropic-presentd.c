@@ -4,6 +4,7 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <signal.h>
+#include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -11,6 +12,7 @@
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
@@ -21,13 +23,15 @@
 #include <X11/extensions/Xfixes.h>
 #include <X11/extensions/XTest.h>
 
+#ifndef MFD_CLOEXEC
+#define MFD_CLOEXEC 0x0001u
+#endif
+
 /*
  * Entropic Direct-Scanout & DMA-BUF Presenter v2 (entropic-presentd).
  *
- * Dissolves the legacy 25 MB disk-backed entropic-fb.ring, guest row-memcpy loop,
- * single bounding-box union blowup, and fixed 30 Hz polling timer:
- *   1. Unlinks Xvfb_screen0 after open (i_nlink == 0 -> zero UFS flash writeback)
- *      and hands (fb_fd, ctrl_fd) straight to Android :display over SCM_RIGHTS.
+ *   1. Hands (xwd_fd, ctrl_fd) straight to Android :display over SCM_RIGHTS
+ *      with pure-RAM memfd_create control arena (fallback: /dev/shm).
  *   2. Extracts exact disjoint delta damage rectangles via XFixesFetchRegion
  *      (coalesced to <= 8 hardware tiles) instead of full-screen bounding unions.
  *   3. Sleeps indefinitely at 0% CPU/GPU when idle; paces active rendering
@@ -140,6 +144,7 @@ typedef struct {
 } TileAccumulator;
 
 static volatile sig_atomic_t g_running = 1;
+static uint64_t g_boot_ns = 0ull;
 
 static void on_signal(int sig) {
     (void)sig;
@@ -150,6 +155,17 @@ static uint64_t now_ns(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+}
+
+static void tlog(const char *fmt, ...) {
+    uint64_t ms = (g_boot_ns > 0ull) ? ((now_ns() - g_boot_ns) / 1000000ull) : 0ull;
+    fprintf(stderr, "[presentd-v2 +%llums] ", (unsigned long long)ms);
+    va_list ap;
+    va_start(ap, fmt);
+    vfprintf(stderr, fmt, ap);
+    va_end(ap);
+    fputc('\n', stderr);
+    fflush(stderr);
 }
 
 static uint64_t tile_area(TileRect r) {
@@ -199,7 +215,6 @@ static void tiles_add(TileAccumulator *acc, int32_t x, int32_t y, int32_t w, int
         return;
     }
 
-    /* Greedily merge the pair with minimal area inflation so distant tiny updates stay separate */
     uint32_t best_i = 0u;
     uint64_t best_waste = UINT64_MAX;
     TileRect best_merged = tile_union(acc->tiles[0], nr);
@@ -238,12 +253,16 @@ static int make_server_socket(const char *path) {
     strncpy(addr.sun_path, path, sizeof(addr.sun_path) - 1);
     unlink(path);
     if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
+        int saved = errno;
         close(fd);
+        errno = saved;
         return -1;
     }
     chmod(path, 0666);
     if (listen(fd, 4) < 0) {
+        int saved = errno;
         close(fd);
+        errno = saved;
         return -1;
     }
     return fd;
@@ -309,7 +328,17 @@ static int recv_dmabuf_packet(int fd, DmabufClientMsg *out_hdr, int out_fds[2], 
     return 0;
 }
 
-static int create_unlinked_ctrl_arena(size_t bytes) {
+static int create_ctrl_arena(size_t bytes, const char **out_kind) {
+#ifdef SYS_memfd_create
+    int mfd = (int)syscall(SYS_memfd_create, "entropic_ctrl", MFD_CLOEXEC);
+    if (mfd >= 0) {
+        if (ftruncate(mfd, (off_t)bytes) == 0) {
+            *out_kind = "memfd";
+            return mfd;
+        }
+        close(mfd);
+    }
+#endif
     const char *candidates[] = {
         "/dev/shm/.entropic_ctrl_arena",
         "/tmp/entropic/.entropic_ctrl_arena"
@@ -319,13 +348,14 @@ static int create_unlinked_ctrl_arena(size_t bytes) {
         int fd = open(candidates[i], O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0666);
         if (fd >= 0) {
             if (ftruncate(fd, (off_t)bytes) == 0) {
-                unlink(candidates[i]);
+                *out_kind = candidates[i];
                 return fd;
             }
             close(fd);
             unlink(candidates[i]);
         }
     }
+    *out_kind = "none";
     return -1;
 }
 
@@ -348,7 +378,6 @@ static void update_cursor(Display *dpy, CtrlHeader *hdr, uint8_t *ctrl_base) {
         const unsigned long *row = ci->pixels + (size_t)y * (size_t)ci->width;
         uint8_t *out = dst + (size_t)y * (size_t)cw * 4u;
         for (uint32_t x = 0; x < cw; x++) {
-            /* XFixesCursorImage pixels are premultiplied ARGB in native long */
             uint32_t px = (uint32_t)row[x];
             out[x * 4u + 0u] = (uint8_t)((px >> 16) & 0xFFu); /* R */
             out[x * 4u + 1u] = (uint8_t)((px >> 8) & 0xFFu);  /* G */
@@ -368,11 +397,12 @@ static void update_cursor(Display *dpy, CtrlHeader *hdr, uint8_t *ctrl_base) {
 }
 
 int main(int argc, char **argv) {
-    /*
-     * CLI backward-compatible with entropic-session-entry.sh:
-     *   entropic-presentd <display> <xwd_fb> <sock_path> [initial_hz]
-     *   (or legacy 5-arg: <display> <xwd_fb> <legacy_ring_ignored> <sock_path> [initial_hz])
-     */
+    if (argc >= 2 && (strcmp(argv[1], "--version") == 0 || strcmp(argv[1], "-V") == 0)) {
+        printf("entropic-presentd-v2\n");
+        return 0;
+    }
+
+    g_boot_ns = now_ns();
     if (argc < 4) {
         fprintf(stderr, "usage: %s <display> <xwd_fb> <sock_path> [initial_hz]\n", argv[0]);
         return 2;
@@ -396,29 +426,38 @@ int main(int argc, char **argv) {
     signal(SIGTERM, on_signal);
     signal(SIGINT, on_signal);
 
+    tlog("BOOT pid=%d disp=%s xwd=%s sock=%s hz=%u", (int)getpid(), disp_name, xwd_path, sock_path, refresh_hz);
+
     if (sizeof(CtrlHeader) != 128u || sizeof(PresentPacket) != 96u) {
-        fprintf(stderr, "[presentd] ABI struct size mismatch (%zu / %zu)\n",
-                sizeof(CtrlHeader), sizeof(PresentPacket));
+        tlog("ERR ABI struct size mismatch (%zu / %zu)", sizeof(CtrlHeader), sizeof(PresentPacket));
         return 2;
     }
 
+    tlog("STEP1 XOpenDisplay(%s)...", disp_name);
     Display *dpy = NULL;
-    for (int i = 0; i < 100 && g_running; i++) {
+    for (int i = 0; i < 80 && g_running; i++) {
         dpy = XOpenDisplay(disp_name);
-        if (dpy) break;
+        if (dpy) {
+            tlog("STEP1 OK XOpenDisplay(%s) attempt=%d fd=%d", disp_name, i + 1, ConnectionNumber(dpy));
+            break;
+        }
+        if (i == 0 || i == 25 || i == 50) {
+            tlog("STEP1 retry=%d XOpenDisplay(%s)=NULL errno=%d(%s)", i + 1, disp_name, errno, strerror(errno));
+        }
         usleep(40000);
     }
     if (!dpy) {
-        fprintf(stderr, "[presentd] XOpenDisplay(%s) failed\n", disp_name);
+        tlog("ERR XOpenDisplay(%s) failed after retries", disp_name);
         return 1;
     }
 
+    tlog("STEP2 open XWD(%s)...", xwd_path);
     int xwd_fd = -1;
     struct stat xwd_st;
     uint32_t fb_w = 0u, fb_h = 0u, fb_bpp = 0u, fb_stride = 0u, fb_fmt = FMT_BGRX8888;
     size_t xwd_map_size = 0u, xwd_pix_off = 0u;
 
-    for (int i = 0; i < 100 && g_running; i++) {
+    for (int i = 0; i < 80 && g_running; i++) {
         xwd_fd = open(xwd_path, O_RDONLY | O_CLOEXEC);
         if (xwd_fd >= 0 && fstat(xwd_fd, &xwd_st) == 0 && (size_t)xwd_st.st_size >= sizeof(XWDFileHeader)) {
             XWDFileHeader xhdr;
@@ -436,48 +475,66 @@ int main(int argc, char **argv) {
                 size_t needed  = xwd_pix_off + (size_t)fb_stride * (size_t)fb_h;
                 if (ver == XWD_FILE_VERSION && fb_bpp == 32u && fb_w > 0u && fb_h > 0u && (size_t)xwd_st.st_size >= needed) {
                     xwd_map_size = needed;
+                    tlog("STEP2 OK XWD %ux%u bpp=%u stride=%u off=%zu size=%lld",
+                         fb_w, fb_h, fb_bpp, fb_stride, xwd_pix_off, (long long)xwd_st.st_size);
                     break;
+                }
+                if (i == 0 || i == 25) {
+                    tlog("STEP2 retry=%d header mismatch ver=%u bpp=%u %ux%u st=%lld needed=%zu",
+                         i + 1, ver, fb_bpp, fb_w, fb_h, (long long)xwd_st.st_size, needed);
                 }
             }
             close(xwd_fd);
             xwd_fd = -1;
+        } else {
+            if (i == 0 || i == 25) {
+                tlog("STEP2 retry=%d open(%s) fd=%d errno=%d(%s)", i + 1, xwd_path, xwd_fd, errno, strerror(errno));
+            }
+            if (xwd_fd >= 0) {
+                close(xwd_fd);
+                xwd_fd = -1;
+            }
         }
         usleep(40000);
     }
     if (xwd_fd < 0) {
-        fprintf(stderr, "[presentd] Failed opening XWD arena %s\n", xwd_path);
+        tlog("ERR Failed opening/validating XWD arena %s", xwd_path);
         XCloseDisplay(dpy);
         return 1;
     }
-    /* Unlink directory entry immediately: i_nlink == 0 prevents all kernel disk writeback */
-    unlink(xwd_path);
 
-    int ctrl_fd = create_unlinked_ctrl_arena(CTRL_TOTAL_BYTES);
+    const char *ctrl_kind = "none";
+    int ctrl_fd = create_ctrl_arena(CTRL_TOTAL_BYTES, &ctrl_kind);
     if (ctrl_fd < 0) {
-        fprintf(stderr, "[presentd] Failed creating unlinked control arena: %s\n", strerror(errno));
+        tlog("ERR Failed creating control arena: errno=%d(%s)", errno, strerror(errno));
         close(xwd_fd);
         XCloseDisplay(dpy);
         return 1;
     }
     uint8_t *ctrl_base = (uint8_t *)mmap(NULL, CTRL_TOTAL_BYTES, PROT_READ | PROT_WRITE, MAP_SHARED, ctrl_fd, 0);
     if (ctrl_base == MAP_FAILED) {
-        fprintf(stderr, "[presentd] Failed mmap control arena: %s\n", strerror(errno));
+        tlog("ERR Failed mmap control arena (%s): errno=%d(%s)", ctrl_kind, errno, strerror(errno));
         close(ctrl_fd);
         close(xwd_fd);
         XCloseDisplay(dpy);
         return 1;
     }
     memset(ctrl_base, 0, CTRL_TOTAL_BYTES);
+    tlog("STEP3 OK ctrl_arena kind=%s fd=%d bytes=%u", ctrl_kind, ctrl_fd, CTRL_TOTAL_BYTES);
 
     int srv_fd = make_server_socket(sock_path);
     if (srv_fd < 0) {
-        fprintf(stderr, "[presentd] Failed display socket %s: %s\n", sock_path, strerror(errno));
+        tlog("ERR Failed display socket %s: errno=%d(%s)", sock_path, errno, strerror(errno));
         return 1;
     }
+    tlog("STEP4 OK display socket bound %s fd=%d", sock_path, srv_fd);
 
     const char *dmabuf_sock_path = getenv("ENTROPIC_DMABUF_SOCK");
     if (!dmabuf_sock_path || !dmabuf_sock_path[0]) dmabuf_sock_path = DMABUF_SOCK_DEFAULT;
     int dma_srv_fd = make_server_socket(dmabuf_sock_path);
+    if (dma_srv_fd < 0) {
+        tlog("WARN dmabuf socket %s failed errno=%d(%s) (non-fatal)", dmabuf_sock_path, errno, strerror(errno));
+    }
 
     Window root = DefaultRootWindow(dpy);
     int dmg_ev = 0, dmg_err = 0;
@@ -523,14 +580,13 @@ int main(int argc, char **argv) {
     int cursor_hidden = 0;
     int damage_signaled = 1;
 
-    printf("[presentd-v2] READY %ux%u stride=%u fmt=%u vblank=%uHz xwd_off=%zu zero_disk=1 scm_rights=1 dmabuf=%d\n",
-           fb_w, fb_h, fb_stride, fb_fmt, refresh_hz, xwd_pix_off, (dma_srv_fd >= 0));
-    fflush(stdout);
+    tlog("READY %ux%u stride=%u fmt=%u vblank=%uHz xwd_off=%zu ctrl=%s dmg=%d fix=%d xtest=%d dmabuf=%d",
+         fb_w, fb_h, fb_stride, fb_fmt, refresh_hz, xwd_pix_off, ctrl_kind,
+         has_damage, has_fixes, has_xtest, (dma_srv_fd >= 0));
 
     while (g_running) {
         uint64_t t_now = now_ns();
 
-        /* Reclaim in-flight credit if host surface went into background without ACK */
         if (seq > ack_seq && (t_now - last_emit_ns) >= ACK_WATCHDOG_NS) {
             ack_seq = seq;
             hdr->ack_seq = ack_seq;
@@ -538,7 +594,7 @@ int main(int argc, char **argv) {
 
         uint32_t in_flight = (seq > ack_seq) ? (uint32_t)(seq - ack_seq) : 0u;
         int has_work = (client_fd >= 0) && (pending.count > 0u || damage_signaled);
-        int timeout_ms = -1; /* Pure 0% CPU sleep when desktop is static */
+        int timeout_ms = -1;
 
         if (!has_damage && client_fd >= 0) {
             timeout_ms = 16;
@@ -599,9 +655,11 @@ int main(int argc, char **argv) {
                 hello.format = fb_fmt;
                 int fds[2] = { xwd_fd, ctrl_fd };
                 if (send_packet_with_fds(client_fd, &hello, fds, 2) != 0) {
+                    tlog("ERR HELLO_FDS sendmsg failed errno=%d(%s)", errno, strerror(errno));
                     close(client_fd);
                     client_fd = -1;
                 } else {
+                    tlog("CLIENT_ACCEPT fd=%d sent HELLO_FDS (xwd_fd=%d ctrl_fd=%d)", client_fd, xwd_fd, ctrl_fd);
                     if (has_fixes) {
                         update_cursor(dpy, hdr, ctrl_base);
                         PresentPacket cpkt;
@@ -784,18 +842,18 @@ int main(int argc, char **argv) {
                 }
 
                 if (send_packet_with_fds(client_fd, &fpkt, NULL, 0) == 0) {
-                    if (seq == 1ull || seq == 5ull) {
-                        printf("[presentd-v2] COMMIT seq=%llu tiles=%u first=%u,%u->%u,%u hz=%u\n",
-                               (unsigned long long)seq, pending.count,
-                               pending.tiles[0].x1, pending.tiles[0].y1,
-                               pending.tiles[0].x2, pending.tiles[0].y2,
-                               refresh_hz);
-                        fflush(stdout);
+                    if (seq == 1ull || seq == 5ull || seq == 30ull) {
+                        tlog("COMMIT seq=%llu tiles=%u first=%u,%u->%u,%u hz=%u ack=%llu",
+                             (unsigned long long)seq, pending.count,
+                             pending.tiles[0].x1, pending.tiles[0].y1,
+                             pending.tiles[0].x2, pending.tiles[0].y2,
+                             refresh_hz, (unsigned long long)ack_seq);
                         publish_state_snapshot(hdr);
                     }
                     tiles_reset(&pending);
                     last_emit_ns = t_now;
                 } else if (errno != EAGAIN && errno != EWOULDBLOCK) {
+                    tlog("CLIENT_DROP on commit errno=%d(%s)", errno, strerror(errno));
                     close(client_fd);
                     client_fd = -1;
                 }

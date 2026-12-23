@@ -790,6 +790,14 @@ class SystemDiagnosticsRunner(
             sink.warn(stack.summary)
         }
         stack.details.forEach { sink.detail(it) }
+        val rtDir = EntropicContracts.entropicRuntimeDir(context)
+        listOf("hwc-trace.log" to 20, "presentd.log" to 20, "xvfb.log" to 15).forEach { (fname, limit) ->
+            val f = File(rtDir, fname)
+            if (f.isFile && f.length() > 0L) {
+                sink.verbose("[$fname] (${f.length()}B):")
+                runCatching { f.readLines().takeLast(limit).forEach { sink.verbose("  $it") } }
+            }
+        }
         if (rootfsDir != null && EntropicContracts.isSessionProcessRunning(context)) {
             val res = runProotCmd(distro.id, rootfsDir, synth, null, false, cfg.prootNoSeccomp, emptyMap(),
                 "DISPLAY=${EntropicContracts.DISPLAY_NUMBER} xrandr 2>&1 | head -n 8", 2500L)
