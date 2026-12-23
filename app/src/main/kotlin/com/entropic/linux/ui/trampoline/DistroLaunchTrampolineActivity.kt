@@ -48,17 +48,15 @@ class DistroLaunchTrampolineActivity : Activity() {
         val fixDe = cfg.deFlavor == DesktopFlavor.LXQT &&
             !File(rootfsBase, "usr/bin/startlxqt").exists() &&
             File(rootfsBase, "usr/bin/startxfce4").exists()
-        if (cfg.launchMode == LaunchMode.HEADLESS_WEB || fixDe) {
+        if (fixDe) {
             prefs.updateDistroConfig(def.id, def.defaultDe) {
-                it.copy(
-                    launchMode = LaunchMode.DESKTOP,
-                    deFlavor = if (fixDe) DesktopFlavor.XFCE else it.deFlavor
-                )
+                it.copy(deFlavor = DesktopFlavor.XFCE)
             }
         }
 
         val safeGraphics = intent.getBooleanExtra(EntropicContracts.EXTRA_SAFE_GRAPHICS, false)
         val forceProot = intent.getBooleanExtra(EntropicContracts.EXTRA_FORCE_PROOT, false)
+        val targetMode = cfg.launchMode
 
         prefs.updateGlobalSettings { it.copy(activeDistroId = distroId) }
 
@@ -67,13 +65,14 @@ class DistroLaunchTrampolineActivity : Activity() {
             putExtra(EntropicContracts.EXTRA_DISTRO_ID, distroId)
             putExtra(EntropicContracts.EXTRA_SAFE_GRAPHICS, safeGraphics)
             putExtra(EntropicContracts.EXTRA_FORCE_PROOT, forceProot)
-            putExtra(EntropicSessionService.EXTRA_LAUNCH_MODE, LaunchMode.DESKTOP.wireValue)
+            putExtra(EntropicSessionService.EXTRA_LAUNCH_MODE, targetMode.wireValue)
         }
         ContextCompat.startForegroundService(this, serviceIntent)
 
         val desktopIntent = Intent(this, DesktopActivity::class.java).apply {
             putExtra(EntropicContracts.EXTRA_DISTRO_ID, distroId)
             putExtra(EntropicContracts.EXTRA_SAFE_GRAPHICS, safeGraphics)
+            putExtra(EntropicSessionService.EXTRA_LAUNCH_MODE, targetMode.wireValue)
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
         }
         startActivity(desktopIntent)

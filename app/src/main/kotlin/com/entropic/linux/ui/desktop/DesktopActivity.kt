@@ -1,6 +1,7 @@
 package com.entropic.linux.ui.desktop
 
 import android.Manifest
+import android.annotation.SuppressLint
 import android.app.ActivityManager
 import android.content.BroadcastReceiver
 import android.content.ComponentName
@@ -15,11 +16,13 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.PixelFormat
 import android.graphics.Typeface
+import android.hardware.display.DisplayManager
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.view.Display
 import android.view.Gravity
 import android.view.KeyEvent
 import android.view.SurfaceHolder
@@ -29,6 +32,10 @@ import android.view.ViewGroup
 import android.view.WindowInsets
 import android.view.WindowInsetsController
 import android.view.inputmethod.InputMethodManager
+import android.webkit.WebChromeClient
+import android.webkit.WebSettings
+import android.webkit.WebView
+import android.webkit.WebViewClient
 import android.widget.Button
 import android.widget.FrameLayout
 import android.widget.LinearLayout
@@ -51,6 +58,7 @@ import com.entropic.linux.runtime.EntropicGlRenderer
 import com.entropic.linux.runtime.EntropicImeSinkView
 import com.entropic.linux.runtime.EntropicPointerEngine
 import com.entropic.linux.runtime.EntropicSessionService
+import com.entropic.linux.runtime.HardwareProbe
 import com.entropic.linux.runtime.HostRadioBridge
 import com.entropic.linux.runtime.InteractionSettings
 import com.entropic.linux.runtime.InteractionStore
@@ -59,6 +67,8 @@ import com.entropic.linux.runtime.X11KeyTranslator
 import com.entropic.linux.ui.console.ConsoleActivity
 import org.json.JSONObject
 import java.io.File
+import java.net.InetSocketAddress
+import java.net.Socket
 
 class DesktopActivity : AppCompatActivity() {
 
@@ -83,6 +93,12 @@ class DesktopActivity : AppCompatActivity() {
 
     private var interaction: InteractionSettings = InteractionSettings()
     private var surfaceView: SurfaceView? = null
+    private var hardwareWebView: WebView? = null
+    private var activeWebUrl: String = ""
+    private var webProbeRunning: Boolean = false
+    private var activeLaunchMode: LaunchMode = LaunchMode.DESKTOP
+    private var displayManager: DisplayManager? = null
+    private var displayListenerRegistered: Boolean = false
     private var btnHudInput: Button? = null
     private var btnHudCam: Button? = null
     private var btnHudKb: Button? = null
@@ -111,6 +127,16 @@ class DesktopActivity : AppCompatActivity() {
         override fun run() {
             refreshStatus()
             uiHandler.postDelayed(this, 1000L)
+        }
+    }
+
+    private val displayListener = object : DisplayManager.DisplayListener {
+        override fun onDisplayAdded(displayId: Int) = Unit
+        override fun onDisplayRemoved(displayId: Int) = Unit
+        override fun onDisplayChanged(displayId: Int) {
+            if (displayId == Display.DEFAULT_DISPLAY || displayId == (display?.displayId ?: Display.DEFAULT_DISPLAY)) {
+                glRenderer.setRefreshHz(queryPanelRefreshHz())
+            }
         }
     }
 
@@ -150,10 +176,12 @@ class DesktopActivity : AppCompatActivity() {
 
         prefs = PrefsStore(this)
         catalog = DistroCatalog(this)
+        displayManager = getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager
         interaction = InteractionStore.load(this)
         distroId = intent.getStringExtra(EntropicContracts.EXTRA_DISTRO_ID)
-        ?.takeIf { it.isNotBlank() }
-        ?: prefs.getGlobalSettings().activeDistroId
+            ?.takeIf { it.isNotBlank() }
+            ?: prefs.getGlobalSettings().activeDistroId
+        activeLaunchMode = resolveLaunchMode(intent)
 
         updateTaskDescription()
 
@@ -166,37 +194,33 @@ class DesktopActivity : AppCompatActivity() {
                     if (currentPhase != EntropicSessionService.PHASE_PAUSED && currentPhase != EntropicSessionService.PHASE_STOPPING) {
                         desktopFallbackOverlay.visibility = View.GONE
                     }
-                    val pace = if (glRenderer.duplicateOddTicks) "30->60" else "30Hz"
-                    tvHudDistro.text = "${displayDistroName()} • ${w}x${h} • $pace"
+                    tvHudDistro.text = "${displayDistroName()} • ${w}x${h} • ${glRenderer.activeTransportBadge} ${glRenderer.refreshHz}Hz"
                 }
             },
             onStats = { seq, _, _ -> lastFrameSeq = seq }
         )
 
         pointerEngine = EntropicPointerEngine(this, object : EntropicPointerEngine.Callbacks {
-                override fun mapViewToFb(vx: Float, vy: Float): Pair<Int, Int> =
+            override fun mapViewToFb(vx: Float, vy: Float): Pair<Int, Int> =
                 glRenderer.mapViewToFramebuffer(vx, vy)
-                override fun getViewSize(): Pair<Float, Float> =
+            override fun getViewSize(): Pair<Float, Float> =
                 glRenderer.viewWidth to glRenderer.viewHeight
-                override fun getFbSize(): Pair<Int, Int> =
+            override fun getFbSize(): Pair<Int, Int> =
                 glRenderer.lastFbWidth to glRenderer.lastFbHeight
-                override fun getCursorPos(): Pair<Float, Float> =
+            override fun getCursorPos(): Pair<Float, Float> =
                 glRenderer.pointerX to glRenderer.pointerY
-                override fun onCursorMove(fx: Int, fy: Int) {
-                    glRenderer.pointerX = fx.toFloat()
-                    glRenderer.pointerY = fy.toFloat()
-                    glRenderer.pointerActive = true
-                    displayBridge.sendMouseMove(fx, fy)
-                }
-                override fun onMouseButton(button: Int, down: Boolean) {
-                    displayBridge.sendMouseButton(button, down)
-                }
-                override fun onFourFingerBonk() {
-                    uiHandler.post { toggleSoftKeyboard() }
-                }
-                override fun onOneHandActionMenu(viewX: Float, viewY: Float) {
-                    uiHandler.post { showOneHandPill(viewX, viewY) }
-                }
+            override fun onCursorMove(fx: Int, fy: Int) {
+                glRenderer.moveCursor(fx, fy)
+            }
+            override fun onMouseButton(button: Int, down: Boolean) {
+                displayBridge.sendMouseButton(button, down)
+            }
+            override fun onFourFingerBonk() {
+                uiHandler.post { toggleSoftKeyboard() }
+            }
+            override fun onOneHandActionMenu(viewX: Float, viewY: Float) {
+                uiHandler.post { showOneHandPill(viewX, viewY) }
+            }
         }).apply { settings = interaction }
 
         enterImmersiveDesktopMode()
@@ -212,6 +236,22 @@ class DesktopActivity : AppCompatActivity() {
         applyPhaseUi(EntropicContracts.readSessionPhase(this))
         refreshStatus()
     }
+
+    private fun resolveLaunchMode(sourceIntent: Intent?): LaunchMode {
+        val extra = sourceIntent?.getStringExtra(EntropicSessionService.EXTRA_LAUNCH_MODE)
+        if (!extra.isNullOrBlank()) return LaunchMode.fromWire(extra)
+        val def = catalog.findById(distroId)
+        val cfg = prefs.getDistroConfig(distroId, def?.defaultDe ?: DesktopFlavor.XFCE)
+        val caps = HardwareProbe(this).probe()
+        return if (!caps.canRunGui) LaunchMode.HEADLESS_WEB else cfg.launchMode
+    }
+
+    private fun queryPanelRefreshHz(): Int = runCatching {
+        val hz = display?.mode?.refreshRate
+            ?: displayManager?.getDisplay(Display.DEFAULT_DISPLAY)?.mode?.refreshRate
+            ?: 60f
+        hz.toInt().coerceIn(30, 240)
+    }.getOrDefault(60)
 
     private fun displayDistroName(): String {
         val def = catalog.findById(distroId) ?: return distroId
@@ -254,20 +294,17 @@ class DesktopActivity : AppCompatActivity() {
         val cfg = prefs.getDistroConfig(distroId, def?.defaultDe ?: DesktopFlavor.XFCE)
         val rootfsBase = EntropicContracts.distroBaseDir(this, distroId)
         val fixDe = cfg.deFlavor == DesktopFlavor.LXQT &&
-        !File(rootfsBase, "usr/bin/startlxqt").exists() &&
-        File(rootfsBase, "usr/bin/startxfce4").exists()
-        if (cfg.launchMode == LaunchMode.HEADLESS_WEB || fixDe) {
+            !File(rootfsBase, "usr/bin/startlxqt").exists() &&
+            File(rootfsBase, "usr/bin/startxfce4").exists()
+        if (fixDe) {
             prefs.updateDistroConfig(distroId, def?.defaultDe ?: DesktopFlavor.XFCE) {
-                it.copy(
-                    launchMode = LaunchMode.DESKTOP,
-                    deFlavor = if (fixDe) DesktopFlavor.XFCE else it.deFlavor
-                )
+                it.copy(deFlavor = DesktopFlavor.XFCE)
             }
         }
         ContextCompat.startForegroundService(this, Intent(this, EntropicSessionService::class.java).apply {
-                action = EntropicContracts.ACTION_START_SESSION
-                putExtra(EntropicContracts.EXTRA_DISTRO_ID, distroId)
-                putExtra(EntropicSessionService.EXTRA_LAUNCH_MODE, LaunchMode.DESKTOP.wireValue)
+            action = EntropicContracts.ACTION_START_SESSION
+            putExtra(EntropicContracts.EXTRA_DISTRO_ID, distroId)
+            putExtra(EntropicSessionService.EXTRA_LAUNCH_MODE, activeLaunchMode.wireValue)
         })
     }
 
@@ -298,7 +335,9 @@ class DesktopActivity : AppCompatActivity() {
                 pausedOverlay?.visibility = View.GONE
                 if (liveFramesReceived) {
                     desktopFallbackOverlay.visibility = View.GONE
-                    displayBridge.requestFullRefresh()
+                    if (activeLaunchMode == LaunchMode.DESKTOP) {
+                        displayBridge.requestFullRefresh()
+                    }
                 }
             }
         }
@@ -308,8 +347,14 @@ class DesktopActivity : AppCompatActivity() {
         super.onNewIntent(intent)
         setIntent(intent)
         intent.getStringExtra(EntropicContracts.EXTRA_DISTRO_ID)
-        ?.takeIf { it.isNotBlank() }
-        ?.let { distroId = it }
+            ?.takeIf { it.isNotBlank() }
+            ?.let { distroId = it }
+        val newMode = resolveLaunchMode(intent)
+        if (newMode != activeLaunchMode) {
+            activeLaunchMode = newMode
+            liveFramesReceived = false
+            mountDisplaySurface()
+        }
         updateTaskDescription()
         ensureDesktopSessionRunning()
         refreshStatus()
@@ -333,7 +378,19 @@ class DesktopActivity : AppCompatActivity() {
                 stateReceiverRegistered = true
             }
         }
-        displayBridge.start()
+        if (!displayListenerRegistered) {
+            runCatching {
+                displayManager?.registerDisplayListener(displayListener, uiHandler)
+                displayListenerRegistered = true
+            }
+        }
+        if (activeLaunchMode == LaunchMode.HEADLESS_WEB) {
+            hardwareWebView?.onResume()
+            probeLocalWebEndpoints()
+        } else {
+            displayBridge.start(queryPanelRefreshHz())
+            glRenderer.setRefreshHz(queryPanelRefreshHz())
+        }
         applyPhaseUi(EntropicContracts.readSessionPhase(this))
         uiHandler.post(refreshTask)
     }
@@ -344,6 +401,11 @@ class DesktopActivity : AppCompatActivity() {
             runCatching { unregisterReceiver(sessionStateReceiver) }
             stateReceiverRegistered = false
         }
+        if (displayListenerRegistered) {
+            runCatching { displayManager?.unregisterDisplayListener(displayListener) }
+            displayListenerRegistered = false
+        }
+        hardwareWebView?.onPause()
         pointerEngine.releaseAllButtons()
         hideSoftKeyboard()
         super.onPause()
@@ -355,9 +417,18 @@ class DesktopActivity : AppCompatActivity() {
             runCatching { unregisterReceiver(sessionStateReceiver) }
             stateReceiverRegistered = false
         }
+        if (displayListenerRegistered) {
+            runCatching { displayManager?.unregisterDisplayListener(displayListener) }
+            displayListenerRegistered = false
+        }
         pointerEngine.releaseAllButtons()
         glRenderer.detach()
         displayBridge.stop()
+        hardwareWebView?.let { wv ->
+            (wv.parent as? ViewGroup)?.removeView(wv)
+            wv.destroy()
+        }
+        hardwareWebView = null
         if (serviceBound) {
             runCatching { unbindService(sessionConnection) }
             serviceBound = false
@@ -377,22 +448,73 @@ class DesktopActivity : AppCompatActivity() {
         }
     }
 
+    @SuppressLint("SetJavaScriptEnabled")
     private fun mountDisplaySurface() {
+        glRenderer.detach()
+        hardwareWebView?.let { wv ->
+            (wv.parent as? ViewGroup)?.removeView(wv)
+            wv.destroy()
+        }
+        hardwareWebView = null
+        surfaceView = null
+        desktopSurfaceHost.removeAllViews()
+
+        if (activeLaunchMode == LaunchMode.HEADLESS_WEB) {
+            val wv = WebView(this).apply {
+                setLayerType(View.LAYER_TYPE_HARDWARE, null)
+                setBackgroundColor(Color.parseColor("#0B0F14"))
+                settings.apply {
+                    javaScriptEnabled = true
+                    domStorageEnabled = true
+                    useWideViewPort = true
+                    loadWithOverviewMode = true
+                    builtInZoomControls = false
+                    cacheMode = WebSettings.LOAD_NO_CACHE
+                }
+                webChromeClient = WebChromeClient()
+                webViewClient = object : WebViewClient() {
+                    override fun onPageFinished(view: WebView?, url: String?) {
+                        if (!url.isNullOrBlank() && url.startsWith("http://127.0.0.1:")) {
+                            liveFramesReceived = true
+                            if (currentPhase != EntropicSessionService.PHASE_PAUSED && currentPhase != EntropicSessionService.PHASE_STOPPING) {
+                                desktopFallbackOverlay.visibility = View.GONE
+                            }
+                        }
+                    }
+                }
+            }
+            hardwareWebView = wv
+            desktopSurfaceHost.addView(
+                wv,
+                FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT)
+            )
+            desktopFallbackOverlay.visibility = if (liveFramesReceived) View.GONE else View.VISIBLE
+            probeLocalWebEndpoints()
+            return
+        }
+
         val sv = SurfaceView(this).apply {
             isFocusable = false
             isFocusableInTouchMode = false
             holder.setFormat(PixelFormat.RGBA_8888)
             holder.addCallback(object : SurfaceHolder.Callback {
-                    override fun surfaceCreated(holder: SurfaceHolder) {
-                        val r = holder.surfaceFrame
-                        glRenderer.attach(holder.surface, r.width().coerceAtLeast(1), r.height().coerceAtLeast(1))
-                    }
-                    override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
-                        glRenderer.resize(width, height)
-                    }
-                    override fun surfaceDestroyed(holder: SurfaceHolder) {
-                        glRenderer.detach()
-                    }
+                override fun surfaceCreated(holder: SurfaceHolder) {
+                    val r = holder.surfaceFrame
+                    val sc = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) surfaceControl else null
+                    glRenderer.attach(
+                        surface = holder.surface,
+                        width = r.width().coerceAtLeast(1),
+                        height = r.height().coerceAtLeast(1),
+                        surfaceControl = sc,
+                        panelRefreshHz = queryPanelRefreshHz()
+                    )
+                }
+                override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
+                    glRenderer.resize(width, height, queryPanelRefreshHz())
+                }
+                override fun surfaceDestroyed(holder: SurfaceHolder) {
+                    glRenderer.detach()
+                }
             })
             setOnTouchListener { _, ev ->
                 hideOneHandPill()
@@ -401,12 +523,48 @@ class DesktopActivity : AppCompatActivity() {
             setOnGenericMotionListener { _, ev -> pointerEngine.handleGenericMotion(ev) }
         }
         surfaceView = sv
-        desktopSurfaceHost.removeAllViews()
         desktopSurfaceHost.addView(
             sv,
             FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT)
         )
         desktopFallbackOverlay.visibility = if (liveFramesReceived) View.GONE else View.VISIBLE
+    }
+
+    private fun probeLocalWebEndpoints(forceReload: Boolean = false) {
+        if (activeLaunchMode != LaunchMode.HEADLESS_WEB || webProbeRunning) return
+        if (!forceReload && liveFramesReceived && activeWebUrl.isNotBlank()) return
+        webProbeRunning = true
+        Thread({
+            try {
+                val ports = listOf(8080, 7681)
+                var chosenUrl: String? = null
+                for (p in ports) {
+                    val ok = runCatching {
+                        Socket().use { s ->
+                            s.connect(InetSocketAddress("127.0.0.1", p), 180)
+                            true
+                        }
+                    }.getOrDefault(false)
+                    if (ok) {
+                        chosenUrl = "http://127.0.0.1:$p/"
+                        break
+                    }
+                }
+                if (chosenUrl != null) {
+                    val url = chosenUrl
+                    uiHandler.post {
+                        if (activeLaunchMode == LaunchMode.HEADLESS_WEB && hardwareWebView != null) {
+                            if (forceReload || activeWebUrl != url) {
+                                activeWebUrl = url
+                                hardwareWebView?.loadUrl(url)
+                            }
+                        }
+                    }
+                }
+            } finally {
+                webProbeRunning = false
+            }
+        }, "entropic-web-probe").apply { isDaemon = true; start() }
     }
 
     private fun mountImeSinkAndOverlays() {
@@ -765,11 +923,27 @@ class DesktopActivity : AppCompatActivity() {
             applyPhaseUi(phase)
         }
         val name = displayDistroName()
+        btnHudDpiCycle.text = "DPI: ${cfg.displayDpi}"
+
+        if (activeLaunchMode == LaunchMode.HEADLESS_WEB) {
+            probeLocalWebEndpoints()
+            tvHudDistro.text = "$name • Hardware WebView • ${if (activeWebUrl.isNotBlank()) activeWebUrl.removePrefix("http://") else "Probing..."}"
+            if (!liveFramesReceived && currentPhase != EntropicSessionService.PHASE_PAUSED && currentPhase != EntropicSessionService.PHASE_STOPPING) {
+                tvFallbackTitle.text = "$name Hardware WebView Starting..."
+                tvFallbackDetail.text = buildString {
+                    appendLine("Zero-X11 Browser Floor (Chromium Skia/Vulkan WebView)")
+                    appendLine("Probing http://127.0.0.1:8080 (code-server) and :7681 (ttyd)...")
+                    appendLine("Double-tap top center for toolbar.")
+                }.trimEnd()
+            }
+            return
+        }
+
         val pipe = state?.optString("pipe")?.takeIf { it.isNotBlank() }?.let { GpuPipe.fromWire(it) }
-        ?: (cfg.latchedPipe ?: cfg.gpuPipe)
+            ?: (cfg.latchedPipe ?: cfg.gpuPipe)
         val renderer = state?.optString("renderer").orEmpty().ifBlank { pipe.displayLabel }
-        val snap = displayBridge.readSnapshot()
-        val hasFrames = snap != null && snap.frameSeq > 0L
+        val st = glRenderer.syncFromNative()
+        val hasFrames = st.frameSeq > 0L
         if (hasFrames && !liveFramesReceived) {
             liveFramesReceived = true
             if (currentPhase != EntropicSessionService.PHASE_PAUSED && currentPhase != EntropicSessionService.PHASE_STOPPING) {
@@ -777,15 +951,14 @@ class DesktopActivity : AppCompatActivity() {
             }
         }
 
-        val paceLabel = if (glRenderer.duplicateOddTicks) "30->60" else "30Hz"
-        tvHudDistro.text = "$name • $renderer • $paceLabel"
-        btnHudDpiCycle.text = "DPI: ${cfg.displayDpi}"
+        tvHudDistro.text = "$name • $renderer • ${st.transportBadge()} ${st.refreshHz}Hz"
         if (!liveFramesReceived && currentPhase != EntropicSessionService.PHASE_PAUSED && currentPhase != EntropicSessionService.PHASE_STOPPING) {
-            tvFallbackTitle.text = "$name Baremetal Display Starting..."
+            tvFallbackTitle.text = "$name Direct HWC Display Starting..."
             tvFallbackDetail.text = buildString {
                 appendLine("Graphics: $renderer")
+                appendLine("Display: ${st.transportBadge()} @ ${st.refreshHz}Hz (MIT-SHM + ASurfaceControl)")
                 appendLine("Pointer: ${interaction.touchMode.label} • 4-Finger Bonk = Keyboard")
-                appendLine("Socket: ${if (displayBridge.isSocketConnected()) "Connected" else "Connecting"} • Seq: ${snap?.frameSeq ?: lastFrameSeq}")
+                appendLine("Socket: ${if (st.socketConnected) "Connected" else "Connecting"} • Seq: ${st.frameSeq.coerceAtLeast(lastFrameSeq)}")
                 appendLine("Double-tap top center for toolbar.")
             }.trimEnd()
         }
@@ -831,7 +1004,11 @@ class DesktopActivity : AppCompatActivity() {
             lastTriggerTapMs = now
         }
         tvHudDistro.setOnClickListener {
-            glRenderer.duplicateOddTicks = !glRenderer.duplicateOddTicks
+            if (activeLaunchMode == LaunchMode.HEADLESS_WEB) {
+                probeLocalWebEndpoints(forceReload = true)
+            } else {
+                displayBridge.requestFullRefresh()
+            }
             refreshStatus()
         }
         btnHudDpiCycle.setOnClickListener {
@@ -840,8 +1017,8 @@ class DesktopActivity : AppCompatActivity() {
             val nextDpi = when (cfg.displayDpi) { 96 -> 120; 120 -> 144; 144 -> 168; else -> 96 }
             prefs.updateDistroConfig(distroId, def?.defaultDe ?: DesktopFlavor.XFCE) { it.copy(displayDpi = nextDpi) }
             startService(Intent(this, EntropicSessionService::class.java).apply {
-                    action = EntropicContracts.ACTION_UPDATE_DISPLAY
-                    putExtra(EntropicContracts.EXTRA_DISTRO_ID, distroId)
+                action = EntropicContracts.ACTION_UPDATE_DISPLAY
+                putExtra(EntropicContracts.EXTRA_DISTRO_ID, distroId)
             })
             refreshStatus()
         }
@@ -850,8 +1027,8 @@ class DesktopActivity : AppCompatActivity() {
             liveFramesReceived = false
             desktopFallbackOverlay.visibility = View.VISIBLE
             ContextCompat.startForegroundService(this, Intent(this, EntropicSessionService::class.java).apply {
-                    action = EntropicContracts.ACTION_RESTART_SAFE_MODE
-                    putExtra(EntropicContracts.EXTRA_DISTRO_ID, distroId)
+                action = EntropicContracts.ACTION_RESTART_SAFE_MODE
+                putExtra(EntropicContracts.EXTRA_DISTRO_ID, distroId)
             })
         }
         btnHudConsole.setOnClickListener { openManager() }
@@ -866,6 +1043,9 @@ class DesktopActivity : AppCompatActivity() {
         if (event.action == KeyEvent.ACTION_DOWN && event.keyCode == KeyEvent.KEYCODE_E && event.isCtrlPressed && event.isAltPressed && event.isShiftPressed) {
             toggleHud()
             return true
+        }
+        if (activeLaunchMode == LaunchMode.HEADLESS_WEB) {
+            return super.dispatchKeyEvent(event)
         }
         if (forwardKeyEventToX11(event)) return true
         return super.dispatchKeyEvent(event)

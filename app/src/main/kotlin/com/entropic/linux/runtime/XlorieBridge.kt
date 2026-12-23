@@ -11,18 +11,24 @@ import com.entropic.linux.EntropicContracts
 import java.io.File
 
 /**
- * Baremetal display host coordinator.
- * Linux owns headless X11 + entropic-presentd; Android maps the shared-memory ring directly.
+ * Direct-scanout display host coordinator in :session.
+ * Prepares IPC directories, purges stale sockets/arenas, and coordinates guest Xvfb +
+ * entropic-presentd v2 handoff to :display's native ASurfaceControl HWC engine.
  */
 class XlorieBridge(private val context: Context) {
-
-    val ringFile: File
-        get() = File(EntropicContracts.entropicRuntimeDir(context), RING_FILE_NAME)
 
     val socketFile: File
         get() = File(EntropicContracts.entropicRuntimeDir(context), SOCKET_FILE_NAME)
 
-    fun isNativeLibraryPresent(): Boolean = true
+    val dmabufSocketFile: File
+        get() = File(EntropicContracts.entropicRuntimeDir(context), DMABUF_SOCKET_FILE_NAME)
+
+    val stateHeaderFile: File
+        get() = File(EntropicContracts.entropicRuntimeDir(context), STATE_HDR_FILE_NAME)
+
+    fun isNativeLibraryPresent(): Boolean =
+        File(context.applicationInfo.nativeLibraryDir, "libentropic_hwc.so").isFile
+
     fun isJniWrapperPresent(): Boolean = true
 
     val binder: IBinder = object : Binder() {
@@ -42,16 +48,27 @@ class XlorieBridge(private val context: Context) {
         val sharedTmp = EntropicContracts.sharedTmpDir(context).apply { mkdirs() }
         val x11Unix = File(sharedTmp, ".X11-unix").apply { mkdirs() }
         val runtimeDir = EntropicContracts.entropicRuntimeDir(context).apply { mkdirs() }
+        val devShmDir = File(context.filesDir, "runtime_shm").apply { mkdirs() }
         runCatching { Os.chmod(sharedTmp.absolutePath, 0x3FF) }
         runCatching { Os.chmod(x11Unix.absolutePath, 0x3FF) }
         runCatching { Os.chmod(runtimeDir.absolutePath, 0x3FF) }
+        runCatching { Os.chmod(devShmDir.absolutePath, 0x3FF) }
+
         File(sharedTmp, ".X0-lock").delete()
         File(x11Unix, "X0").delete()
         socketFile.delete()
-        ringFile.delete()
+        dmabufSocketFile.delete()
+        stateHeaderFile.delete()
+        File(runtimeDir, RING_FILE_NAME).delete()
         File(runtimeDir, "Xvfb_screen0").delete()
+        File(devShmDir, "Xvfb_screen0").delete()
+        File(devShmDir, ".entropic_sysv_v2").delete()
+        devShmDir.listFiles()?.forEach { f ->
+            if (f.name.startsWith("entropic_seg_")) f.delete()
+        }
+
         hostPrepared = true
-        onLog("[DISPLAY] Baremetal shared-memory host ready (${ringFile.name}, ${socketFile.name}).")
+        onLog("[DISPLAY] Direct HWC host ready (${socketFile.name}, zero-disk SCM_RIGHTS + MIT-SHM).")
         return true
     }
 
@@ -60,12 +77,16 @@ class XlorieBridge(private val context: Context) {
     fun stopServer(onLog: (String) -> Unit = {}) {
         hostPrepared = false
         runCatching { socketFile.delete() }
-        onLog("[DISPLAY] Baremetal display host detached.")
+        runCatching { dmabufSocketFile.delete() }
+        runCatching { stateHeaderFile.delete() }
+        onLog("[DISPLAY] Direct HWC display host detached.")
     }
 
     companion object {
         const val RING_FILE_NAME = "entropic-fb.ring"
         const val SOCKET_FILE_NAME = "entropic-display.sock"
+        const val DMABUF_SOCKET_FILE_NAME = "entropic-dmabuf.sock"
+        const val STATE_HDR_FILE_NAME = "entropic-display.hdr"
 
         private const val INTERFACE_DESC = "com.entropic.linux.X11Bridge"
         private const val CODE_PING = IBinder.FIRST_CALL_TRANSACTION + 1

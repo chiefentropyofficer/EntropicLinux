@@ -54,7 +54,8 @@ class ContainerSupervisor(private val context: Context) {
     val prootLoaderBin: File get() = File(nativeDir, "libproot-loader.so")
     val bsdtarBin: File get() = File(nativeDir, "libbsdtar.so")
     val busyboxBin: File get() = File(nativeDir, "libbusybox.so")
-    val xlorieLib: File get() = File(nativeDir, "libXlorie.so")
+    val hwcLib: File get() = File(nativeDir, "libentropic_hwc.so")
+    val xlorieLib: File get() = hwcLib
     val virglServerBin: File get() = File(nativeDir, "libvirglserver.so")
 
     val hardwareProbe: HardwareProbe = HardwareProbe(context)
@@ -101,7 +102,7 @@ class ContainerSupervisor(private val context: Context) {
             hasProotLoader = prootLoaderBin.isFile && prootLoaderBin.canExecute(),
             hasBsdtar = bsdtarBin.isFile && bsdtarBin.canExecute(),
             hasBusybox = busyboxBin.isFile && busyboxBin.canExecute(),
-            hasXlorie = true,
+            hasXlorie = hwcLib.isFile,
             hasVirglServer = virglServerBin.isFile && virglServerBin.canExecute()
         )
     }
@@ -264,6 +265,10 @@ class ContainerSupervisor(private val context: Context) {
         val presentdSrc = File(EntropicContracts.entropicRuntimeDir(context), "entropic-presentd.c")
         context.assets.open("scripts/entropic-presentd.c").use { input ->
             presentdSrc.outputStream().use { output -> input.copyTo(output) }
+        }
+        val shmSrc = File(EntropicContracts.entropicRuntimeDir(context), "entropic-shm-shim.c")
+        context.assets.open("scripts/entropic-shm-shim.c").use { input ->
+            shmSrc.outputStream().use { output -> input.copyTo(output) }
         }
         val v4l2Src = File(EntropicContracts.entropicRuntimeDir(context), "entropic-v4l2-shim.c")
         context.assets.open("scripts/entropic-v4l2-shim.c").use { input ->

@@ -21,24 +21,54 @@
 #include <X11/extensions/Xfixes.h>
 #include <X11/extensions/XTest.h>
 
-#define RING_MAGIC       0x454E5452u
-#define RING_VERSION     1u
-#define RING_SLOTS       3u
-#define CURSOR_MAX_DIM   64u
-#define CURSOR_OFFSET    128u
-#define SLOTS_OFFSET     20480u
-#define FMT_BGRX8888     1u
-#define FMT_RGBX8888     2u
+/*
+ * Entropic Direct-Scanout & DMA-BUF Presenter v2 (entropic-presentd).
+ *
+ * Dissolves the legacy 25 MB disk-backed entropic-fb.ring, guest row-memcpy loop,
+ * single bounding-box union blowup, and fixed 30 Hz polling timer:
+ *   1. Unlinks Xvfb_screen0 after open (i_nlink == 0 -> zero UFS flash writeback)
+ *      and hands (fb_fd, ctrl_fd) straight to Android :display over SCM_RIGHTS.
+ *   2. Extracts exact disjoint delta damage rectangles via XFixesFetchRegion
+ *      (coalesced to <= 8 hardware tiles) instead of full-screen bounding unions.
+ *   3. Sleeps indefinitely at 0% CPU/GPU when idle; paces active rendering
+ *      dynamically to Android's native SurfaceControl VSync release credits
+ *      (60 / 90 / 120 / 144 Hz).
+ *   4. Relays optional direct KGSL/Vulkan DMA-BUF fds from /tmp/entropic/entropic-dmabuf.sock
+ *      straight to :display for zero-CPU-copy Host Vulkan -> AHardwareBuffer scanout.
+ */
 
-#define MSG_FRAME        1u
-#define MSG_CURSOR       2u
-#define MSG_HEARTBEAT    3u
+#define CTRL_MAGIC          0x454E5432u /* "ENT2" */
+#define CTRL_VERSION        2u
+#define CURSOR_MAX_DIM      64u
+#define CURSOR_OFFSET       128u
+#define CTRL_TOTAL_BYTES    20480u
 
-#define IN_MOUSE_MOVE    1u
-#define IN_MOUSE_BUTTON  2u
-#define IN_KEY_EVENT     3u
-#define IN_FULL_REFRESH  4u
-#define IN_HIDE_CURSOR   5u
+#define FMT_BGRX8888        1u
+#define FMT_RGBX8888        2u
+
+#define MODE_SHM_DIRECT     1u
+#define MODE_DMABUF_GPU     2u
+
+#define PKT_HELLO_FDS       10u
+#define PKT_FRAME_COMMIT    11u
+#define PKT_DMABUF_COMMIT   12u
+#define PKT_CURSOR_SHAPE    13u
+
+#define MAX_DAMAGE_TILES    8u
+#define MAX_IN_FLIGHT       2u
+#define ACK_WATCHDOG_NS     36000000ull /* 36 ms safety release if host surface backgrounded */
+
+#define IN_MOUSE_MOVE       1u
+#define IN_MOUSE_BUTTON     2u
+#define IN_KEY_EVENT        3u
+#define IN_FULL_REFRESH     4u
+#define IN_HIDE_CURSOR      5u
+#define IN_SET_REFRESH_HZ   6u
+#define IN_FRAME_ACK        7u
+
+#define DMABUF_CLIENT_MAGIC 0x45444D41u /* "EDMA" */
+#define DMABUF_SOCK_DEFAULT "/tmp/entropic/entropic-dmabuf.sock"
+#define STATE_HDR_PATH      "/tmp/entropic/entropic-display.hdr"
 
 typedef struct __attribute__((packed)) {
     uint32_t magic;
@@ -47,15 +77,12 @@ typedef struct __attribute__((packed)) {
     uint32_t height;
     uint32_t stride;
     uint32_t format;
-    uint32_t slot_count;
-    uint32_t slot_bytes;
-    uint32_t active_slot;
-    uint32_t target_fps;
+    uint32_t pixel_offset;
+    uint32_t map_bytes;
+    uint32_t host_refresh_hz;
+    uint32_t transport_mode;
     uint64_t frame_seq;
-    uint32_t dirty_x;
-    uint32_t dirty_y;
-    uint32_t dirty_w;
-    uint32_t dirty_h;
+    uint64_t ack_seq;
     uint32_t cursor_seq;
     uint32_t cursor_w;
     uint32_t cursor_h;
@@ -65,18 +92,28 @@ typedef struct __attribute__((packed)) {
     int32_t  cursor_y;
     uint32_t cursor_visible;
     uint32_t flags;
-    uint32_t reserved[7];
-} RingHeader;
+    uint32_t dmabuf_fourcc;
+    uint64_t dmabuf_modifier;
+    uint32_t reserved[6];
+} CtrlHeader; /* 128 bytes */
+
+typedef struct __attribute__((packed)) {
+    uint16_t x1;
+    uint16_t y1;
+    uint16_t x2;
+    uint16_t y2;
+} TileRect; /* 8 bytes */
 
 typedef struct __attribute__((packed)) {
     uint32_t type;
-    uint32_t slot;
+    uint32_t rect_count;
     uint64_t seq;
-    uint32_t dirty_x;
-    uint32_t dirty_y;
-    uint32_t dirty_w;
-    uint32_t dirty_h;
-} FrameMsg;
+    uint32_t width;
+    uint32_t height;
+    uint32_t stride;
+    uint32_t format;
+    TileRect rects[MAX_DAMAGE_TILES];
+} PresentPacket; /* 96 bytes */
 
 typedef struct __attribute__((packed)) {
     uint32_t type;
@@ -85,12 +122,22 @@ typedef struct __attribute__((packed)) {
     int32_t  c;
     int32_t  d;
     int32_t  e;
-} InputMsg;
+} InputMsg; /* 24 bytes */
+
+typedef struct __attribute__((packed)) {
+    uint32_t magic;
+    uint32_t width;
+    uint32_t height;
+    uint32_t stride;
+    uint32_t fourcc;
+    uint32_t fd_count;
+    uint64_t modifier;
+} DmabufClientMsg; /* 32 bytes */
 
 typedef struct {
-    int valid;
-    uint32_t x1, y1, x2, y2;
-} DirtyBox;
+    uint32_t count;
+    TileRect tiles[MAX_DAMAGE_TILES];
+} TileAccumulator;
 
 static volatile sig_atomic_t g_running = 1;
 
@@ -105,61 +152,76 @@ static uint64_t now_ns(void) {
     return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
 }
 
-static void dirty_reset(DirtyBox *b) {
-    b->valid = 0;
-    b->x1 = b->y1 = b->x2 = b->y2 = 0;
+static uint64_t tile_area(TileRect r) {
+    if (r.x2 <= r.x1 || r.y2 <= r.y1) return 0ull;
+    return (uint64_t)(r.x2 - r.x1) * (uint64_t)(r.y2 - r.y1);
 }
 
-static void dirty_union(DirtyBox *b, uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t max_w, uint32_t max_h) {
-    if (w == 0 || h == 0 || x >= max_w || y >= max_h) return;
-    uint32_t x2 = x + w;
-    uint32_t y2 = y + h;
-    if (x2 > max_w) x2 = max_w;
-    if (y2 > max_h) y2 = max_h;
-    if (!b->valid) {
-        b->valid = 1;
-        b->x1 = x; b->y1 = y; b->x2 = x2; b->y2 = y2;
-    } else {
-        if (x < b->x1) b->x1 = x;
-        if (y < b->y1) b->y1 = y;
-        if (x2 > b->x2) b->x2 = x2;
-        if (y2 > b->y2) b->y2 = y2;
-    }
+static TileRect tile_union(TileRect a, TileRect b) {
+    TileRect u;
+    u.x1 = (a.x1 < b.x1) ? a.x1 : b.x1;
+    u.y1 = (a.y1 < b.y1) ? a.y1 : b.y1;
+    u.x2 = (a.x2 > b.x2) ? a.x2 : b.x2;
+    u.y2 = (a.y2 > b.y2) ? a.y2 : b.y2;
+    return u;
 }
 
-static void mark_all_full(DirtyBox slot_dirty[RING_SLOTS], DirtyBox *frame_dirty, uint32_t w, uint32_t h) {
-    dirty_union(frame_dirty, 0, 0, w, h, w, h);
-    for (uint32_t s = 0; s < RING_SLOTS; s++) {
-        dirty_union(&slot_dirty[s], 0, 0, w, h, w, h);
-    }
+static int tiles_overlap_or_touch(TileRect a, TileRect b) {
+    return !(a.x2 + 8u < b.x1 || b.x2 + 8u < a.x1 || a.y2 + 8u < b.y1 || b.y2 + 8u < a.y1);
 }
 
-static void update_cursor(Display *dpy, RingHeader *hdr, uint8_t *ring_base) {
-    XFixesCursorImage *ci = XFixesGetCursorImage(dpy);
-    if (!ci) return;
-    uint32_t cw = ci->width > CURSOR_MAX_DIM ? CURSOR_MAX_DIM : (uint32_t)ci->width;
-    uint32_t ch = ci->height > CURSOR_MAX_DIM ? CURSOR_MAX_DIM : (uint32_t)ci->height;
-    uint8_t *dst = ring_base + CURSOR_OFFSET;
-    for (uint32_t y = 0; y < ch; y++) {
-        const unsigned long *row = ci->pixels + (size_t)y * (size_t)ci->width;
-        uint8_t *out = dst + (size_t)y * (size_t)cw * 4u;
-        for (uint32_t x = 0; x < cw; x++) {
-            uint32_t px = (uint32_t)row[x];
-            out[x * 4u + 0u] = (uint8_t)((px >> 16) & 0xFFu);
-            out[x * 4u + 1u] = (uint8_t)((px >> 8) & 0xFFu);
-            out[x * 4u + 2u] = (uint8_t)(px & 0xFFu);
-            out[x * 4u + 3u] = (uint8_t)((px >> 24) & 0xFFu);
+static void tiles_reset(TileAccumulator *acc) {
+    acc->count = 0u;
+}
+
+static void tiles_add(TileAccumulator *acc, int32_t x, int32_t y, int32_t w, int32_t h, uint32_t max_w, uint32_t max_h) {
+    if (w <= 0 || h <= 0) return;
+    int32_t x1 = (x < 0) ? 0 : x;
+    int32_t y1 = (y < 0) ? 0 : y;
+    int32_t x2 = x + w;
+    int32_t y2 = y + h;
+    if (x1 >= (int32_t)max_w || y1 >= (int32_t)max_h) return;
+    if (x2 > (int32_t)max_w) x2 = (int32_t)max_w;
+    if (y2 > (int32_t)max_h) y2 = (int32_t)max_h;
+    if (x2 <= x1 || y2 <= y1) return;
+
+    TileRect nr = { (uint16_t)x1, (uint16_t)y1, (uint16_t)x2, (uint16_t)y2 };
+
+    for (uint32_t i = 0; i < acc->count; i++) {
+        if (tiles_overlap_or_touch(acc->tiles[i], nr)) {
+            acc->tiles[i] = tile_union(acc->tiles[i], nr);
+            return;
         }
     }
-    hdr->cursor_w = cw;
-    hdr->cursor_h = ch;
-    hdr->cursor_xhot = (uint32_t)ci->xhot;
-    hdr->cursor_yhot = (uint32_t)ci->yhot;
-    hdr->cursor_x = (int32_t)ci->x;
-    hdr->cursor_y = (int32_t)ci->y;
-    hdr->cursor_visible = (cw > 0 && ch > 0) ? 1u : 0u;
-    __atomic_store_n(&hdr->cursor_seq, hdr->cursor_seq + 1u, __ATOMIC_RELEASE);
-    XFree(ci);
+
+    if (acc->count < MAX_DAMAGE_TILES) {
+        acc->tiles[acc->count++] = nr;
+        return;
+    }
+
+    /* Greedily merge the pair with minimal area inflation so distant tiny updates stay separate */
+    uint32_t best_i = 0u;
+    uint64_t best_waste = UINT64_MAX;
+    TileRect best_merged = tile_union(acc->tiles[0], nr);
+
+    for (uint32_t i = 0; i < acc->count; i++) {
+        TileRect u = tile_union(acc->tiles[i], nr);
+        uint64_t waste = tile_area(u) - tile_area(acc->tiles[i]);
+        if (waste < best_waste) {
+            best_waste = waste;
+            best_i = i;
+            best_merged = u;
+        }
+    }
+    acc->tiles[best_i] = best_merged;
+}
+
+static void tiles_mark_full(TileAccumulator *acc, uint32_t w, uint32_t h) {
+    acc->count = 1u;
+    acc->tiles[0].x1 = 0u;
+    acc->tiles[0].y1 = 0u;
+    acc->tiles[0].x2 = (uint16_t)w;
+    acc->tiles[0].y2 = (uint16_t)h;
 }
 
 static int make_server_socket(const char *path) {
@@ -187,34 +249,164 @@ static int make_server_socket(const char *path) {
     return fd;
 }
 
-static void send_msg(int client_fd, const FrameMsg *msg) {
-    if (client_fd < 0) return;
-    ssize_t n = send(client_fd, msg, sizeof(*msg), MSG_NOSIGNAL | MSG_DONTWAIT);
-    (void)n;
+static int send_packet_with_fds(int client_fd, const PresentPacket *pkt, const int *fds, int fd_count) {
+    if (client_fd < 0) return -1;
+    struct iovec iov;
+    iov.iov_base = (void *)pkt;
+    iov.iov_len  = sizeof(*pkt);
+
+    struct msghdr msg;
+    memset(&msg, 0, sizeof(msg));
+    msg.msg_iov    = &iov;
+    msg.msg_iovlen = 1;
+
+    char cbuf[CMSG_SPACE(sizeof(int) * 2)];
+    if (fds != NULL && fd_count > 0 && fd_count <= 2) {
+        memset(cbuf, 0, sizeof(cbuf));
+        msg.msg_control    = cbuf;
+        msg.msg_controllen = CMSG_SPACE(sizeof(int) * (size_t)fd_count);
+        struct cmsghdr *cmsg = CMSG_FIRSTHDR(&msg);
+        cmsg->cmsg_level = SOL_SOCKET;
+        cmsg->cmsg_type  = SCM_RIGHTS;
+        cmsg->cmsg_len   = CMSG_LEN(sizeof(int) * (size_t)fd_count);
+        memcpy(CMSG_DATA(cmsg), fds, sizeof(int) * (size_t)fd_count);
+    }
+
+    ssize_t n = sendmsg(client_fd, &msg, MSG_NOSIGNAL);
+    return (n == (ssize_t)sizeof(*pkt)) ? 0 : -1;
+}
+
+static int recv_dmabuf_packet(int fd, DmabufClientMsg *out_hdr, int out_fds[2], int *out_fd_count) {
+    struct iovec iov;
+    iov.iov_base = out_hdr;
+    iov.iov_len  = sizeof(*out_hdr);
+
+    char cbuf[CMSG_SPACE(sizeof(int) * 2)];
+    memset(cbuf, 0, sizeof(cbuf));
+
+    struct msghdr msg;
+    memset(&msg, 0, sizeof(msg));
+    msg.msg_iov        = &iov;
+    msg.msg_iovlen     = 1;
+    msg.msg_control    = cbuf;
+    msg.msg_controllen = sizeof(cbuf);
+
+    ssize_t n = recvmsg(fd, &msg, MSG_DONTWAIT | MSG_CMSG_CLOEXEC);
+    if (n != (ssize_t)sizeof(*out_hdr)) return -1;
+
+    int got_fds = 0;
+    for (struct cmsghdr *cmsg = CMSG_FIRSTHDR(&msg); cmsg != NULL; cmsg = CMSG_NXTHDR(&msg, cmsg)) {
+        if (cmsg->cmsg_level == SOL_SOCKET && cmsg->cmsg_type == SCM_RIGHTS) {
+            size_t payload = cmsg->cmsg_len - CMSG_LEN(0);
+            int cnt = (int)(payload / sizeof(int));
+            if (cnt > 2) cnt = 2;
+            memcpy(out_fds, CMSG_DATA(cmsg), (size_t)cnt * sizeof(int));
+            got_fds = cnt;
+            break;
+        }
+    }
+    *out_fd_count = got_fds;
+    return 0;
+}
+
+static int create_unlinked_ctrl_arena(size_t bytes) {
+    const char *candidates[] = {
+        "/dev/shm/.entropic_ctrl_arena",
+        "/tmp/entropic/.entropic_ctrl_arena"
+    };
+    for (size_t i = 0; i < 2; i++) {
+        unlink(candidates[i]);
+        int fd = open(candidates[i], O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0666);
+        if (fd >= 0) {
+            if (ftruncate(fd, (off_t)bytes) == 0) {
+                unlink(candidates[i]);
+                return fd;
+            }
+            close(fd);
+            unlink(candidates[i]);
+        }
+    }
+    return -1;
+}
+
+static void publish_state_snapshot(const CtrlHeader *hdr) {
+    int fd = open(STATE_HDR_PATH, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0666);
+    if (fd >= 0) {
+        ssize_t w = write(fd, hdr, sizeof(*hdr));
+        (void)w;
+        close(fd);
+    }
+}
+
+static void update_cursor(Display *dpy, CtrlHeader *hdr, uint8_t *ctrl_base) {
+    XFixesCursorImage *ci = XFixesGetCursorImage(dpy);
+    if (!ci) return;
+    uint32_t cw = ci->width > CURSOR_MAX_DIM ? CURSOR_MAX_DIM : (uint32_t)ci->width;
+    uint32_t ch = ci->height > CURSOR_MAX_DIM ? CURSOR_MAX_DIM : (uint32_t)ci->height;
+    uint8_t *dst = ctrl_base + CURSOR_OFFSET;
+    for (uint32_t y = 0; y < ch; y++) {
+        const unsigned long *row = ci->pixels + (size_t)y * (size_t)ci->width;
+        uint8_t *out = dst + (size_t)y * (size_t)cw * 4u;
+        for (uint32_t x = 0; x < cw; x++) {
+            /* XFixesCursorImage pixels are premultiplied ARGB in native long */
+            uint32_t px = (uint32_t)row[x];
+            out[x * 4u + 0u] = (uint8_t)((px >> 16) & 0xFFu); /* R */
+            out[x * 4u + 1u] = (uint8_t)((px >> 8) & 0xFFu);  /* G */
+            out[x * 4u + 2u] = (uint8_t)(px & 0xFFu);         /* B */
+            out[x * 4u + 3u] = (uint8_t)((px >> 24) & 0xFFu); /* A */
+        }
+    }
+    hdr->cursor_w = cw;
+    hdr->cursor_h = ch;
+    hdr->cursor_xhot = (uint32_t)ci->xhot;
+    hdr->cursor_yhot = (uint32_t)ci->yhot;
+    hdr->cursor_x = (int32_t)ci->x;
+    hdr->cursor_y = (int32_t)ci->y;
+    hdr->cursor_visible = (cw > 0u && ch > 0u) ? 1u : 0u;
+    __atomic_store_n(&hdr->cursor_seq, hdr->cursor_seq + 1u, __ATOMIC_RELEASE);
+    XFree(ci);
 }
 
 int main(int argc, char **argv) {
-    if (argc < 5) {
-        fprintf(stderr, "usage: %s <display> <xwd_fb> <ring_file> <sock_path> [fps]\n", argv[0]);
+    /*
+     * CLI backward-compatible with entropic-session-entry.sh:
+     *   entropic-presentd <display> <xwd_fb> <sock_path> [initial_hz]
+     *   (or legacy 5-arg: <display> <xwd_fb> <legacy_ring_ignored> <sock_path> [initial_hz])
+     */
+    if (argc < 4) {
+        fprintf(stderr, "usage: %s <display> <xwd_fb> <sock_path> [initial_hz]\n", argv[0]);
         return 2;
     }
     const char *disp_name = argv[1];
     const char *xwd_path  = argv[2];
-    const char *ring_path = argv[3];
-    const char *sock_path = argv[4];
-    uint32_t target_fps = (argc >= 6 && atoi(argv[5]) > 0) ? (uint32_t)atoi(argv[5]) : 30u;
-    if (target_fps > 60u) target_fps = 60u;
-    const uint64_t frame_interval_ns = 1000000000ull / (uint64_t)target_fps;
+    const char *sock_path = NULL;
+    uint32_t refresh_hz   = 60u;
+
+    if (argc >= 5 && strstr(argv[3], ".ring") != NULL) {
+        sock_path = argv[4];
+        if (argc >= 6 && atoi(argv[5]) > 0) refresh_hz = (uint32_t)atoi(argv[5]);
+    } else {
+        sock_path = argv[3];
+        if (argc >= 5 && atoi(argv[4]) > 0) refresh_hz = (uint32_t)atoi(argv[4]);
+    }
+    if (refresh_hz < 30u) refresh_hz = 60u;
+    if (refresh_hz > 240u) refresh_hz = 240u;
 
     signal(SIGPIPE, SIG_IGN);
     signal(SIGTERM, on_signal);
     signal(SIGINT, on_signal);
 
+    if (sizeof(CtrlHeader) != 128u || sizeof(PresentPacket) != 96u) {
+        fprintf(stderr, "[presentd] ABI struct size mismatch (%zu / %zu)\n",
+                sizeof(CtrlHeader), sizeof(PresentPacket));
+        return 2;
+    }
+
     Display *dpy = NULL;
-    for (int i = 0; i < 80 && g_running; i++) {
+    for (int i = 0; i < 100 && g_running; i++) {
         dpy = XOpenDisplay(disp_name);
         if (dpy) break;
-        usleep(50000);
+        usleep(40000);
     }
     if (!dpy) {
         fprintf(stderr, "[presentd] XOpenDisplay(%s) failed\n", disp_name);
@@ -223,75 +415,78 @@ int main(int argc, char **argv) {
 
     int xwd_fd = -1;
     struct stat xwd_st;
-    uint32_t fb_w = 0, fb_h = 0, fb_bpp = 0, fb_stride = 0, fb_fmt = FMT_BGRX8888;
-    size_t xwd_map_size = 0, xwd_pix_off = 0;
-    uint8_t *xwd_map = MAP_FAILED;
+    uint32_t fb_w = 0u, fb_h = 0u, fb_bpp = 0u, fb_stride = 0u, fb_fmt = FMT_BGRX8888;
+    size_t xwd_map_size = 0u, xwd_pix_off = 0u;
 
-    for (int i = 0; i < 80 && g_running; i++) {
+    for (int i = 0; i < 100 && g_running; i++) {
         xwd_fd = open(xwd_path, O_RDONLY | O_CLOEXEC);
         if (xwd_fd >= 0 && fstat(xwd_fd, &xwd_st) == 0 && (size_t)xwd_st.st_size >= sizeof(XWDFileHeader)) {
-            XWDFileHeader hdr;
-            if (pread(xwd_fd, &hdr, sizeof(hdr), 0) == (ssize_t)sizeof(hdr)) {
-                uint32_t ver = ntohl(hdr.file_version);
-                uint32_t hsz = ntohl(hdr.header_size);
-                uint32_t nc  = ntohl(hdr.ncolors);
-                fb_w      = ntohl(hdr.pixmap_width);
-                fb_h      = ntohl(hdr.pixmap_height);
-                fb_bpp    = ntohl(hdr.bits_per_pixel);
-                fb_stride = ntohl(hdr.bytes_per_line);
-                uint32_t rmask = ntohl(hdr.red_mask);
-                fb_fmt = (rmask == 0x00FF0000u) ? FMT_BGRX8888 : FMT_RGBX8888;
-                xwd_pix_off = (size_t)hsz + (size_t)nc * (size_t)sz_XWDColor;
-                size_t needed = xwd_pix_off + (size_t)fb_stride * (size_t)fb_h;
+            XWDFileHeader xhdr;
+            if (pread(xwd_fd, &xhdr, sizeof(xhdr), 0) == (ssize_t)sizeof(xhdr)) {
+                uint32_t ver   = ntohl(xhdr.file_version);
+                uint32_t hsz   = ntohl(xhdr.header_size);
+                uint32_t nc    = ntohl(xhdr.ncolors);
+                fb_w           = ntohl(xhdr.pixmap_width);
+                fb_h           = ntohl(xhdr.pixmap_height);
+                fb_bpp         = ntohl(xhdr.bits_per_pixel);
+                fb_stride      = ntohl(xhdr.bytes_per_line);
+                uint32_t rmask = ntohl(xhdr.red_mask);
+                fb_fmt         = (rmask == 0x00FF0000u) ? FMT_BGRX8888 : FMT_RGBX8888;
+                xwd_pix_off    = (size_t)hsz + (size_t)nc * (size_t)sz_XWDColor;
+                size_t needed  = xwd_pix_off + (size_t)fb_stride * (size_t)fb_h;
                 if (ver == XWD_FILE_VERSION && fb_bpp == 32u && fb_w > 0u && fb_h > 0u && (size_t)xwd_st.st_size >= needed) {
-                    xwd_map_size = (size_t)xwd_st.st_size;
-                    xwd_map = (uint8_t *)mmap(NULL, xwd_map_size, PROT_READ, MAP_SHARED, xwd_fd, 0);
-                    if (xwd_map != MAP_FAILED) break;
+                    xwd_map_size = needed;
+                    break;
                 }
             }
             close(xwd_fd);
             xwd_fd = -1;
         }
-        usleep(50000);
+        usleep(40000);
     }
-    if (xwd_map == MAP_FAILED) {
-        fprintf(stderr, "[presentd] Failed to mmap XWD framebuffer %s\n", xwd_path);
+    if (xwd_fd < 0) {
+        fprintf(stderr, "[presentd] Failed opening XWD arena %s\n", xwd_path);
         XCloseDisplay(dpy);
         return 1;
     }
-    const uint8_t *xwd_pixels = xwd_map + xwd_pix_off;
+    /* Unlink directory entry immediately: i_nlink == 0 prevents all kernel disk writeback */
+    unlink(xwd_path);
 
-    uint32_t ring_stride = fb_w * 4u;
-    uint32_t raw_slot_bytes = ring_stride * fb_h;
-    uint32_t slot_bytes = (raw_slot_bytes + 4095u) & ~4095u;
-    size_t ring_size = (size_t)SLOTS_OFFSET + (size_t)slot_bytes * (size_t)RING_SLOTS;
-
-    int ring_fd = open(ring_path, O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0666);
-    if (ring_fd < 0 || ftruncate(ring_fd, (off_t)ring_size) != 0) {
-        fprintf(stderr, "[presentd] Failed creating ring %s: %s\n", ring_path, strerror(errno));
+    int ctrl_fd = create_unlinked_ctrl_arena(CTRL_TOTAL_BYTES);
+    if (ctrl_fd < 0) {
+        fprintf(stderr, "[presentd] Failed creating unlinked control arena: %s\n", strerror(errno));
+        close(xwd_fd);
+        XCloseDisplay(dpy);
         return 1;
     }
-    chmod(ring_path, 0666);
-    uint8_t *ring_base = (uint8_t *)mmap(NULL, ring_size, PROT_READ | PROT_WRITE, MAP_SHARED, ring_fd, 0);
-    if (ring_base == MAP_FAILED) {
-        fprintf(stderr, "[presentd] Failed mmap ring: %s\n", strerror(errno));
+    uint8_t *ctrl_base = (uint8_t *)mmap(NULL, CTRL_TOTAL_BYTES, PROT_READ | PROT_WRITE, MAP_SHARED, ctrl_fd, 0);
+    if (ctrl_base == MAP_FAILED) {
+        fprintf(stderr, "[presentd] Failed mmap control arena: %s\n", strerror(errno));
+        close(ctrl_fd);
+        close(xwd_fd);
+        XCloseDisplay(dpy);
         return 1;
     }
-    memset(ring_base, 0, SLOTS_OFFSET);
+    memset(ctrl_base, 0, CTRL_TOTAL_BYTES);
 
     int srv_fd = make_server_socket(sock_path);
     if (srv_fd < 0) {
-        fprintf(stderr, "[presentd] Failed socket %s: %s\n", sock_path, strerror(errno));
+        fprintf(stderr, "[presentd] Failed display socket %s: %s\n", sock_path, strerror(errno));
         return 1;
     }
+
+    const char *dmabuf_sock_path = getenv("ENTROPIC_DMABUF_SOCK");
+    if (!dmabuf_sock_path || !dmabuf_sock_path[0]) dmabuf_sock_path = DMABUF_SOCK_DEFAULT;
+    int dma_srv_fd = make_server_socket(dmabuf_sock_path);
 
     Window root = DefaultRootWindow(dpy);
     int dmg_ev = 0, dmg_err = 0;
     int has_damage = XDamageQueryExtension(dpy, &dmg_ev, &dmg_err);
-    Damage damage = has_damage ? XDamageCreate(dpy, root, XDamageReportBoundingBox) : None;
+    Damage damage = has_damage ? XDamageCreate(dpy, root, XDamageReportNonEmpty) : None;
 
     int fix_ev = 0, fix_err = 0;
     int has_fixes = XFixesQueryExtension(dpy, &fix_ev, &fix_err);
+    XserverRegion dmg_region = (has_damage && has_fixes) ? XFixesCreateRegion(dpy, NULL, 0) : None;
     if (has_fixes) {
         XFixesSelectCursorInput(dpy, root, XFixesDisplayCursorNotifyMask);
     }
@@ -299,86 +494,151 @@ int main(int argc, char **argv) {
     int xtest_ev = 0, xtest_err = 0, xtest_maj = 0, xtest_min = 0;
     int has_xtest = XTestQueryExtension(dpy, &xtest_ev, &xtest_err, &xtest_maj, &xtest_min);
 
-    RingHeader *hdr = (RingHeader *)ring_base;
-    hdr->magic = RING_MAGIC;
-    hdr->version = RING_VERSION;
-    hdr->width = fb_w;
-    hdr->height = fb_h;
-    hdr->stride = ring_stride;
-    hdr->format = fb_fmt;
-    hdr->slot_count = RING_SLOTS;
-    hdr->slot_bytes = slot_bytes;
-    hdr->active_slot = 0u;
-    hdr->target_fps = target_fps;
-    hdr->flags = 1u | (has_damage ? 2u : 0u);
-    if (has_fixes) update_cursor(dpy, hdr, ring_base);
+    CtrlHeader *hdr = (CtrlHeader *)ctrl_base;
+    hdr->magic           = CTRL_MAGIC;
+    hdr->version         = CTRL_VERSION;
+    hdr->width           = fb_w;
+    hdr->height          = fb_h;
+    hdr->stride          = fb_stride;
+    hdr->format          = fb_fmt;
+    hdr->pixel_offset    = (uint32_t)xwd_pix_off;
+    hdr->map_bytes       = (uint32_t)xwd_map_size;
+    hdr->host_refresh_hz = refresh_hz;
+    hdr->transport_mode  = MODE_SHM_DIRECT;
+    hdr->flags           = 1u | (has_damage ? 2u : 0u) | ((dma_srv_fd >= 0) ? 4u : 0u);
+    if (has_fixes) update_cursor(dpy, hdr, ctrl_base);
+    publish_state_snapshot(hdr);
 
-    DirtyBox slot_dirty[RING_SLOTS];
-    DirtyBox frame_dirty;
-    for (uint32_t s = 0; s < RING_SLOTS; s++) dirty_reset(&slot_dirty[s]);
-    dirty_reset(&frame_dirty);
-    mark_all_full(slot_dirty, &frame_dirty, fb_w, fb_h);
+    TileAccumulator pending;
+    tiles_reset(&pending);
+    tiles_mark_full(&pending, fb_w, fb_h);
 
-    int client_fd = -1;
-    int x11_fd = ConnectionNumber(dpy);
-    uint32_t next_slot = 0u;
-    uint64_t seq = 0ull;
-    uint64_t next_tick_ns = now_ns();
+    int client_fd     = -1;
+    int dma_client_fd = -1;
+    int x11_fd        = ConnectionNumber(dpy);
+    uint64_t seq      = 0ull;
+    uint64_t ack_seq  = 0ull;
+    uint64_t last_emit_ns = 0ull;
+    uint64_t frame_interval_ns = 1000000000ull / (uint64_t)refresh_hz;
     int cursor_hidden = 0;
+    int damage_signaled = 1;
 
-    printf("[presentd] READY %ux%u fmt=%u fps=%u xwd_off=%zu ring_bytes=%zu damage=%d fixes=%d xtest=%d\n",
-           fb_w, fb_h, fb_fmt, target_fps, xwd_pix_off, ring_size, has_damage, has_fixes, has_xtest);
+    printf("[presentd-v2] READY %ux%u stride=%u fmt=%u vblank=%uHz xwd_off=%zu zero_disk=1 scm_rights=1 dmabuf=%d\n",
+           fb_w, fb_h, fb_stride, fb_fmt, refresh_hz, xwd_pix_off, (dma_srv_fd >= 0));
     fflush(stdout);
 
     while (g_running) {
         uint64_t t_now = now_ns();
-        int timeout_ms = 2;
-        if (t_now < next_tick_ns) {
-            uint64_t rem_ms = (next_tick_ns - t_now) / 1000000ull;
-            timeout_ms = (rem_ms > 16ull) ? 16 : (int)rem_ms;
-            if (timeout_ms < 1) timeout_ms = 1;
-        } else {
-            timeout_ms = 0;
+
+        /* Reclaim in-flight credit if host surface went into background without ACK */
+        if (seq > ack_seq && (t_now - last_emit_ns) >= ACK_WATCHDOG_NS) {
+            ack_seq = seq;
+            hdr->ack_seq = ack_seq;
         }
 
-        struct pollfd pfds[3];
-        nfds_t nfds = 2;
-        pfds[0].fd = x11_fd; pfds[0].events = POLLIN; pfds[0].revents = 0;
-        pfds[1].fd = srv_fd; pfds[1].events = POLLIN; pfds[1].revents = 0;
-        if (client_fd >= 0) {
-            pfds[2].fd = client_fd; pfds[2].events = POLLIN; pfds[2].revents = 0;
-            nfds = 3;
+        uint32_t in_flight = (seq > ack_seq) ? (uint32_t)(seq - ack_seq) : 0u;
+        int has_work = (client_fd >= 0) && (pending.count > 0u || damage_signaled);
+        int timeout_ms = -1; /* Pure 0% CPU sleep when desktop is static */
+
+        if (!has_damage && client_fd >= 0) {
+            timeout_ms = 16;
+        } else if (has_work) {
+            if (in_flight >= MAX_IN_FLIGHT) {
+                uint64_t elapsed = t_now - last_emit_ns;
+                uint64_t wait_ns = (elapsed < ACK_WATCHDOG_NS) ? (ACK_WATCHDOG_NS - elapsed) : 1000000ull;
+                timeout_ms = (int)(wait_ns / 1000000ull);
+                if (timeout_ms < 1) timeout_ms = 1;
+            } else {
+                uint64_t next_due = last_emit_ns + frame_interval_ns;
+                if (t_now >= next_due) {
+                    timeout_ms = 0;
+                } else {
+                    uint64_t rem_ns = next_due - t_now;
+                    timeout_ms = (int)((rem_ns + 500000ull) / 1000000ull);
+                    if (timeout_ms < 1) timeout_ms = 1;
+                }
+            }
         }
+
+        struct pollfd pfds[5];
+        nfds_t nfds = 0;
+        pfds[nfds].fd = x11_fd; pfds[nfds].events = POLLIN; pfds[nfds].revents = 0; nfds++;
+        pfds[nfds].fd = srv_fd; pfds[nfds].events = POLLIN; pfds[nfds].revents = 0; nfds++;
+        int idx_client = -1, idx_dma_srv = -1, idx_dma_cli = -1;
+        if (client_fd >= 0) {
+            idx_client = (int)nfds;
+            pfds[nfds].fd = client_fd; pfds[nfds].events = POLLIN; pfds[nfds].revents = 0; nfds++;
+        }
+        if (dma_srv_fd >= 0) {
+            idx_dma_srv = (int)nfds;
+            pfds[nfds].fd = dma_srv_fd; pfds[nfds].events = POLLIN; pfds[nfds].revents = 0; nfds++;
+        }
+        if (dma_client_fd >= 0) {
+            idx_dma_cli = (int)nfds;
+            pfds[nfds].fd = dma_client_fd; pfds[nfds].events = POLLIN; pfds[nfds].revents = 0; nfds++;
+        }
+
         int pr = poll(pfds, nfds, timeout_ms);
         if (pr < 0 && errno != EINTR) break;
 
+        /* 1. Accept new Android :display HWC client and deliver (xwd_fd, ctrl_fd) via SCM_RIGHTS */
         if (pfds[1].revents & POLLIN) {
             int cfd = accept4(srv_fd, NULL, NULL, SOCK_NONBLOCK | SOCK_CLOEXEC);
             if (cfd >= 0) {
                 if (client_fd >= 0) close(client_fd);
                 client_fd = cfd;
-                mark_all_full(slot_dirty, &frame_dirty, fb_w, fb_h);
+                ack_seq = seq;
+
+                PresentPacket hello;
+                memset(&hello, 0, sizeof(hello));
+                hello.type   = PKT_HELLO_FDS;
+                hello.seq    = seq;
+                hello.width  = fb_w;
+                hello.height = fb_h;
+                hello.stride = fb_stride;
+                hello.format = fb_fmt;
+                int fds[2] = { xwd_fd, ctrl_fd };
+                if (send_packet_with_fds(client_fd, &hello, fds, 2) != 0) {
+                    close(client_fd);
+                    client_fd = -1;
+                } else {
+                    if (has_fixes) {
+                        update_cursor(dpy, hdr, ctrl_base);
+                        PresentPacket cpkt;
+                        memset(&cpkt, 0, sizeof(cpkt));
+                        cpkt.type   = PKT_CURSOR_SHAPE;
+                        cpkt.seq    = hdr->cursor_seq;
+                        cpkt.width  = hdr->cursor_w;
+                        cpkt.height = hdr->cursor_h;
+                        send_packet_with_fds(client_fd, &cpkt, NULL, 0);
+                    }
+                    tiles_mark_full(&pending, fb_w, fb_h);
+                    damage_signaled = 1;
+                    last_emit_ns = 0ull;
+                }
             }
         }
 
-        if (client_fd >= 0 && nfds == 3 && (pfds[2].revents & (POLLIN | POLLHUP | POLLERR))) {
+        /* 2. Drain input + VSync credits from Android :display */
+        if (idx_client >= 0 && client_fd >= 0 && (pfds[idx_client].revents & (POLLIN | POLLHUP | POLLERR))) {
             InputMsg in_msg;
             while (1) {
                 ssize_t r = recv(client_fd, &in_msg, sizeof(in_msg), MSG_DONTWAIT);
                 if (r == (ssize_t)sizeof(in_msg)) {
-                    if (has_xtest) {
-                        if (in_msg.type == IN_MOUSE_MOVE) {
-                            XTestFakeMotionEvent(dpy, -1, in_msg.a, in_msg.b, CurrentTime);
-                            hdr->cursor_x = in_msg.a;
-                            hdr->cursor_y = in_msg.b;
-                        } else if (in_msg.type == IN_MOUSE_BUTTON) {
-                            XTestFakeButtonEvent(dpy, (unsigned int)in_msg.a, in_msg.b ? True : False, CurrentTime);
-                        } else if (in_msg.type == IN_KEY_EVENT) {
-                            XTestFakeKeyEvent(dpy, (unsigned int)in_msg.a, in_msg.b ? True : False, CurrentTime);
-                        }
-                    }
-                    if (in_msg.type == IN_FULL_REFRESH) {
-                        mark_all_full(slot_dirty, &frame_dirty, fb_w, fb_h);
+                    if (in_msg.type == IN_MOUSE_MOVE) {
+                        if (has_xtest) XTestFakeMotionEvent(dpy, -1, in_msg.a, in_msg.b, CurrentTime);
+                        hdr->cursor_x = in_msg.a;
+                        hdr->cursor_y = in_msg.b;
+                        XFlush(dpy);
+                    } else if (in_msg.type == IN_MOUSE_BUTTON) {
+                        if (has_xtest) XTestFakeButtonEvent(dpy, (unsigned int)in_msg.a, in_msg.b ? True : False, CurrentTime);
+                        XFlush(dpy);
+                    } else if (in_msg.type == IN_KEY_EVENT) {
+                        if (has_xtest) XTestFakeKeyEvent(dpy, (unsigned int)in_msg.a, in_msg.b ? True : False, CurrentTime);
+                        XFlush(dpy);
+                    } else if (in_msg.type == IN_FULL_REFRESH) {
+                        tiles_mark_full(&pending, fb_w, fb_h);
+                        damage_signaled = 1;
                     } else if (in_msg.type == IN_HIDE_CURSOR && has_fixes) {
                         if (in_msg.a && !cursor_hidden) {
                             XFixesHideCursor(dpy, root);
@@ -387,8 +647,20 @@ int main(int argc, char **argv) {
                             XFixesShowCursor(dpy, root);
                             cursor_hidden = 0;
                         }
+                        XFlush(dpy);
+                    } else if (in_msg.type == IN_SET_REFRESH_HZ) {
+                        uint32_t hz = (in_msg.a >= 30 && in_msg.a <= 240) ? (uint32_t)in_msg.a : 60u;
+                        refresh_hz = hz;
+                        hdr->host_refresh_hz = hz;
+                        frame_interval_ns = 1000000000ull / (uint64_t)hz;
+                        publish_state_snapshot(hdr);
+                    } else if (in_msg.type == IN_FRAME_ACK) {
+                        uint64_t aseq = ((uint64_t)(uint32_t)in_msg.b << 32) | (uint64_t)(uint32_t)in_msg.a;
+                        if (aseq > ack_seq) {
+                            ack_seq = aseq;
+                            hdr->ack_seq = ack_seq;
+                        }
                     }
-                    XFlush(dpy);
                 } else if (r == 0 || (r < 0 && errno != EAGAIN && errno != EWOULDBLOCK)) {
                     close(client_fd);
                     client_fd = -1;
@@ -399,79 +671,151 @@ int main(int argc, char **argv) {
             }
         }
 
+        /* 3. Optional direct KGSL/Vulkan DMA-BUF zero-CPU-copy relay */
+        if (idx_dma_srv >= 0 && (pfds[idx_dma_srv].revents & POLLIN)) {
+            int dfd = accept4(dma_srv_fd, NULL, NULL, SOCK_NONBLOCK | SOCK_CLOEXEC);
+            if (dfd >= 0) {
+                if (dma_client_fd >= 0) close(dma_client_fd);
+                dma_client_fd = dfd;
+            }
+        }
+        if (idx_dma_cli >= 0 && dma_client_fd >= 0 && (pfds[idx_dma_cli].revents & (POLLIN | POLLHUP | POLLERR))) {
+            DmabufClientMsg dmsg;
+            int dfds[2] = { -1, -1 };
+            int dfd_cnt = 0;
+            if (recv_dmabuf_packet(dma_client_fd, &dmsg, dfds, &dfd_cnt) == 0) {
+                if (dmsg.magic == DMABUF_CLIENT_MAGIC && dfd_cnt >= 1 && client_fd >= 0) {
+                    seq++;
+                    hdr->transport_mode  = MODE_DMABUF_GPU;
+                    hdr->dmabuf_fourcc   = dmsg.fourcc;
+                    hdr->dmabuf_modifier = dmsg.modifier;
+                    __atomic_store_n(&hdr->frame_seq, seq, __ATOMIC_RELEASE);
+
+                    PresentPacket dpkt;
+                    memset(&dpkt, 0, sizeof(dpkt));
+                    dpkt.type       = PKT_DMABUF_COMMIT;
+                    dpkt.rect_count = 1u;
+                    dpkt.seq        = seq;
+                    dpkt.width      = dmsg.width;
+                    dpkt.height     = dmsg.height;
+                    dpkt.stride     = dmsg.stride;
+                    dpkt.format     = dmsg.fourcc;
+                    dpkt.rects[0].x1 = 0u;
+                    dpkt.rects[0].y1 = 0u;
+                    dpkt.rects[0].x2 = (uint16_t)dmsg.width;
+                    dpkt.rects[0].y2 = (uint16_t)dmsg.height;
+                    send_packet_with_fds(client_fd, &dpkt, dfds, dfd_cnt);
+                    last_emit_ns = now_ns();
+                }
+                for (int k = 0; k < dfd_cnt; k++) {
+                    if (dfds[k] >= 0) close(dfds[k]);
+                }
+            } else {
+                close(dma_client_fd);
+                dma_client_fd = -1;
+                hdr->transport_mode = MODE_SHM_DIRECT;
+            }
+        }
+
+        /* 4. Drain X11 Damage & Cursor events */
         while (XPending(dpy) > 0) {
             XEvent ev;
             XNextEvent(dpy, &ev);
             if (has_damage && ev.type == dmg_ev + XDamageNotify) {
-                XDamageNotifyEvent *dev = (XDamageNotifyEvent *)&ev;
-                uint32_t dx = dev->area.x < 0 ? 0u : (uint32_t)dev->area.x;
-                uint32_t dy = dev->area.y < 0 ? 0u : (uint32_t)dev->area.y;
-                uint32_t dw = (uint32_t)dev->area.width;
-                uint32_t dh = (uint32_t)dev->area.height;
-                dirty_union(&frame_dirty, dx, dy, dw, dh, fb_w, fb_h);
-                for (uint32_t s = 0; s < RING_SLOTS; s++) {
-                    dirty_union(&slot_dirty[s], dx, dy, dw, dh, fb_w, fb_h);
-                }
+                damage_signaled = 1;
             } else if (has_fixes && ev.type == fix_ev + XFixesCursorNotify) {
-                update_cursor(dpy, hdr, ring_base);
-                FrameMsg cmsg = { MSG_CURSOR, hdr->active_slot, hdr->cursor_seq, hdr->cursor_w, hdr->cursor_h, hdr->cursor_xhot, hdr->cursor_yhot };
-                send_msg(client_fd, &cmsg);
+                update_cursor(dpy, hdr, ctrl_base);
+                if (client_fd >= 0) {
+                    PresentPacket cpkt;
+                    memset(&cpkt, 0, sizeof(cpkt));
+                    cpkt.type   = PKT_CURSOR_SHAPE;
+                    cpkt.seq    = hdr->cursor_seq;
+                    cpkt.width  = hdr->cursor_w;
+                    cpkt.height = hdr->cursor_h;
+                    send_packet_with_fds(client_fd, &cpkt, NULL, 0);
+                }
             }
         }
 
+        /* 5. Event-driven VSync-paced multi-tile commit (zero guest memcpy!) */
         t_now = now_ns();
-        if (t_now >= next_tick_ns) {
-            next_tick_ns += frame_interval_ns;
-            if (next_tick_ns + frame_interval_ns < t_now) {
-                next_tick_ns = t_now + frame_interval_ns;
-            }
-            if (!has_damage) {
-                mark_all_full(slot_dirty, &frame_dirty, fb_w, fb_h);
-            }
-            if (frame_dirty.valid) {
-                if (damage != None) {
-                    XDamageSubtract(dpy, damage, None, None);
-                    XFlush(dpy);
-                }
-                uint32_t s = next_slot;
-                uint8_t *dst_slot = ring_base + SLOTS_OFFSET + (size_t)s * (size_t)slot_bytes;
-                DirtyBox *sd = &slot_dirty[s];
-                if (sd->valid) {
-                    uint32_t row_bytes = (sd->x2 - sd->x1) * 4u;
-                    for (uint32_t y = sd->y1; y < sd->y2; y++) {
-                        const uint8_t *src_row = xwd_pixels + (size_t)y * (size_t)fb_stride + (size_t)sd->x1 * 4u;
-                        uint8_t *dst_row = dst_slot + (size_t)y * (size_t)ring_stride + (size_t)sd->x1 * 4u;
-                        memcpy(dst_row, src_row, row_bytes);
+        in_flight = (seq > ack_seq) ? (uint32_t)(seq - ack_seq) : 0u;
+        if (!has_damage && client_fd >= 0 && (t_now - last_emit_ns) >= frame_interval_ns) {
+            tiles_mark_full(&pending, fb_w, fb_h);
+        }
+
+        if (client_fd >= 0 && in_flight < MAX_IN_FLIGHT && (t_now - last_emit_ns) >= frame_interval_ns) {
+            if (damage_signaled && damage != None) {
+                if (dmg_region != None) {
+                    XDamageSubtract(dpy, damage, None, dmg_region);
+                    int nrects = 0;
+                    XRectangle *xr = XFixesFetchRegion(dpy, dmg_region, &nrects);
+                    if (xr != NULL && nrects > 0) {
+                        for (int i = 0; i < nrects; i++) {
+                            tiles_add(&pending, xr[i].x, xr[i].y, xr[i].width, xr[i].height, fb_w, fb_h);
+                        }
+                        XFree(xr);
+                    } else {
+                        tiles_mark_full(&pending, fb_w, fb_h);
                     }
-                    dirty_reset(sd);
+                } else {
+                    XDamageSubtract(dpy, damage, None, None);
+                    tiles_mark_full(&pending, fb_w, fb_h);
                 }
-                hdr->dirty_x = frame_dirty.x1;
-                hdr->dirty_y = frame_dirty.y1;
-                hdr->dirty_w = frame_dirty.x2 - frame_dirty.x1;
-                hdr->dirty_h = frame_dirty.y2 - frame_dirty.y1;
-                hdr->active_slot = s;
+                damage_signaled = 0;
+            }
+
+            if (pending.count > 0u) {
                 seq++;
+                hdr->transport_mode = MODE_SHM_DIRECT;
                 __atomic_store_n(&hdr->frame_seq, seq, __ATOMIC_RELEASE);
-                if (seq == 1ull || seq == 5ull) {
-                    printf("[presentd] FRAME seq=%llu slot=%u dirty=%u,%u %ux%u\n",
-                           (unsigned long long)seq, s, hdr->dirty_x, hdr->dirty_y, hdr->dirty_w, hdr->dirty_h);
-                    fflush(stdout);
+
+                PresentPacket fpkt;
+                memset(&fpkt, 0, sizeof(fpkt));
+                fpkt.type       = PKT_FRAME_COMMIT;
+                fpkt.rect_count = pending.count;
+                fpkt.seq        = seq;
+                fpkt.width      = fb_w;
+                fpkt.height     = fb_h;
+                fpkt.stride     = fb_stride;
+                fpkt.format     = fb_fmt;
+                for (uint32_t i = 0; i < pending.count; i++) {
+                    fpkt.rects[i] = pending.tiles[i];
                 }
-                FrameMsg fmsg = { MSG_FRAME, s, seq, hdr->dirty_x, hdr->dirty_y, hdr->dirty_w, hdr->dirty_h };
-                send_msg(client_fd, &fmsg);
-                dirty_reset(&frame_dirty);
-                next_slot = (s + 1u) % RING_SLOTS;
+
+                if (send_packet_with_fds(client_fd, &fpkt, NULL, 0) == 0) {
+                    if (seq == 1ull || seq == 5ull) {
+                        printf("[presentd-v2] COMMIT seq=%llu tiles=%u first=%u,%u->%u,%u hz=%u\n",
+                               (unsigned long long)seq, pending.count,
+                               pending.tiles[0].x1, pending.tiles[0].y1,
+                               pending.tiles[0].x2, pending.tiles[0].y2,
+                               refresh_hz);
+                        fflush(stdout);
+                        publish_state_snapshot(hdr);
+                    }
+                    tiles_reset(&pending);
+                    last_emit_ns = t_now;
+                } else if (errno != EAGAIN && errno != EWOULDBLOCK) {
+                    close(client_fd);
+                    client_fd = -1;
+                }
             }
         }
     }
 
+    if (dma_client_fd >= 0) close(dma_client_fd);
+    if (dma_srv_fd >= 0) {
+        close(dma_srv_fd);
+        unlink(dmabuf_sock_path);
+    }
     if (client_fd >= 0) close(client_fd);
     close(srv_fd);
     unlink(sock_path);
-    munmap(ring_base, ring_size);
-    close(ring_fd);
-    munmap(xwd_map, xwd_map_size);
+    unlink(STATE_HDR_PATH);
+    munmap(ctrl_base, CTRL_TOTAL_BYTES);
+    close(ctrl_fd);
     close(xwd_fd);
+    if (dmg_region != None) XFixesDestroyRegion(dpy, dmg_region);
     if (damage != None) XDamageDestroy(dpy, damage);
     XCloseDisplay(dpy);
     return 0;

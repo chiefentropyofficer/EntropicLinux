@@ -611,32 +611,32 @@ class SystemDiagnosticsRunner(
                 val lowerGl = glRes.lines.joinToString(" ").lowercase()
 
                 when (pipe) {
-                    GpuPipe.FREEDRENO -> {
-                        val realHw = glOk && !lowerGl.contains("llvmpipe") && (lowerGl.contains("freedreno") || lowerGl.contains("fd7") || lowerGl.contains("fd6") || lowerGl.contains("adreno"))
-                        if (realHw) {
-                            val label = renderer.ifBlank { "Adreno GL" }
-                            sink.verifiedPipes[pipe] = label
-                            sink.pass("R1 ${pipe.displayLabel}: Ready ($label)")
-                        } else {
-                            sink.warn("R1 ${pipe.displayLabel}: Failed check")
-                            sink.addFault(FaultCode.GPU_R1_FAILED, DiagScope.GPU, FaultSeverity.DEGRADED,
-                                "Adreno Direct Graphics did not start", "Will try Adreno Vulkan Graphics next.")
-                        }
-                    }
                     GpuPipe.TURNIP_ZINK -> {
                         val isZink = glOk && lowerGl.contains("zink") && !lowerGl.contains("llvmpipe")
                         if (vkOk && isZink) {
                             val label = listOf(vkDeviceName, renderer).filter { it.isNotBlank() }.joinToString(" / ").ifBlank { "Turnip + Zink" }
                             sink.verifiedPipes[pipe] = label
-                            sink.pass("R2 ${pipe.displayLabel}: Ready ($label)")
+                            sink.pass("R1 ${pipe.displayLabel}: Ready ($label)")
                         } else if (vkOk && glOk && !lowerGl.contains("zink")) {
-                            sink.warn("R2 ${pipe.displayLabel}: Vulkan works ($vkDeviceName), but OpenGL was routed to $renderer instead of Zink.")
+                            sink.warn("R1 ${pipe.displayLabel}: Vulkan works ($vkDeviceName), but OpenGL was routed to $renderer instead of Zink.")
                             sink.addFault(FaultCode.GPU_R2_ZINK_HIJACKED, DiagScope.GPU, FaultSeverity.DEGRADED,
                                 "Vulkan OpenGL bridge bypassed", "Updating the Zink loader override fixes this.")
                         } else {
-                            sink.warn("R2 ${pipe.displayLabel}: Failed check")
+                            sink.warn("R1 ${pipe.displayLabel}: Failed check")
                             sink.addFault(FaultCode.GPU_R2_FAILED, DiagScope.GPU, FaultSeverity.DEGRADED,
-                                "Adreno Vulkan Graphics did not start", "Other graphics modes can still be used.")
+                                "Adreno Vulkan Graphics did not start", "Will try Adreno Direct GL next.")
+                        }
+                    }
+                    GpuPipe.FREEDRENO -> {
+                        val realHw = glOk && !lowerGl.contains("llvmpipe") && (lowerGl.contains("freedreno") || lowerGl.contains("fd7") || lowerGl.contains("fd6") || lowerGl.contains("adreno"))
+                        if (realHw) {
+                            val label = renderer.ifBlank { "Adreno GL" }
+                            sink.verifiedPipes[pipe] = label
+                            sink.pass("R2 ${pipe.displayLabel}: Ready ($label)")
+                        } else {
+                            sink.warn("R2 ${pipe.displayLabel}: Failed check")
+                            sink.addFault(FaultCode.GPU_R1_FAILED, DiagScope.GPU, FaultSeverity.DEGRADED,
+                                "Adreno Direct GL did not start", "Other graphics modes can still be used.")
                         }
                     }
                     GpuPipe.PANVK_ZINK -> {

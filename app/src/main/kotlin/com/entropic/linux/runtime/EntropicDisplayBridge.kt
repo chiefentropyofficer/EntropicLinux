@@ -1,42 +1,34 @@
 package com.entropic.linux.runtime
 
 import android.content.Context
-import android.net.LocalSocket
-import android.net.LocalSocketAddress
+import android.view.Surface
 import com.entropic.linux.EntropicContracts
 import java.io.File
 import java.io.RandomAccessFile
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
-import java.nio.MappedByteBuffer
-import java.nio.channels.FileChannel
-import java.util.concurrent.LinkedBlockingQueue
-import java.util.concurrent.TimeUnit
-import java.util.concurrent.atomic.AtomicBoolean
 
-data class RingFrameSnapshot(
-    val width: Int,
-    val height: Int,
-    val stride: Int,
-    val format: Int,
-    val slotCount: Int,
-    val slotBytes: Int,
-    val activeSlot: Int,
-    val targetFps: Int,
+data class HwcStats(
     val frameSeq: Long,
-    val dirtyX: Int,
-    val dirtyY: Int,
-    val dirtyW: Int,
-    val dirtyH: Int,
-    val cursorSeq: Int,
-    val cursorW: Int,
-    val cursorH: Int,
-    val cursorXHot: Int,
-    val cursorYHot: Int,
-    val cursorX: Int,
-    val cursorY: Int,
+    val fbWidth: Int,
+    val fbHeight: Int,
+    val refreshHz: Int,
+    val transportMode: Int,
+    val hwcMode: Int,
+    val socketConnected: Boolean,
+    val viewLeft: Float,
+    val viewTop: Float,
+    val viewWidth: Float,
+    val viewHeight: Float,
     val cursorVisible: Boolean
-)
+) {
+    fun transportBadge(): String = when (hwcMode) {
+        EntropicHwcNative.HWC_MODE_VK_DMABUF -> "VK-DMABUF"
+        EntropicHwcNative.HWC_MODE_ASURFACE -> if (transportMode == EntropicHwcNative.MODE_DMABUF_GPU) "HWC-DMA" else "HWC-AHB"
+        EntropicHwcNative.HWC_MODE_ANW_DIRECT -> "ANW-NEON"
+        else -> "HWC-INIT"
+    }
+}
 
 data class DisplayStackReport(
     val ready: Boolean,
@@ -44,263 +36,199 @@ data class DisplayStackReport(
     val details: List<String>
 )
 
+/**
+ * Direct-scanout HWC display bridge backed by libentropic_hwc.so.
+ * Owns the native SCM_RIGHTS socket worker, dual-plane ASurfaceControl + AHardwareBuffer
+ * presentation engine, Host Vulkan DMA-BUF blit bridge, and DPU hardware cursor plane.
+ */
 class EntropicDisplayBridge(private val context: Context) {
 
-    private val running = AtomicBoolean(false)
-    private val outQueue = LinkedBlockingQueue<ByteArray>(256)
+    private val statsScratch = LongArray(12)
+    private val lock = Any()
 
-    @Volatile private var ringRaf: RandomAccessFile? = null
-    @Volatile private var ringChannel: FileChannel? = null
-    @Volatile private var ringMap: MappedByteBuffer? = null
-    @Volatile private var mappedLen: Long = 0L
-    @Volatile private var mappedLastMod: Long = 0L
-    @Volatile private var socketConnected: Boolean = false
-    @Volatile private var ioThread: Thread? = null
-
-    val ringFile: File
-        get() = File(EntropicContracts.entropicRuntimeDir(context), XlorieBridge.RING_FILE_NAME)
+    @Volatile private var nativeHandle: Long = 0L
+    @Volatile private var currentHz: Int = 60
 
     val socketFile: File
         get() = File(EntropicContracts.entropicRuntimeDir(context), XlorieBridge.SOCKET_FILE_NAME)
 
-    fun isSocketConnected(): Boolean = socketConnected
+    val stateHeaderFile: File
+        get() = File(EntropicContracts.entropicRuntimeDir(context), XlorieBridge.STATE_HDR_FILE_NAME)
 
-    fun start() {
-        if (!running.compareAndSet(false, true)) return
-        ioThread = Thread({ socketLoop() }, "entropic-display-io").apply {
-            isDaemon = true
-            start()
+    fun start(initialRefreshHz: Int = HardwareProbe(context).queryNativeRefreshHz()) {
+        currentHz = initialRefreshHz.coerceIn(30, 240)
+        synchronized(lock) {
+            if (nativeHandle != 0L) return
+            if (!EntropicHwcNative.ensureLoaded()) return
+            nativeHandle = EntropicHwcNative.nativeCreate(socketFile.absolutePath, currentHz)
         }
     }
 
     fun stop() {
-        running.set(false)
-        outQueue.clear()
-        ioThread?.interrupt()
-        ioThread = null
-        closeRing()
-    }
-
-    @Synchronized
-    fun ensureRingMapped(): MappedByteBuffer? {
-        val f = ringFile
-        if (!f.isFile) {
-            closeRing()
-            return null
+        val h: Long
+        synchronized(lock) {
+            h = nativeHandle
+            nativeHandle = 0L
         }
-        val len = f.length()
-        if (len < SLOTS_OFFSET + 4096L) return null
-        val mod = f.lastModified()
-        val cur = ringMap
-        if (cur != null && mappedLen == len) {
-            val magic = cur.getInt(OFF_MAGIC)
-            if (magic == RING_MAGIC) return cur
+        if (h != 0L) {
+            EntropicHwcNative.nativeDestroy(h)
         }
-        closeRing()
-        return runCatching {
-            val raf = RandomAccessFile(f, "r")
-            val ch = raf.channel
-            val map = ch.map(FileChannel.MapMode.READ_ONLY, 0L, len)
-            map.order(ByteOrder.LITTLE_ENDIAN)
-            if (map.getInt(OFF_MAGIC) != RING_MAGIC) {
-                runCatching { ch.close() }
-                runCatching { raf.close() }
-                null
-            } else {
-                ringRaf = raf
-                ringChannel = ch
-                ringMap = map
-                mappedLen = len
-                mappedLastMod = mod
-                map
-            }
-        }.getOrNull()
     }
 
-    @Synchronized
-    private fun closeRing() {
-        ringMap = null
-        mappedLen = 0L
-        mappedLastMod = 0L
-        runCatching { ringChannel?.close() }
-        runCatching { ringRaf?.close() }
-        ringChannel = null
-        ringRaf = null
-    }
-
-    fun readSnapshot(): RingFrameSnapshot? {
-        val map = ensureRingMapped() ?: return null
-        if (map.getInt(OFF_MAGIC) != RING_MAGIC) return null
-        val seq = map.getLong(OFF_FRAME_SEQ)
-        val width = map.getInt(OFF_WIDTH)
-        val height = map.getInt(OFF_HEIGHT)
-        val stride = map.getInt(OFF_STRIDE)
-        val format = map.getInt(OFF_FORMAT)
-        val slotCount = map.getInt(OFF_SLOT_COUNT)
-        val slotBytes = map.getInt(OFF_SLOT_BYTES)
-        val activeSlot = map.getInt(OFF_ACTIVE_SLOT)
-        val targetFps = map.getInt(OFF_TARGET_FPS)
-        val dirtyX = map.getInt(OFF_DIRTY_X)
-        val dirtyY = map.getInt(OFF_DIRTY_Y)
-        val dirtyW = map.getInt(OFF_DIRTY_W)
-        val dirtyH = map.getInt(OFF_DIRTY_H)
-        val cursorSeq = map.getInt(OFF_CURSOR_SEQ)
-        val cursorW = map.getInt(OFF_CURSOR_W)
-        val cursorH = map.getInt(OFF_CURSOR_H)
-        val cursorXHot = map.getInt(OFF_CURSOR_XHOT)
-        val cursorYHot = map.getInt(OFF_CURSOR_YHOT)
-        val cursorX = map.getInt(OFF_CURSOR_X)
-        val cursorY = map.getInt(OFF_CURSOR_Y)
-        val cursorVisible = map.getInt(OFF_CURSOR_VISIBLE) != 0
-        if (width <= 0 || height <= 0 || slotCount <= 0 || slotBytes <= 0) return null
-        val safeSlot = activeSlot.coerceIn(0, slotCount - 1)
-        return RingFrameSnapshot(
-            width = width, height = height, stride = stride, format = format,
-            slotCount = slotCount, slotBytes = slotBytes, activeSlot = safeSlot,
-            targetFps = targetFps, frameSeq = seq,
-            dirtyX = dirtyX, dirtyY = dirtyY, dirtyW = dirtyW, dirtyH = dirtyH,
-            cursorSeq = cursorSeq, cursorW = cursorW, cursorH = cursorH,
-            cursorXHot = cursorXHot, cursorYHot = cursorYHot,
-            cursorX = cursorX, cursorY = cursorY, cursorVisible = cursorVisible
+    fun attachSurface(surface: Surface, surfaceControl: Any?, width: Int, height: Int, refreshHz: Int): Int {
+        currentHz = refreshHz.coerceIn(30, 240)
+        if (nativeHandle == 0L) start(currentHz)
+        val h = nativeHandle
+        if (h == 0L) return EntropicHwcNative.HWC_MODE_DETACHED
+        return EntropicHwcNative.nativeAttachSurface(
+            h,
+            surface,
+            surfaceControl,
+            width.coerceAtLeast(1),
+            height.coerceAtLeast(1),
+            currentHz
         )
     }
 
-    fun duplicateSlotView(slotIndex: Int, slotBytes: Int): ByteBuffer? {
-        val map = ringMap ?: return null
-        val start = SLOTS_OFFSET + slotIndex * slotBytes
-        val end = start + slotBytes
-        if (start < SLOTS_OFFSET || end > map.capacity()) return null
-        return map.duplicate().apply {
-            order(ByteOrder.LITTLE_ENDIAN)
-            position(start)
-            limit(end)
+    fun resizeSurface(width: Int, height: Int, refreshHz: Int = currentHz) {
+        currentHz = refreshHz.coerceIn(30, 240)
+        val h = nativeHandle
+        if (h != 0L) {
+            EntropicHwcNative.nativeResizeSurface(h, width.coerceAtLeast(1), height.coerceAtLeast(1), currentHz)
         }
     }
 
-    fun duplicateCursorView(cursorW: Int, cursorH: Int): ByteBuffer? {
-        val map = ringMap ?: return null
-        if (cursorW <= 0 || cursorH <= 0 || cursorW > CURSOR_MAX_DIM || cursorH > CURSOR_MAX_DIM) return null
-        val bytes = cursorW * cursorH * 4
-        val end = CURSOR_OFFSET + bytes
-        if (end > SLOTS_OFFSET || end > map.capacity()) return null
-        return map.duplicate().apply {
-            order(ByteOrder.LITTLE_ENDIAN)
-            position(CURSOR_OFFSET)
-            limit(end)
+    fun detachSurface() {
+        val h = nativeHandle
+        if (h != 0L) {
+            EntropicHwcNative.nativeDetachSurface(h)
         }
     }
 
-    fun sendMouseMove(x: Int, y: Int) = enqueueInput(IN_MOUSE_MOVE, x, y, 0, 0, 0)
-    fun sendMouseButton(button: Int, down: Boolean) = enqueueInput(IN_MOUSE_BUTTON, button, if (down) 1 else 0, 0, 0, 0)
-    fun sendKeyEvent(x11Keycode: Int, down: Boolean) = enqueueInput(IN_KEY_EVENT, x11Keycode, if (down) 1 else 0, 0, 0, 0)
-    fun requestFullRefresh() = enqueueInput(IN_FULL_REFRESH, 0, 0, 0, 0, 0)
-    fun setGuestCursorHidden(hidden: Boolean) = enqueueInput(IN_HIDE_CURSOR, if (hidden) 1 else 0, 0, 0, 0, 0)
-
-    private fun enqueueInput(type: Int, a: Int, b: Int, c: Int, d: Int, e: Int) {
-        val buf = ByteBuffer.allocate(24).order(ByteOrder.LITTLE_ENDIAN)
-        buf.putInt(type).putInt(a).putInt(b).putInt(c).putInt(d).putInt(e)
-        if (!outQueue.offer(buf.array())) {
-            outQueue.poll()
-            outQueue.offer(buf.array())
+    fun setPaused(paused: Boolean) {
+        val h = nativeHandle
+        if (h != 0L) {
+            EntropicHwcNative.nativeSetPaused(h, paused)
         }
     }
 
-    private fun socketLoop() {
-        while (running.get()) {
-            val sockPath = socketFile
-            if (!sockPath.exists()) {
-                socketConnected = false
-                runCatching { Thread.sleep(250L) }
-                continue
-            }
-            var ls: LocalSocket? = null
-            try {
-                ls = LocalSocket()
-                ls.connect(LocalSocketAddress(sockPath.absolutePath, LocalSocketAddress.Namespace.FILESYSTEM))
-                ls.soTimeout = 100
-                socketConnected = true
-                val out = ls.outputStream
-                // Hide guest cursor so Android renders it natively at 60 Hz, and force a clean full frame
-                setGuestCursorHidden(true)
-                requestFullRefresh()
-                while (running.get()) {
-                    val pkt = outQueue.poll(100L, TimeUnit.MILLISECONDS)
-                    if (pkt != null) {
-                        out.write(pkt)
-                        out.flush()
-                    }
-                    if (!sockPath.exists()) break
-                }
-            } catch (_: Throwable) {
-                socketConnected = false
-                runCatching { Thread.sleep(300L) }
-            } finally {
-                socketConnected = false
-                runCatching { ls?.close() }
-            }
+    fun moveCursor(fx: Int, fy: Int) {
+        val h = nativeHandle
+        if (h != 0L) {
+            EntropicHwcNative.nativeMoveCursor(h, fx, fy)
         }
     }
+
+    fun sendMouseMove(x: Int, y: Int) = moveCursor(x, y)
+
+    fun sendMouseButton(button: Int, down: Boolean) {
+        val h = nativeHandle
+        if (h != 0L) {
+            EntropicHwcNative.nativeSendInput(h, EntropicHwcNative.IN_MOUSE_BUTTON, button, if (down) 1 else 0)
+        }
+    }
+
+    fun sendKeyEvent(x11Keycode: Int, down: Boolean) {
+        val h = nativeHandle
+        if (h != 0L) {
+            EntropicHwcNative.nativeSendInput(h, EntropicHwcNative.IN_KEY_EVENT, x11Keycode, if (down) 1 else 0)
+        }
+    }
+
+    fun requestFullRefresh() {
+        val h = nativeHandle
+        if (h != 0L) {
+            EntropicHwcNative.nativeSendInput(h, EntropicHwcNative.IN_FULL_REFRESH, 0, 0)
+        }
+    }
+
+    fun setHostRefreshHz(hz: Int) {
+        currentHz = hz.coerceIn(30, 240)
+        val h = nativeHandle
+        if (h != 0L) {
+            EntropicHwcNative.nativeSendInput(h, EntropicHwcNative.IN_SET_REFRESH_HZ, currentHz, 0)
+        }
+    }
+
+    fun setGuestCursorHidden(hidden: Boolean) {
+        val h = nativeHandle
+        if (h != 0L) {
+            EntropicHwcNative.nativeSendInput(h, EntropicHwcNative.IN_HIDE_CURSOR, if (hidden) 1 else 0, 0)
+        }
+    }
+
+    fun readStats(): HwcStats {
+        val h = nativeHandle
+        if (h == 0L) {
+            return HwcStats(
+                frameSeq = 0L,
+                fbWidth = 1280,
+                fbHeight = 720,
+                refreshHz = currentHz,
+                transportMode = EntropicHwcNative.MODE_SHM_DIRECT,
+                hwcMode = EntropicHwcNative.HWC_MODE_DETACHED,
+                socketConnected = false,
+                viewLeft = 0f,
+                viewTop = 0f,
+                viewWidth = 1f,
+                viewHeight = 1f,
+                cursorVisible = true
+            )
+        }
+        synchronized(statsScratch) {
+            EntropicHwcNative.nativePackStats(h, statsScratch)
+            return HwcStats(
+                frameSeq = statsScratch[0],
+                fbWidth = statsScratch[1].toInt().coerceAtLeast(1),
+                fbHeight = statsScratch[2].toInt().coerceAtLeast(1),
+                refreshHz = statsScratch[3].toInt().coerceIn(30, 240),
+                transportMode = statsScratch[4].toInt(),
+                hwcMode = statsScratch[5].toInt(),
+                socketConnected = statsScratch[6] != 0L,
+                viewLeft = statsScratch[7].toFloat(),
+                viewTop = statsScratch[8].toFloat(),
+                viewWidth = statsScratch[9].toFloat().coerceAtLeast(1f),
+                viewHeight = statsScratch[10].toFloat().coerceAtLeast(1f),
+                cursorVisible = statsScratch[11] != 0L
+            )
+        }
+    }
+
+    fun isSocketConnected(): Boolean = readStats().socketConnected
 
     companion object {
-        const val RING_MAGIC = 0x454E5452
-        const val CURSOR_MAX_DIM = 64
-        const val CURSOR_OFFSET = 128
-        const val SLOTS_OFFSET = 20480
-        const val FMT_BGRX8888 = 1
-        const val FMT_RGBX8888 = 2
-
-        private const val OFF_MAGIC = 0
-        private const val OFF_WIDTH = 8
-        private const val OFF_HEIGHT = 12
-        private const val OFF_STRIDE = 16
-        private const val OFF_FORMAT = 20
-        private const val OFF_SLOT_COUNT = 24
-        private const val OFF_SLOT_BYTES = 28
-        private const val OFF_ACTIVE_SLOT = 32
-        private const val OFF_TARGET_FPS = 36
-        private const val OFF_FRAME_SEQ = 40
-        private const val OFF_DIRTY_X = 48
-        private const val OFF_DIRTY_Y = 52
-        private const val OFF_DIRTY_W = 56
-        private const val OFF_DIRTY_H = 60
-        private const val OFF_CURSOR_SEQ = 64
-        private const val OFF_CURSOR_W = 68
-        private const val OFF_CURSOR_H = 72
-        private const val OFF_CURSOR_XHOT = 76
-        private const val OFF_CURSOR_YHOT = 80
-        private const val OFF_CURSOR_X = 84
-        private const val OFF_CURSOR_Y = 88
-        private const val OFF_CURSOR_VISIBLE = 92
-
-        private const val IN_MOUSE_MOVE = 1
-        private const val IN_MOUSE_BUTTON = 2
-        private const val IN_KEY_EVENT = 3
-        private const val IN_FULL_REFRESH = 4
-        private const val IN_HIDE_CURSOR = 5
+        const val CTRL_MAGIC = 0x454E5432
 
         fun describeDisplayStack(context: Context, rootfsDir: File?): DisplayStackReport {
             val details = mutableListOf<String>()
-            val hasAssetC = runCatching {
+            val hasPresentdSrc = runCatching {
                 context.assets.open("scripts/entropic-presentd.c").use { true }
             }.getOrDefault(false)
-            val hasGlPresenter = runCatching {
-                Class.forName("com.entropic.linux.runtime.EntropicGlRenderer", false, context.classLoader)
-            }.isSuccess
-            details += "Host presenter: GLES3 30->60 2x Frame Sampling (present=$hasGlPresenter, daemonSrc=$hasAssetC)"
+            val hasShmShimSrc = runCatching {
+                context.assets.open("scripts/entropic-shm-shim.c").use { true }
+            }.getOrDefault(false)
+            val hwcSo = File(context.applicationInfo.nativeLibraryDir, "libentropic_hwc.so")
+            val hasHwcSo = hwcSo.isFile
+            val nativeHz = HardwareProbe(context).queryNativeRefreshHz()
 
-            val ring = File(EntropicContracts.entropicRuntimeDir(context), XlorieBridge.RING_FILE_NAME)
-            if (ring.isFile && ring.length() >= SLOTS_OFFSET) {
+            details += "Host HWC engine: ASurfaceControl + AHardwareBuffer + NEON/Vulkan (lib=${if (hasHwcSo) "${hwcSo.length() / 1024}KB" else "MISSING"}, panel=${nativeHz}Hz)"
+            details += "Guest sources: presentd-v2=$hasPresentdSrc | MIT-SHM shim=$hasShmShimSrc"
+
+            val hdrFile = File(EntropicContracts.entropicRuntimeDir(context), XlorieBridge.STATE_HDR_FILE_NAME)
+            if (hdrFile.isFile && hdrFile.length() >= 128L) {
                 runCatching {
-                    RandomAccessFile(ring, "r").use { raf ->
+                    RandomAccessFile(hdrFile, "r").use { raf ->
                         val hdr = ByteArray(128)
                         raf.readFully(hdr)
                         val bb = ByteBuffer.wrap(hdr).order(ByteOrder.LITTLE_ENDIAN)
-                        if (bb.getInt(OFF_MAGIC) == RING_MAGIC) {
-                            val w = bb.getInt(OFF_WIDTH)
-                            val h = bb.getInt(OFF_HEIGHT)
-                            val fps = bb.getInt(OFF_TARGET_FPS)
-                            val seq = bb.getLong(OFF_FRAME_SEQ)
-                            details += "Live ring: ${w}x${h} @ ${fps}Hz producer -> 60Hz host (seq=$seq)"
+                        if (bb.getInt(0) == CTRL_MAGIC) {
+                            val w = bb.getInt(8)
+                            val h = bb.getInt(12)
+                            val hz = bb.getInt(32)
+                            val mode = bb.getInt(36)
+                            val seq = bb.getLong(40)
+                            val modeName = if (mode == EntropicHwcNative.MODE_DMABUF_GPU) "DMA-BUF GPU" else "Zero-Disk SCM_RIGHTS"
+                            details += "Live session: ${w}x${h} @ ${hz}Hz ($modeName, seq=$seq)"
                         }
                     }
                 }
@@ -308,21 +236,24 @@ class EntropicDisplayBridge(private val context: Context) {
 
             if (rootfsDir == null) {
                 return DisplayStackReport(
-                    ready = hasAssetC && hasGlPresenter,
-                    summary = "Baremetal GLES3 display host ready (Xvfb + entropic-presentd install with Linux)",
+                    ready = hasHwcSo && hasPresentdSrc && hasShmShimSrc,
+                    summary = "Direct HWC display engine ready (${nativeHz}Hz ASurfaceControl + MIT-SHM)",
                     details = details
                 )
             }
+
             val hasXvfb = File(rootfsDir, "usr/bin/Xvfb").exists()
             val hasPresentd = File(rootfsDir, "usr/local/bin/entropic-presentd").exists()
-            details += "Guest Xvfb=${if (hasXvfb) "OK" else "auto-install on first boot"} | entropic-presentd=${if (hasPresentd) "compiled" else "auto-compile on first boot"}"
-            val ready = hasAssetC && hasGlPresenter
-            val summary = if (hasXvfb && hasPresentd) {
-                "Baremetal display bridge ready (Xvfb + entropic-presentd + GLES3 30->60)"
-            } else if (hasXvfb) {
-                "Baremetal display bridge ready (Xvfb installed; entropic-presentd compiles on first desktop boot)"
-            } else {
-                "Baremetal GLES3 host ready (Xvfb + entropic-presentd auto-provision on first desktop boot)"
+            val hasShmSo = File(rootfsDir, "usr/local/lib/libentropic_shm.so").exists()
+            details += "Guest binaries: Xvfb=${if (hasXvfb) "OK" else "auto-install"} | presentd-v2=${if (hasPresentd) "compiled" else "auto-compile"} | libentropic_shm=${if (hasShmSo) "compiled" else "auto-compile"}"
+
+            val ready = hasHwcSo && hasPresentdSrc && hasShmShimSrc
+            val summary = when {
+                !ready -> "Native HWC display library missing from package"
+                hasXvfb && hasPresentd && hasShmSo ->
+                    "Direct HWC display stack ready (MIT-SHM + SCM_RIGHTS + ${nativeHz}Hz ASurfaceControl)"
+                else ->
+                    "Direct HWC host ready (${nativeHz}Hz ASurfaceControl; guest binaries provision on first boot)"
             }
             return DisplayStackReport(ready = ready, summary = summary, details = details)
         }

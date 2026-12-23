@@ -3,16 +3,20 @@ package com.entropic.linux.runtime
 import android.app.ActivityManager
 import android.content.Context
 import android.content.pm.PackageManager
+import android.hardware.display.DisplayManager
 import android.os.Build
 import android.os.StatFs
 import android.system.Os
 import android.system.OsConstants
+import android.view.Display
 import com.entropic.linux.data.DesktopFlavor
 import com.entropic.linux.data.GpuPipe
 import com.entropic.linux.data.LaunchMode
+import org.json.JSONObject
 import java.io.File
 import java.security.MessageDigest
 import java.util.Locale
+import java.util.concurrent.TimeUnit
 
 enum class OemProfile(val label: String) {
     SAMSUNG("Samsung One UI"),
@@ -62,7 +66,10 @@ data class DeviceCaps(
     val hasBsdtar: Boolean,
     val hasBusybox: Boolean,
     val hardBlockReason: String?,
-    val guiBlockReason: String?
+    val guiBlockReason: String?,
+    val nativeRefreshHz: Int = 60,
+    val hasHwcEngine: Boolean = false,
+    val socGpuDetail: String = ""
 ) {
     val canDeploy: Boolean get() = hardBlockReason == null
     val canRunGui: Boolean get() = hardBlockReason == null && guiBlockReason == null
@@ -108,14 +115,15 @@ class HardwareProbe(private val context: Context) {
 
         val cpuCount = Runtime.getRuntime().availableProcessors().coerceAtLeast(1)
         val (perfMask, perfCount) = detectPerfCoreCluster(cpuCount)
+        val nativeHz = queryNativeRefreshHz()
 
         val kgslFile = File("/dev/kgsl-3d0")
-        val kgslRw = isNodeReadWritable(kgslFile)
-        val kgslExists = kgslRw || kgslFile.exists()
+        var kgslRw = isNodeReadWritable(kgslFile)
+        var kgslExists = kgslRw || kgslFile.exists()
 
         val maliFile = File("/dev/mali0")
-        val maliRw = isNodeReadWritable(maliFile)
-        val maliExists = maliRw || maliFile.exists()
+        var maliRw = isNodeReadWritable(maliFile)
+        var maliExists = maliRw || maliFile.exists()
 
         val vulkanVer = queryVulkanFeatureVersion()
         val hasVulkan11 = vulkanVer >= VULKAN_1_1_VERSION
@@ -126,11 +134,33 @@ class HardwareProbe(private val context: Context) {
         val nativeDir = File(context.applicationInfo.nativeLibraryDir)
         val hasProot = File(nativeDir, "libproot.so").let { it.isFile && it.canExecute() }
         val hasProotLoader = File(nativeDir, "libproot-loader.so").let { it.isFile && it.canExecute() }
-        val hasUproot = File(nativeDir, "libuproot.so").let { it.isFile && it.canExecute() }
+        val uprootFile = File(nativeDir, "libuproot.so")
+        val hasUproot = uprootFile.isFile && uprootFile.canExecute()
         val hasBsdtar = File(nativeDir, "libbsdtar.so").let { it.isFile && it.canExecute() }
         val hasBusybox = File(nativeDir, "libbusybox.so").let { it.isFile && it.canExecute() }
-        val hasXlorie = true
+        val hasHwcEngine = File(nativeDir, "libentropic_hwc.so").isFile
+        val hasXlorie = hasHwcEngine
         val hasVirglServer = File(nativeDir, "libvirglserver.so").let { it.isFile && it.canExecute() }
+
+        var socDetail = ""
+        if (hasUproot && (kgslExists || maliExists)) {
+            val socJson = probeSocViaGpud(uprootFile)
+            if (socJson != null) {
+                val adrenoCore = socJson.optString("adreno_core", "").trim()
+                val chipId = socJson.optString("chip_id", "").trim()
+                val kbaseVer = socJson.optString("kbase_version", "").trim()
+                if (socJson.has("turnip_hw_ok") && !socJson.optBoolean("turnip_hw_ok", true) && kgslRw) {
+                    // Preserve node presence while recording ioctl allocation gate if blocked by OEM SELinux
+                    socDetail = "KGSL ioctl restricted (${adrenoCore.ifBlank { chipId }})"
+                } else if (adrenoCore.isNotBlank() || chipId.isNotBlank()) {
+                    kgslExists = true
+                    socDetail = listOf(adrenoCore, chipId).filter { it.isNotBlank() }.joinToString(" ")
+                } else if (kbaseVer.isNotBlank()) {
+                    maliExists = true
+                    socDetail = "Mali kbase $kbaseVer"
+                }
+            }
+        }
 
         val hardBlock = when {
             !hasArm64 -> "64-bit ARM phone required."
@@ -142,7 +172,7 @@ class HardwareProbe(private val context: Context) {
 
         val guiBlock = when {
             ramTier == RamTier.HARD_BLOCK_LOW -> "Not enough memory for Full Desktop. Browser Mode will be used."
-            !hasXlorie -> "Desktop display library missing from app package."
+            !hasHwcEngine -> "Native HWC display library (libentropic_hwc.so) missing from app package."
             else -> null
         }
 
@@ -174,7 +204,10 @@ class HardwareProbe(private val context: Context) {
             hasBsdtar = hasBsdtar,
             hasBusybox = hasBusybox,
             hardBlockReason = hardBlock,
-            guiBlockReason = guiBlock
+            guiBlockReason = guiBlock,
+            nativeRefreshHz = nativeHz,
+            hasHwcEngine = hasHwcEngine,
+            socGpuDetail = socDetail
         )
     }
 
@@ -188,7 +221,7 @@ class HardwareProbe(private val context: Context) {
 
         return GpuPipe.orderedByPriority.map { pipe ->
             when (pipe) {
-                GpuPipe.FREEDRENO, GpuPipe.TURNIP_ZINK -> when {
+                GpuPipe.TURNIP_ZINK, GpuPipe.FREEDRENO -> when {
                     !caps.kgslExists -> GpuPipeGate(pipe, false, "Requires Snapdragon Adreno chip")
                     !caps.kgslRw -> GpuPipeGate(pipe, false, "Adreno GPU access blocked by Android")
                     !hasKgslVault -> GpuPipeGate(pipe, false, "Adreno driver pack not downloaded yet")
@@ -218,10 +251,10 @@ class HardwareProbe(private val context: Context) {
     fun computeFingerprint(abiKey: String, vaultManager: GpuVaultManager): String {
         val nativeDir = File(context.applicationInfo.nativeLibraryDir)
         val virglLen = File(nativeDir, "libvirglserver.so").takeIf { it.isFile }?.length() ?: 0L
-        val xlorieLen = 1L
+        val hwcLen = File(nativeDir, "libentropic_hwc.so").takeIf { it.isFile }?.length() ?: 0L
         val kgslTag = vaultManager.getVaultTag(abiKey, "kgsl").orEmpty()
         val panvkTag = vaultManager.getVaultTag(abiKey, "panvk").orEmpty()
-        val raw = "${Build.FINGERPRINT}|$abiKey|$kgslTag|$panvkTag|$virglLen|$xlorieLen"
+        val raw = "hwc-v2|${Build.FINGERPRINT}|$abiKey|$kgslTag|$panvkTag|$virglLen|$hwcLen"
         val md = MessageDigest.getInstance("SHA-256")
         return md.digest(raw.toByteArray(Charsets.UTF_8))
             .take(8)
@@ -235,17 +268,18 @@ class HardwareProbe(private val context: Context) {
     ): String {
         val gates = evaluateGpuGates(caps, abiKey, vaultManager)
         val gpuChip = when {
-            caps.kgslRw -> "Snapdragon Adreno (Direct access ready)"
-            caps.maliRw -> "ARM Mali (Direct access ready)"
+            caps.kgslRw -> "Snapdragon Adreno${caps.socGpuDetail.takeIf { it.isNotBlank() }?.let { " ($it)" } ?: ""} — Direct KGSL ready"
+            caps.maliRw -> "ARM Mali${caps.socGpuDetail.takeIf { it.isNotBlank() }?.let { " ($it)" } ?: ""} — Direct Mali ready"
             caps.kgslExists -> "Snapdragon Adreno (Restricted)"
             caps.maliExists -> "ARM Mali (Restricted)"
             else -> "Standard Android Graphics"
         }
         return buildString {
-            appendLine("Phone: ${caps.manufacturer} ${caps.model} • Android ${Build.VERSION.RELEASE}")
+            appendLine("Phone: ${caps.manufacturer} ${caps.model} • Android ${Build.VERSION.RELEASE} • ${caps.nativeRefreshHz}Hz Panel")
             appendLine(String.format(Locale.US, "Memory: %.1f GB total (%.1f GB free) — %s", caps.totalRamGb, caps.availRamGb, caps.ramTier.label))
             appendLine(String.format(Locale.US, "Storage: %.1f GB free", caps.freeStorageGb))
             appendLine("Graphics Chip: $gpuChip")
+            appendLine("Display Engine: ${if (caps.hasHwcEngine) "Native ASurfaceControl HWC + NEON/Vulkan" else "WebView Floor Only"}")
             appendLine("Fast CPU Cores: ${caps.perfCoreCount} of ${caps.totalCpuCount} (cores ${caps.perfCoreMask})")
             if (caps.hardBlockReason != null) appendLine("Blocker: ${caps.hardBlockReason}")
             if (caps.guiBlockReason != null) appendLine("Notice: ${caps.guiBlockReason}")
@@ -254,10 +288,30 @@ class HardwareProbe(private val context: Context) {
             gates.forEach { g ->
                 val state = if (g.unlocked) "Ready" else "Locked"
                 val reason = g.blockerReason?.let { " — $it" } ?: ""
-                appendLine("  • ${g.pipe.displayLabel}: $state$reason")
+                appendLine("  • R${g.pipe.priorityRung} ${g.pipe.displayLabel}: $state$reason")
             }
         }.trimEnd()
     }
+
+    fun queryNativeRefreshHz(): Int = runCatching {
+        val dm = context.getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager
+        val hz = dm?.getDisplay(Display.DEFAULT_DISPLAY)?.mode?.refreshRate ?: 60f
+        hz.toInt().coerceIn(30, 240)
+    }.getOrDefault(60)
+
+    private fun probeSocViaGpud(uprootBin: File): JSONObject? = runCatching {
+        val proc = ProcessBuilder(uprootBin.absolutePath, "--probe-soc", "--json")
+            .redirectErrorStream(true)
+            .start()
+        if (!proc.waitFor(800L, TimeUnit.MILLISECONDS)) {
+            proc.destroyForcibly()
+            return@runCatching null
+        }
+        val text = proc.inputStream.bufferedReader().use { it.readText() }.trim()
+        val jsonStart = text.indexOf('{')
+        if (jsonStart < 0) return@runCatching null
+        JSONObject(text.substring(jsonStart))
+    }.getOrNull()
 
     private fun detectOemProfile(mfg: String, brand: String): OemProfile {
         val id = "$mfg $brand".lowercase(Locale.US)

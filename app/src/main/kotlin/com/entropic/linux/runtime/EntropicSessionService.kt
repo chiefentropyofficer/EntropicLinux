@@ -640,18 +640,25 @@ class EntropicSessionService : Service() {
     private fun scrubTransientLocks() {
         val rt = EntropicContracts.entropicRuntimeDir(this)
         val tmp = EntropicContracts.sharedTmpDir(this)
+        val shm = File(filesDir, "runtime_shm")
         runCatching { File(tmp, ".X0-lock").delete() }
         runCatching { File(File(tmp, ".X11-unix"), "X0").delete() }
         runCatching { File(rt, EntropicContracts.FILE_SESSION_PIDS).delete() }
         runCatching { File(rt, EntropicContracts.FILE_SHUTDOWN_FLAG).delete() }
+        runCatching { File(rt, XlorieBridge.STATE_HDR_FILE_NAME).delete() }
+        runCatching { File(rt, XlorieBridge.DMABUF_SOCKET_FILE_NAME).delete() }
         runCatching { File(rt, ".presentd-build.lock").deleteRecursively() }
+        runCatching { File(rt, ".shm-build.lock").deleteRecursively() }
         runCatching { File(rt, ".v4l2-build.lock").deleteRecursively() }
+        runCatching { File(shm, ".entropic_sysv_v2").delete() }
+        runCatching { shm.listFiles()?.forEach { if (it.name.startsWith("entropic_seg_")) it.delete() } }
     }
 
     private fun buildNotification(distroId: String, detail: String): Notification {
         val label = resolveDisplayLabel(distroId)
         val openDesktopIntent = Intent(this, DesktopActivity::class.java).apply {
             putExtra(EntropicContracts.EXTRA_DISTRO_ID, distroId)
+            activeModeInFlight?.let { putExtra(EXTRA_LAUNCH_MODE, it.wireValue) }
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
         }
         val contentPending = PendingIntent.getActivity(

@@ -160,15 +160,20 @@ class SynthProcGenerator(private val context: Context) {
                     "GALLIUM_DRIVER" to "llvmpipe",
                     "GSK_RENDERER" to "cairo",
                     "QT_QUICK_BACKEND" to "software",
-                    "LP_NUM_THREADS" to caps.perfCoreCount.coerceIn(1, 4).toString()
+                    "LP_NUM_THREADS" to caps.perfCoreCount.coerceIn(1, 6).toString()
                 )
             } else {
-                mapOf("GALLIUM_DRIVER" to "freedreno")
+                mapOf(
+                    "MESA_LOADER_DRIVER_OVERRIDE" to "zink",
+                    "GALLIUM_DRIVER" to "zink",
+                    "TU_DEBUG" to "noconform",
+                    "MESA_VK_WSI_PRESENT_MODE" to "mailbox"
+                )
             }
         }
 
         val vaBackend = when (effectivePipe) {
-            GpuPipe.FREEDRENO, GpuPipe.TURNIP_ZINK -> "kgsl"
+            GpuPipe.TURNIP_ZINK, GpuPipe.FREEDRENO -> "kgsl"
             else -> "inline"
         }
 
@@ -177,6 +182,7 @@ class SynthProcGenerator(private val context: Context) {
             appendLine("export ENTROPIC_DISPLAY_WIDTH=\"$w\"")
             appendLine("export ENTROPIC_DISPLAY_HEIGHT=\"$h\"")
             appendLine("export ENTROPIC_DPI=\"$dpi\"")
+            appendLine("export ENTROPIC_TARGET_FPS=\"${caps.nativeRefreshHz}\"")
             appendLine("export QT_SCALE_FACTOR=\"$qtScale\"")
             appendLine("export GDK_SCALE=\"$gdkScale\"")
             appendLine("export ENTROPIC_ACTIVE_PIPE=\"${effectivePipe.wireValue}\"")

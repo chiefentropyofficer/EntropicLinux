@@ -1,0 +1,461 @@
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <pthread.h>
+#include <signal.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/file.h>
+#include <sys/ipc.h>
+#include <sys/mman.h>
+#include <sys/shm.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <time.h>
+#include <unistd.h>
+
+/*
+ * Rootless Android SysV SHM -> POSIX /dev/shm Direct-Arena Shim.
+ * Unlocks zero-socket-copy X11 MIT-SHM presentation across Xvfb, Mesa Turnip/Zink,
+ * Freedreno, PanVK, VirGL, llvmpipe, Qt6, GTK, Firefox, and Chromium without
+ * invoking Android-blocked SYS_shmget / SYS_shmat / SYS_shmctl syscalls.
+ */
+
+#define REG_PATH       "/dev/shm/.entropic_sysv_v2"
+#define SEG_FMT        "/dev/shm/entropic_seg_%d"
+#define REG_MAGIC      0x4553484Du /* "ESHM" */
+#define MAX_SEGS       512
+#define MAX_LOCAL_MAPS 512
+#define BASE_SHMID     0x10000
+
+typedef struct {
+    uint32_t in_use;
+    uint32_t marked_rmid;
+    int32_t  shmid;
+    int32_t  key;
+    uint64_t size;
+    uint32_t mode;
+    uint32_t uid;
+    uint32_t gid;
+    int32_t  cpid;
+    int32_t  lpid;
+    int32_t  nattch;
+    int64_t  atime_sec;
+    int64_t  dtime_sec;
+    int64_t  ctime_sec;
+} ShmSlot;
+
+typedef struct {
+    uint32_t magic;
+    int32_t  next_id;
+    ShmSlot  slots[MAX_SEGS];
+} ShmRegistry;
+
+typedef struct {
+    int      in_use;
+    void    *addr;
+    size_t   map_len;
+    int      shmid;
+} LocalAttach;
+
+static pthread_mutex_t g_local_mtx = PTHREAD_MUTEX_INITIALIZER;
+static int             g_reg_fd    = -1;
+static ShmRegistry    *g_reg       = NULL;
+static LocalAttach     g_maps[MAX_LOCAL_MAPS];
+static pthread_once_t  g_fork_once = PTHREAD_ONCE_INIT;
+
+static void on_child_fork(void) {
+    pthread_mutex_init(&g_local_mtx, NULL);
+}
+
+static size_t align_page(size_t sz) {
+    long ps = sysconf(_SC_PAGESIZE);
+    size_t p = (ps > 0) ? (size_t)ps : 4096u;
+    return (sz + p - 1u) & ~(p - 1u);
+}
+
+static void register_atfork(void) {
+    pthread_atfork(NULL, NULL, on_child_fork);
+}
+
+static ShmRegistry *open_registry(void) {
+    pthread_once(&g_fork_once, register_atfork);
+    if (g_reg != NULL && g_reg != MAP_FAILED && g_reg_fd >= 0) {
+        return g_reg;
+    }
+    mkdir("/dev/shm", 01777);
+    int fd = open(REG_PATH, O_RDWR | O_CREAT | O_CLOEXEC, 0666);
+    if (fd < 0) return NULL;
+    chmod(REG_PATH, 0666);
+
+    flock(fd, LOCK_EX);
+    struct stat st;
+    if (fstat(fd, &st) != 0 || (size_t)st.st_size < sizeof(ShmRegistry)) {
+        if (ftruncate(fd, (off_t)sizeof(ShmRegistry)) != 0) {
+            flock(fd, LOCK_UN);
+            close(fd);
+            return NULL;
+        }
+    }
+    void *m = mmap(NULL, sizeof(ShmRegistry), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (m == MAP_FAILED) {
+        flock(fd, LOCK_UN);
+        close(fd);
+        return NULL;
+    }
+    ShmRegistry *reg = (ShmRegistry *)m;
+    if (reg->magic != REG_MAGIC) {
+        memset(reg, 0, sizeof(*reg));
+        reg->magic = REG_MAGIC;
+        reg->next_id = BASE_SHMID;
+    }
+    flock(fd, LOCK_UN);
+    g_reg_fd = fd;
+    g_reg = reg;
+    return g_reg;
+}
+
+static void seg_path(int shmid, char *buf, size_t cap) {
+    snprintf(buf, cap, SEG_FMT, shmid);
+}
+
+static int pid_alive(int pid) {
+    if (pid <= 1) return 0;
+    if (kill(pid, 0) == 0) return 1;
+    return errno != ESRCH;
+}
+
+static void gc_dead_slots(ShmRegistry *reg) {
+    for (int i = 0; i < MAX_SEGS; i++) {
+        ShmSlot *s = &reg->slots[i];
+        if (!s->in_use) continue;
+        if (s->nattch <= 0 && s->marked_rmid) {
+            char path[128];
+            seg_path(s->shmid, path, sizeof(path));
+            unlink(path);
+            memset(s, 0, sizeof(*s));
+        } else if (s->marked_rmid && !pid_alive(s->cpid) && !pid_alive(s->lpid)) {
+            char path[128];
+            seg_path(s->shmid, path, sizeof(path));
+            unlink(path);
+            memset(s, 0, sizeof(*s));
+        }
+    }
+}
+
+static ShmSlot *find_by_id(ShmRegistry *reg, int shmid) {
+    for (int i = 0; i < MAX_SEGS; i++) {
+        if (reg->slots[i].in_use && reg->slots[i].shmid == shmid) {
+            return &reg->slots[i];
+        }
+    }
+    return NULL;
+}
+
+static ShmSlot *find_by_key(ShmRegistry *reg, key_t key) {
+    if (key == IPC_PRIVATE) return NULL;
+    for (int i = 0; i < MAX_SEGS; i++) {
+        if (reg->slots[i].in_use && !reg->slots[i].marked_rmid && reg->slots[i].key == (int32_t)key) {
+            return &reg->slots[i];
+        }
+    }
+    return NULL;
+}
+
+int shmget(key_t key, size_t size, int shmflg) {
+    pthread_mutex_lock(&g_local_mtx);
+    ShmRegistry *reg = open_registry();
+    if (!reg) {
+        pthread_mutex_unlock(&g_local_mtx);
+        errno = ENOSPC;
+        return -1;
+    }
+    flock(g_reg_fd, LOCK_EX);
+
+    ShmSlot *existing = find_by_key(reg, key);
+    if (existing != NULL) {
+        if ((shmflg & IPC_CREAT) && (shmflg & IPC_EXCL)) {
+            flock(g_reg_fd, LOCK_UN);
+            pthread_mutex_unlock(&g_local_mtx);
+            errno = EEXIST;
+            return -1;
+        }
+        if (size > (size_t)existing->size) {
+            flock(g_reg_fd, LOCK_UN);
+            pthread_mutex_unlock(&g_local_mtx);
+            errno = EINVAL;
+            return -1;
+        }
+        int id = existing->shmid;
+        flock(g_reg_fd, LOCK_UN);
+        pthread_mutex_unlock(&g_local_mtx);
+        return id;
+    }
+
+    if (key != IPC_PRIVATE && !(shmflg & IPC_CREAT)) {
+        flock(g_reg_fd, LOCK_UN);
+        pthread_mutex_unlock(&g_local_mtx);
+        errno = ENOENT;
+        return -1;
+    }
+
+    if (size == 0) size = 4096u;
+    size_t alloc_sz = align_page(size);
+
+    int free_idx = -1;
+    for (int pass = 0; pass < 2 && free_idx < 0; pass++) {
+        if (pass == 1) gc_dead_slots(reg);
+        for (int i = 0; i < MAX_SEGS; i++) {
+            if (!reg->slots[i].in_use) {
+                free_idx = i;
+                break;
+            }
+        }
+    }
+    if (free_idx < 0) {
+        flock(g_reg_fd, LOCK_UN);
+        pthread_mutex_unlock(&g_local_mtx);
+        errno = ENOSPC;
+        return -1;
+    }
+
+    if (reg->next_id < BASE_SHMID || reg->next_id > 0x7FFF0000) {
+        reg->next_id = BASE_SHMID;
+    }
+    int shmid = reg->next_id++;
+
+    char path[128];
+    seg_path(shmid, path, sizeof(path));
+    unlink(path);
+    int sfd = open(path, O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0666);
+    if (sfd < 0 || ftruncate(sfd, (off_t)alloc_sz) != 0) {
+        int saved = errno ? errno : ENOMEM;
+        if (sfd >= 0) close(sfd);
+        unlink(path);
+        flock(g_reg_fd, LOCK_UN);
+        pthread_mutex_unlock(&g_local_mtx);
+        errno = saved;
+        return -1;
+    }
+    chmod(path, 0666);
+    close(sfd);
+
+    time_t now = time(NULL);
+    ShmSlot *slot = &reg->slots[free_idx];
+    memset(slot, 0, sizeof(*slot));
+    slot->in_use      = 1u;
+    slot->marked_rmid = 0u;
+    slot->shmid       = shmid;
+    slot->key         = (int32_t)key;
+    slot->size        = (uint64_t)size;
+    slot->mode        = (uint32_t)(shmflg & 0777) | 0666u;
+    slot->uid         = (uint32_t)geteuid();
+    slot->gid         = (uint32_t)getegid();
+    slot->cpid        = (int32_t)getpid();
+    slot->lpid        = (int32_t)getpid();
+    slot->nattch      = 0;
+    slot->ctime_sec   = (int64_t)now;
+
+    flock(g_reg_fd, LOCK_UN);
+    pthread_mutex_unlock(&g_local_mtx);
+    return shmid;
+}
+
+void *shmat(int shmid, const void *shmaddr, int shmflg) {
+    pthread_mutex_lock(&g_local_mtx);
+    ShmRegistry *reg = open_registry();
+    if (!reg) {
+        pthread_mutex_unlock(&g_local_mtx);
+        errno = EINVAL;
+        return (void *)-1;
+    }
+    flock(g_reg_fd, LOCK_EX);
+
+    ShmSlot *slot = find_by_id(reg, shmid);
+    if (!slot) {
+        flock(g_reg_fd, LOCK_UN);
+        pthread_mutex_unlock(&g_local_mtx);
+        errno = EINVAL;
+        return (void *)-1;
+    }
+
+    int local_idx = -1;
+    for (int i = 0; i < MAX_LOCAL_MAPS; i++) {
+        if (!g_maps[i].in_use) {
+            local_idx = i;
+            break;
+        }
+    }
+    if (local_idx < 0) {
+        flock(g_reg_fd, LOCK_UN);
+        pthread_mutex_unlock(&g_local_mtx);
+        errno = EMFILE;
+        return (void *)-1;
+    }
+
+    char path[128];
+    seg_path(shmid, path, sizeof(path));
+    int ro = (shmflg & SHM_RDONLY) ? 1 : 0;
+    int sfd = open(path, (ro ? O_RDONLY : O_RDWR) | O_CLOEXEC);
+    if (sfd < 0) {
+        flock(g_reg_fd, LOCK_UN);
+        pthread_mutex_unlock(&g_local_mtx);
+        errno = EINVAL;
+        return (void *)-1;
+    }
+
+    size_t map_len = align_page((size_t)slot->size);
+    int prot = ro ? PROT_READ : (PROT_READ | PROT_WRITE);
+    int mflags = MAP_SHARED;
+    void *target = (void *)shmaddr;
+    if (target != NULL && (shmflg & SHM_REMAP)) {
+        mflags |= MAP_FIXED;
+    }
+    void *addr = mmap(target, map_len, prot, mflags, sfd, 0);
+    close(sfd);
+    if (addr == MAP_FAILED) {
+        int saved = errno ? errno : ENOMEM;
+        flock(g_reg_fd, LOCK_UN);
+        pthread_mutex_unlock(&g_local_mtx);
+        errno = saved;
+        return (void *)-1;
+    }
+
+    slot->nattch++;
+    slot->lpid = (int32_t)getpid();
+    slot->atime_sec = (int64_t)time(NULL);
+
+    g_maps[local_idx].in_use  = 1;
+    g_maps[local_idx].addr    = addr;
+    g_maps[local_idx].map_len = map_len;
+    g_maps[local_idx].shmid   = shmid;
+
+    flock(g_reg_fd, LOCK_UN);
+    pthread_mutex_unlock(&g_local_mtx);
+    return addr;
+}
+
+int shmdt(const void *shmaddr) {
+    if (!shmaddr) {
+        errno = EINVAL;
+        return -1;
+    }
+    pthread_mutex_lock(&g_local_mtx);
+    int found = -1;
+    for (int i = 0; i < MAX_LOCAL_MAPS; i++) {
+        if (g_maps[i].in_use && g_maps[i].addr == shmaddr) {
+            found = i;
+            break;
+        }
+    }
+    if (found < 0) {
+        pthread_mutex_unlock(&g_local_mtx);
+        errno = EINVAL;
+        return -1;
+    }
+
+    void  *addr    = g_maps[found].addr;
+    size_t map_len = g_maps[found].map_len;
+    int    shmid   = g_maps[found].shmid;
+    memset(&g_maps[found], 0, sizeof(g_maps[found]));
+
+    munmap(addr, map_len);
+
+    ShmRegistry *reg = open_registry();
+    if (reg) {
+        flock(g_reg_fd, LOCK_EX);
+        ShmSlot *slot = find_by_id(reg, shmid);
+        if (slot) {
+            if (slot->nattch > 0) slot->nattch--;
+            slot->lpid = (int32_t)getpid();
+            slot->dtime_sec = (int64_t)time(NULL);
+            if (slot->marked_rmid && slot->nattch <= 0) {
+                char path[128];
+                seg_path(shmid, path, sizeof(path));
+                unlink(path);
+                memset(slot, 0, sizeof(*slot));
+            }
+        }
+        flock(g_reg_fd, LOCK_UN);
+    }
+
+    pthread_mutex_unlock(&g_local_mtx);
+    return 0;
+}
+
+int shmctl(int shmid, int cmd, struct shmid_ds *buf) {
+    pthread_mutex_lock(&g_local_mtx);
+    ShmRegistry *reg = open_registry();
+    if (!reg) {
+        pthread_mutex_unlock(&g_local_mtx);
+        errno = EINVAL;
+        return -1;
+    }
+    flock(g_reg_fd, LOCK_EX);
+
+    ShmSlot *slot = find_by_id(reg, shmid);
+    if (!slot) {
+        flock(g_reg_fd, LOCK_UN);
+        pthread_mutex_unlock(&g_local_mtx);
+        errno = EINVAL;
+        return -1;
+    }
+
+    int rc = 0;
+    switch (cmd) {
+        case IPC_RMID: {
+            slot->marked_rmid = 1u;
+            slot->ctime_sec = (int64_t)time(NULL);
+            if (slot->nattch <= 0) {
+                char path[128];
+                seg_path(shmid, path, sizeof(path));
+                unlink(path);
+                memset(slot, 0, sizeof(*slot));
+            }
+            break;
+        }
+        case IPC_STAT:
+        case SHM_STAT: {
+            if (!buf) {
+                rc = -1;
+                errno = EFAULT;
+                break;
+            }
+            memset(buf, 0, sizeof(*buf));
+            buf->shm_perm.uid  = (uid_t)geteuid();
+            buf->shm_perm.gid  = (gid_t)getegid();
+            buf->shm_perm.cuid = (uid_t)geteuid();
+            buf->shm_perm.cgid = (gid_t)getegid();
+            buf->shm_perm.mode = (unsigned short)(slot->mode | 0666u);
+            buf->shm_segsz     = (size_t)slot->size;
+            buf->shm_atime     = (time_t)slot->atime_sec;
+            buf->shm_dtime     = (time_t)slot->dtime_sec;
+            buf->shm_ctime     = (time_t)slot->ctime_sec;
+            buf->shm_cpid      = (pid_t)slot->cpid;
+            buf->shm_lpid      = (pid_t)slot->lpid;
+            buf->shm_nattch    = (shmatt_t)(slot->nattch > 0 ? slot->nattch : 0);
+            if (cmd == SHM_STAT) rc = slot->shmid;
+            break;
+        }
+        case IPC_SET: {
+            if (buf) {
+                slot->mode = (uint32_t)(buf->shm_perm.mode & 0777) | 0666u;
+                slot->ctime_sec = (int64_t)time(NULL);
+            }
+            break;
+        }
+        case SHM_LOCK:
+        case SHM_UNLOCK:
+            rc = 0;
+            break;
+        default:
+            rc = 0;
+            break;
+    }
+
+    flock(g_reg_fd, LOCK_UN);
+    pthread_mutex_unlock(&g_local_mtx);
+    return rc;
+}

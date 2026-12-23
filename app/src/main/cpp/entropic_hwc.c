@@ -1,0 +1,2251 @@
+#define _GNU_SOURCE
+#define VK_USE_PLATFORM_ANDROID_KHR 1
+#define VK_NO_PROTOTYPES 1
+
+#include <arm_neon.h>
+#include <dlfcn.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <jni.h>
+#include <poll.h>
+#include <pthread.h>
+#include <stdatomic.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/eventfd.h>
+#include <sys/mman.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/un.h>
+#include <time.h>
+#include <unistd.h>
+
+#include <android/data_space.h>
+#include <android/hardware_buffer.h>
+#include <android/log.h>
+#include <android/native_window.h>
+#include <android/native_window_jni.h>
+#include <android/rect.h>
+#include <android/surface_control.h>
+#include <vulkan/vulkan.h>
+
+#define LOG_TAG "EntropicHWC"
+#define ALOGI(...) __android_log_print(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
+#define ALOGW(...) __android_log_print(ANDROID_LOG_WARN, LOG_TAG, __VA_ARGS__)
+#define ALOGE(...) __android_log_print(ANDROID_LOG_ERROR, LOG_TAG, __VA_ARGS__)
+
+/* Wire protocol shared with guest entropic-presentd v2 */
+#define CTRL_MAGIC          0x454E5432u
+#define CURSOR_MAX_DIM      64u
+#define CURSOR_OFFSET       128u
+#define CTRL_TOTAL_BYTES    20480u
+
+#define FMT_BGRX8888        1u
+#define FMT_RGBX8888        2u
+
+#define MODE_SHM_DIRECT     1u
+#define MODE_DMABUF_GPU     2u
+
+#define PKT_HELLO_FDS       10u
+#define PKT_FRAME_COMMIT    11u
+#define PKT_DMABUF_COMMIT   12u
+#define PKT_CURSOR_SHAPE    13u
+
+#define MAX_DAMAGE_TILES    8u
+#define DESKTOP_SLOTS       3u
+#define CURSOR_SLOTS        2u
+#define TILE_HISTORY_DEPTH  3u
+#define INPUT_RING_CAP      256u
+
+#define IN_MOUSE_MOVE       1u
+#define IN_MOUSE_BUTTON     2u
+#define IN_KEY_EVENT        3u
+#define IN_FULL_REFRESH     4u
+#define IN_HIDE_CURSOR      5u
+#define IN_SET_REFRESH_HZ   6u
+#define IN_FRAME_ACK        7u
+
+#define HWC_MODE_DETACHED   0
+#define HWC_MODE_ASURFACE   1
+#define HWC_MODE_VK_DMABUF  2
+#define HWC_MODE_ANW_DIRECT 3
+
+typedef struct __attribute__((packed)) {
+    uint32_t magic;
+    uint32_t version;
+    uint32_t width;
+    uint32_t height;
+    uint32_t stride;
+    uint32_t format;
+    uint32_t pixel_offset;
+    uint32_t map_bytes;
+    uint32_t host_refresh_hz;
+    uint32_t transport_mode;
+    uint64_t frame_seq;
+    uint64_t ack_seq;
+    uint32_t cursor_seq;
+    uint32_t cursor_w;
+    uint32_t cursor_h;
+    uint32_t cursor_xhot;
+    uint32_t cursor_yhot;
+    int32_t  cursor_x;
+    int32_t  cursor_y;
+    uint32_t cursor_visible;
+    uint32_t flags;
+    uint32_t dmabuf_fourcc;
+    uint64_t dmabuf_modifier;
+    uint32_t reserved[6];
+} CtrlHeader;
+
+typedef struct __attribute__((packed)) {
+    uint16_t x1;
+    uint16_t y1;
+    uint16_t x2;
+    uint16_t y2;
+} TileRect;
+
+typedef struct __attribute__((packed)) {
+    uint32_t type;
+    uint32_t rect_count;
+    uint64_t seq;
+    uint32_t width;
+    uint32_t height;
+    uint32_t stride;
+    uint32_t format;
+    TileRect rects[MAX_DAMAGE_TILES];
+} PresentPacket;
+
+typedef struct __attribute__((packed)) {
+    uint32_t type;
+    int32_t  a;
+    int32_t  b;
+    int32_t  c;
+    int32_t  d;
+    int32_t  e;
+} InputMsg;
+
+typedef struct {
+    uint32_t count;
+    TileRect tiles[MAX_DAMAGE_TILES];
+} TileSet;
+
+/* Dynamic NDK symbols introduced after API 30 */
+typedef ASurfaceControl *(*PFN_ASurfaceControl_fromJava_t)(JNIEnv *, jobject);
+typedef void (*PFN_ASurfaceTransaction_setEnableBackPressure_t)(ASurfaceTransaction *, ASurfaceControl *, bool);
+typedef void (*PFN_ASurfaceTransaction_setFrameRate_t)(ASurfaceTransaction *, ASurfaceControl *, float, int8_t);
+
+static pthread_once_t g_dlsym_once = PTHREAD_ONCE_INIT;
+static PFN_ASurfaceControl_fromJava_t g_pfn_sc_from_java = NULL;
+static PFN_ASurfaceTransaction_setEnableBackPressure_t g_pfn_tx_backpressure = NULL;
+static PFN_ASurfaceTransaction_setFrameRate_t g_pfn_tx_framerate = NULL;
+
+static void init_optional_ndk_symbols(void) {
+    g_pfn_sc_from_java = (PFN_ASurfaceControl_fromJava_t)dlsym(RTLD_DEFAULT, "ASurfaceControl_fromJava");
+    g_pfn_tx_backpressure = (PFN_ASurfaceTransaction_setEnableBackPressure_t)dlsym(
+        RTLD_DEFAULT, "ASurfaceTransaction_setEnableBackPressure");
+    g_pfn_tx_framerate = (PFN_ASurfaceTransaction_setFrameRate_t)dlsym(
+        RTLD_DEFAULT, "ASurfaceTransaction_setFrameRate");
+}
+
+/* Ref-counted shared callback block so SurfaceFlinger Binder callbacks can never UAF on teardown */
+typedef struct {
+    atomic_int      refs;
+    atomic_bool     alive;
+    int             ack_efd;
+    pthread_mutex_t mtx;
+    uint64_t        completed_seq;
+    int             release_fences[DESKTOP_SLOTS];
+} HwcCallbackShared;
+
+typedef struct {
+    HwcCallbackShared *shared;
+    ASurfaceControl   *desktop_sc;
+    uint64_t           seq;
+    int                prev_slot;
+} TxCompleteToken;
+
+/* Dynamically loaded Host Vulkan state for zero-CPU-copy PKT_DMABUF_COMMIT -> AHardwareBuffer */
+typedef struct {
+    bool            attempted;
+    bool            ready;
+    bool            has_sync_fd;
+    void           *lib_handle;
+    VkInstance      instance;
+    VkPhysicalDevice phys_dev;
+    VkDevice        device;
+    uint32_t        queue_family;
+    VkQueue         queue;
+    VkCommandPool   cmd_pool;
+    VkCommandBuffer cmd_buf;
+    VkFence         fence;
+    VkPhysicalDeviceMemoryProperties mem_props;
+
+    /* Core & extension entry points */
+    PFN_vkGetInstanceProcAddr                       GetInstanceProcAddr;
+    PFN_vkGetDeviceProcAddr                         GetDeviceProcAddr;
+    PFN_vkCreateInstance                            CreateInstance;
+    PFN_vkDestroyInstance                           DestroyInstance;
+    PFN_vkEnumeratePhysicalDevices                  EnumeratePhysicalDevices;
+    PFN_vkGetPhysicalDeviceQueueFamilyProperties    GetPhysicalDeviceQueueFamilyProperties;
+    PFN_vkGetPhysicalDeviceMemoryProperties         GetPhysicalDeviceMemoryProperties;
+    PFN_vkEnumerateDeviceExtensionProperties        EnumerateDeviceExtensionProperties;
+    PFN_vkCreateDevice                              CreateDevice;
+    PFN_vkDestroyDevice                             DestroyDevice;
+    PFN_vkGetDeviceQueue                            GetDeviceQueue;
+    PFN_vkCreateCommandPool                         CreateCommandPool;
+    PFN_vkDestroyCommandPool                        DestroyCommandPool;
+    PFN_vkAllocateCommandBuffers                    AllocateCommandBuffers;
+    PFN_vkBeginCommandBuffer                        BeginCommandBuffer;
+    PFN_vkEndCommandBuffer                          EndCommandBuffer;
+    PFN_vkResetCommandBuffer                        ResetCommandBuffer;
+    PFN_vkCreateImage                               CreateImage;
+    PFN_vkDestroyImage                              DestroyImage;
+    PFN_vkGetImageMemoryRequirements                GetImageMemoryRequirements;
+    PFN_vkAllocateMemory                            AllocateMemory;
+    PFN_vkFreeMemory                                FreeMemory;
+    PFN_vkBindImageMemory                           BindImageMemory;
+    PFN_vkCmdPipelineBarrier                        CmdPipelineBarrier;
+    PFN_vkCmdBlitImage                              CmdBlitImage;
+    PFN_vkCreateFence                               CreateFence;
+    PFN_vkDestroyFence                              DestroyFence;
+    PFN_vkResetFences                               ResetFences;
+    PFN_vkWaitForFences                             WaitForFences;
+    PFN_vkQueueSubmit                               QueueSubmit;
+    PFN_vkQueueWaitIdle                             QueueWaitIdle;
+    PFN_vkGetAndroidHardwareBufferPropertiesANDROID GetAhbProps;
+    PFN_vkGetFenceFdKHR                             GetFenceFdKHR;
+
+    /* Cached per-slot AHardwareBuffer Vulkan imports */
+    VkImage        slot_images[DESKTOP_SLOTS];
+    VkDeviceMemory slot_mems[DESKTOP_SLOTS];
+    uint32_t       bound_w;
+    uint32_t       bound_h;
+} VkDmabufBridge;
+
+typedef struct {
+    AHardwareBuffer *ahb;
+    uint32_t         stride_pixels;
+    uint32_t         format;
+    uint64_t         usage;
+    uint64_t         last_seq;
+} DesktopAhbSlot;
+
+typedef struct {
+    char               sock_path[256];
+    int                wake_efd;
+    atomic_bool        running;
+    atomic_bool        paused;
+    atomic_bool        socket_connected;
+    atomic_int         host_refresh_hz;
+    atomic_int         transport_mode;
+    atomic_int         hwc_mode;
+    atomic_ullong      latest_seq;
+
+    pthread_t          worker_thread;
+    HwcCallbackShared *cb_shared;
+
+    /* Leaf lock protecting sock_fd + outgoing InputMsg ring */
+    pthread_mutex_t    io_mtx;
+    int                sock_fd;
+    InputMsg           in_ring[INPUT_RING_CAP];
+    uint32_t           in_head;
+    uint32_t           in_tail;
+
+    /* Guest shared memory arenas mapped via SCM_RIGHTS */
+    uint8_t           *fb_map;
+    size_t             fb_map_len;
+    size_t             fb_pixel_off;
+    uint8_t           *ctrl_map;
+    size_t             ctrl_map_len;
+
+    /* Surface / HWC lock */
+    pthread_mutex_t    surf_mtx;
+    ANativeWindow     *anw;
+    ASurfaceControl   *root_sc;
+    ASurfaceControl   *desktop_sc;
+    ASurfaceControl   *cursor_sc;
+    int32_t            surface_w;
+    int32_t            surface_h;
+    uint32_t           fb_w;
+    uint32_t           fb_h;
+    uint32_t           fb_stride;
+    uint32_t           fb_format;
+
+    int32_t            view_left;
+    int32_t            view_top;
+    int32_t            view_w;
+    int32_t            view_h;
+
+    DesktopAhbSlot     slots[DESKTOP_SLOTS];
+    uint32_t           alloc_w;
+    uint32_t           alloc_h;
+    int                next_slot;
+    int                active_slot;
+    TileSet            tile_history[TILE_HISTORY_DEPTH];
+    uint64_t           hist_seqs[TILE_HISTORY_DEPTH];
+    uint32_t           hist_write_idx;
+
+    /* Hardware cursor plane */
+    AHardwareBuffer   *cursor_ahb[CURSOR_SLOTS];
+    int                cursor_slot;
+    uint32_t           cursor_seq;
+    uint32_t           cursor_w;
+    uint32_t           cursor_h;
+    uint32_t           cursor_xhot;
+    uint32_t           cursor_yhot;
+    int32_t            pointer_x;
+    int32_t            pointer_y;
+    bool               cursor_visible;
+    bool               cursor_buffer_valid;
+
+    VkDmabufBridge     vk;
+} EntropicHwcCtx;
+
+static void cb_shared_retain(HwcCallbackShared *s) {
+    atomic_fetch_add_explicit(&s->refs, 1, memory_order_relaxed);
+}
+
+static void cb_shared_release(HwcCallbackShared *s) {
+    if (atomic_fetch_sub_explicit(&s->refs, 1, memory_order_acq_rel) == 1) {
+        pthread_mutex_lock(&s->mtx);
+        for (uint32_t i = 0; i < DESKTOP_SLOTS; i++) {
+            if (s->release_fences[i] >= 0) {
+                close(s->release_fences[i]);
+                s->release_fences[i] = -1;
+            }
+        }
+        pthread_mutex_unlock(&s->mtx);
+        pthread_mutex_destroy(&s->mtx);
+        if (s->ack_efd >= 0) close(s->ack_efd);
+        free(s);
+    }
+}
+
+static void on_surface_tx_complete(void *userdata, ASurfaceTransactionStats *stats) {
+    TxCompleteToken *tok = (TxCompleteToken *)userdata;
+    if (!tok) return;
+    HwcCallbackShared *s = tok->shared;
+    int rf = -1;
+    if (stats != NULL && tok->desktop_sc != NULL) {
+        rf = ASurfaceTransactionStats_getPreviousReleaseFenceFd(stats, tok->desktop_sc);
+    }
+    if (atomic_load_explicit(&s->alive, memory_order_acquire)) {
+        pthread_mutex_lock(&s->mtx);
+        if (tok->prev_slot >= 0 && tok->prev_slot < (int)DESKTOP_SLOTS && rf >= 0) {
+            if (s->release_fences[tok->prev_slot] >= 0) {
+                close(s->release_fences[tok->prev_slot]);
+            }
+            s->release_fences[tok->prev_slot] = rf;
+            rf = -1;
+        }
+        if (tok->seq > s->completed_seq) {
+            s->completed_seq = tok->seq;
+        }
+        pthread_mutex_unlock(&s->mtx);
+
+        if (s->ack_efd >= 0) {
+            uint64_t one = 1ull;
+            ssize_t w = write(s->ack_efd, &one, sizeof(one));
+            (void)w;
+        }
+    }
+    if (rf >= 0) close(rf);
+    free(tok);
+    cb_shared_release(s);
+}
+
+static void wait_and_consume_slot_fence(HwcCallbackShared *s, int slot_idx) {
+    if (!s || slot_idx < 0 || slot_idx >= (int)DESKTOP_SLOTS) return;
+    int fd = -1;
+    pthread_mutex_lock(&s->mtx);
+    fd = s->release_fences[slot_idx];
+    s->release_fences[slot_idx] = -1;
+    pthread_mutex_unlock(&s->mtx);
+    if (fd >= 0) {
+        struct pollfd pfd;
+        pfd.fd = fd;
+        pfd.events = POLLIN;
+        pfd.revents = 0;
+        (void)poll(&pfd, 1, 24);
+        close(fd);
+    }
+}
+
+/* Tile merging helpers matching entropic-presentd v2 */
+static uint64_t rect_area(TileRect r) {
+    if (r.x2 <= r.x1 || r.y2 <= r.y1) return 0ull;
+    return (uint64_t)(r.x2 - r.x1) * (uint64_t)(r.y2 - r.y1);
+}
+
+static TileRect rect_union(TileRect a, TileRect b) {
+    TileRect u;
+    u.x1 = (a.x1 < b.x1) ? a.x1 : b.x1;
+    u.y1 = (a.y1 < b.y1) ? a.y1 : b.y1;
+    u.x2 = (a.x2 > b.x2) ? a.x2 : b.x2;
+    u.y2 = (a.y2 > b.y2) ? a.y2 : b.y2;
+    return u;
+}
+
+static bool rects_touch(TileRect a, TileRect b) {
+    return !(a.x2 + 8u < b.x1 || b.x2 + 8u < a.x1 || a.y2 + 8u < b.y1 || b.y2 + 8u < a.y1);
+}
+
+static void tileset_add(TileSet *ts, TileRect nr, uint32_t max_w, uint32_t max_h) {
+    if (nr.x2 > max_w) nr.x2 = (uint16_t)max_w;
+    if (nr.y2 > max_h) nr.y2 = (uint16_t)max_h;
+    if (nr.x2 <= nr.x1 || nr.y2 <= nr.y1) return;
+
+    for (uint32_t i = 0; i < ts->count; i++) {
+        if (rects_touch(ts->tiles[i], nr)) {
+            ts->tiles[i] = rect_union(ts->tiles[i], nr);
+            return;
+        }
+    }
+    if (ts->count < MAX_DAMAGE_TILES) {
+        ts->tiles[ts->count++] = nr;
+        return;
+    }
+    uint32_t best_i = 0u;
+    uint64_t best_waste = UINT64_MAX;
+    TileRect best_u = rect_union(ts->tiles[0], nr);
+    for (uint32_t i = 0; i < ts->count; i++) {
+        TileRect u = rect_union(ts->tiles[i], nr);
+        uint64_t waste = rect_area(u) - rect_area(ts->tiles[i]);
+        if (waste < best_waste) {
+            best_waste = waste;
+            best_i = i;
+            best_u = u;
+        }
+    }
+    ts->tiles[best_i] = best_u;
+}
+
+static void compute_viewport_locked(EntropicHwcCtx *ctx) {
+    if (ctx->surface_w <= 0 || ctx->surface_h <= 0 || ctx->fb_w == 0 || ctx->fb_h == 0) {
+        ctx->view_left = 0;
+        ctx->view_top = 0;
+        ctx->view_w = (ctx->surface_w > 0) ? ctx->surface_w : 1;
+        ctx->view_h = (ctx->surface_h > 0) ? ctx->surface_h : 1;
+        return;
+    }
+    float surf_aspect = (float)ctx->surface_w / (float)ctx->surface_h;
+    float fb_aspect = (float)ctx->fb_w / (float)ctx->fb_h;
+    if (surf_aspect > fb_aspect) {
+        ctx->view_h = ctx->surface_h;
+        ctx->view_w = (int32_t)((float)ctx->view_h * fb_aspect + 0.5f);
+        if (ctx->view_w < 1) ctx->view_w = 1;
+        ctx->view_left = (ctx->surface_w - ctx->view_w) / 2;
+        ctx->view_top = 0;
+    } else {
+        ctx->view_w = ctx->surface_w;
+        ctx->view_h = (int32_t)((float)ctx->view_w / fb_aspect + 0.5f);
+        if (ctx->view_h < 1) ctx->view_h = 1;
+        ctx->view_left = 0;
+        ctx->view_top = (ctx->surface_h - ctx->view_h) / 2;
+    }
+}
+
+/* ARM64 NEON 16-pixel vector BGRX8888/RGBX8888 -> RGBX8888 tile scanout copy */
+static void neon_copy_tile_swizzle(
+    uint8_t       *dst_base,
+    uint32_t       dst_stride_bytes,
+    const uint8_t *src_base,
+    uint32_t       src_stride_bytes,
+    TileRect       tile,
+    uint32_t       src_format
+) {
+    if (tile.x2 <= tile.x1 || tile.y2 <= tile.y1) return;
+    const uint32_t w = (uint32_t)(tile.x2 - tile.x1);
+    const uint32_t h = (uint32_t)(tile.y2 - tile.y1);
+
+    static const uint8_t k_swiz_tbl[16] = {
+        2, 1, 0, 0x80,
+        6, 5, 4, 0x80,
+        10, 9, 8, 0x80,
+        14, 13, 12, 0x80
+    };
+    const uint8x16_t tbl = vld1q_u8(k_swiz_tbl);
+    const uint8x16_t alpha_ff = vreinterpretq_u8_u32(vdupq_n_u32(0xFF000000u));
+
+    if (src_format == FMT_BGRX8888) {
+        for (uint32_t row = 0; row < h; row++) {
+            const uint8_t *s = src_base + (size_t)(tile.y1 + row) * src_stride_bytes + (size_t)tile.x1 * 4u;
+            uint8_t *d = dst_base + (size_t)(tile.y1 + row) * dst_stride_bytes + (size_t)tile.x1 * 4u;
+            uint32_t x = 0u;
+            for (; x + 16u <= w; x += 16u) {
+                __builtin_prefetch(s + 256, 0, 1);
+                uint8x16_t v0 = vld1q_u8(s);
+                uint8x16_t v1 = vld1q_u8(s + 16);
+                uint8x16_t v2 = vld1q_u8(s + 32);
+                uint8x16_t v3 = vld1q_u8(s + 48);
+                vst1q_u8(d,      vorrq_u8(vqtbl1q_u8(v0, tbl), alpha_ff));
+                vst1q_u8(d + 16, vorrq_u8(vqtbl1q_u8(v1, tbl), alpha_ff));
+                vst1q_u8(d + 32, vorrq_u8(vqtbl1q_u8(v2, tbl), alpha_ff));
+                vst1q_u8(d + 48, vorrq_u8(vqtbl1q_u8(v3, tbl), alpha_ff));
+                s += 64;
+                d += 64;
+            }
+            for (; x + 4u <= w; x += 4u) {
+                uint8x16_t v0 = vld1q_u8(s);
+                vst1q_u8(d, vorrq_u8(vqtbl1q_u8(v0, tbl), alpha_ff));
+                s += 16;
+                d += 16;
+            }
+            for (; x < w; x++) {
+                d[0] = s[2];
+                d[1] = s[1];
+                d[2] = s[0];
+                d[3] = 0xFFu;
+                s += 4;
+                d += 4;
+            }
+        }
+    } else {
+        for (uint32_t row = 0; row < h; row++) {
+            const uint8_t *s = src_base + (size_t)(tile.y1 + row) * src_stride_bytes + (size_t)tile.x1 * 4u;
+            uint8_t *d = dst_base + (size_t)(tile.y1 + row) * dst_stride_bytes + (size_t)tile.x1 * 4u;
+            uint32_t x = 0u;
+            for (; x + 16u <= w; x += 16u) {
+                uint8x16_t v0 = vorrq_u8(vld1q_u8(s),      alpha_ff);
+                uint8x16_t v1 = vorrq_u8(vld1q_u8(s + 16), alpha_ff);
+                uint8x16_t v2 = vorrq_u8(vld1q_u8(s + 32), alpha_ff);
+                uint8x16_t v3 = vorrq_u8(vld1q_u8(s + 48), alpha_ff);
+                vst1q_u8(d,      v0);
+                vst1q_u8(d + 16, v1);
+                vst1q_u8(d + 32, v2);
+                vst1q_u8(d + 48, v3);
+                s += 64;
+                d += 64;
+            }
+            for (; x < w; x++) {
+                d[0] = s[0];
+                d[1] = s[1];
+                d[2] = s[2];
+                d[3] = 0xFFu;
+                s += 4;
+                d += 4;
+            }
+        }
+    }
+}
+
+/* Queue or transmit a 24-byte InputMsg to entropic-presentd */
+static void send_or_queue_input(EntropicHwcCtx *ctx, uint32_t type, int32_t a, int32_t b, int32_t c) {
+    InputMsg msg;
+    msg.type = type;
+    msg.a = a;
+    msg.b = b;
+    msg.c = c;
+    msg.d = 0;
+    msg.e = 0;
+
+    pthread_mutex_lock(&ctx->io_mtx);
+    if (ctx->sock_fd >= 0 && ctx->in_head == ctx->in_tail) {
+        ssize_t n = send(ctx->sock_fd, &msg, sizeof(msg), MSG_DONTWAIT | MSG_NOSIGNAL);
+        if (n == (ssize_t)sizeof(msg)) {
+            pthread_mutex_unlock(&ctx->io_mtx);
+            return;
+        }
+        if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
+            pthread_mutex_unlock(&ctx->io_mtx);
+            return;
+        }
+    }
+    /* Coalesce consecutive mouse moves if ring has queued items */
+    if (type == IN_MOUSE_MOVE && ctx->in_head != ctx->in_tail) {
+        uint32_t prev = (ctx->in_tail + INPUT_RING_CAP - 1u) % INPUT_RING_CAP;
+        if (ctx->in_ring[prev].type == IN_MOUSE_MOVE) {
+            ctx->in_ring[prev].a = a;
+            ctx->in_ring[prev].b = b;
+            pthread_mutex_unlock(&ctx->io_mtx);
+            return;
+        }
+    }
+    uint32_t next_tail = (ctx->in_tail + 1u) % INPUT_RING_CAP;
+    if (next_tail == ctx->in_head) {
+        ctx->in_head = (ctx->in_head + 1u) % INPUT_RING_CAP;
+    }
+    ctx->in_ring[ctx->in_tail] = msg;
+    ctx->in_tail = next_tail;
+    pthread_mutex_unlock(&ctx->io_mtx);
+
+    if (ctx->wake_efd >= 0) {
+        uint64_t one = 1ull;
+        ssize_t w = write(ctx->wake_efd, &one, sizeof(one));
+        (void)w;
+    }
+}
+
+static void flush_queued_inputs(EntropicHwcCtx *ctx) {
+    pthread_mutex_lock(&ctx->io_mtx);
+    while (ctx->sock_fd >= 0 && ctx->in_head != ctx->in_tail) {
+        const InputMsg *m = &ctx->in_ring[ctx->in_head];
+        ssize_t n = send(ctx->sock_fd, m, sizeof(*m), MSG_DONTWAIT | MSG_NOSIGNAL);
+        if (n == (ssize_t)sizeof(*m)) {
+            ctx->in_head = (ctx->in_head + 1u) % INPUT_RING_CAP;
+        } else {
+            break;
+        }
+    }
+    pthread_mutex_unlock(&ctx->io_mtx);
+}
+
+/* ==================== VULKAN DMA-BUF -> AHB BRIDGE ==================== */
+
+static void vk_clear_slot_imports_locked(EntropicHwcCtx *ctx) {
+    VkDmabufBridge *v = &ctx->vk;
+    if (!v->ready || v->device == VK_NULL_HANDLE) return;
+    v->QueueWaitIdle(v->queue);
+    for (uint32_t i = 0; i < DESKTOP_SLOTS; i++) {
+        if (v->slot_images[i] != VK_NULL_HANDLE) {
+            v->DestroyImage(v->device, v->slot_images[i], NULL);
+            v->slot_images[i] = VK_NULL_HANDLE;
+        }
+        if (v->slot_mems[i] != VK_NULL_HANDLE) {
+            v->FreeMemory(v->device, v->slot_mems[i], NULL);
+            v->slot_mems[i] = VK_NULL_HANDLE;
+        }
+    }
+    v->bound_w = 0;
+    v->bound_h = 0;
+}
+
+static void vk_teardown_locked(EntropicHwcCtx *ctx) {
+    VkDmabufBridge *v = &ctx->vk;
+    vk_clear_slot_imports_locked(ctx);
+    if (v->device != VK_NULL_HANDLE) {
+        if (v->fence != VK_NULL_HANDLE) v->DestroyFence(v->device, v->fence, NULL);
+        if (v->cmd_pool != VK_NULL_HANDLE) v->DestroyCommandPool(v->device, v->cmd_pool, NULL);
+        v->DestroyDevice(v->device, NULL);
+    }
+    if (v->instance != VK_NULL_HANDLE && v->DestroyInstance) {
+        v->DestroyInstance(v->instance, NULL);
+    }
+    if (v->lib_handle) {
+        dlclose(v->lib_handle);
+    }
+    memset(v, 0, sizeof(*v));
+}
+
+static int vk_find_mem_type(const VkDmabufBridge *v, uint32_t type_bits) {
+    for (uint32_t i = 0; i < v->mem_props.memoryTypeCount; i++) {
+        if (type_bits & (1u << i)) return (int)i;
+    }
+    return -1;
+}
+
+static bool vk_init_if_needed_locked(EntropicHwcCtx *ctx) {
+    VkDmabufBridge *v = &ctx->vk;
+    if (v->attempted) return v->ready;
+    v->attempted = true;
+
+    v->lib_handle = dlopen("libvulkan.so", RTLD_NOW | RTLD_LOCAL);
+    if (!v->lib_handle) return false;
+
+    v->GetInstanceProcAddr = (PFN_vkGetInstanceProcAddr)dlsym(v->lib_handle, "vkGetInstanceProcAddr");
+    if (!v->GetInstanceProcAddr) return false;
+    v->CreateInstance = (PFN_vkCreateInstance)v->GetInstanceProcAddr(VK_NULL_HANDLE, "vkCreateInstance");
+    if (!v->CreateInstance) return false;
+
+    VkApplicationInfo app;
+    memset(&app, 0, sizeof(app));
+    app.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
+    app.pApplicationName = "EntropicHWC";
+    app.apiVersion = VK_API_VERSION_1_1;
+
+    VkInstanceCreateInfo ici;
+    memset(&ici, 0, sizeof(ici));
+    ici.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
+    ici.pApplicationInfo = &app;
+    if (v->CreateInstance(&ici, NULL, &v->instance) != VK_SUCCESS) return false;
+
+#define LOAD_INST(fn) v->fn = (PFN_vk##fn)v->GetInstanceProcAddr(v->instance, "vk" #fn)
+    LOAD_INST(DestroyInstance);
+    LOAD_INST(EnumeratePhysicalDevices);
+    LOAD_INST(GetPhysicalDeviceQueueFamilyProperties);
+    LOAD_INST(GetPhysicalDeviceMemoryProperties);
+    LOAD_INST(EnumerateDeviceExtensionProperties);
+    LOAD_INST(CreateDevice);
+    LOAD_INST(GetDeviceProcAddr);
+#undef LOAD_INST
+
+    if (!v->EnumeratePhysicalDevices || !v->CreateDevice || !v->GetDeviceProcAddr) return false;
+
+    uint32_t gpu_count = 0;
+    if (v->EnumeratePhysicalDevices(v->instance, &gpu_count, NULL) != VK_SUCCESS || gpu_count == 0) return false;
+    VkPhysicalDevice gpus[4];
+    if (gpu_count > 4) gpu_count = 4;
+    v->EnumeratePhysicalDevices(v->instance, &gpu_count, gpus);
+    v->phys_dev = gpus[0];
+
+    uint32_t ext_count = 0;
+    v->EnumerateDeviceExtensionProperties(v->phys_dev, NULL, &ext_count, NULL);
+    if (ext_count == 0 || ext_count > 1024) return false;
+    VkExtensionProperties *exts = (VkExtensionProperties *)calloc(ext_count, sizeof(VkExtensionProperties));
+    if (!exts) return false;
+    v->EnumerateDeviceExtensionProperties(v->phys_dev, NULL, &ext_count, exts);
+
+    bool has_ext_fd = false, has_dmabuf = false, has_ahb = false, has_fence_fd = false, has_q_foreign = false;
+    for (uint32_t i = 0; i < ext_count; i++) {
+        if (strcmp(exts[i].extensionName, VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME) == 0) has_ext_fd = true;
+        else if (strcmp(exts[i].extensionName, VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME) == 0) has_dmabuf = true;
+        else if (strcmp(exts[i].extensionName, VK_ANDROID_EXTERNAL_MEMORY_ANDROID_HARDWARE_BUFFER_EXTENSION_NAME) == 0) has_ahb = true;
+        else if (strcmp(exts[i].extensionName, VK_KHR_EXTERNAL_FENCE_FD_EXTENSION_NAME) == 0) has_fence_fd = true;
+        else if (strcmp(exts[i].extensionName, VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME) == 0) has_q_foreign = true;
+    }
+    free(exts);
+
+    if (!has_ext_fd || !has_dmabuf || !has_ahb) {
+        ALOGI("Host Vulkan lacks VK_EXT_external_memory_dma_buf; DMA-BUF commits will use direct mmap+NEON");
+        return false;
+    }
+
+    uint32_t qf_count = 0;
+    v->GetPhysicalDeviceQueueFamilyProperties(v->phys_dev, &qf_count, NULL);
+    VkQueueFamilyProperties qfs[8];
+    if (qf_count > 8) qf_count = 8;
+    v->GetPhysicalDeviceQueueFamilyProperties(v->phys_dev, &qf_count, qfs);
+    int chosen_q = -1;
+    for (uint32_t i = 0; i < qf_count; i++) {
+        if (qfs[i].queueFlags & VK_QUEUE_GRAPHICS_BIT) {
+            chosen_q = (int)i;
+            break;
+        }
+    }
+    if (chosen_q < 0) return false;
+    v->queue_family = (uint32_t)chosen_q;
+    v->GetPhysicalDeviceMemoryProperties(v->phys_dev, &v->mem_props);
+
+    float prio = 1.0f;
+    VkDeviceQueueCreateInfo qci;
+    memset(&qci, 0, sizeof(qci));
+    qci.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+    qci.queueFamilyIndex = v->queue_family;
+    qci.queueCount = 1;
+    qci.pQueuePriorities = &prio;
+
+    const char *enabled_exts[6];
+    uint32_t n_enabled = 0;
+    enabled_exts[n_enabled++] = VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME;
+    enabled_exts[n_enabled++] = VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME;
+    enabled_exts[n_enabled++] = VK_ANDROID_EXTERNAL_MEMORY_ANDROID_HARDWARE_BUFFER_EXTENSION_NAME;
+    if (has_q_foreign) enabled_exts[n_enabled++] = VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME;
+    if (has_fence_fd) enabled_exts[n_enabled++] = VK_KHR_EXTERNAL_FENCE_FD_EXTENSION_NAME;
+
+    VkDeviceCreateInfo dci;
+    memset(&dci, 0, sizeof(dci));
+    dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+    dci.queueCreateInfoCount = 1;
+    dci.pQueueCreateInfos = &qci;
+    dci.enabledExtensionCount = n_enabled;
+    dci.ppEnabledExtensionNames = enabled_exts;
+
+    if (v->CreateDevice(v->phys_dev, &dci, NULL, &v->device) != VK_SUCCESS) return false;
+
+#define LOAD_DEV(fn) v->fn = (PFN_vk##fn)v->GetDeviceProcAddr(v->device, "vk" #fn)
+    LOAD_DEV(DestroyDevice);
+    LOAD_DEV(GetDeviceQueue);
+    LOAD_DEV(CreateCommandPool);
+    LOAD_DEV(DestroyCommandPool);
+    LOAD_DEV(AllocateCommandBuffers);
+    LOAD_DEV(BeginCommandBuffer);
+    LOAD_DEV(EndCommandBuffer);
+    LOAD_DEV(ResetCommandBuffer);
+    LOAD_DEV(CreateImage);
+    LOAD_DEV(DestroyImage);
+    LOAD_DEV(GetImageMemoryRequirements);
+    LOAD_DEV(AllocateMemory);
+    LOAD_DEV(FreeMemory);
+    LOAD_DEV(BindImageMemory);
+    LOAD_DEV(CmdPipelineBarrier);
+    LOAD_DEV(CmdBlitImage);
+    LOAD_DEV(CreateFence);
+    LOAD_DEV(DestroyFence);
+    LOAD_DEV(ResetFences);
+    LOAD_DEV(WaitForFences);
+    LOAD_DEV(QueueSubmit);
+    LOAD_DEV(QueueWaitIdle);
+#undef LOAD_DEV
+    v->GetAhbProps = (PFN_vkGetAndroidHardwareBufferPropertiesANDROID)
+        v->GetDeviceProcAddr(v->device, "vkGetAndroidHardwareBufferPropertiesANDROID");
+    v->GetFenceFdKHR = has_fence_fd
+        ? (PFN_vkGetFenceFdKHR)v->GetDeviceProcAddr(v->device, "vkGetFenceFdKHR")
+        : NULL;
+    v->has_sync_fd = (v->GetFenceFdKHR != NULL);
+
+    if (!v->GetAhbProps || !v->CmdBlitImage || !v->QueueSubmit) return false;
+    v->GetDeviceQueue(v->device, v->queue_family, 0, &v->queue);
+
+    VkCommandPoolCreateInfo cpci;
+    memset(&cpci, 0, sizeof(cpci));
+    cpci.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+    cpci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+    cpci.queueFamilyIndex = v->queue_family;
+    if (v->CreateCommandPool(v->device, &cpci, NULL, &v->cmd_pool) != VK_SUCCESS) return false;
+
+    VkCommandBufferAllocateInfo cbai;
+    memset(&cbai, 0, sizeof(cbai));
+    cbai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+    cbai.commandPool = v->cmd_pool;
+    cbai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    cbai.commandBufferCount = 1;
+    if (v->AllocateCommandBuffers(v->device, &cbai, &v->cmd_buf) != VK_SUCCESS) return false;
+
+    VkExportFenceCreateInfo efci;
+    memset(&efci, 0, sizeof(efci));
+    efci.sType = VK_STRUCTURE_TYPE_EXPORT_FENCE_CREATE_INFO;
+    efci.handleTypes = VK_EXTERNAL_FENCE_HANDLE_TYPE_SYNC_FD_BIT;
+
+    VkFenceCreateInfo fci;
+    memset(&fci, 0, sizeof(fci));
+    fci.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+    fci.pNext = v->has_sync_fd ? &efci : NULL;
+    if (v->CreateFence(v->device, &fci, NULL, &v->fence) != VK_SUCCESS) {
+        v->has_sync_fd = false;
+        fci.pNext = NULL;
+        if (v->CreateFence(v->device, &fci, NULL, &v->fence) != VK_SUCCESS) return false;
+    }
+
+    v->ready = true;
+    ALOGI("Host Vulkan DMA-BUF -> AHardwareBuffer zero-CPU-copy engine READY (sync_fd=%d)", v->has_sync_fd);
+    return true;
+}
+
+static bool vk_ensure_slot_ahb_imported_locked(EntropicHwcCtx *ctx, int slot_idx) {
+    VkDmabufBridge *v = &ctx->vk;
+    if (!v->ready) return false;
+    if (v->bound_w != ctx->alloc_w || v->bound_h != ctx->alloc_h) {
+        vk_clear_slot_imports_locked(ctx);
+        v->bound_w = ctx->alloc_w;
+        v->bound_h = ctx->alloc_h;
+    }
+    if (v->slot_images[slot_idx] != VK_NULL_HANDLE) return true;
+
+    AHardwareBuffer *ahb = ctx->slots[slot_idx].ahb;
+    if (!ahb) return false;
+
+    VkAndroidHardwareBufferPropertiesANDROID ahb_props;
+    memset(&ahb_props, 0, sizeof(ahb_props));
+    ahb_props.sType = VK_STRUCTURE_TYPE_ANDROID_HARDWARE_BUFFER_PROPERTIES_ANDROID;
+    if (v->GetAhbProps(v->device, ahb, &ahb_props) != VK_SUCCESS) return false;
+
+    VkExternalMemoryImageCreateInfo ext_ici;
+    memset(&ext_ici, 0, sizeof(ext_ici));
+    ext_ici.sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO;
+    ext_ici.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID;
+
+    VkImageCreateInfo ici;
+    memset(&ici, 0, sizeof(ici));
+    ici.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+    ici.pNext = &ext_ici;
+    ici.imageType = VK_IMAGE_TYPE_2D;
+    ici.format = VK_FORMAT_R8G8B8A8_UNORM;
+    ici.extent.width = ctx->alloc_w;
+    ici.extent.height = ctx->alloc_h;
+    ici.extent.depth = 1;
+    ici.mipLevels = 1;
+    ici.arrayLayers = 1;
+    ici.samples = VK_SAMPLE_COUNT_1_BIT;
+    ici.tiling = VK_IMAGE_TILING_OPTIMAL;
+    ici.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+    ici.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+
+    VkImage img = VK_NULL_HANDLE;
+    if (v->CreateImage(v->device, &ici, NULL, &img) != VK_SUCCESS) return false;
+
+    int mem_idx = vk_find_mem_type(v, ahb_props.memoryTypeBits);
+    if (mem_idx < 0) {
+        v->DestroyImage(v->device, img, NULL);
+        return false;
+    }
+
+    VkMemoryDedicatedAllocateInfo ded;
+    memset(&ded, 0, sizeof(ded));
+    ded.sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO;
+    ded.image = img;
+
+    VkImportAndroidHardwareBufferInfoANDROID imp_ahb;
+    memset(&imp_ahb, 0, sizeof(imp_ahb));
+    imp_ahb.sType = VK_STRUCTURE_TYPE_IMPORT_ANDROID_HARDWARE_BUFFER_INFO_ANDROID;
+    imp_ahb.pNext = &ded;
+    imp_ahb.buffer = ahb;
+
+    VkMemoryAllocateInfo mai;
+    memset(&mai, 0, sizeof(mai));
+    mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+    mai.pNext = &imp_ahb;
+    mai.allocationSize = ahb_props.allocationSize;
+    mai.memoryTypeIndex = (uint32_t)mem_idx;
+
+    VkDeviceMemory mem = VK_NULL_HANDLE;
+    if (v->AllocateMemory(v->device, &mai, NULL, &mem) != VK_SUCCESS) {
+        v->DestroyImage(v->device, img, NULL);
+        return false;
+    }
+    if (v->BindImageMemory(v->device, img, mem, 0) != VK_SUCCESS) {
+        v->FreeMemory(v->device, mem, NULL);
+        v->DestroyImage(v->device, img, NULL);
+        return false;
+    }
+    v->slot_images[slot_idx] = img;
+    v->slot_mems[slot_idx] = mem;
+    return true;
+}
+
+/* Imports guest dmabuf_fd (dup'd so caller still owns original fd) and GPU-blits straight into slot AHB */
+static bool vk_blit_dmabuf_to_slot_locked(
+    EntropicHwcCtx *ctx,
+    int             slot_idx,
+    int             dmabuf_fd,
+    uint32_t        src_w,
+    uint32_t        src_h,
+    int            *out_acquire_fence_fd
+) {
+    *out_acquire_fence_fd = -1;
+    if (!vk_init_if_needed_locked(ctx)) return false;
+    if (!vk_ensure_slot_ahb_imported_locked(ctx, slot_idx)) return false;
+
+    VkDmabufBridge *v = &ctx->vk;
+    int dup_fd = fcntl(dmabuf_fd, F_DUPFD_CLOEXEC, 0);
+    if (dup_fd < 0) return false;
+
+    VkExternalMemoryImageCreateInfo ext_ici;
+    memset(&ext_ici, 0, sizeof(ext_ici));
+    ext_ici.sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO;
+    ext_ici.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+
+    VkImageCreateInfo ici;
+    memset(&ici, 0, sizeof(ici));
+    ici.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+    ici.pNext = &ext_ici;
+    ici.imageType = VK_IMAGE_TYPE_2D;
+    ici.format = VK_FORMAT_B8G8R8A8_UNORM;
+    ici.extent.width = src_w;
+    ici.extent.height = src_h;
+    ici.extent.depth = 1;
+    ici.mipLevels = 1;
+    ici.arrayLayers = 1;
+    ici.samples = VK_SAMPLE_COUNT_1_BIT;
+    ici.tiling = VK_IMAGE_TILING_LINEAR;
+    ici.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+    ici.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    ici.initialLayout = VK_IMAGE_LAYOUT_PREINITIALIZED;
+
+    VkImage src_img = VK_NULL_HANDLE;
+    if (v->CreateImage(v->device, &ici, NULL, &src_img) != VK_SUCCESS) {
+        close(dup_fd);
+        return false;
+    }
+
+    VkMemoryRequirements req;
+    v->GetImageMemoryRequirements(v->device, src_img, &req);
+    int mem_idx = vk_find_mem_type(v, req.memoryTypeBits);
+    if (mem_idx < 0) {
+        v->DestroyImage(v->device, src_img, NULL);
+        close(dup_fd);
+        return false;
+    }
+
+    struct stat st;
+    VkDeviceSize alloc_sz = req.size;
+    if (fstat(dup_fd, &st) == 0 && (VkDeviceSize)st.st_size > alloc_sz) {
+        alloc_sz = (VkDeviceSize)st.st_size;
+    }
+
+    VkImportMemoryFdInfoKHR imp_fd;
+    memset(&imp_fd, 0, sizeof(imp_fd));
+    imp_fd.sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR;
+    imp_fd.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+    imp_fd.fd = dup_fd;
+
+    VkMemoryAllocateInfo mai;
+    memset(&mai, 0, sizeof(mai));
+    mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+    mai.pNext = &imp_fd;
+    mai.allocationSize = alloc_sz;
+    mai.memoryTypeIndex = (uint32_t)mem_idx;
+
+    VkDeviceMemory src_mem = VK_NULL_HANDLE;
+    if (v->AllocateMemory(v->device, &mai, NULL, &src_mem) != VK_SUCCESS) {
+        close(dup_fd); /* Only close on failure; VK_SUCCESS steals fd ownership */
+        v->DestroyImage(v->device, src_img, NULL);
+        return false;
+    }
+    if (v->BindImageMemory(v->device, src_img, src_mem, 0) != VK_SUCCESS) {
+        v->FreeMemory(v->device, src_mem, NULL);
+        v->DestroyImage(v->device, src_img, NULL);
+        return false;
+    }
+
+    v->ResetFences(v->device, 1, &v->fence);
+    v->ResetCommandBuffer(v->cmd_buf, 0);
+
+    VkCommandBufferBeginInfo cbbi;
+    memset(&cbbi, 0, sizeof(cbbi));
+    cbbi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    cbbi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    v->BeginCommandBuffer(v->cmd_buf, &cbbi);
+
+    VkImage dst_img = v->slot_images[slot_idx];
+    VkImageMemoryBarrier pre[2];
+    memset(pre, 0, sizeof(pre));
+    pre[0].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+    pre[0].srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+    pre[0].dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+    pre[0].oldLayout = VK_IMAGE_LAYOUT_PREINITIALIZED;
+    pre[0].newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    pre[0].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    pre[0].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    pre[0].image = src_img;
+    pre[0].subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    pre[0].subresourceRange.levelCount = 1;
+    pre[0].subresourceRange.layerCount = 1;
+
+    pre[1].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+    pre[1].srcAccessMask = 0;
+    pre[1].dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    pre[1].oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    pre[1].newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    pre[1].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    pre[1].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    pre[1].image = dst_img;
+    pre[1].subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    pre[1].subresourceRange.levelCount = 1;
+    pre[1].subresourceRange.layerCount = 1;
+
+    v->CmdPipelineBarrier(
+        v->cmd_buf,
+        VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+        VK_PIPELINE_STAGE_TRANSFER_BIT,
+        0, 0, NULL, 0, NULL, 2, pre);
+
+    VkImageBlit blit;
+    memset(&blit, 0, sizeof(blit));
+    blit.srcSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    blit.srcSubresource.layerCount = 1;
+    blit.srcOffsets[1].x = (int32_t)src_w;
+    blit.srcOffsets[1].y = (int32_t)src_h;
+    blit.srcOffsets[1].z = 1;
+    blit.dstSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    blit.dstSubresource.layerCount = 1;
+    blit.dstOffsets[1].x = (int32_t)ctx->alloc_w;
+    blit.dstOffsets[1].y = (int32_t)ctx->alloc_h;
+    blit.dstOffsets[1].z = 1;
+
+    v->CmdBlitImage(
+        v->cmd_buf,
+        src_img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+        dst_img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+        1, &blit, VK_FILTER_LINEAR);
+
+    VkImageMemoryBarrier post;
+    memset(&post, 0, sizeof(post));
+    post.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+    post.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    post.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT;
+    post.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    post.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+    post.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    post.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    post.image = dst_img;
+    post.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    post.subresourceRange.levelCount = 1;
+    post.subresourceRange.layerCount = 1;
+
+    v->CmdPipelineBarrier(
+        v->cmd_buf,
+        VK_PIPELINE_STAGE_TRANSFER_BIT,
+        VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+        0, 0, NULL, 0, NULL, 1, &post);
+
+    v->EndCommandBuffer(v->cmd_buf);
+
+    VkSubmitInfo si;
+    memset(&si, 0, sizeof(si));
+    si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    si.commandBufferCount = 1;
+    si.pCommandBuffers = &v->cmd_buf;
+
+    bool ok = (v->QueueSubmit(v->queue, 1, &si, v->fence) == VK_SUCCESS);
+    if (ok) {
+        if (v->has_sync_fd && v->GetFenceFdKHR) {
+            VkFenceGetFdInfoKHR fg;
+            memset(&fg, 0, sizeof(fg));
+            fg.sType = VK_STRUCTURE_TYPE_FENCE_GET_FD_INFO_KHR;
+            fg.fence = v->fence;
+            fg.handleType = VK_EXTERNAL_FENCE_HANDLE_TYPE_SYNC_FD_BIT;
+            int sfd = -1;
+            if (v->GetFenceFdKHR(v->device, &fg, &sfd) == VK_SUCCESS && sfd >= 0) {
+                *out_acquire_fence_fd = sfd;
+            }
+        }
+        v->WaitForFences(v->device, 1, &v->fence, VK_TRUE, 32000000ull);
+    }
+
+    v->DestroyImage(v->device, src_img, NULL);
+    v->FreeMemory(v->device, src_mem, NULL);
+    return ok;
+}
+
+/* ==================== AHardwareBuffer & ASurfaceControl LIFECYCLE ==================== */
+
+static void free_ahb_slots_locked(EntropicHwcCtx *ctx) {
+    vk_clear_slot_imports_locked(ctx);
+    for (uint32_t i = 0; i < DESKTOP_SLOTS; i++) {
+        wait_and_consume_slot_fence(ctx->cb_shared, (int)i);
+        if (ctx->slots[i].ahb) {
+            AHardwareBuffer_release(ctx->slots[i].ahb);
+            ctx->slots[i].ahb = NULL;
+        }
+        ctx->slots[i].last_seq = 0;
+    }
+    ctx->alloc_w = 0;
+    ctx->alloc_h = 0;
+    ctx->active_slot = -1;
+    ctx->next_slot = 0;
+}
+
+static void free_cursor_ahb_locked(EntropicHwcCtx *ctx) {
+    for (uint32_t i = 0; i < CURSOR_SLOTS; i++) {
+        if (ctx->cursor_ahb[i]) {
+            AHardwareBuffer_release(ctx->cursor_ahb[i]);
+            ctx->cursor_ahb[i] = NULL;
+        }
+    }
+    ctx->cursor_buffer_valid = false;
+}
+
+static bool ensure_ahb_slots_locked(EntropicHwcCtx *ctx, uint32_t w, uint32_t h) {
+    if (w == 0 || h == 0) return false;
+    if (ctx->alloc_w == w && ctx->alloc_h == h && ctx->slots[0].ahb != NULL) {
+        return true;
+    }
+    free_ahb_slots_locked(ctx);
+
+    static const uint32_t k_formats[2] = {
+        AHARDWAREBUFFER_FORMAT_R8G8B8X8_UNORM,
+        AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM
+    };
+    static const uint64_t k_usages[4] = {
+        AHARDWAREBUFFER_USAGE_COMPOSER_OVERLAY |
+            AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE |
+            AHARDWAREBUFFER_USAGE_GPU_COLOR_OUTPUT |
+            AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN,
+        AHARDWAREBUFFER_USAGE_COMPOSER_OVERLAY |
+            AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE |
+            AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN,
+        AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE |
+            AHARDWAREBUFFER_USAGE_GPU_COLOR_OUTPUT |
+            AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN,
+        AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE |
+            AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN
+    };
+
+    uint32_t chosen_fmt = 0;
+    uint64_t chosen_usage = 0;
+    for (size_t fi = 0; fi < 2 && chosen_fmt == 0; fi++) {
+        for (size_t ui = 0; ui < 4; ui++) {
+            AHardwareBuffer_Desc probe;
+            memset(&probe, 0, sizeof(probe));
+            probe.width = w;
+            probe.height = h;
+            probe.layers = 1;
+            probe.format = k_formats[fi];
+            probe.usage = k_usages[ui];
+            if (AHardwareBuffer_isSupported(&probe)) {
+                chosen_fmt = k_formats[fi];
+                chosen_usage = k_usages[ui];
+                break;
+            }
+        }
+    }
+    if (chosen_fmt == 0) {
+        chosen_fmt = AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM;
+        chosen_usage = AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE | AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN;
+    }
+
+    for (uint32_t i = 0; i < DESKTOP_SLOTS; i++) {
+        AHardwareBuffer_Desc desc;
+        memset(&desc, 0, sizeof(desc));
+        desc.width = w;
+        desc.height = h;
+        desc.layers = 1;
+        desc.format = chosen_fmt;
+        desc.usage = chosen_usage;
+
+        AHardwareBuffer *ahb = NULL;
+        if (AHardwareBuffer_allocate(&desc, &ahb) != 0 || ahb == NULL) {
+            ALOGW("AHardwareBuffer_allocate(%ux%u) failed on slot %u", w, h, i);
+            free_ahb_slots_locked(ctx);
+            return false;
+        }
+        AHardwareBuffer_Desc actual;
+        memset(&actual, 0, sizeof(actual));
+        AHardwareBuffer_describe(ahb, &actual);
+        ctx->slots[i].ahb = ahb;
+        ctx->slots[i].stride_pixels = (actual.stride > 0) ? actual.stride : w;
+        ctx->slots[i].format = chosen_fmt;
+        ctx->slots[i].usage = chosen_usage;
+        ctx->slots[i].last_seq = 0;
+    }
+
+    ctx->alloc_w = w;
+    ctx->alloc_h = h;
+    ALOGI("Allocated %u triple-buffered AHardwareBuffers (%ux%u fmt=%u overlay=%d)",
+          DESKTOP_SLOTS, w, h, chosen_fmt,
+          (chosen_usage & AHARDWAREBUFFER_USAGE_COMPOSER_OVERLAY) ? 1 : 0);
+    return true;
+}
+
+static bool ensure_cursor_ahb_locked(EntropicHwcCtx *ctx) {
+    if (ctx->cursor_ahb[0] != NULL && ctx->cursor_ahb[1] != NULL) return true;
+    free_cursor_ahb_locked(ctx);
+
+    uint64_t usage = AHARDWAREBUFFER_USAGE_COMPOSER_OVERLAY |
+                     AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE |
+                     AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN;
+    AHardwareBuffer_Desc desc;
+    memset(&desc, 0, sizeof(desc));
+    desc.width = CURSOR_MAX_DIM;
+    desc.height = CURSOR_MAX_DIM;
+    desc.layers = 1;
+    desc.format = AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM;
+    desc.usage = usage;
+    if (!AHardwareBuffer_isSupported(&desc)) {
+        desc.usage = AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE | AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN;
+    }
+
+    for (uint32_t i = 0; i < CURSOR_SLOTS; i++) {
+        if (AHardwareBuffer_allocate(&desc, &ctx->cursor_ahb[i]) != 0 || !ctx->cursor_ahb[i]) {
+            free_cursor_ahb_locked(ctx);
+            return false;
+        }
+    }
+    return true;
+}
+
+/* Applies cursor_sc hardware overlay geometry at full touch rate (120/240 Hz) */
+static void apply_cursor_geometry_tx_locked(EntropicHwcCtx *ctx, ASurfaceTransaction *tx, AHardwareBuffer *new_buf) {
+    if (!ctx->cursor_sc) return;
+    if (!ctx->cursor_visible || !ctx->cursor_buffer_valid || ctx->cursor_w == 0 || ctx->cursor_h == 0 ||
+        ctx->fb_w == 0 || ctx->fb_h == 0 || ctx->surface_w <= 0 || ctx->surface_h <= 0) {
+        ASurfaceTransaction_setVisibility(tx, ctx->cursor_sc, ASURFACE_TRANSACTION_VISIBILITY_HIDE);
+        return;
+    }
+
+    float sx = (float)ctx->view_w / (float)ctx->fb_w;
+    float sy = (float)ctx->view_h / (float)ctx->fb_h;
+    int32_t cw_px = (int32_t)((float)ctx->cursor_w * sx + 0.5f);
+    int32_t ch_px = (int32_t)((float)ctx->cursor_h * sy + 0.5f);
+    if (cw_px < 1) cw_px = 1;
+    if (ch_px < 1) ch_px = 1;
+
+    int32_t dst_l = ctx->view_left + (int32_t)(((float)ctx->pointer_x - (float)ctx->cursor_xhot) * sx);
+    int32_t dst_t = ctx->view_top  + (int32_t)(((float)ctx->pointer_y - (float)ctx->cursor_yhot) * sy);
+    int32_t dst_r = dst_l + cw_px;
+    int32_t dst_b = dst_t + ch_px;
+
+    int32_t src_l = 0, src_t = 0;
+    int32_t src_r = (int32_t)ctx->cursor_w;
+    int32_t src_b = (int32_t)ctx->cursor_h;
+
+    /* Clip cleanly against [0, surface_w/h] so source & destination rects always remain > 0 */
+    if (dst_l < 0) {
+        int32_t cut = -dst_l;
+        src_l += (cut * (int32_t)ctx->cursor_w) / cw_px;
+        dst_l = 0;
+    }
+    if (dst_t < 0) {
+        int32_t cut = -dst_t;
+        src_t += (cut * (int32_t)ctx->cursor_h) / ch_px;
+        dst_t = 0;
+    }
+    if (dst_r > ctx->surface_w) {
+        int32_t cut = dst_r - ctx->surface_w;
+        src_r -= (cut * (int32_t)ctx->cursor_w) / cw_px;
+        dst_r = ctx->surface_w;
+    }
+    if (dst_b > ctx->surface_h) {
+        int32_t cut = dst_b - ctx->surface_h;
+        src_b -= (cut * (int32_t)ctx->cursor_h) / ch_px;
+        dst_b = ctx->surface_h;
+    }
+
+    if (dst_r <= dst_l || dst_b <= dst_t || src_r <= src_l || src_b <= src_t) {
+        ASurfaceTransaction_setVisibility(tx, ctx->cursor_sc, ASURFACE_TRANSACTION_VISIBILITY_HIDE);
+        return;
+    }
+
+    ARect src_rect = { src_l, src_t, src_r, src_b };
+    ARect dst_rect = { dst_l, dst_t, dst_r, dst_b };
+    if (new_buf != NULL) {
+        ASurfaceTransaction_setBuffer(tx, ctx->cursor_sc, new_buf, -1);
+    }
+    ASurfaceTransaction_setBufferTransparency(tx, ctx->cursor_sc, ASURFACE_TRANSACTION_TRANSPARENCY_TRANSLUCENT);
+    ASurfaceTransaction_setZOrder(tx, ctx->cursor_sc, 10);
+    ASurfaceTransaction_setGeometry(tx, ctx->cursor_sc, &src_rect, &dst_rect, 0);
+    ASurfaceTransaction_setVisibility(tx, ctx->cursor_sc, ASURFACE_TRANSACTION_VISIBILITY_SHOW);
+}
+
+static void upload_cursor_sprite_locked(EntropicHwcCtx *ctx) {
+    if (!ctx->cursor_sc || !ensure_cursor_ahb_locked(ctx)) return;
+
+    uint32_t cw = 12u, ch = 12u, xhot = 0u, yhot = 0u;
+    bool vis = true;
+    const uint8_t *src_rgba = NULL;
+
+    if (ctx->ctrl_map != NULL) {
+        const CtrlHeader *hdr = (const CtrlHeader *)ctx->ctrl_map;
+        if (hdr->magic == CTRL_MAGIC) {
+            uint32_t hw = hdr->cursor_w;
+            uint32_t hh = hdr->cursor_h;
+            vis = (hdr->cursor_visible != 0u);
+            if (vis && hw > 0u && hh > 0u && hw <= CURSOR_MAX_DIM && hh <= CURSOR_MAX_DIM) {
+                cw = hw;
+                ch = hh;
+                xhot = hdr->cursor_xhot;
+                yhot = hdr->cursor_yhot;
+                src_rgba = ctx->ctrl_map + CURSOR_OFFSET;
+            }
+        }
+    }
+
+    int slot = (ctx->cursor_slot + 1) % (int)CURSOR_SLOTS;
+    AHardwareBuffer *ahb = ctx->cursor_ahb[slot];
+    AHardwareBuffer_Planes planes;
+    memset(&planes, 0, sizeof(planes));
+    uint8_t *dst_ptr = NULL;
+    uint32_t dst_stride = CURSOR_MAX_DIM * 4u;
+
+    if (AHardwareBuffer_lockPlanes(ahb, AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN, -1, NULL, &planes) == 0 &&
+        planes.planeCount >= 1 && planes.planes[0].data != NULL) {
+        dst_ptr = (uint8_t *)planes.planes[0].data;
+        if (planes.planes[0].rowStride > 0) dst_stride = planes.planes[0].rowStride;
+    } else {
+        void *vaddr = NULL;
+        AHardwareBuffer_Desc d;
+        AHardwareBuffer_describe(ahb, &d);
+        if (AHardwareBuffer_lock(ahb, AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN, -1, NULL, &vaddr) == 0 && vaddr != NULL) {
+            dst_ptr = (uint8_t *)vaddr;
+            dst_stride = ((d.stride > 0) ? d.stride : CURSOR_MAX_DIM) * 4u;
+        }
+    }
+    if (!dst_ptr) return;
+
+    for (uint32_t y = 0; y < CURSOR_MAX_DIM; y++) {
+        memset(dst_ptr + (size_t)y * dst_stride, 0, CURSOR_MAX_DIM * 4u);
+    }
+
+    if (src_rgba != NULL) {
+        for (uint32_t y = 0; y < ch; y++) {
+            memcpy(dst_ptr + (size_t)y * dst_stride, src_rgba + (size_t)y * cw * 4u, (size_t)cw * 4u);
+        }
+    } else {
+        /* Crisp high-contrast premultiplied hardware fallback pointer */
+        for (uint32_t y = 0; y < 12u; y++) {
+            uint8_t *row = dst_ptr + (size_t)y * dst_stride;
+            for (uint32_t x = 0; x < 12u; x++) {
+                bool inside = (x <= y && y < 10u && x < 8u);
+                bool border = inside && (x == 0u || x == y || y == 9u);
+                if (border) {
+                    row[x * 4u + 0u] = 0u;
+                    row[x * 4u + 1u] = 0u;
+                    row[x * 4u + 2u] = 0u;
+                    row[x * 4u + 3u] = 255u;
+                } else if (inside) {
+                    row[x * 4u + 0u] = 255u;
+                    row[x * 4u + 1u] = 255u;
+                    row[x * 4u + 2u] = 255u;
+                    row[x * 4u + 3u] = 255u;
+                }
+            }
+        }
+    }
+
+    int32_t fence = -1;
+    AHardwareBuffer_unlock(ahb, &fence);
+    if (fence >= 0) {
+        struct pollfd p = { fence, POLLIN, 0 };
+        (void)poll(&p, 1, 8);
+        close(fence);
+    }
+
+    ctx->cursor_slot = slot;
+    ctx->cursor_w = cw;
+    ctx->cursor_h = ch;
+    ctx->cursor_xhot = xhot;
+    ctx->cursor_yhot = yhot;
+    ctx->cursor_visible = vis;
+    ctx->cursor_buffer_valid = true;
+
+    ASurfaceTransaction *tx = ASurfaceTransaction_create();
+    apply_cursor_geometry_tx_locked(ctx, tx, ahb);
+    ASurfaceTransaction_apply(tx);
+    ASurfaceTransaction_delete(tx);
+}
+
+static void release_surface_locked(EntropicHwcCtx *ctx) {
+    if (ctx->desktop_sc || ctx->cursor_sc || ctx->root_sc) {
+        ASurfaceTransaction *tx = ASurfaceTransaction_create();
+        if (ctx->cursor_sc) {
+            ASurfaceTransaction_setVisibility(tx, ctx->cursor_sc, ASURFACE_TRANSACTION_VISIBILITY_HIDE);
+            ASurfaceTransaction_reparent(tx, ctx->cursor_sc, NULL);
+        }
+        if (ctx->desktop_sc) {
+            ASurfaceTransaction_setVisibility(tx, ctx->desktop_sc, ASURFACE_TRANSACTION_VISIBILITY_HIDE);
+            ASurfaceTransaction_reparent(tx, ctx->desktop_sc, NULL);
+        }
+        ASurfaceTransaction_apply(tx);
+        ASurfaceTransaction_delete(tx);
+    }
+    if (ctx->cursor_sc) {
+        ASurfaceControl_release(ctx->cursor_sc);
+        ctx->cursor_sc = NULL;
+    }
+    if (ctx->desktop_sc) {
+        ASurfaceControl_release(ctx->desktop_sc);
+        ctx->desktop_sc = NULL;
+    }
+    if (ctx->root_sc) {
+        ASurfaceControl_release(ctx->root_sc);
+        ctx->root_sc = NULL;
+    }
+    free_ahb_slots_locked(ctx);
+    free_cursor_ahb_locked(ctx);
+    if (ctx->anw) {
+        ANativeWindow_release(ctx->anw);
+        ctx->anw = NULL;
+    }
+    atomic_store_explicit(&ctx->hwc_mode, HWC_MODE_DETACHED, memory_order_release);
+}
+
+/* ==================== FRAME PRESENTATION ENGINE ==================== */
+
+static void record_tile_history_locked(EntropicHwcCtx *ctx, uint64_t seq, const PresentPacket *pkt) {
+    uint32_t idx = ctx->hist_write_idx % TILE_HISTORY_DEPTH;
+    ctx->hist_seqs[idx] = seq;
+    TileSet *ts = &ctx->tile_history[idx];
+    ts->count = 0;
+    uint32_t cnt = (pkt->rect_count <= MAX_DAMAGE_TILES) ? pkt->rect_count : MAX_DAMAGE_TILES;
+    if (cnt == 0) {
+        TileRect full = { 0, 0, (uint16_t)pkt->width, (uint16_t)pkt->height };
+        tileset_add(ts, full, pkt->width, pkt->height);
+    } else {
+        for (uint32_t i = 0; i < cnt; i++) {
+            tileset_add(ts, pkt->rects[i], pkt->width, pkt->height);
+        }
+    }
+    ctx->hist_write_idx++;
+}
+
+static void build_slot_damage_locked(EntropicHwcCtx *ctx, uint64_t target_seq, uint64_t slot_last_seq, TileSet *out) {
+    out->count = 0;
+    if (slot_last_seq == 0 || target_seq <= slot_last_seq || (target_seq - slot_last_seq) > TILE_HISTORY_DEPTH) {
+        TileRect full = { 0, 0, (uint16_t)ctx->fb_w, (uint16_t)ctx->fb_h };
+        tileset_add(out, full, ctx->fb_w, ctx->fb_h);
+        return;
+    }
+    for (uint64_t s = slot_last_seq + 1ull; s <= target_seq; s++) {
+        bool found = false;
+        for (uint32_t h = 0; h < TILE_HISTORY_DEPTH; h++) {
+            if (ctx->hist_seqs[h] == s) {
+                const TileSet *src = &ctx->tile_history[h];
+                for (uint32_t k = 0; k < src->count; k++) {
+                    tileset_add(out, src->tiles[k], ctx->fb_w, ctx->fb_h);
+                }
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
+            out->count = 0;
+            TileRect full = { 0, 0, (uint16_t)ctx->fb_w, (uint16_t)ctx->fb_h };
+            tileset_add(out, full, ctx->fb_w, ctx->fb_h);
+            return;
+        }
+    }
+    if (out->count == 0) {
+        TileRect full = { 0, 0, (uint16_t)ctx->fb_w, (uint16_t)ctx->fb_h };
+        tileset_add(out, full, ctx->fb_w, ctx->fb_h);
+    }
+}
+
+/* Fallback scanout via ANativeWindow_lock if OEM Android 11 gralloc rejects ASurfaceControl */
+static bool present_via_anw_fallback_locked(
+    EntropicHwcCtx *ctx,
+    const uint8_t  *src_pixels,
+    uint32_t        src_stride,
+    uint32_t        src_fmt
+) {
+    if (!ctx->anw) return false;
+    ANativeWindow_setBuffersGeometry(ctx->anw, (int32_t)ctx->fb_w, (int32_t)ctx->fb_h, AHARDWAREBUFFER_FORMAT_R8G8B8X8_UNORM);
+    ANativeWindow_Buffer buf;
+    memset(&buf, 0, sizeof(buf));
+    if (ANativeWindow_lock(ctx->anw, &buf, NULL) != 0 || buf.bits == NULL) return false;
+
+    uint32_t w = ((uint32_t)buf.width < ctx->fb_w) ? (uint32_t)buf.width : ctx->fb_w;
+    uint32_t h = ((uint32_t)buf.height < ctx->fb_h) ? (uint32_t)buf.height : ctx->fb_h;
+    TileRect full = { 0, 0, (uint16_t)w, (uint16_t)h };
+    neon_copy_tile_swizzle((uint8_t *)buf.bits, (uint32_t)buf.stride * 4u, src_pixels, src_stride, full, src_fmt);
+    ANativeWindow_unlockAndPost(ctx->anw);
+    atomic_store_explicit(&ctx->hwc_mode, HWC_MODE_ANW_DIRECT, memory_order_release);
+    return true;
+}
+
+static void apply_desktop_slot_tx_locked(
+    EntropicHwcCtx *ctx,
+    int             slot_idx,
+    uint64_t        seq,
+    const TileSet  *damage,
+    int             acquire_fence_fd,
+    int             hwc_mode_tag
+) {
+    ASurfaceTransaction *tx = ASurfaceTransaction_create();
+    ARect src_rect = { 0, 0, (int32_t)ctx->fb_w, (int32_t)ctx->fb_h };
+    ARect dst_rect = {
+        ctx->view_left,
+        ctx->view_top,
+        ctx->view_left + ctx->view_w,
+        ctx->view_top + ctx->view_h
+    };
+
+    ARect dmg_rects[MAX_DAMAGE_TILES];
+    uint32_t dmg_cnt = (damage->count <= MAX_DAMAGE_TILES) ? damage->count : MAX_DAMAGE_TILES;
+    for (uint32_t i = 0; i < dmg_cnt; i++) {
+        dmg_rects[i].left   = (int32_t)damage->tiles[i].x1;
+        dmg_rects[i].top    = (int32_t)damage->tiles[i].y1;
+        dmg_rects[i].right  = (int32_t)damage->tiles[i].x2;
+        dmg_rects[i].bottom = (int32_t)damage->tiles[i].y2;
+    }
+
+    ASurfaceTransaction_setBuffer(tx, ctx->desktop_sc, ctx->slots[slot_idx].ahb, acquire_fence_fd);
+    if (dmg_cnt > 0) {
+        ASurfaceTransaction_setDamageRegion(tx, ctx->desktop_sc, dmg_rects, dmg_cnt);
+    }
+    ASurfaceTransaction_setGeometry(tx, ctx->desktop_sc, &src_rect, &dst_rect, 0);
+    ASurfaceTransaction_setBufferTransparency(tx, ctx->desktop_sc, ASURFACE_TRANSACTION_TRANSPARENCY_OPAQUE);
+    ASurfaceTransaction_setBufferDataSpace(tx, ctx->desktop_sc, ADATASPACE_SRGB);
+    ASurfaceTransaction_setZOrder(tx, ctx->desktop_sc, 0);
+    ASurfaceTransaction_setVisibility(tx, ctx->desktop_sc, ASURFACE_TRANSACTION_VISIBILITY_SHOW);
+
+    int hz = atomic_load_explicit(&ctx->host_refresh_hz, memory_order_relaxed);
+    if (g_pfn_tx_framerate != NULL && hz >= 30 && hz <= 240) {
+        g_pfn_tx_framerate(tx, ctx->desktop_sc, (float)hz, ANATIVEWINDOW_FRAME_RATE_COMPATIBILITY_DEFAULT);
+    }
+    if (g_pfn_tx_backpressure != NULL) {
+        g_pfn_tx_backpressure(tx, ctx->desktop_sc, false);
+    }
+
+    TxCompleteToken *tok = (TxCompleteToken *)malloc(sizeof(TxCompleteToken));
+    if (tok != NULL) {
+        cb_shared_retain(ctx->cb_shared);
+        tok->shared = ctx->cb_shared;
+        tok->desktop_sc = ctx->desktop_sc;
+        tok->seq = seq;
+        tok->prev_slot = ctx->active_slot;
+        ASurfaceTransaction_setOnComplete(tx, tok, on_surface_tx_complete);
+    }
+
+    ASurfaceTransaction_apply(tx);
+    ASurfaceTransaction_delete(tx);
+
+    ctx->slots[slot_idx].last_seq = seq;
+    ctx->active_slot = slot_idx;
+    ctx->next_slot = (slot_idx + 1) % (int)DESKTOP_SLOTS;
+    atomic_store_explicit(&ctx->latest_seq, seq, memory_order_release);
+    atomic_store_explicit(&ctx->hwc_mode, hwc_mode_tag, memory_order_release);
+}
+
+static void handle_shm_frame_commit(EntropicHwcCtx *ctx, const PresentPacket *pkt) {
+    if (atomic_load_explicit(&ctx->paused, memory_order_acquire)) return;
+    if (!ctx->fb_map || pkt->width == 0 || pkt->height == 0 || pkt->stride < pkt->width * 4u) return;
+    size_t needed = ctx->fb_pixel_off + (size_t)pkt->stride * (size_t)pkt->height;
+    if (needed > ctx->fb_map_len) return;
+    const uint8_t *src_pixels = ctx->fb_map + ctx->fb_pixel_off;
+
+    pthread_mutex_lock(&ctx->surf_mtx);
+    if (ctx->fb_w != pkt->width || ctx->fb_h != pkt->height) {
+        ctx->fb_w = pkt->width;
+        ctx->fb_h = pkt->height;
+        compute_viewport_locked(ctx);
+    }
+    ctx->fb_stride = pkt->stride;
+    ctx->fb_format = pkt->format;
+    record_tile_history_locked(ctx, pkt->seq, pkt);
+
+    if (!ctx->desktop_sc || !ensure_ahb_slots_locked(ctx, pkt->width, pkt->height)) {
+        if (present_via_anw_fallback_locked(ctx, src_pixels, pkt->stride, pkt->format)) {
+            atomic_store_explicit(&ctx->latest_seq, pkt->seq, memory_order_release);
+            pthread_mutex_unlock(&ctx->surf_mtx);
+            send_or_queue_input(ctx, IN_FRAME_ACK, (int32_t)(pkt->seq & 0xFFFFFFFFull), (int32_t)(pkt->seq >> 32), 0);
+            return;
+        }
+        pthread_mutex_unlock(&ctx->surf_mtx);
+        return;
+    }
+
+    int slot = ctx->next_slot;
+    wait_and_consume_slot_fence(ctx->cb_shared, slot);
+
+    TileSet damage;
+    build_slot_damage_locked(ctx, pkt->seq, ctx->slots[slot].last_seq, &damage);
+
+    TileRect lock_bounds = damage.tiles[0];
+    for (uint32_t i = 1; i < damage.count; i++) {
+        lock_bounds = rect_union(lock_bounds, damage.tiles[i]);
+    }
+    ARect lock_rect = {
+        (int32_t)lock_bounds.x1,
+        (int32_t)lock_bounds.y1,
+        (int32_t)lock_bounds.x2,
+        (int32_t)lock_bounds.y2
+    };
+
+    AHardwareBuffer *ahb = ctx->slots[slot].ahb;
+    AHardwareBuffer_Planes planes;
+    memset(&planes, 0, sizeof(planes));
+    uint8_t *dst_base = NULL;
+    uint32_t dst_stride = ctx->slots[slot].stride_pixels * 4u;
+
+    if (AHardwareBuffer_lockPlanes(ahb, AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN, -1, &lock_rect, &planes) == 0 &&
+        planes.planeCount >= 1 && planes.planes[0].data != NULL) {
+        dst_base = (uint8_t *)planes.planes[0].data;
+        if (planes.planes[0].rowStride > 0) dst_stride = planes.planes[0].rowStride;
+    } else {
+        void *vaddr = NULL;
+        if (AHardwareBuffer_lock(ahb, AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN, -1, &lock_rect, &vaddr) == 0 && vaddr != NULL) {
+            dst_base = (uint8_t *)vaddr;
+        }
+    }
+
+    if (!dst_base) {
+        pthread_mutex_unlock(&ctx->surf_mtx);
+        return;
+    }
+
+    for (uint32_t i = 0; i < damage.count; i++) {
+        neon_copy_tile_swizzle(dst_base, dst_stride, src_pixels, pkt->stride, damage.tiles[i], pkt->format);
+    }
+
+    int32_t unlock_fence = -1;
+    AHardwareBuffer_unlock(ahb, &unlock_fence);
+
+    atomic_store_explicit(&ctx->transport_mode, (int)MODE_SHM_DIRECT, memory_order_relaxed);
+    apply_desktop_slot_tx_locked(ctx, slot, pkt->seq, &damage, unlock_fence, HWC_MODE_ASURFACE);
+    pthread_mutex_unlock(&ctx->surf_mtx);
+}
+
+static void handle_dmabuf_frame_commit(EntropicHwcCtx *ctx, const PresentPacket *pkt, int dmabuf_fd) {
+    if (dmabuf_fd < 0) return;
+    if (atomic_load_explicit(&ctx->paused, memory_order_acquire) || pkt->width == 0 || pkt->height == 0) {
+        close(dmabuf_fd);
+        return;
+    }
+
+    pthread_mutex_lock(&ctx->surf_mtx);
+    if (ctx->fb_w != pkt->width || ctx->fb_h != pkt->height) {
+        ctx->fb_w = pkt->width;
+        ctx->fb_h = pkt->height;
+        compute_viewport_locked(ctx);
+    }
+
+    if (!ctx->desktop_sc || !ensure_ahb_slots_locked(ctx, pkt->width, pkt->height)) {
+        pthread_mutex_unlock(&ctx->surf_mtx);
+        close(dmabuf_fd);
+        return;
+    }
+
+    int slot = ctx->next_slot;
+    wait_and_consume_slot_fence(ctx->cb_shared, slot);
+
+    TileSet full_dmg;
+    full_dmg.count = 1;
+    full_dmg.tiles[0].x1 = 0;
+    full_dmg.tiles[0].y1 = 0;
+    full_dmg.tiles[0].x2 = (uint16_t)pkt->width;
+    full_dmg.tiles[0].y2 = (uint16_t)pkt->height;
+
+    int acquire_fence = -1;
+    if (vk_blit_dmabuf_to_slot_locked(ctx, slot, dmabuf_fd, pkt->width, pkt->height, &acquire_fence)) {
+        atomic_store_explicit(&ctx->transport_mode, (int)MODE_DMABUF_GPU, memory_order_relaxed);
+        apply_desktop_slot_tx_locked(ctx, slot, pkt->seq, &full_dmg, acquire_fence, HWC_MODE_VK_DMABUF);
+        pthread_mutex_unlock(&ctx->surf_mtx);
+        close(dmabuf_fd);
+        return;
+    }
+
+    /* Fallback if OEM Vulkan driver lacks VK_EXT_external_memory_dma_buf: direct DMA-BUF mmap + NEON */
+    uint32_t stride = (pkt->stride >= pkt->width * 4u) ? pkt->stride : (pkt->width * 4u);
+    size_t map_sz = (size_t)stride * (size_t)pkt->height;
+    void *dma_map = mmap(NULL, map_sz, PROT_READ, MAP_SHARED, dmabuf_fd, 0);
+    if (dma_map != MAP_FAILED) {
+        AHardwareBuffer *ahb = ctx->slots[slot].ahb;
+        void *vaddr = NULL;
+        if (AHardwareBuffer_lock(ahb, AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN, -1, NULL, &vaddr) == 0 && vaddr != NULL) {
+            neon_copy_tile_swizzle(
+                (uint8_t *)vaddr,
+                ctx->slots[slot].stride_pixels * 4u,
+                (const uint8_t *)dma_map,
+                stride,
+                full_dmg.tiles[0],
+                FMT_BGRX8888);
+            int32_t uf = -1;
+            AHardwareBuffer_unlock(ahb, &uf);
+            atomic_store_explicit(&ctx->transport_mode, (int)MODE_DMABUF_GPU, memory_order_relaxed);
+            apply_desktop_slot_tx_locked(ctx, slot, pkt->seq, &full_dmg, uf, HWC_MODE_ASURFACE);
+        }
+        munmap(dma_map, map_sz);
+    }
+
+    pthread_mutex_unlock(&ctx->surf_mtx);
+    close(dmabuf_fd);
+}
+
+/* ==================== SOCKET & SCM_RIGHTS WORKER THREAD ==================== */
+
+static void unmap_guest_arenas(EntropicHwcCtx *ctx) {
+    if (ctx->fb_map && ctx->fb_map != MAP_FAILED) {
+        munmap(ctx->fb_map, ctx->fb_map_len);
+    }
+    ctx->fb_map = NULL;
+    ctx->fb_map_len = 0;
+    ctx->fb_pixel_off = 0;
+
+    if (ctx->ctrl_map && ctx->ctrl_map != MAP_FAILED) {
+        munmap(ctx->ctrl_map, ctx->ctrl_map_len);
+    }
+    ctx->ctrl_map = NULL;
+    ctx->ctrl_map_len = 0;
+}
+
+static int recv_packet_and_fds(int sock_fd, PresentPacket *out_pkt, int out_fds[2], int *out_fd_cnt) {
+    *out_fd_cnt = 0;
+    uint8_t *dst = (uint8_t *)out_pkt;
+    size_t got = 0;
+
+    while (got < sizeof(*out_pkt)) {
+        struct iovec iov;
+        iov.iov_base = dst + got;
+        iov.iov_len = sizeof(*out_pkt) - got;
+
+        char cbuf[CMSG_SPACE(sizeof(int) * 2)];
+        memset(cbuf, 0, sizeof(cbuf));
+
+        struct msghdr msg;
+        memset(&msg, 0, sizeof(msg));
+        msg.msg_iov = &iov;
+        msg.msg_iovlen = 1;
+        if (got == 0) {
+            msg.msg_control = cbuf;
+            msg.msg_controllen = sizeof(cbuf);
+        }
+
+        ssize_t n = recvmsg(sock_fd, &msg, (got == 0 ? MSG_DONTWAIT : 0) | MSG_CMSG_CLOEXEC);
+        if (n == 0) return 0; /* Peer closed */
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            if (got == 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return -2;
+            return -1;
+        }
+        if (got == 0) {
+            for (struct cmsghdr *cmsg = CMSG_FIRSTHDR(&msg); cmsg != NULL; cmsg = CMSG_NXTHDR(&msg, cmsg)) {
+                if (cmsg->cmsg_level == SOL_SOCKET && cmsg->cmsg_type == SCM_RIGHTS) {
+                    size_t payload = cmsg->cmsg_len - CMSG_LEN(0);
+                    int cnt = (int)(payload / sizeof(int));
+                    if (cnt > 2) cnt = 2;
+                    memcpy(out_fds, CMSG_DATA(cmsg), (size_t)cnt * sizeof(int));
+                    *out_fd_cnt = cnt;
+                    break;
+                }
+            }
+        }
+        got += (size_t)n;
+    }
+    return 1;
+}
+
+static bool map_hello_fds(EntropicHwcCtx *ctx, const PresentPacket *pkt, int fds[2], int fd_cnt) {
+    unmap_guest_arenas(ctx);
+    if (fd_cnt < 2 || fds[0] < 0 || fds[1] < 0) {
+        for (int i = 0; i < fd_cnt; i++) if (fds[i] >= 0) close(fds[i]);
+        return false;
+    }
+    int fb_fd = fds[0];
+    int ctrl_fd = fds[1];
+
+    struct stat cst, fst;
+    if (fstat(ctrl_fd, &cst) != 0 || (size_t)cst.st_size < sizeof(CtrlHeader) ||
+        fstat(fb_fd, &fst) != 0 || fst.st_size <= 0) {
+        close(fb_fd);
+        close(ctrl_fd);
+        return false;
+    }
+
+    size_t clen = ((size_t)cst.st_size < CTRL_TOTAL_BYTES) ? (size_t)cst.st_size : CTRL_TOTAL_BYTES;
+    uint8_t *cmap = (uint8_t *)mmap(NULL, clen, PROT_READ, MAP_SHARED, ctrl_fd, 0);
+    close(ctrl_fd);
+    if (cmap == MAP_FAILED) {
+        close(fb_fd);
+        return false;
+    }
+
+    const CtrlHeader *hdr = (const CtrlHeader *)cmap;
+    if (hdr->magic != CTRL_MAGIC) {
+        munmap(cmap, clen);
+        close(fb_fd);
+        return false;
+    }
+
+    size_t flen = (size_t)fst.st_size;
+    uint8_t *fmap = (uint8_t *)mmap(NULL, flen, PROT_READ, MAP_SHARED, fb_fd, 0);
+    close(fb_fd);
+    if (fmap == MAP_FAILED) {
+        munmap(cmap, clen);
+        return false;
+    }
+
+    ctx->ctrl_map = cmap;
+    ctx->ctrl_map_len = clen;
+    ctx->fb_map = fmap;
+    ctx->fb_map_len = flen;
+    ctx->fb_pixel_off = hdr->pixel_offset;
+
+    pthread_mutex_lock(&ctx->surf_mtx);
+    ctx->fb_w = pkt->width;
+    ctx->fb_h = pkt->height;
+    ctx->fb_stride = pkt->stride;
+    ctx->fb_format = pkt->format;
+    compute_viewport_locked(ctx);
+    upload_cursor_sprite_locked(ctx);
+    pthread_mutex_unlock(&ctx->surf_mtx);
+
+    ALOGI("Mapped zero-disk SCM_RIGHTS guest arena (%ux%u stride=%u pix_off=%zu)",
+          pkt->width, pkt->height, pkt->stride, ctx->fb_pixel_off);
+    return true;
+}
+
+static void *hwc_worker_loop(void *arg) {
+    EntropicHwcCtx *ctx = (EntropicHwcCtx *)arg;
+    uint64_t last_acked_seq = 0ull;
+
+    while (atomic_load_explicit(&ctx->running, memory_order_acquire)) {
+        int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        if (fd < 0) {
+            usleep(200000);
+            continue;
+        }
+        struct sockaddr_un addr;
+        memset(&addr, 0, sizeof(addr));
+        addr.sun_family = AF_UNIX;
+        strncpy(addr.sun_path, ctx->sock_path, sizeof(addr.sun_path) - 1);
+
+        if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+            close(fd);
+            struct pollfd wp = { ctx->wake_efd, POLLIN, 0 };
+            (void)poll(&wp, 1, 150);
+            if (wp.revents & POLLIN) {
+                uint64_t v = 0;
+                ssize_t r = read(ctx->wake_efd, &v, sizeof(v));
+                (void)r;
+            }
+            continue;
+        }
+
+        int fl = fcntl(fd, F_GETFL, 0);
+        if (fl >= 0) fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+
+        pthread_mutex_lock(&ctx->io_mtx);
+        ctx->sock_fd = fd;
+        pthread_mutex_unlock(&ctx->io_mtx);
+        atomic_store_explicit(&ctx->socket_connected, true, memory_order_release);
+
+        int hz = atomic_load_explicit(&ctx->host_refresh_hz, memory_order_relaxed);
+        send_or_queue_input(ctx, IN_HIDE_CURSOR, 1, 0, 0);
+        send_or_queue_input(ctx, IN_SET_REFRESH_HZ, hz, 0, 0);
+        send_or_queue_input(ctx, IN_FULL_REFRESH, 0, 0, 0);
+        flush_queued_inputs(ctx);
+
+        while (atomic_load_explicit(&ctx->running, memory_order_acquire)) {
+            struct pollfd pfds[3];
+            pfds[0].fd = fd;
+            pfds[0].events = POLLIN;
+            pfds[0].revents = 0;
+            pfds[1].fd = ctx->wake_efd;
+            pfds[1].events = POLLIN;
+            pfds[1].revents = 0;
+            pfds[2].fd = ctx->cb_shared->ack_efd;
+            pfds[2].events = POLLIN;
+            pfds[2].revents = 0;
+
+            int pr = poll(pfds, 3, -1);
+            if (pr < 0) {
+                if (errno == EINTR) continue;
+                break;
+            }
+
+            if (pfds[1].revents & POLLIN) {
+                uint64_t v = 0;
+                ssize_t r = read(ctx->wake_efd, &v, sizeof(v));
+                (void)r;
+                if (!atomic_load_explicit(&ctx->running, memory_order_acquire)) break;
+                flush_queued_inputs(ctx);
+            }
+
+            if (pfds[2].revents & POLLIN) {
+                uint64_t v = 0;
+                ssize_t r = read(ctx->cb_shared->ack_efd, &v, sizeof(v));
+                (void)r;
+                uint64_t cseq = 0;
+                pthread_mutex_lock(&ctx->cb_shared->mtx);
+                cseq = ctx->cb_shared->completed_seq;
+                pthread_mutex_unlock(&ctx->cb_shared->mtx);
+                if (cseq > last_acked_seq) {
+                    last_acked_seq = cseq;
+                    send_or_queue_input(
+                        ctx,
+                        IN_FRAME_ACK,
+                        (int32_t)(cseq & 0xFFFFFFFFull),
+                        (int32_t)(cseq >> 32),
+                        0);
+                    flush_queued_inputs(ctx);
+                }
+            }
+
+            if (pfds[0].revents & (POLLIN | POLLHUP | POLLERR)) {
+                bool peer_dead = false;
+                while (atomic_load_explicit(&ctx->running, memory_order_acquire)) {
+                    PresentPacket pkt;
+                    int fds[2] = { -1, -1 };
+                    int fd_cnt = 0;
+                    int rc = recv_packet_and_fds(fd, &pkt, fds, &fd_cnt);
+                    if (rc == -2) break; /* EAGAIN */
+                    if (rc <= 0) {
+                        for (int i = 0; i < fd_cnt; i++) if (fds[i] >= 0) close(fds[i]);
+                        peer_dead = true;
+                        break;
+                    }
+
+                    if (pkt.type == PKT_HELLO_FDS) {
+                        map_hello_fds(ctx, &pkt, fds, fd_cnt);
+                    } else if (pkt.type == PKT_FRAME_COMMIT) {
+                        for (int i = 0; i < fd_cnt; i++) if (fds[i] >= 0) close(fds[i]);
+                        handle_shm_frame_commit(ctx, &pkt);
+                    } else if (pkt.type == PKT_DMABUF_COMMIT) {
+                        int dfd = (fd_cnt >= 1) ? fds[0] : -1;
+                        for (int i = 1; i < fd_cnt; i++) if (fds[i] >= 0) close(fds[i]);
+                        handle_dmabuf_frame_commit(ctx, &pkt, dfd);
+                    } else if (pkt.type == PKT_CURSOR_SHAPE) {
+                        for (int i = 0; i < fd_cnt; i++) if (fds[i] >= 0) close(fds[i]);
+                        pthread_mutex_lock(&ctx->surf_mtx);
+                        upload_cursor_sprite_locked(ctx);
+                        pthread_mutex_unlock(&ctx->surf_mtx);
+                    } else {
+                        for (int i = 0; i < fd_cnt; i++) if (fds[i] >= 0) close(fds[i]);
+                    }
+                }
+                if (peer_dead) break;
+            }
+        }
+
+        atomic_store_explicit(&ctx->socket_connected, false, memory_order_release);
+        pthread_mutex_lock(&ctx->io_mtx);
+        ctx->sock_fd = -1;
+        pthread_mutex_unlock(&ctx->io_mtx);
+        close(fd);
+        unmap_guest_arenas(ctx);
+    }
+    return NULL;
+}
+
+/* ==================== JNI ENTRY POINTS ==================== */
+
+static jlong jni_nativeCreate(JNIEnv *env, jclass clazz, jstring jSockPath, jint initialHz) {
+    (void)clazz;
+    pthread_once(&g_dlsym_once, init_optional_ndk_symbols);
+    if (!jSockPath) return 0;
+
+    const char *cpath = (*env)->GetStringUTFChars(env, jSockPath, NULL);
+    if (!cpath) return 0;
+
+    EntropicHwcCtx *ctx = (EntropicHwcCtx *)calloc(1, sizeof(EntropicHwcCtx));
+    if (!ctx) {
+        (*env)->ReleaseStringUTFChars(env, jSockPath, cpath);
+        return 0;
+    }
+
+    strncpy(ctx->sock_path, cpath, sizeof(ctx->sock_path) - 1);
+    (*env)->ReleaseStringUTFChars(env, jSockPath, cpath);
+
+    ctx->cb_shared = (HwcCallbackShared *)calloc(1, sizeof(HwcCallbackShared));
+    if (!ctx->cb_shared) {
+        free(ctx);
+        return 0;
+    }
+    atomic_init(&ctx->cb_shared->refs, 1);
+    atomic_init(&ctx->cb_shared->alive, true);
+    pthread_mutex_init(&ctx->cb_shared->mtx, NULL);
+    for (uint32_t i = 0; i < DESKTOP_SLOTS; i++) ctx->cb_shared->release_fences[i] = -1;
+    ctx->cb_shared->ack_efd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+
+    ctx->wake_efd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    ctx->sock_fd = -1;
+    ctx->active_slot = -1;
+    ctx->fb_w = 1280;
+    ctx->fb_h = 720;
+    ctx->view_w = 1280;
+    ctx->view_h = 720;
+    ctx->pointer_x = 640;
+    ctx->pointer_y = 360;
+    ctx->cursor_visible = true;
+
+    int hz = (initialHz >= 30 && initialHz <= 240) ? (int)initialHz : 60;
+    atomic_init(&ctx->running, true);
+    atomic_init(&ctx->paused, false);
+    atomic_init(&ctx->socket_connected, false);
+    atomic_init(&ctx->host_refresh_hz, hz);
+    atomic_init(&ctx->transport_mode, (int)MODE_SHM_DIRECT);
+    atomic_init(&ctx->hwc_mode, HWC_MODE_DETACHED);
+    atomic_init(&ctx->latest_seq, 0ull);
+
+    pthread_mutex_init(&ctx->io_mtx, NULL);
+    pthread_mutex_init(&ctx->surf_mtx, NULL);
+
+    if (pthread_create(&ctx->worker_thread, NULL, hwc_worker_loop, ctx) != 0) {
+        if (ctx->wake_efd >= 0) close(ctx->wake_efd);
+        cb_shared_release(ctx->cb_shared);
+        pthread_mutex_destroy(&ctx->io_mtx);
+        pthread_mutex_destroy(&ctx->surf_mtx);
+        free(ctx);
+        return 0;
+    }
+
+    return (jlong)(uintptr_t)ctx;
+}
+
+static void jni_nativeDestroy(JNIEnv *env, jclass clazz, jlong handle) {
+    (void)env;
+    (void)clazz;
+    EntropicHwcCtx *ctx = (EntropicHwcCtx *)(uintptr_t)handle;
+    if (!ctx) return;
+
+    atomic_store_explicit(&ctx->running, false, memory_order_release);
+    atomic_store_explicit(&ctx->cb_shared->alive, false, memory_order_release);
+    if (ctx->wake_efd >= 0) {
+        uint64_t one = 1ull;
+        ssize_t w = write(ctx->wake_efd, &one, sizeof(one));
+        (void)w;
+    }
+    pthread_join(ctx->worker_thread, NULL);
+
+    pthread_mutex_lock(&ctx->surf_mtx);
+    release_surface_locked(ctx);
+    vk_teardown_locked(ctx);
+    pthread_mutex_unlock(&ctx->surf_mtx);
+
+    unmap_guest_arenas(ctx);
+    if (ctx->wake_efd >= 0) close(ctx->wake_efd);
+    cb_shared_release(ctx->cb_shared);
+    pthread_mutex_destroy(&ctx->io_mtx);
+    pthread_mutex_destroy(&ctx->surf_mtx);
+    free(ctx);
+}
+
+static jint jni_nativeAttachSurface(
+    JNIEnv *env,
+    jclass  clazz,
+    jlong   handle,
+    jobject jSurface,
+    jobject jSurfaceControl,
+    jint    width,
+    jint    height,
+    jint    refreshHz
+) {
+    (void)clazz;
+    EntropicHwcCtx *ctx = (EntropicHwcCtx *)(uintptr_t)handle;
+    if (!ctx || !jSurface) return HWC_MODE_DETACHED;
+
+    int hz = (refreshHz >= 30 && refreshHz <= 240) ? (int)refreshHz : 60;
+    atomic_store_explicit(&ctx->host_refresh_hz, hz, memory_order_relaxed);
+
+    ANativeWindow *anw = ANativeWindow_fromSurface(env, jSurface);
+    ASurfaceControl *root_sc = NULL;
+    if (g_pfn_sc_from_java != NULL && jSurfaceControl != NULL) {
+        root_sc = g_pfn_sc_from_java(env, jSurfaceControl);
+    }
+    if (root_sc == NULL && anw != NULL) {
+        root_sc = ASurfaceControl_createFromWindow(anw, "entropic_root");
+    }
+
+    pthread_mutex_lock(&ctx->surf_mtx);
+    release_surface_locked(ctx);
+    ctx->anw = anw;
+    ctx->root_sc = root_sc;
+    ctx->surface_w = (width > 0) ? width : 1;
+    ctx->surface_h = (height > 0) ? height : 1;
+    compute_viewport_locked(ctx);
+
+    int mode = HWC_MODE_DETACHED;
+    if (ctx->root_sc != NULL) {
+        ctx->desktop_sc = ASurfaceControl_create(ctx->root_sc, "entropic_desktop");
+        ctx->cursor_sc = ASurfaceControl_create(ctx->root_sc, "entropic_cursor");
+        if (ctx->desktop_sc != NULL) {
+            mode = HWC_MODE_ASURFACE;
+            atomic_store_explicit(&ctx->hwc_mode, mode, memory_order_release);
+            upload_cursor_sprite_locked(ctx);
+        }
+    }
+    if (mode == HWC_MODE_DETACHED && ctx->anw != NULL) {
+        mode = HWC_MODE_ANW_DIRECT;
+        atomic_store_explicit(&ctx->hwc_mode, mode, memory_order_release);
+    }
+    pthread_mutex_unlock(&ctx->surf_mtx);
+
+    send_or_queue_input(ctx, IN_SET_REFRESH_HZ, hz, 0, 0);
+    send_or_queue_input(ctx, IN_FULL_REFRESH, 0, 0, 0);
+    ALOGI("Attached display surface %dx%d @ %dHz (hwc_mode=%d api34_sc=%d)",
+          (int)width, (int)height, hz, mode, (g_pfn_sc_from_java != NULL && jSurfaceControl != NULL));
+    return (jint)mode;
+}
+
+static void jni_nativeResizeSurface(JNIEnv *env, jclass clazz, jlong handle, jint width, jint height, jint refreshHz) {
+    (void)env;
+    (void)clazz;
+    EntropicHwcCtx *ctx = (EntropicHwcCtx *)(uintptr_t)handle;
+    if (!ctx) return;
+
+    int hz = (refreshHz >= 30 && refreshHz <= 240) ? (int)refreshHz : 60;
+    int prev_hz = atomic_exchange_explicit(&ctx->host_refresh_hz, hz, memory_order_relaxed);
+
+    pthread_mutex_lock(&ctx->surf_mtx);
+    ctx->surface_w = (width > 0) ? width : 1;
+    ctx->surface_h = (height > 0) ? height : 1;
+    compute_viewport_locked(ctx);
+    if (ctx->desktop_sc && ctx->fb_w > 0 && ctx->fb_h > 0) {
+        ASurfaceTransaction *tx = ASurfaceTransaction_create();
+        ARect src_rect = { 0, 0, (int32_t)ctx->fb_w, (int32_t)ctx->fb_h };
+        ARect dst_rect = {
+            ctx->view_left,
+            ctx->view_top,
+            ctx->view_left + ctx->view_w,
+            ctx->view_top + ctx->view_h
+        };
+        ASurfaceTransaction_setGeometry(tx, ctx->desktop_sc, &src_rect, &dst_rect, 0);
+        apply_cursor_geometry_tx_locked(ctx, tx, NULL);
+        ASurfaceTransaction_apply(tx);
+        ASurfaceTransaction_delete(tx);
+    }
+    pthread_mutex_unlock(&ctx->surf_mtx);
+
+    if (hz != prev_hz) {
+        send_or_queue_input(ctx, IN_SET_REFRESH_HZ, hz, 0, 0);
+    }
+    send_or_queue_input(ctx, IN_FULL_REFRESH, 0, 0, 0);
+}
+
+static void jni_nativeDetachSurface(JNIEnv *env, jclass clazz, jlong handle) {
+    (void)env;
+    (void)clazz;
+    EntropicHwcCtx *ctx = (EntropicHwcCtx *)(uintptr_t)handle;
+    if (!ctx) return;
+    pthread_mutex_lock(&ctx->surf_mtx);
+    release_surface_locked(ctx);
+    pthread_mutex_unlock(&ctx->surf_mtx);
+}
+
+static void jni_nativeSetPaused(JNIEnv *env, jclass clazz, jlong handle, jboolean paused) {
+    (void)env;
+    (void)clazz;
+    EntropicHwcCtx *ctx = (EntropicHwcCtx *)(uintptr_t)handle;
+    if (!ctx) return;
+    bool was_paused = atomic_exchange_explicit(&ctx->paused, (bool)paused, memory_order_acq_rel);
+    if (was_paused && !paused) {
+        send_or_queue_input(ctx, IN_FULL_REFRESH, 0, 0, 0);
+    }
+}
+
+static void jni_nativeMoveCursor(JNIEnv *env, jclass clazz, jlong handle, jint fx, jint fy) {
+    (void)env;
+    (void)clazz;
+    EntropicHwcCtx *ctx = (EntropicHwcCtx *)(uintptr_t)handle;
+    if (!ctx) return;
+
+    pthread_mutex_lock(&ctx->surf_mtx);
+    ctx->pointer_x = (int32_t)fx;
+    ctx->pointer_y = (int32_t)fy;
+    if (ctx->cursor_sc && !atomic_load_explicit(&ctx->paused, memory_order_relaxed)) {
+        ASurfaceTransaction *tx = ASurfaceTransaction_create();
+        apply_cursor_geometry_tx_locked(ctx, tx, NULL);
+        ASurfaceTransaction_apply(tx);
+        ASurfaceTransaction_delete(tx);
+    }
+    pthread_mutex_unlock(&ctx->surf_mtx);
+
+    send_or_queue_input(ctx, IN_MOUSE_MOVE, (int32_t)fx, (int32_t)fy, 0);
+}
+
+static void jni_nativeSendInput(JNIEnv *env, jclass clazz, jlong handle, jint type, jint a, jint b) {
+    (void)env;
+    (void)clazz;
+    EntropicHwcCtx *ctx = (EntropicHwcCtx *)(uintptr_t)handle;
+    if (!ctx) return;
+    if ((uint32_t)type == IN_SET_REFRESH_HZ && a >= 30 && a <= 240) {
+        atomic_store_explicit(&ctx->host_refresh_hz, (int)a, memory_order_relaxed);
+    }
+    send_or_queue_input(ctx, (uint32_t)type, (int32_t)a, (int32_t)b, 0);
+}
+
+static void jni_nativePackStats(JNIEnv *env, jclass clazz, jlong handle, jlongArray outArr) {
+    (void)clazz;
+    EntropicHwcCtx *ctx = (EntropicHwcCtx *)(uintptr_t)handle;
+    if (!ctx || !outArr) return;
+    jsize len = (*env)->GetArrayLength(env, outArr);
+    if (len < 12) return;
+
+    jlong vals[12];
+    pthread_mutex_lock(&ctx->surf_mtx);
+    vals[0]  = (jlong)atomic_load_explicit(&ctx->latest_seq, memory_order_acquire);
+    vals[1]  = (jlong)ctx->fb_w;
+    vals[2]  = (jlong)ctx->fb_h;
+    vals[3]  = (jlong)atomic_load_explicit(&ctx->host_refresh_hz, memory_order_relaxed);
+    vals[4]  = (jlong)atomic_load_explicit(&ctx->transport_mode, memory_order_relaxed);
+    vals[5]  = (jlong)atomic_load_explicit(&ctx->hwc_mode, memory_order_acquire);
+    vals[6]  = atomic_load_explicit(&ctx->socket_connected, memory_order_acquire) ? 1 : 0;
+    vals[7]  = (jlong)ctx->view_left;
+    vals[8]  = (jlong)ctx->view_top;
+    vals[9]  = (jlong)ctx->view_w;
+    vals[10] = (jlong)ctx->view_h;
+    vals[11] = ctx->cursor_visible ? 1 : 0;
+    pthread_mutex_unlock(&ctx->surf_mtx);
+
+    (*env)->SetLongArrayRegion(env, outArr, 0, 12, vals);
+}
+
+static const JNINativeMethod k_methods[] = {
+    { "nativeCreate",        "(Ljava/lang/String;I)J",                       (void *)jni_nativeCreate },
+    { "nativeDestroy",       "(J)V",                                         (void *)jni_nativeDestroy },
+    { "nativeAttachSurface", "(JLandroid/view/Surface;Ljava/lang/Object;III)I", (void *)jni_nativeAttachSurface },
+    { "nativeResizeSurface", "(JIII)V",                                      (void *)jni_nativeResizeSurface },
+    { "nativeDetachSurface", "(J)V",                                         (void *)jni_nativeDetachSurface },
+    { "nativeSetPaused",     "(JZ)V",                                        (void *)jni_nativeSetPaused },
+    { "nativeMoveCursor",    "(JII)V",                                       (void *)jni_nativeMoveCursor },
+    { "nativeSendInput",     "(JIII)V",                                      (void *)jni_nativeSendInput },
+    { "nativePackStats",     "(J[J)V",                                       (void *)jni_nativePackStats },
+};
+
+JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *vm, void *reserved) {
+    (void)reserved;
+    JNIEnv *env = NULL;
+    if ((*vm)->GetEnv(vm, (void **)&env, JNI_VERSION_1_6) != JNI_OK || !env) {
+        return JNI_ERR;
+    }
+    jclass cls = (*env)->FindClass(env, "com/entropic/linux/runtime/EntropicHwcNative");
+    if (!cls) return JNI_ERR;
+    if ((*env)->RegisterNatives(env, cls, k_methods, (jint)(sizeof(k_methods) / sizeof(k_methods[0]))) != 0) {
+        return JNI_ERR;
+    }
+    return JNI_VERSION_1_6;
+}

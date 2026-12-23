@@ -146,7 +146,7 @@ class OnboardingActivity : AppCompatActivity() {
             badge = "RECOMMENDED",
             badgeColor = "#10B981",
             title = "Quick Setup",
-            detail = "Trackpad glide cursor, 4-finger bonk keyboard, 30->60 hardware pacing, and default /sdcard access.",
+            detail = "Trackpad glide cursor, 4-finger bonk keyboard, native-Hz HWC direct scanout, and default /sdcard access.",
             accentHex = "#00E5FF"
         ) {
             deepMode = false

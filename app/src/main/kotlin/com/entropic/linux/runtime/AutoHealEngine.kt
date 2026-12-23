@@ -63,9 +63,9 @@ data class ProposedSetup(
 ) {
     val tierHeadline: String
         get() = when {
-            launchMode == LaunchMode.HEADLESS_WEB -> "Browser Mode"
-            gpuPipe == GpuPipe.FREEDRENO -> "Top Tier — Adreno Direct Graphics"
-            gpuPipe == GpuPipe.TURNIP_ZINK -> "Top Tier — Adreno Vulkan Graphics"
+            launchMode == LaunchMode.HEADLESS_WEB -> "Hardware WebView Mode"
+            gpuPipe == GpuPipe.TURNIP_ZINK -> "Top Tier — Turnip Vulkan + Zink"
+            gpuPipe == GpuPipe.FREEDRENO -> "High Tier — Adreno Direct GL"
             gpuPipe == GpuPipe.PANVK_ZINK -> "Hardware Tier — Mali Vulkan Graphics"
             gpuPipe == GpuPipe.VENUS_ZINK -> "Hardware Tier — Universal Vulkan"
             gpuPipe == GpuPipe.VIRGL -> "Hardware Tier — Universal 3D"

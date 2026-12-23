@@ -129,6 +129,13 @@ fi
 
 export QT_X11_NO_MITSHM=0
 export GDK_BACKEND=x11
+export MESA_VK_WSI_PRESENT_MODE="${MESA_VK_WSI_PRESENT_MODE:-mailbox}"
+if [ -f /usr/local/lib/libentropic_shm.so ]; then
+    case ":${LD_PRELOAD:-}:" in
+        *:/usr/local/lib/libentropic_shm.so:*) ;;
+        *) export LD_PRELOAD="/usr/local/lib/libentropic_shm.so${LD_PRELOAD:+:${LD_PRELOAD}}" ;;
+    esac
+fi
 EOF
 chmod 0644 /etc/profile.d/entropic-hw.sh
 

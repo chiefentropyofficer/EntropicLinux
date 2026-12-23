@@ -78,7 +78,7 @@ class PrefsStore(private val context: Context) {
         )
 
         val pipeWire = d.optString("gpu_pipe", "")
-            .ifBlank { d.optString("gpu_backend", GpuPipe.FREEDRENO.wireValue) }
+            .ifBlank { d.optString("gpu_backend", GpuPipe.TURNIP_ZINK.wireValue) }
         val latchedWire = d.optString("latched_pipe", "")
         val demotedSet = buildSet {
             val arr = d.optJSONArray("demoted_pipes")

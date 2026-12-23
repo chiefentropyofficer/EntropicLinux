@@ -118,42 +118,48 @@ class GpuLadderResolver(
         val env = linkedMapOf<String, String>()
 
         when (effectivePipe) {
+            GpuPipe.TURNIP_ZINK -> {
+                // Rung 1: Direct KGSL Turnip Vulkan + Zink OpenGL 4.6.
+                // Never force TU_DEBUG=gmem (keeps SysMem bypass enabled for fast 2D/UI/Kopper passes).
+                env["MESA_LOADER_DRIVER_OVERRIDE"] = "zink"
+                env["GALLIUM_DRIVER"] = "zink"
+                env["TU_DEBUG"] = "noconform"
+                env["ZINK_DESCRIPTORS"] = "lazy"
+                env["MESA_VK_WSI_PRESENT_MODE"] = "mailbox"
+                env["MESA_VK_WSI_DEBUG"] = "sw"
+                if (caps.oemProfile == OemProfile.SAMSUNG) {
+                    env["FD_DEV_FEATURES"] = "enable_tp_ubwc_flag_hint=1"
+                }
+                applyVaultPaths(env, abiKey, "kgsl", listOf("freedreno", "turnip"))
+            }
             GpuPipe.FREEDRENO -> {
                 env["MESA_LOADER_DRIVER_OVERRIDE"] = "kgsl"
                 env["GALLIUM_DRIVER"] = "freedreno"
+                env["MESA_GLTHREAD"] = "true"
                 applyVaultPaths(env, abiKey, "kgsl", listOf("freedreno"))
-            }
-            GpuPipe.TURNIP_ZINK -> {
-                // Force Mesa DRI loader to zink_dri.so so OpenGL routes through Turnip Vulkan
-                env["MESA_LOADER_DRIVER_OVERRIDE"] = "zink"
-                env["GALLIUM_DRIVER"] = "zink"
-                env["TU_DEBUG"] = "gmem,noconform"
-                if (cfg.vkWsiSoftwarePresent) {
-                    env["MESA_VK_WSI_DEBUG"] = "sw"
-                }
-                applyVaultPaths(env, abiKey, "kgsl", listOf("freedreno", "turnip"))
             }
             GpuPipe.PANVK_ZINK -> {
                 env["MESA_LOADER_DRIVER_OVERRIDE"] = "zink"
                 env["GALLIUM_DRIVER"] = "zink"
-                if (cfg.vkWsiSoftwarePresent) {
-                    env["MESA_VK_WSI_DEBUG"] = "sw"
-                }
+                env["ZINK_DESCRIPTORS"] = "lazy"
+                env["MESA_VK_WSI_PRESENT_MODE"] = "mailbox"
+                env["MESA_VK_WSI_DEBUG"] = "sw"
                 applyVaultPaths(env, abiKey, "panvk", listOf("panfrost", "panvk"))
             }
             GpuPipe.VENUS_ZINK -> {
                 env["MESA_LOADER_DRIVER_OVERRIDE"] = "zink"
                 env["GALLIUM_DRIVER"] = "zink"
+                env["ZINK_DESCRIPTORS"] = "lazy"
+                env["MESA_VK_WSI_PRESENT_MODE"] = "mailbox"
+                env["MESA_VK_WSI_DEBUG"] = "sw"
                 env["VTEST_SOCKET_NAME"] = "/tmp/entropic/.virgl_test"
                 env["VK_ICD_FILENAMES"] = "/usr/share/vulkan/icd.d/virtio_icd.aarch64.json"
                 env["VK_DRIVER_FILES"] = "/usr/share/vulkan/icd.d/virtio_icd.aarch64.json"
-                if (cfg.vkWsiSoftwarePresent) {
-                    env["MESA_VK_WSI_DEBUG"] = "sw"
-                }
             }
             GpuPipe.VIRGL -> {
                 env["GALLIUM_DRIVER"] = "virpipe"
                 env["MESA_GL_VERSION_OVERRIDE"] = "4.3COMPAT"
+                env["MESA_GLTHREAD"] = "true"
                 env["VTEST_SOCKET_NAME"] = "/tmp/entropic/.virgl_test"
             }
             GpuPipe.SOFTWARE -> {
@@ -161,7 +167,7 @@ class GpuLadderResolver(
                 env["GALLIUM_DRIVER"] = "llvmpipe"
                 env["GSK_RENDERER"] = "cairo"
                 env["QT_QUICK_BACKEND"] = "software"
-                env["LP_NUM_THREADS"] = caps.perfCoreCount.coerceIn(1, 4).toString()
+                env["LP_NUM_THREADS"] = caps.perfCoreCount.coerceIn(1, 6).toString()
             }
         }
 

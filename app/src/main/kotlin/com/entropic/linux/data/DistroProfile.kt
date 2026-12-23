@@ -52,8 +52,8 @@ enum class GpuPipe(
     val vaultId: String?,
     val requiresVirglDaemon: Boolean
 ) {
-    FREEDRENO("freedreno", "Adreno Direct Graphics", "Freedreno GL (KGSL)", 1, "kgsl", false),
-    TURNIP_ZINK("turnip_zink", "Adreno Vulkan Graphics", "Turnip Vulkan + Zink (KGSL)", 2, "kgsl", false),
+    TURNIP_ZINK("turnip_zink", "Adreno Vulkan + Zink", "Turnip Vulkan + Zink (KGSL)", 1, "kgsl", false),
+    FREEDRENO("freedreno", "Adreno Direct GL", "Freedreno GL (KGSL)", 2, "kgsl", false),
     PANVK_ZINK("panvk_zink", "Mali Vulkan Graphics", "PanVK + Zink (Mali)", 3, "panvk", false),
     VENUS_ZINK("venus_zink", "Universal Vulkan Bridge", "Venus + Zink (vtest)", 4, null, true),
     VIRGL("virgl", "Universal 3D Bridge", "VirGL virpipe (vtest)", 5, null, true),
@@ -61,7 +61,7 @@ enum class GpuPipe(
 
     companion object {
         fun fromWire(value: String?): GpuPipe {
-            if (value.isNullOrBlank()) return FREEDRENO
+            if (value.isNullOrBlank()) return TURNIP_ZINK
             if (value.equals("turnip_gmem", ignoreCase = true)) return TURNIP_ZINK
             return entries.firstOrNull { it.wireValue.equals(value, ignoreCase = true) } ?: SOFTWARE
         }
@@ -118,7 +118,7 @@ data class DistroRuntimeConfig(
     val uprootVerified: Boolean = false,
     val useOverlayUpper: Boolean = true,
     val deFlavor: DesktopFlavor = DesktopFlavor.XFCE,
-    val gpuPipe: GpuPipe = GpuPipe.FREEDRENO,
+    val gpuPipe: GpuPipe = GpuPipe.TURNIP_ZINK,
     val gpuAutoSelect: Boolean = true,
     val latchedPipe: GpuPipe? = null,
     val demotedPipes: Set<GpuPipe> = emptySet(),
