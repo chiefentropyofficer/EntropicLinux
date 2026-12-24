@@ -1732,7 +1732,7 @@ class EntropicSessionService : Service() {
             runCatching { p.destroy() }
             val deadline = System.currentTimeMillis() + 600L
             while (p.isAlive && System.currentTimeMillis() < deadline) {
-                runCatching { Thread.sleep(50L) }
+                try { Thread.sleep(50L) } catch (_: InterruptedException) { Thread.currentThread().interrupt(); break }
             }
             if (p.isAlive) runCatching { p.destroyForcibly() }
         }

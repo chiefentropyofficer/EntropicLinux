@@ -209,8 +209,9 @@ object DistroIconCustomizer {
                 putExtra(com.entropic.linux.EntropicContracts.EXTRA_DISTRO_ID, def.id)
                 addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
             }
-            val iconCompat = if (selectedBitmap != null) {
-                androidx.core.graphics.drawable.IconCompat.createWithBitmap(selectedBitmap!!)
+            val pinBmp = selectedBitmap
+            val iconCompat = if (pinBmp != null) {
+                androidx.core.graphics.drawable.IconCompat.createWithBitmap(pinBmp)
             } else {
                 androidx.core.graphics.drawable.IconCompat.createWithResource(activity, def.iconResId)
             }
@@ -258,11 +259,14 @@ object DistroIconCustomizer {
             val label = nameInput.text.toString().trim().ifBlank { def.displayName }
             if (resetToDefault) {
                 runCatching { iconFile.delete() }
-            } else if (selectedBitmap != null) {
-                runCatching {
-                    iconFile.parentFile?.mkdirs()
-                    FileOutputStream(iconFile).use { fos ->
-                        selectedBitmap!!.compress(Bitmap.CompressFormat.PNG, 100, fos)
+            } else {
+                val saveBmp = selectedBitmap
+                if (saveBmp != null) {
+                    runCatching {
+                        iconFile.parentFile?.mkdirs()
+                        FileOutputStream(iconFile).use { fos ->
+                            saveBmp.compress(Bitmap.CompressFormat.PNG, 100, fos)
+                        }
                     }
                 }
             }

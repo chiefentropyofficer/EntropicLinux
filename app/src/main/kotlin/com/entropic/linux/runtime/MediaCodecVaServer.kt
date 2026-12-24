@@ -171,13 +171,14 @@ class MediaCodecVaServer(private val context: Context) {
     private fun configureDecoder(mime: String, width: Int, height: Int): MediaCodec? {
         var decoder: MediaCodec? = null
         return runCatching {
-            decoder = MediaCodec.createDecoderByType(mime)
+            val dec = MediaCodec.createDecoderByType(mime)
+            decoder = dec
             val format = MediaFormat.createVideoFormat(mime, width, height).apply {
                 setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible)
                 setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
             }
-            decoder!!.configure(format, null, null, 0)
-            decoder
+            dec.configure(format, null, null, 0)
+            dec
         }.getOrElse {
             runCatching { decoder?.release() }
             null
@@ -187,7 +188,8 @@ class MediaCodecVaServer(private val context: Context) {
     private fun configureEncoder(mime: String, width: Int, height: Int): MediaCodec? {
         var encoder: MediaCodec? = null
         return runCatching {
-            encoder = MediaCodec.createEncoderByType(mime)
+            val enc = MediaCodec.createEncoderByType(mime)
+            encoder = enc
             val bitrate = (width * height * 6).coerceIn(2_000_000, 24_000_000)
             val format = MediaFormat.createVideoFormat(mime, width, height).apply {
                 setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420SemiPlanar)
@@ -195,8 +197,8 @@ class MediaCodecVaServer(private val context: Context) {
                 setInteger(MediaFormat.KEY_FRAME_RATE, 30)
                 setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2)
             }
-            encoder!!.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-            encoder
+            enc.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+            enc
         }.getOrElse {
             runCatching { encoder?.release() }
             null

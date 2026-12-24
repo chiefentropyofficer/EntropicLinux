@@ -257,7 +257,11 @@ class GpuLadderResolver(
                 onLog("[VTEST] Ready (venus=$venusMode) at ${vtestSocketFile.name}")
                 return true
             }
-            Thread.sleep(40L)
+            try { Thread.sleep(40L) } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+                stopVirglDaemonLocked()
+                return false
+            }
         }
 
         onLog("[VTEST:WARN] Socket did not appear within ${timeoutMs}ms (venus=$venusMode).")
