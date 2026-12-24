@@ -54,15 +54,12 @@ class DistroLaunchTrampolineActivity : Activity() {
             }
         }
 
-        val safeGraphics = intent.getBooleanExtra(EntropicContracts.EXTRA_SAFE_GRAPHICS, false)
-        val forceProot = intent.getBooleanExtra(EntropicContracts.EXTRA_FORCE_PROOT, false)
+        val isInternalCaller = callingPackage == packageName
+        val safeGraphics = if (isInternalCaller) intent.getBooleanExtra(EntropicContracts.EXTRA_SAFE_GRAPHICS, false) else false
+        val forceProot = if (isInternalCaller) intent.getBooleanExtra(EntropicContracts.EXTRA_FORCE_PROOT, false) else false
         val targetMode = cfg.launchMode
 
         prefs.updateGlobalSettings { it.copy(activeDistroId = distroId) }
-        runCatching {
-            File(EntropicContracts.entropicRuntimeDir(this), EntropicContracts.FILE_SESSION_PHASE)
-                .writeText("${EntropicSessionService.PHASE_BOOTING}\n")
-        }
 
         val serviceIntent = Intent(this, EntropicSessionService::class.java).apply {
             action = EntropicContracts.ACTION_START_SESSION
@@ -84,9 +81,11 @@ class DistroLaunchTrampolineActivity : Activity() {
     }
 
     private fun resolveTargetDistroId(catalog: DistroCatalog): String? {
-        intent.getStringExtra(EntropicContracts.EXTRA_DISTRO_ID)
-            ?.takeIf { it.isNotBlank() }
-            ?.let { return it }
+        if (callingPackage == packageName) {
+            intent.getStringExtra(EntropicContracts.EXTRA_DISTRO_ID)
+                ?.takeIf { it.isNotBlank() }
+                ?.let { return it }
+        }
 
         // Primary alias match: immune to OEM getActivityInfo resolving target instead of alias
         val launchedClass = intent.component?.className ?: componentName.className

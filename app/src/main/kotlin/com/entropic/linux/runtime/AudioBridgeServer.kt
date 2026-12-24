@@ -4,8 +4,10 @@ import android.content.Context
 import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioTrack
+import android.system.ErrnoException
 import android.system.Os
 import android.system.OsConstants
+import android.system.StructPollfd
 import com.entropic.linux.EntropicContracts
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -13,7 +15,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.io.File
-import java.io.FileInputStream
+import java.io.FileDescriptor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -22,6 +24,7 @@ class AudioBridgeServer(
     @Suppress("UNUSED_PARAMETER") private val supervisor: ContainerSupervisor
 ) {
     private val running = AtomicBoolean(false)
+    private val trackLock = Any()
     private var readerJob: Job? = null
     private var audioTrack: AudioTrack? = null
 
@@ -79,28 +82,68 @@ class AudioBridgeServer(
             return
         }
 
-        audioTrack = track
+        synchronized(trackLock) { audioTrack = track }
         running.set(true)
-        onLog("[AUDIO] Listening on ${fifoFile.name} (48kHz stereo, ${bufferMs}ms buffer)")
+        val targetPath = fifoFile.absolutePath
+        onLog("[AUDIO] Listening on ${fifoFile.name} (48kHz stereo, ${bufferMs}ms buffer, non-blocking)")
 
         readerJob = scope.launch(Dispatchers.IO) {
             val chunk = ByteArray(4096)
-            while (isActive && running.get()) {
-                try {
-                    FileInputStream(fifoFile).use { fis ->
-                        track.play()
-                        while (isActive && running.get()) {
-                            val n = fis.read(chunk)
-                            if (n <= 0) break
-                            track.write(chunk, 0, n, AudioTrack.WRITE_BLOCKING)
+            var fd: FileDescriptor? = null
+            var playing = false
+            try {
+                // O_RDWR | O_NONBLOCK opens FIFO immediately without blocking and avoids EOF spin when idle
+                fd = Os.open(targetPath, OsConstants.O_RDWR or OsConstants.O_NONBLOCK, 0)
+                val pfd = arrayOf(StructPollfd().apply {
+                    this.fd = fd
+                    events = OsConstants.POLLIN.toShort()
+                })
+                while (isActive && running.get()) {
+                    pfd[0].revents = 0
+                    val ready = try {
+                        Os.poll(pfd, 200)
+                    } catch (e: ErrnoException) {
+                        if (e.errno == OsConstants.EINTR) continue else break
+                    }
+                    if (!running.get()) break
+                    if (ready <= 0) {
+                        if (playing) {
+                            synchronized(trackLock) {
+                                runCatching { audioTrack?.pause(); audioTrack?.flush() }
+                            }
+                            playing = false
+                        }
+                        continue
+                    }
+                    if ((pfd[0].revents.toInt() and OsConstants.POLLIN) != 0) {
+                        val n = try {
+                            Os.read(fd, chunk, 0, chunk.size)
+                        } catch (e: ErrnoException) {
+                            if (e.errno == OsConstants.EAGAIN || e.errno == OsConstants.EINTR) 0 else -1
+                        }
+                        if (n < 0) break
+                        if (n > 0) {
+                            synchronized(trackLock) {
+                                val t = audioTrack
+                                if (t != null && running.get()) {
+                                    if (!playing) {
+                                        runCatching { t.play() }
+                                        playing = true
+                                    }
+                                    runCatching { t.write(chunk, 0, n, AudioTrack.WRITE_NON_BLOCKING) }
+                                }
+                            }
                         }
                     }
-                    runCatching { track.pause(); track.flush() }
-                } catch (err: Throwable) {
-                    if (running.get()) {
-                        onLog("[AUDIO:WARN] FIFO stream reset: ${err.message}")
-                        Thread.sleep(250L)
-                    }
+                }
+            } catch (err: Throwable) {
+                if (running.get()) {
+                    onLog("[AUDIO:WARN] FIFO audio loop ended: ${err.message}")
+                }
+            } finally {
+                if (fd != null) runCatching { Os.close(fd) }
+                synchronized(trackLock) {
+                    runCatching { audioTrack?.pause(); audioTrack?.flush() }
                 }
             }
         }
@@ -110,12 +153,14 @@ class AudioBridgeServer(
         running.set(false)
         readerJob?.cancel()
         readerJob = null
-        runCatching {
-            audioTrack?.pause()
-            audioTrack?.flush()
-            audioTrack?.release()
+        synchronized(trackLock) {
+            runCatching {
+                audioTrack?.pause()
+                audioTrack?.flush()
+                audioTrack?.release()
+            }
+            audioTrack = null
         }
-        audioTrack = null
     }
 
     companion object {

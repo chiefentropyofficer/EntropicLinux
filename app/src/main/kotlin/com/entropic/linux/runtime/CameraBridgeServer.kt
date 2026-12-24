@@ -112,9 +112,13 @@ class CameraBridgeServer(private val context: Context) {
         runCatching { bindSocket?.close() }
         serverSocket = null
         bindSocket = null
-        runCatching { socketFile.delete() }
-        acceptThread?.interrupt()
+        val prev = acceptThread
         acceptThread = null
+        prev?.interrupt()
+        if (prev != null && prev != Thread.currentThread()) {
+            runCatching { prev.join(350L) }
+        }
+        runCatching { socketFile.delete() }
         runCatching { camThread?.quitSafely() }
         camThread = null
         camHandler = null
@@ -159,6 +163,7 @@ class CameraBridgeServer(private val context: Context) {
             val ls = LocalSocket(LocalSocket.SOCKET_STREAM)
             ls.bind(LocalSocketAddress(sockFile.absolutePath, LocalSocketAddress.Namespace.FILESYSTEM))
             runCatching { Os.chmod(sockFile.absolutePath, 0x1B6) }
+            Os.listen(ls.fileDescriptor, 16)
             bindSocket = ls
             val srv = LocalServerSocket(ls.fileDescriptor)
             serverSocket = srv

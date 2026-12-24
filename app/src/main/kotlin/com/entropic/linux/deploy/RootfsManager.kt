@@ -373,10 +373,11 @@ class RootfsManager(
                 onLog("[WIPE:WARN] Stop the active :session before wiping a distro.")
                 return@withContext false
             }
-            onLog("[WIPE] Removing rootfs, overlay, and scratch for ${distro.displayName}...")
+            onLog("[WIPE] Removing rootfs, overlay, hydrant state, and scratch for ${distro.displayName}...")
             EntropicContracts.distroRootDir(context, distro.id).deleteRecursively()
             EntropicContracts.distroStagingDir(context, distro.id).deleteRecursively()
             EntropicContracts.scratchDir(context, distro.id).deleteRecursively()
+            EntropicContracts.nodeBaseDir(context, distro.id).deleteRecursively()
 
             prefs.updateDistroConfig(distro.id, distro.defaultDe) {
                 it.copy(
@@ -391,6 +392,90 @@ class RootfsManager(
             }
             aliasManager.syncAllAliases()
             onLog("[WIPE] Completed cleanly for ${distro.displayName} (shared GPU vaults preserved).")
+            true
+        }
+
+    fun snapshotFileFor(distroId: String): File {
+        val dir = File("/sdcard/Download/EntropicLinux").apply { mkdirs() }
+        return File(dir, "${distroId}-snapshot.tar.gz")
+    }
+
+    suspend fun exportDistroSnapshot(distro: DistroDefinition, onLog: (String) -> Unit): File? =
+        withContext(Dispatchers.IO) {
+            if (EntropicContracts.isSessionLive(context)) {
+                onLog("[SNAPSHOT:WARN] Stop active desktop sessions before exporting a clean snapshot.")
+                return@withContext null
+            }
+            val baseDir = EntropicContracts.distroBaseDir(context, distro.id)
+            if (!EntropicContracts.isDistroFilesystemReady(context, distro.id)) {
+                onLog("[SNAPSHOT:ERR] ${distro.displayName} is not installed.")
+                return@withContext null
+            }
+            val outFile = snapshotFileFor(distro.id)
+            val tmpFile = File(outFile.parentFile, "${outFile.name}.part")
+            tmpFile.delete()
+            onLog("[SNAPSHOT] Archiving ${distro.displayName} -> ${outFile.absolutePath} ...")
+            val cmd = listOf(
+                supervisor.bsdtarBin.absolutePath,
+                "-czf", tmpFile.absolutePath,
+                "-C", baseDir.absolutePath,
+                "."
+            )
+            val rc = runCatching {
+                val proc = ProcessBuilder(cmd).redirectErrorStream(true).start()
+                proc.inputStream.bufferedReader().forEachLine { line ->
+                    if (line.isNotBlank()) onLog("[SNAPSHOT] $line")
+                }
+                proc.waitFor()
+            }.getOrDefault(-1)
+            if (rc == 0 && tmpFile.isFile && tmpFile.length() > 1024L && tmpFile.renameTo(outFile)) {
+                onLog("[SNAPSHOT] Backup saved (${outFile.length() / (1024L * 1024L)} MB): ${outFile.absolutePath}")
+                outFile
+            } else {
+                tmpFile.delete()
+                onLog("[SNAPSHOT:ERR] Backup failed (exit=$rc). Check storage permissions & free space.")
+                null
+            }
+        }
+
+    suspend fun importDistroSnapshot(distro: DistroDefinition, onLog: (String) -> Unit): Boolean =
+        withContext(Dispatchers.IO) {
+            if (EntropicContracts.isSessionLive(context)) {
+                onLog("[SNAPSHOT:WARN] Stop active desktop sessions before restoring a snapshot.")
+                return@withContext false
+            }
+            val srcFile = snapshotFileFor(distro.id)
+            if (!srcFile.isFile || srcFile.length() < 1024L) {
+                onLog("[SNAPSHOT:ERR] No backup found at ${srcFile.absolutePath}")
+                return@withContext false
+            }
+            val stagingDir = EntropicContracts.distroStagingDir(context, distro.id)
+            val baseDir = EntropicContracts.distroBaseDir(context, distro.id)
+            if (stagingDir.exists()) stagingDir.deleteRecursively()
+            stagingDir.mkdirs()
+            onLog("[SNAPSHOT] Restoring ${srcFile.name} (${srcFile.length() / (1024L * 1024L)} MB) into staging...")
+            val rc = extractWithBsdtar(srcFile, stagingDir, onLog)
+            if (rc != 0 || !File(stagingDir, "etc/entropic/profile.conf").isFile) {
+                stagingDir.deleteRecursively()
+                onLog("[SNAPSHOT:ERR] Restore failed or archive missing etc/entropic/profile.conf (exit=$rc).")
+                return@withContext false
+            }
+            val oldBackup = File(EntropicContracts.distroRootDir(context, distro.id), "base.old")
+            if (oldBackup.exists()) oldBackup.deleteRecursively()
+            baseDir.parentFile?.mkdirs()
+            if (baseDir.exists()) baseDir.renameTo(oldBackup)
+            if (!stagingDir.renameTo(baseDir)) {
+                if (oldBackup.exists()) oldBackup.renameTo(baseDir)
+                onLog("[SNAPSHOT:ERR] Failed to promote restored rootfs atomically.")
+                return@withContext false
+            }
+            oldBackup.deleteRecursively()
+            EntropicContracts.nodeBaseDir(context, distro.id).deleteRecursively()
+            prefs.updateDistroConfig(distro.id, distro.defaultDe) {
+                it.copy(isDeployed = true, aliasEnabled = true, lastError = "")
+            }
+            aliasManager.syncAllAliases()
+            onLog("[SNAPSHOT] Restored ${distro.displayName} cleanly.")
             true
         }
 

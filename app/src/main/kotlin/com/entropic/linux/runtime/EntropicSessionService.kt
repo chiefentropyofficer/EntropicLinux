@@ -182,6 +182,7 @@ class EntropicSessionService : Service() {
                 val id = intent.getStringExtra(EntropicContracts.EXTRA_DISTRO_ID)
                     ?.takeIf { it.isNotBlank() }
                     ?: attachedDistroId
+                val restartNow = intent.getBooleanExtra(EntropicContracts.EXTRA_RESTART_NOW, false)
                 if (!id.isNullOrBlank()) {
                     val node = nodes[id]
                     val def = catalog.findById(id)
@@ -197,7 +198,21 @@ class EntropicSessionService : Service() {
                         ladderResolver = supervisor.ladderResolver,
                         distroId = id
                     )
-                    logLine("[SESSION] Updated display settings for $id (${cfg.displayWidth}x${cfg.displayHeight} @ ${cfg.displayDpi}dpi)")
+                    logLine("[SESSION] Updated display settings for $id (${cfg.displayWidth}x${cfg.displayHeight} @ ${cfg.displayDpi}dpi, restart=$restartNow)")
+                    if (restartNow && node != null) {
+                        val mode = node.launchMode
+                        val safeGfx = (pipe == GpuPipe.SOFTWARE)
+                        synchronized(valveLock) {
+                            teardownNodeProcessOnly(node)
+                            nodes.remove(id, node)
+                            scrubHydrantLocks(id)
+                            if (attachedDistroId == id) {
+                                unplugHosesLocked()
+                                attachedDistroId = null
+                            }
+                        }
+                        openValveAndAttach(id, safeGraphics = safeGfx, forceProot = false, modeOverride = mode)
+                    }
                 }
                 return START_STICKY
             }
@@ -218,15 +233,25 @@ class EntropicSessionService : Service() {
                 openValveAndAttach(distroId, safeGraphics = true, forceProot = true, modeOverride = LaunchMode.DESKTOP)
                 return START_STICKY
             }
-            EntropicContracts.ACTION_START_SESSION, null -> {
-                val distroId = intent?.getStringExtra(EntropicContracts.EXTRA_DISTRO_ID)
+            EntropicContracts.ACTION_START_SESSION -> {
+                val distroId = intent.getStringExtra(EntropicContracts.EXTRA_DISTRO_ID)
                     ?: prefs.getGlobalSettings().activeDistroId
-                val safeGraphics = intent?.getBooleanExtra(EntropicContracts.EXTRA_SAFE_GRAPHICS, false) ?: false
-                val forceProot = intent?.getBooleanExtra(EntropicContracts.EXTRA_FORCE_PROOT, false) ?: false
-                val modeOverride = intent?.getStringExtra(EXTRA_LAUNCH_MODE)
+                val safeGraphics = intent.getBooleanExtra(EntropicContracts.EXTRA_SAFE_GRAPHICS, false)
+                val forceProot = intent.getBooleanExtra(EntropicContracts.EXTRA_FORCE_PROOT, false)
+                val modeOverride = intent.getStringExtra(EXTRA_LAUNCH_MODE)
                     ?.takeIf { it.isNotBlank() }
                     ?.let { LaunchMode.fromWire(it) }
                 openValveAndAttach(distroId, safeGraphics, forceProot, modeOverride)
+                return START_STICKY
+            }
+            null -> {
+                // OS restarted :session via START_STICKY after OOM kill — never cold-boot a ghost desktop in background.
+                if (nodes.isEmpty()) {
+                    writeGlobalPhase(PHASE_STOPPED)
+                    clearActiveSessionState()
+                    stopSelf()
+                    return START_NOT_STICKY
+                }
                 return START_STICKY
             }
             else -> return START_NOT_STICKY
@@ -996,6 +1021,33 @@ class EntropicSessionService : Service() {
         writeNodesStateJson()
     }
 
+    private fun atomicWriteJson(file: File, payload: String) {
+        runCatching {
+            file.parentFile?.mkdirs()
+            val tmp = File(file.parentFile, "${file.name}.tmp.${android.os.Process.myPid()}")
+            tmp.writeText(payload)
+            if (!tmp.renameTo(file)) {
+                file.writeText(payload)
+                tmp.delete()
+            }
+        }
+    }
+
+    private fun measureNodeResources(node: DistroNode): Pair<Int, Long> {
+        val rootPid = node.process?.let { extractProcessPid(it) } ?: return 0 to 0L
+        val pids = LinkedHashSet<Int>()
+        pids.add(rootPid)
+        pids.addAll(collectDescendantPids(rootPid, excludeDefunct = true))
+        val pageSizeBytes = runCatching { Os.sysconf(OsConstants._SC_PAGESIZE) }.getOrDefault(4096L).coerceAtLeast(4096L)
+        var rssBytes = 0L
+        for (pid in pids) {
+            val statm = runCatching { File("/proc/$pid/statm").readText().trim() }.getOrNull() ?: continue
+            val rssPages = statm.split(Regex("\\s+")).getOrNull(1)?.toLongOrNull() ?: continue
+            rssBytes += rssPages * pageSizeBytes
+        }
+        return pids.size to (rssBytes / (1024L * 1024L))
+    }
+
     private fun writeCurrentSessionJson() {
         val active = attachedDistroId?.let { nodes[it] } ?: nodes.values.firstOrNull()
         val file = File(EntropicContracts.entropicRuntimeDir(this), ACTIVE_STATE_FILE)
@@ -1017,13 +1069,14 @@ class EntropicSessionService : Service() {
             put("suspended_count", nodes.values.count { it.phase == PHASE_PAUSED && it.distroId != active.distroId })
             put("updated_ms", System.currentTimeMillis())
         }
-        runCatching { file.writeText(json.toString(2)) }
+        atomicWriteJson(file, json.toString(2))
     }
 
     private fun writeNodesStateJson() {
         val file = File(EntropicContracts.entropicRuntimeDir(this), EntropicContracts.FILE_NODES_STATE)
         val arr = JSONArray()
         nodes.values.sortedByDescending { it.lastActiveMs }.forEach { n ->
+            val (pidCount, rssMb) = measureNodeResources(n)
             arr.put(JSONObject().apply {
                 put("distro_id", n.distroId)
                 put("distro_name", n.displayLabel)
@@ -1033,6 +1086,8 @@ class EntropicSessionService : Service() {
                 put("pipe", n.pipe.wireValue)
                 put("renderer", n.rendererSummary)
                 put("launch_mode", n.launchMode.wireValue)
+                put("pid_count", pidCount)
+                put("rss_mb", rssMb)
                 put("last_active_ms", n.lastActiveMs)
             })
         }
@@ -1041,7 +1096,7 @@ class EntropicSessionService : Service() {
             put("nodes", arr)
             put("updated_ms", System.currentTimeMillis())
         }
-        runCatching { file.writeText(root.toString(2)) }
+        atomicWriteJson(file, root.toString(2))
     }
 
     private fun clearActiveSessionState() {

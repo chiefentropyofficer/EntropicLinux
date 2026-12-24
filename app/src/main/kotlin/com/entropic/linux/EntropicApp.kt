@@ -57,6 +57,11 @@ object EntropicContracts {
 
     const val ACTION_SUSPEND_NODE = "com.entropic.linux.action.SUSPEND_NODE"
     const val ACTION_SHUTDOWN_ALL = "com.entropic.linux.action.SHUTDOWN_ALL"
+    const val ACTION_OPEN_HOST_SETTINGS = "com.entropic.linux.action.OPEN_HOST_SETTINGS"
+    const val EXTRA_HOST_SETTINGS_ACTION = "com.entropic.linux.HOST_SETTINGS_ACTION"
+    const val EXTRA_WIFI_SSID = "com.entropic.linux.WIFI_SSID"
+    const val EXTRA_WIFI_PASS = "com.entropic.linux.WIFI_PASS"
+    const val EXTRA_RESTART_NOW = "com.entropic.linux.RESTART_NOW"
 
     fun configDir(context: Context): File = File(context.filesDir, DIR_CONFIG).apply { mkdirs() }
     fun cacheDirRoot(context: Context): File = File(context.filesDir, DIR_CACHE).apply { mkdirs() }

@@ -721,6 +721,14 @@ class ConsoleActivity : AppCompatActivity() {
                 buttons += makeActionButton("Icon & Name", BtnTone.OUTLINED) {
                     openDistroCustomizer(def)
                 }
+                buttons += makeActionButton("Backup", BtnTone.OUTLINED, enabled = !deployInProgress) {
+                    confirmBackupSnapshot(def)
+                }
+                if (rootfsManager.snapshotFileFor(def.id).isFile) {
+                    buttons += makeActionButton("Restore", BtnTone.OUTLINED, enabled = !deployInProgress) {
+                        confirmRestoreSnapshot(def)
+                    }
+                }
                 buttons += makeActionButton("Uninstall", BtnTone.DANGER) { confirmWipe(def) }
             } else {
                 buttons += makeActionButton(
@@ -728,6 +736,11 @@ class ConsoleActivity : AppCompatActivity() {
                     BtnTone.PRIMARY,
                     enabled = gateReady && caps.canDeploy && !deployInProgress
                 ) { startDeployment(def) }
+                if (rootfsManager.snapshotFileFor(def.id).isFile) {
+                    buttons += makeActionButton("Restore Backup", BtnTone.TONAL, enabled = gateReady && !deployInProgress) {
+                        confirmRestoreSnapshot(def)
+                    }
+                }
             }
             card.addView(makeScrollableButtonRow(buttons))
             container.addView(card)
@@ -988,6 +1001,58 @@ class ConsoleActivity : AppCompatActivity() {
                     deployInProgress = false
                     tvShellStage.text = outcome.summary
                     Toast.makeText(this@ConsoleActivity, outcome.summary, Toast.LENGTH_LONG).show()
+                    refreshAllUi()
+                }
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun confirmBackupSnapshot(def: DistroDefinition) {
+        if (deployInProgress) return
+        val dest = rootfsManager.snapshotFileFor(def.id)
+        AlertDialog.Builder(this)
+            .setTitle("Backup ${def.displayName}?")
+            .setMessage("Creates a compressed rootfs snapshot (including installed Work Apps & dotfiles) at:\n${dest.absolutePath}\n\nStop active desktop sessions first.")
+            .setPositiveButton("Backup") { _, _ ->
+                deployInProgress = true
+                switchTab(NavTab.SHELL)
+                shellAdapter.clear()
+                appendShellLine("[SNAPSHOT] Starting backup of ${def.displayName}...")
+                lifecycleScope.launch {
+                    val out = rootfsManager.exportDistroSnapshot(def) { line -> runOnUiThread { appendShellLine(line) } }
+                    deployInProgress = false
+                    Toast.makeText(
+                        this@ConsoleActivity,
+                        if (out != null) "Backup saved: ${out.name}" else "Backup failed — check Shell log",
+                        Toast.LENGTH_LONG
+                    ).show()
+                    refreshAllUi()
+                }
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun confirmRestoreSnapshot(def: DistroDefinition) {
+        if (deployInProgress) return
+        val src = rootfsManager.snapshotFileFor(def.id)
+        AlertDialog.Builder(this)
+            .setTitle("Restore ${def.displayName}?")
+            .setMessage("Replaces ${def.displayName}'s rootfs with:\n${src.absolutePath}\n\nStop active desktop sessions first.")
+            .setPositiveButton("Restore") { _, _ ->
+                deployInProgress = true
+                switchTab(NavTab.SHELL)
+                shellAdapter.clear()
+                appendShellLine("[SNAPSHOT] Restoring ${def.displayName} from ${src.name}...")
+                lifecycleScope.launch {
+                    val ok = rootfsManager.importDistroSnapshot(def) { line -> runOnUiThread { appendShellLine(line) } }
+                    deployInProgress = false
+                    Toast.makeText(
+                        this@ConsoleActivity,
+                        if (ok) "Restored ${def.displayName} cleanly" else "Restore failed — check Shell log",
+                        Toast.LENGTH_LONG
+                    ).show()
                     refreshAllUi()
                 }
             }

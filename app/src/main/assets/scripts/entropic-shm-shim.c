@@ -23,11 +23,12 @@
  * invoking Android-blocked SYS_shmget / SYS_shmat / SYS_shmctl syscalls.
  */
 
-#define REG_PATH       "/dev/shm/.entropic_sysv_v2"
+#define REG_PATH       "/dev/shm/.entropic_sysv_v3"
 #define SEG_FMT        "/dev/shm/entropic_seg_%d"
-#define REG_MAGIC      0x4553484Du /* "ESHM" */
+#define REG_MAGIC      0x45534833u /* "ESH3" */
 #define MAX_SEGS       512
 #define MAX_LOCAL_MAPS 512
+#define MAX_ATTACH_PIDS 8
 #define BASE_SHMID     0x10000
 
 typedef struct {
@@ -42,6 +43,7 @@ typedef struct {
     int32_t  cpid;
     int32_t  lpid;
     int32_t  nattch;
+    int32_t  attach_pids[MAX_ATTACH_PIDS];
     int64_t  atime_sec;
     int64_t  dtime_sec;
     int64_t  ctime_sec;
@@ -123,14 +125,61 @@ static void seg_path(int shmid, char *buf, size_t cap) {
 
 static int pid_alive(int pid) {
     if (pid <= 1) return 0;
-    if (kill(pid, 0) == 0) return 1;
-    return errno != ESRCH;
+    if (kill(pid, 0) != 0) return errno != ESRCH;
+    /* Reject Linux zombies ('Z'/'X') that still respond 0 to kill(pid, 0) */
+    char sp[64];
+    snprintf(sp, sizeof(sp), "/proc/%d/stat", pid);
+    int fd = open(sp, O_RDONLY | O_CLOEXEC);
+    if (fd >= 0) {
+        char buf[256];
+        ssize_t n = read(fd, buf, sizeof(buf) - 1);
+        close(fd);
+        if (n > 0) {
+            buf[n] = '\0';
+            char *rp = strrchr(buf, ')');
+            if (rp && rp[1] == ' ' && (rp[2] == 'Z' || rp[2] == 'X')) return 0;
+        }
+    }
+    return 1;
+}
+
+static void slot_record_attach(ShmSlot *s, int32_t pid) {
+    for (int i = 0; i < MAX_ATTACH_PIDS; i++) {
+        if (s->attach_pids[i] <= 0) {
+            s->attach_pids[i] = pid;
+            return;
+        }
+    }
+}
+
+static void slot_record_detach(ShmSlot *s, int32_t pid) {
+    for (int i = 0; i < MAX_ATTACH_PIDS; i++) {
+        if (s->attach_pids[i] == pid) {
+            s->attach_pids[i] = 0;
+            return;
+        }
+    }
+}
+
+static void slot_prune_dead_attaches(ShmSlot *s) {
+    int dead = 0;
+    for (int i = 0; i < MAX_ATTACH_PIDS; i++) {
+        if (s->attach_pids[i] > 0 && !pid_alive(s->attach_pids[i])) {
+            s->attach_pids[i] = 0;
+            dead++;
+        }
+    }
+    if (dead > 0) {
+        s->nattch -= dead;
+        if (s->nattch < 0) s->nattch = 0;
+    }
 }
 
 static void gc_dead_slots(ShmRegistry *reg) {
     for (int i = 0; i < MAX_SEGS; i++) {
         ShmSlot *s = &reg->slots[i];
         if (!s->in_use) continue;
+        slot_prune_dead_attaches(s);
         if (s->nattch <= 0 && s->marked_rmid) {
             char path[128];
             seg_path(s->shmid, path, sizeof(path));
@@ -323,8 +372,10 @@ void *shmat(int shmid, const void *shmaddr, int shmflg) {
         return (void *)-1;
     }
 
+    int32_t cur_pid = (int32_t)getpid();
     slot->nattch++;
-    slot->lpid = (int32_t)getpid();
+    slot_record_attach(slot, cur_pid);
+    slot->lpid = cur_pid;
     slot->atime_sec = (int64_t)time(NULL);
 
     g_maps[local_idx].in_use  = 1;
@@ -368,8 +419,11 @@ int shmdt(const void *shmaddr) {
         flock(g_reg_fd, LOCK_EX);
         ShmSlot *slot = find_by_id(reg, shmid);
         if (slot) {
+            int32_t cur_pid = (int32_t)getpid();
             if (slot->nattch > 0) slot->nattch--;
-            slot->lpid = (int32_t)getpid();
+            slot_record_detach(slot, cur_pid);
+            slot_prune_dead_attaches(slot);
+            slot->lpid = cur_pid;
             slot->dtime_sec = (int64_t)time(NULL);
             if (slot->marked_rmid && slot->nattch <= 0) {
                 char path[128];
@@ -408,6 +462,7 @@ int shmctl(int shmid, int cmd, struct shmid_ds *buf) {
         case IPC_RMID: {
             slot->marked_rmid = 1u;
             slot->ctime_sec = (int64_t)time(NULL);
+            slot_prune_dead_attaches(slot);
             if (slot->nattch <= 0) {
                 char path[128];
                 seg_path(shmid, path, sizeof(path));

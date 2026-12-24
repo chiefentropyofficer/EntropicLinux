@@ -4,6 +4,8 @@ import android.Manifest
 import android.annotation.SuppressLint
 import android.app.ActivityManager
 import android.content.BroadcastReceiver
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
@@ -24,7 +26,9 @@ import android.os.IBinder
 import android.os.Looper
 import android.view.Display
 import android.view.Gravity
+import android.view.InputDevice
 import android.view.KeyEvent
+import android.view.MotionEvent
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import android.view.View
@@ -151,6 +155,18 @@ class DesktopActivity : AppCompatActivity() {
 
     private val sessionStateReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action == EntropicContracts.ACTION_OPEN_HOST_SETTINGS) {
+                when (intent.getStringExtra(EntropicContracts.EXTRA_HOST_SETTINGS_ACTION)) {
+                    "wifi_panel" -> HostRadioBridge.openWifiPanel(this@DesktopActivity)
+                    "bt_settings" -> HostRadioBridge.openBluetoothSettings(this@DesktopActivity)
+                    "wifi_add" -> HostRadioBridge.openWifiAddSheet(
+                        this@DesktopActivity,
+                        intent.getStringExtra(EntropicContracts.EXTRA_WIFI_SSID).orEmpty(),
+                        intent.getStringExtra(EntropicContracts.EXTRA_WIFI_PASS).orEmpty()
+                    )
+                }
+                return
+            }
             val eventDistroId = intent?.getStringExtra(EntropicContracts.EXTRA_DISTRO_ID).orEmpty()
             val phase = intent?.getStringExtra(EntropicContracts.EXTRA_SESSION_PHASE).orEmpty()
             if (eventDistroId.isBlank() || eventDistroId == distroId) {
@@ -300,10 +316,14 @@ class DesktopActivity : AppCompatActivity() {
     private fun registerSessionReceiverIfNeeded() {
         if (stateReceiverRegistered) return
         runCatching {
+            val filter = IntentFilter().apply {
+                addAction(EntropicContracts.ACTION_SESSION_STATE_CHANGED)
+                addAction(EntropicContracts.ACTION_OPEN_HOST_SETTINGS)
+            }
             ContextCompat.registerReceiver(
                 this,
                 sessionStateReceiver,
-                IntentFilter(EntropicContracts.ACTION_SESSION_STATE_CHANGED),
+                filter,
                 ContextCompat.RECEIVER_NOT_EXPORTED
             )
             stateReceiverRegistered = true
@@ -591,9 +611,102 @@ class DesktopActivity : AppCompatActivity() {
         super.onDestroy()
     }
 
+    private var lastPushedClipboard: String = ""
+
+    private fun pushAndroidClipboardToLinux(showToast: Boolean = false) {
+        if (activeLaunchMode == LaunchMode.HEADLESS_WEB) return
+        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return
+        val text = cm.primaryClip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.coerceToText(this)?.toString().orEmpty()
+        if (text.isBlank()) {
+            if (showToast) Toast.makeText(this, "Android clipboard is empty", Toast.LENGTH_SHORT).show()
+            return
+        }
+        if (!showToast && text == lastPushedClipboard) return
+        lastPushedClipboard = text
+        displayBridge.pushClipboardToLinux(text)
+        if (showToast) Toast.makeText(this, "Sent clipboard to Linux (${text.length} chars)", Toast.LENGTH_SHORT).show()
+    }
+
+    private fun pullLinuxClipboardToAndroid() {
+        if (activeLaunchMode == LaunchMode.HEADLESS_WEB) return
+        displayBridge.requestClipboardFromLinux()
+        uiHandler.postDelayed({
+            val txt = displayBridge.readLinuxClipboardText()
+            if (txt.isNullOrEmpty()) {
+                Toast.makeText(this, "No Linux clipboard selection yet", Toast.LENGTH_SHORT).show()
+            } else {
+                val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                cm?.setPrimaryClip(ClipData.newPlainText("EntropicLinux", txt))
+                lastPushedClipboard = txt
+                Toast.makeText(this, "Copied Linux clipboard to Android (${txt.length} chars)", Toast.LENGTH_SHORT).show()
+            }
+        }, 120L)
+    }
+
+    private fun openClipboardDialog() {
+        toggleHud(forceHide = true)
+        AlertDialog.Builder(this)
+            .setTitle("Clipboard Sync (Android ↔ Linux)")
+            .setItems(arrayOf("Send Android Clipboard → Linux", "Pull Linux Clipboard → Android")) { _, which ->
+                if (which == 0) pushAndroidClipboardToLinux(showToast = true) else pullLinuxClipboardToAndroid()
+            }
+            .setNegativeButton("Close", null)
+            .show()
+    }
+
+    override fun onGenericMotionEvent(event: MotionEvent): Boolean {
+        if (activeLaunchMode != LaunchMode.HEADLESS_WEB &&
+            (event.source and InputDevice.SOURCE_CLASS_POINTER) != 0
+        ) {
+            when (event.actionMasked) {
+                MotionEvent.ACTION_HOVER_MOVE -> {
+                    val (fx, fy) = glRenderer.mapViewToFramebuffer(event.x, event.y)
+                    glRenderer.moveCursor(fx, fy)
+                    return true
+                }
+                MotionEvent.ACTION_SCROLL -> {
+                    val (fx, fy) = glRenderer.mapViewToFramebuffer(event.x, event.y)
+                    glRenderer.moveCursor(fx, fy)
+                    val vScroll = event.getAxisValue(MotionEvent.AXIS_VSCROLL)
+                    val hScroll = event.getAxisValue(MotionEvent.AXIS_HSCROLL)
+                    if (vScroll != 0f) {
+                        val btn = if (vScroll > 0f) 4 else 5
+                        displayBridge.sendMouseButton(btn, true)
+                        displayBridge.sendMouseButton(btn, false)
+                    }
+                    if (hScroll != 0f) {
+                        val btn = if (hScroll > 0f) 7 else 6
+                        displayBridge.sendMouseButton(btn, true)
+                        displayBridge.sendMouseButton(btn, false)
+                    }
+                    return true
+                }
+                MotionEvent.ACTION_BUTTON_PRESS, MotionEvent.ACTION_BUTTON_RELEASE -> {
+                    val down = (event.actionMasked == MotionEvent.ACTION_BUTTON_PRESS)
+                    val (fx, fy) = glRenderer.mapViewToFramebuffer(event.x, event.y)
+                    glRenderer.moveCursor(fx, fy)
+                    val x11Btn = when (event.actionButton) {
+                        MotionEvent.BUTTON_PRIMARY -> 1
+                        MotionEvent.BUTTON_TERTIARY -> 2
+                        MotionEvent.BUTTON_SECONDARY -> 3
+                        else -> 0
+                    }
+                    if (x11Btn != 0) {
+                        displayBridge.sendMouseButton(x11Btn, down)
+                        return true
+                    }
+                }
+            }
+        }
+        return super.onGenericMotionEvent(event)
+    }
+
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
-        if (hasFocus && !imeCurrentlyVisible) enterImmersiveDesktopMode()
+        if (hasFocus) {
+            if (!imeCurrentlyVisible) enterImmersiveDesktopMode()
+            uiHandler.postDelayed({ pushAndroidClipboardToLinux(showToast = false) }, 150L)
+        }
     }
 
     private fun enterImmersiveDesktopMode() {
@@ -1197,10 +1310,13 @@ class DesktopActivity : AppCompatActivity() {
             val name = cfg.customLabel.ifBlank { def.displayName }
             val node = liveMap[def.id]
             val disp = EntropicContracts.nodeDisplayString(def.id)
+            val pids = node?.optInt("pid_count", 0) ?: 0
+            val rss = node?.optLong("rss_mb", 0L) ?: 0L
+            val resTag = if (pids > 0) " • ${pids}p/${rss}MB" else ""
             when {
-                def.id == distroId && node?.optString("phase") != EntropicSessionService.PHASE_PAUSED -> "● $name ($disp) — Active"
-                node?.optString("phase") == EntropicSessionService.PHASE_PAUSED -> "◐ $name ($disp) — Suspended (Continue)"
-                node != null -> "● $name ($disp) — Live"
+                def.id == distroId && node?.optString("phase") != EntropicSessionService.PHASE_PAUSED -> "● $name ($disp)$resTag — Active"
+                node?.optString("phase") == EntropicSessionService.PHASE_PAUSED -> "◐ $name ($disp)$resTag — Suspended (Continue)"
+                node != null -> "● $name ($disp)$resTag — Live"
                 else -> "○ $name ($disp) — Launch"
             }
         }.toTypedArray()
@@ -1290,8 +1406,11 @@ class DesktopActivity : AppCompatActivity() {
         desktopHudBar.addView(kbBtn, 3, hudLp())
         btnHudKb = kbBtn
 
+        val clipBtn = makeHudBtn("Clip", "#A7F3D0") { openClipboardDialog() }
+        desktopHudBar.addView(clipBtn, 4, hudLp())
+
         val camBtn = makeHudBtn(formatCamLabel(interaction.cameraLens), "#7CE8FF") { cycleCameraLens() }
-        desktopHudBar.addView(camBtn, 4, hudLp())
+        desktopHudBar.addView(camBtn, 5, hudLp())
         btnHudCam = camBtn
 
         val pauseBtn = makeHudBtn("Suspend", "#FBBF24") {
@@ -1319,11 +1438,27 @@ class DesktopActivity : AppCompatActivity() {
             val cfg = prefs.getDistroConfig(distroId, def?.defaultDe ?: DesktopFlavor.XFCE)
             val nextDpi = when (cfg.displayDpi) { 96 -> 120; 120 -> 144; 144 -> 168; else -> 96 }
             prefs.updateDistroConfig(distroId, def?.defaultDe ?: DesktopFlavor.XFCE) { it.copy(displayDpi = nextDpi) }
-            startService(Intent(this, EntropicSessionService::class.java).apply {
-                action = EntropicContracts.ACTION_UPDATE_DISPLAY
-                putExtra(EntropicContracts.EXTRA_DISTRO_ID, distroId)
-            })
             refreshStatus()
+            AlertDialog.Builder(this)
+                .setTitle("Display DPI Set to $nextDpi")
+                .setMessage("Apply immediately by restarting this desktop display, or wait until next launch?")
+                .setPositiveButton("Apply & Restart Now") { _, _ ->
+                    toggleHud(forceHide = true)
+                    liveFramesReceived = false
+                    desktopFallbackOverlay.visibility = View.VISIBLE
+                    startService(Intent(this, EntropicSessionService::class.java).apply {
+                        action = EntropicContracts.ACTION_UPDATE_DISPLAY
+                        putExtra(EntropicContracts.EXTRA_DISTRO_ID, distroId)
+                        putExtra(EntropicContracts.EXTRA_RESTART_NOW, true)
+                    })
+                }
+                .setNegativeButton("Next Launch") { _, _ ->
+                    startService(Intent(this, EntropicSessionService::class.java).apply {
+                        action = EntropicContracts.ACTION_UPDATE_DISPLAY
+                        putExtra(EntropicContracts.EXTRA_DISTRO_ID, distroId)
+                    })
+                }
+                .show()
         }
         btnHudSafeReboot.setOnClickListener {
             toggleHud(forceHide = true)

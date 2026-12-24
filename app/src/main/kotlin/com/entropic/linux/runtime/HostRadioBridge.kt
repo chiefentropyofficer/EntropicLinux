@@ -63,9 +63,13 @@ class HostRadioBridge(private val context: Context) {
         runCatching { bindSocket?.close() }
         serverSocket = null
         bindSocket = null
-        runCatching { socketFile.delete() }
-        acceptThread?.interrupt()
+        val prev = acceptThread
         acceptThread = null
+        prev?.interrupt()
+        if (prev != null && prev != Thread.currentThread()) {
+            runCatching { prev.join(350L) }
+        }
+        runCatching { socketFile.delete() }
     }
 
     private fun acceptLoop() {
@@ -76,6 +80,7 @@ class HostRadioBridge(private val context: Context) {
             val ls = LocalSocket(LocalSocket.SOCKET_STREAM)
             ls.bind(LocalSocketAddress(sockFile.absolutePath, LocalSocketAddress.Namespace.FILESYSTEM))
             runCatching { Os.chmod(sockFile.absolutePath, 0x1B6) }
+            Os.listen(ls.fileDescriptor, 16)
             bindSocket = ls
             val srv = LocalServerSocket(ls.fileDescriptor)
             serverSocket = srv
@@ -117,7 +122,10 @@ class HostRadioBridge(private val context: Context) {
             "wifi" -> when (action) {
                 "status", "" -> wifiStatus()
                 "scan", "list" -> wifiScan()
-                "panel", "switch" -> { openWifiPanel(context); "Opened Android Wi-Fi connectivity sheet." }
+                "panel", "switch" -> {
+                    proxyOpenSettings("wifi_panel")
+                    "Opened Android Wi-Fi connectivity sheet."
+                }
                 "add" -> {
                     val ssid = parts.getOrNull(2).orEmpty()
                     val pass = parts.getOrNull(3).orEmpty()
@@ -128,10 +136,32 @@ class HostRadioBridge(private val context: Context) {
             "bt" -> when (action) {
                 "status", "" -> btStatus()
                 "list", "devices" -> btList()
-                "panel", "settings", "audio" -> { openBluetoothSettings(context); "Opened Android Bluetooth settings." }
+                "panel", "settings", "audio" -> {
+                    proxyOpenSettings("bt_settings")
+                    "Opened Android Bluetooth settings."
+                }
                 else -> "Usage: entropic-bt [status|list|panel]"
             }
             else -> "Unknown command. Use entropic-wifi or entropic-bt."
+        }
+    }
+
+    private fun proxyOpenSettings(actionKind: String, ssid: String = "", pass: String = "") {
+        // Proxy through foreground DesktopActivity (:display) to satisfy Android 10-17 BAL restrictions
+        if (EntropicContracts.isDisplayProcessRunning(context)) {
+            context.sendBroadcast(
+                Intent(EntropicContracts.ACTION_OPEN_HOST_SETTINGS)
+                    .setPackage(context.packageName)
+                    .putExtra(EntropicContracts.EXTRA_HOST_SETTINGS_ACTION, actionKind)
+                    .putExtra(EntropicContracts.EXTRA_WIFI_SSID, ssid)
+                    .putExtra(EntropicContracts.EXTRA_WIFI_PASS, pass)
+            )
+            return
+        }
+        when (actionKind) {
+            "wifi_panel" -> openWifiPanel(context)
+            "bt_settings" -> openBluetoothSettings(context)
+            "wifi_add" -> openWifiAddSheet(context, ssid, pass)
         }
     }
 
@@ -173,15 +203,8 @@ class HostRadioBridge(private val context: Context) {
     }
 
     private fun addWifiNetwork(ssid: String, pass: String): String {
-        val builder = WifiNetworkSuggestion.Builder().setSsid(ssid)
-        if (pass.isNotBlank()) builder.setWpa2Passphrase(pass)
-        val list = arrayListOf(builder.build())
-        val intent = Intent(Settings.ACTION_WIFI_ADD_NETWORKS).apply {
-            putParcelableArrayListExtra(Settings.EXTRA_WIFI_NETWORK_LIST, list)
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        }
         return runCatching {
-            context.startActivity(intent)
+            proxyOpenSettings("wifi_add", ssid, pass)
             "Opened Android confirmation sheet to save & join '$ssid'."
         }.getOrElse { "Could not open Wi-Fi add sheet: ${it.message}" }
     }
@@ -227,6 +250,18 @@ class HostRadioBridge(private val context: Context) {
                     context.startActivity(Intent(Settings.ACTION_WIFI_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
                 }
             }
+        }
+
+        fun openWifiAddSheet(context: Context, ssid: String, pass: String) {
+            if (ssid.isBlank()) return
+            val builder = WifiNetworkSuggestion.Builder().setSsid(ssid)
+            if (pass.isNotBlank()) builder.setWpa2Passphrase(pass)
+            val list = arrayListOf(builder.build())
+            val intent = Intent(Settings.ACTION_WIFI_ADD_NETWORKS).apply {
+                putParcelableArrayListExtra(Settings.EXTRA_WIFI_NETWORK_LIST, list)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            runCatching { context.startActivity(intent) }
         }
 
         fun openBluetoothSettings(context: Context) {

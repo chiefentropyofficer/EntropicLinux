@@ -157,6 +157,7 @@ typedef struct {
     atomic_bool     alive;
     int             ack_efd;
     pthread_mutex_t mtx;
+    uint32_t        valve_gen;
     uint64_t        completed_seq;
     int             release_fences[DESKTOP_SLOTS];
 } HwcCallbackShared;
@@ -164,6 +165,7 @@ typedef struct {
 typedef struct {
     HwcCallbackShared *shared;
     ASurfaceControl   *desktop_sc;
+    uint32_t           valve_gen;
     uint64_t           seq;
     int                prev_slot;
 } TxCompleteToken;
@@ -401,12 +403,13 @@ static void on_surface_tx_complete(void *userdata, ASurfaceTransactionStats *sta
             s->release_fences[tok->prev_slot] = rf;
             rf = -1;
         }
-        if (tok->seq > s->completed_seq) {
+        bool gen_ok = (tok->valve_gen == s->valve_gen);
+        if (gen_ok && tok->seq > s->completed_seq) {
             s->completed_seq = tok->seq;
         }
         pthread_mutex_unlock(&s->mtx);
 
-        if (s->ack_efd >= 0) {
+        if (gen_ok && s->ack_efd >= 0) {
             uint64_t one = 1ull;
             ssize_t w = write(s->ack_efd, &one, sizeof(one));
             (void)w;
@@ -1596,6 +1599,9 @@ static void apply_desktop_slot_tx_locked(
         cb_shared_retain(ctx->cb_shared);
         tok->shared = ctx->cb_shared;
         tok->desktop_sc = ctx->desktop_sc;
+        pthread_mutex_lock(&ctx->cb_shared->mtx);
+        tok->valve_gen = ctx->cb_shared->valve_gen;
+        pthread_mutex_unlock(&ctx->cb_shared->mtx);
         tok->seq = seq;
         tok->prev_slot = ctx->active_slot;
         ASurfaceTransaction_setOnComplete(tx, tok, on_surface_tx_complete);
@@ -1987,6 +1993,7 @@ static void *hwc_worker_loop(void *arg) {
             ctx->last_conn_errno = 0;
             last_acked_seq = 0ull;
             pthread_mutex_lock(&ctx->cb_shared->mtx);
+            ctx->cb_shared->valve_gen++;
             ctx->cb_shared->completed_seq = 0ull;
             pthread_mutex_unlock(&ctx->cb_shared->mtx);
 

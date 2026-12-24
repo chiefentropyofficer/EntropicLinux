@@ -9,9 +9,13 @@ import android.graphics.BitmapFactory
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.net.Uri
 import android.os.BatteryManager
+import android.os.Build
 import android.os.Bundle
 import android.os.Environment
+import android.provider.OpenableColumns
+import android.provider.Settings
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
@@ -39,6 +43,9 @@ import com.entropic.linux.runtime.InteractionStore
 import com.entropic.linux.ui.console.ConsoleActivity
 import com.entropic.linux.ui.console.DistroIconCustomizer
 import com.entropic.linux.ui.desktop.DesktopActivity
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.File
 
@@ -74,8 +81,79 @@ class LandingActivity : AppCompatActivity() {
         }
 
         buildShell()
+        handleIncomingShareIntent(intent)
         renderLaunchpad()
     }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleIncomingShareIntent(intent)
+        renderLaunchpad()
+    }
+
+    private fun handleIncomingShareIntent(srcIntent: Intent?) {
+        if (srcIntent?.action != Intent.ACTION_SEND) return
+        val uri: Uri? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            srcIntent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
+        } else {
+            @Suppress("DEPRECATION")
+            srcIntent.getParcelableExtra(Intent.EXTRA_STREAM)
+        }
+        val plainText = srcIntent.getStringExtra(Intent.EXTRA_TEXT)
+        if (uri == null && plainText.isNullOrBlank()) return
+
+        val targetDistro = catalog.allDistros().firstOrNull { def ->
+            val cfg = prefs.getDistroConfig(def.id, def.defaultDe)
+            def.id == prefs.getGlobalSettings().activeDistroId && cfg.isDeployed && EntropicContracts.isDistroFilesystemReady(this, def.id)
+        } ?: catalog.allDistros().firstOrNull { def ->
+            val cfg = prefs.getDistroConfig(def.id, def.defaultDe)
+            cfg.isDeployed && EntropicContracts.isDistroFilesystemReady(this, def.id)
+        }
+        if (targetDistro == null) {
+            Toast.makeText(this, "Install a Linux system first to receive shared files.", Toast.LENGTH_LONG).show()
+            return
+        }
+        srcIntent.action = Intent.ACTION_MAIN
+
+        lifecycleScope.launch {
+            val savedPath = withContext(Dispatchers.IO) {
+                val inboxDir = File(EntropicContracts.distroBaseDir(this@LandingActivity, targetDistro.id), "home/entropic/Inbox")
+                inboxDir.mkdirs()
+                if (uri != null) {
+                    val rawName = runCatching {
+                        contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                            if (c.moveToFirst()) c.getString(0) else null
+                        }
+                    }.getOrNull()?.replace(Regex("[^A-Za-z0-9._-]"), "_")?.take(96)
+                        ?: "shared_${System.currentTimeMillis()}"
+                    val dest = File(inboxDir, rawName)
+                    runCatching {
+                        contentResolver.openInputStream(uri)?.use { inp ->
+                            dest.outputStream().use { out -> inp.copyTo(out) }
+                        }
+                        "~/Inbox/${dest.name}"
+                    }.getOrNull()
+                } else {
+                    val dest = File(inboxDir, "shared_note_${System.currentTimeMillis()}.txt")
+                    runCatching {
+                        dest.writeText(plainText.orEmpty(), Charsets.UTF_8)
+                        "~/Inbox/${dest.name}"
+                    }.getOrNull()
+                }
+            }
+            if (savedPath != null) {
+                Toast.makeText(this@LandingActivity, "Saved to ${targetDistro.displayName}: $savedPath", Toast.LENGTH_LONG).show()
+            } else {
+                Toast.makeText(this@LandingActivity, "Could not copy shared file into ${targetDistro.displayName}.", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
+    private fun isPhantomCapUnlocked(): Boolean = runCatching {
+        val v = Settings.Global.getString(contentResolver, "settings_enable_monitor_phantom_procs")
+        v != null && (v.equals("false", ignoreCase = true) || v == "0")
+    }.getOrDefault(false)
 
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
@@ -129,6 +207,25 @@ class LandingActivity : AppCompatActivity() {
         tvTelemetry = TextView(this).apply {
             textSize = 12f
             setTextColor(Color.parseColor("#00E5FF"))
+            setOnClickListener {
+                if (!isPhantomCapUnlocked()) {
+                    AlertDialog.Builder(this@LandingActivity)
+                        .setTitle("Unlock 3+ Concurrent Linux Distros")
+                        .setMessage(
+                            "Android limits background child processes to 32 by default (Entropic safe cap: 24).\n\n" +
+                                "Enable 'Disable child process restrictions' in Developer Options to automatically unlock 96 concurrent child processes."
+                        )
+                        .setPositiveButton("Open Developer Options") { _, _ ->
+                            runCatching {
+                                startActivity(Intent(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS))
+                            }.onFailure {
+                                Toast.makeText(this@LandingActivity, "Enable Developer Options in Android Settings -> About Phone first.", Toast.LENGTH_LONG).show()
+                            }
+                        }
+                        .setNegativeButton("Close", null)
+                        .show()
+                }
+            }
         }
         titleCol.addView(tvTelemetry)
         header.addView(titleCol)
@@ -176,7 +273,9 @@ class LandingActivity : AppCompatActivity() {
         val phase: String,
         val attached: Boolean,
         val display: String,
-        val renderer: String
+        val renderer: String,
+        val pidCount: Int = 0,
+        val rssMb: Long = 0L
     )
 
     private fun readLiveHydrants(): List<LiveHydrantInfo> {
@@ -214,7 +313,9 @@ class LandingActivity : AppCompatActivity() {
                             phase = ph,
                             attached = o.optBoolean("attached", false),
                             display = o.optString("display").ifBlank { EntropicContracts.nodeDisplayString(id) },
-                            renderer = o.optString("renderer").orEmpty()
+                            renderer = o.optString("renderer").orEmpty(),
+                            pidCount = o.optInt("pid_count", 0),
+                            rssMb = o.optLong("rss_mb", 0L)
                         )
                     )
                 }
@@ -244,7 +345,8 @@ class LandingActivity : AppCompatActivity() {
             phase == EntropicSessionService.PHASE_STOPPING -> "Stopping"
             else -> "Running"
         }
-        tvTelemetry.text = "$stateWord • $gpuTag • ${readTempC()}"
+        val capTag = if (isPhantomCapUnlocked()) "Cap:96" else "Cap:24 (Tap)"
+        tvTelemetry.text = "$stateWord • $gpuTag • $capTag • ${readTempC()}"
 
         renderLiveSessionBar(liveHydrants)
 
@@ -293,10 +395,11 @@ class LandingActivity : AppCompatActivity() {
                     ViewGroup.LayoutParams.WRAP_CONTENT
                 ).apply { if (idx > 0) topMargin = dp(6) }
             }
+            val resTag = if (node.pidCount > 0) " • ${node.pidCount}p/${node.rssMb}MB" else ""
             val badgeText = when {
                 node.phase == EntropicSessionService.PHASE_STOPPING -> "Stopping"
-                isAttachedRunning -> "Active ${node.display}"
-                else -> "Suspended ${node.display} • 0% CPU"
+                isAttachedRunning -> "Active ${node.display}$resTag"
+                else -> "Suspended ${node.display}$resTag"
             }
             pill.addView(TextView(this).apply {
                 text = "${if (isAttachedRunning) "●" else "◐"} $label • $badgeText"

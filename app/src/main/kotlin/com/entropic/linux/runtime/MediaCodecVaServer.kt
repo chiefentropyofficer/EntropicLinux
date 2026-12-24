@@ -22,6 +22,7 @@ import java.io.DataOutputStream
 import java.io.EOFException
 import java.io.File
 import java.nio.ByteBuffer
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -29,6 +30,7 @@ class MediaCodecVaServer(private val context: Context) {
 
     private val running = AtomicBoolean(false)
     private val activeSessions = AtomicInteger(0)
+    private val activeClientSockets = ConcurrentHashMap.newKeySet<LocalSocket>()
     private var acceptJob: Job? = null
     private var listenerSocket: LocalSocket? = null
     private var serverSocket: LocalServerSocket? = null
@@ -69,6 +71,7 @@ class MediaCodecVaServer(private val context: Context) {
         acceptJob = scope.launch(Dispatchers.IO) {
             while (isActive && running.get()) {
                 val client = runCatching { server.accept() }.getOrNull() ?: break
+                activeClientSockets.add(client)
                 launch(Dispatchers.IO) {
                     handleClient(client, onLog)
                 }
@@ -80,6 +83,8 @@ class MediaCodecVaServer(private val context: Context) {
         running.set(false)
         acceptJob?.cancel()
         acceptJob = null
+        activeClientSockets.forEach { sock -> runCatching { sock.close() } }
+        activeClientSockets.clear()
         runCatching { serverSocket?.close() }
         runCatching { listenerSocket?.close() }
         serverSocket = null
@@ -139,6 +144,7 @@ class MediaCodecVaServer(private val context: Context) {
                 onLog("[VAAPI:WARN] Session #$sessionNum ended: ${err.message}")
             }
         } finally {
+            activeClientSockets.remove(client)
             runCatching { codec?.stop() }
             runCatching { codec?.release() }
             runCatching { client.close() }
@@ -162,28 +168,40 @@ class MediaCodecVaServer(private val context: Context) {
         output.flush()
     }
 
-    private fun configureDecoder(mime: String, width: Int, height: Int): MediaCodec? = runCatching {
-        val decoder = MediaCodec.createDecoderByType(mime)
-        val format = MediaFormat.createVideoFormat(mime, width, height).apply {
-            setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible)
-            setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
+    private fun configureDecoder(mime: String, width: Int, height: Int): MediaCodec? {
+        var decoder: MediaCodec? = null
+        return runCatching {
+            decoder = MediaCodec.createDecoderByType(mime)
+            val format = MediaFormat.createVideoFormat(mime, width, height).apply {
+                setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible)
+                setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
+            }
+            decoder!!.configure(format, null, null, 0)
+            decoder
+        }.getOrElse {
+            runCatching { decoder?.release() }
+            null
         }
-        decoder.configure(format, null, null, 0)
-        decoder
-    }.getOrNull()
+    }
 
-    private fun configureEncoder(mime: String, width: Int, height: Int): MediaCodec? = runCatching {
-        val encoder = MediaCodec.createEncoderByType(mime)
-        val bitrate = (width * height * 6).coerceIn(2_000_000, 24_000_000)
-        val format = MediaFormat.createVideoFormat(mime, width, height).apply {
-            setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420SemiPlanar)
-            setInteger(MediaFormat.KEY_BIT_RATE, bitrate)
-            setInteger(MediaFormat.KEY_FRAME_RATE, 30)
-            setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2)
+    private fun configureEncoder(mime: String, width: Int, height: Int): MediaCodec? {
+        var encoder: MediaCodec? = null
+        return runCatching {
+            encoder = MediaCodec.createEncoderByType(mime)
+            val bitrate = (width * height * 6).coerceIn(2_000_000, 24_000_000)
+            val format = MediaFormat.createVideoFormat(mime, width, height).apply {
+                setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420SemiPlanar)
+                setInteger(MediaFormat.KEY_BIT_RATE, bitrate)
+                setInteger(MediaFormat.KEY_FRAME_RATE, 30)
+                setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2)
+            }
+            encoder!!.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+            encoder
+        }.getOrElse {
+            runCatching { encoder?.release() }
+            null
         }
-        encoder.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-        encoder
-    }.getOrNull()
+    }
 
     private fun runDecodeLoop(
         codec: MediaCodec,

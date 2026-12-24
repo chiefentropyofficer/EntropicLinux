@@ -18,6 +18,7 @@
 #include <unistd.h>
 
 #include <X11/Xlib.h>
+#include <X11/Xatom.h>
 #include <X11/XWDFile.h>
 #include <X11/extensions/Xdamage.h>
 #include <X11/extensions/Xfixes.h>
@@ -39,6 +40,7 @@
  *      (60 / 90 / 120 / 144 Hz).
  *   4. Relays optional direct KGSL/Vulkan DMA-BUF fds from /tmp/entropic/entropic-dmabuf.sock
  *      straight to :display for zero-CPU-copy Host Vulkan -> AHardwareBuffer scanout.
+ *   5. Hosts a zero-daemon two-way X11 CLIPBOARD/PRIMARY <-> Android clipboard bridge.
  */
 
 #define CTRL_MAGIC          0x454E5432u /* "ENT2" */
@@ -69,6 +71,11 @@
 #define IN_HIDE_CURSOR      5u
 #define IN_SET_REFRESH_HZ   6u
 #define IN_FRAME_ACK        7u
+#define IN_CLIPBOARD_SYNC   8u
+
+#define CLIP_IN_PATH        "/tmp/entropic/clipboard.in"
+#define CLIP_OUT_PATH       "/tmp/entropic/clipboard.out"
+#define CLIP_MAX_BYTES      (256u * 1024u)
 
 #define DMABUF_CLIENT_MAGIC 0x45444D41u /* "EDMA" */
 #define DMABUF_SOCK_DEFAULT "/tmp/entropic/entropic-dmabuf.sock"
@@ -396,6 +403,116 @@ static void update_cursor(Display *dpy, CtrlHeader *hdr, uint8_t *ctrl_base) {
     XFree(ci);
 }
 
+typedef struct {
+    Window   win;
+    Atom     atom_clipboard;
+    Atom     atom_primary;
+    Atom     atom_utf8;
+    Atom     atom_targets;
+    Atom     atom_prop;
+    char    *buf;
+    size_t   len;
+} ClipboardState;
+
+static void clip_init(Display *dpy, Window root, int has_fixes, ClipboardState *cs) {
+    memset(cs, 0, sizeof(*cs));
+    cs->win = XCreateSimpleWindow(dpy, root, -10, -10, 1, 1, 0, 0, 0);
+    cs->atom_clipboard = XInternAtom(dpy, "CLIPBOARD", False);
+    cs->atom_primary   = XA_PRIMARY;
+    cs->atom_utf8      = XInternAtom(dpy, "UTF8_STRING", False);
+    cs->atom_targets   = XInternAtom(dpy, "TARGETS", False);
+    cs->atom_prop      = XInternAtom(dpy, "ENTROPIC_CLIP_DATA", False);
+    if (has_fixes && cs->win != None && cs->atom_clipboard != None) {
+        XFixesSelectSelectionInput(dpy, cs->win, cs->atom_clipboard, XFixesSetSelectionOwnerNotifyMask);
+    }
+}
+
+static void clip_load_from_android(Display *dpy, ClipboardState *cs) {
+    if (cs->win == None) return;
+    int fd = open(CLIP_IN_PATH, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || st.st_size <= 0) {
+        close(fd);
+        return;
+    }
+    size_t want = (size_t)st.st_size;
+    if (want > CLIP_MAX_BYTES) want = CLIP_MAX_BYTES;
+    char *nbuf = (char *)malloc(want + 1u);
+    if (!nbuf) {
+        close(fd);
+        return;
+    }
+    size_t got = 0;
+    while (got < want) {
+        ssize_t r = read(fd, nbuf + got, want - got);
+        if (r <= 0) break;
+        got += (size_t)r;
+    }
+    close(fd);
+    nbuf[got] = '\0';
+    free(cs->buf);
+    cs->buf = nbuf;
+    cs->len = got;
+    XSetSelectionOwner(dpy, cs->atom_clipboard, cs->win, CurrentTime);
+    XSetSelectionOwner(dpy, cs->atom_primary, cs->win, CurrentTime);
+    XFlush(dpy);
+}
+
+static void clip_handle_request(Display *dpy, ClipboardState *cs, const XSelectionRequestEvent *req) {
+    XSelectionEvent resp;
+    memset(&resp, 0, sizeof(resp));
+    resp.type      = SelectionNotify;
+    resp.display   = req->display;
+    resp.requestor = req->requestor;
+    resp.selection = req->selection;
+    resp.target    = req->target;
+    resp.time      = req->time;
+    resp.property  = None;
+
+    Atom prop = (req->property != None) ? req->property : req->target;
+    if (req->target == cs->atom_targets) {
+        Atom targets[3] = { cs->atom_targets, cs->atom_utf8, XA_STRING };
+        XChangeProperty(dpy, req->requestor, prop, XA_ATOM, 32, PropModeReplace,
+                        (const unsigned char *)targets, 3);
+        resp.property = prop;
+    } else if (req->target == cs->atom_utf8 || req->target == XA_STRING) {
+        if (cs->buf != NULL && cs->len > 0) {
+            XChangeProperty(dpy, req->requestor, prop, req->target, 8, PropModeReplace,
+                            (const unsigned char *)cs->buf, (int)cs->len);
+            resp.property = prop;
+        }
+    }
+    XSendEvent(dpy, req->requestor, False, 0, (XEvent *)&resp);
+    XFlush(dpy);
+}
+
+static void clip_handle_notify(Display *dpy, ClipboardState *cs, const XSelectionEvent *ev) {
+    if (ev->property == None || cs->win == None) return;
+    Atom actual_type = None;
+    int actual_fmt = 0;
+    unsigned long nitems = 0, bytes_after = 0;
+    unsigned char *data = NULL;
+    if (XGetWindowProperty(dpy, cs->win, ev->property, 0, (long)(CLIP_MAX_BYTES / 4u), True,
+                           AnyPropertyType, &actual_type, &actual_fmt, &nitems, &bytes_after, &data) == Success) {
+        if (data != NULL && actual_fmt == 8 && nitems > 0) {
+            char tmp_path[128];
+            snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", CLIP_OUT_PATH);
+            int fd = open(tmp_path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0666);
+            if (fd >= 0) {
+                size_t to_write = (size_t)nitems;
+                if (to_write > CLIP_MAX_BYTES) to_write = CLIP_MAX_BYTES;
+                ssize_t w = write(fd, data, to_write);
+                (void)w;
+                close(fd);
+                chmod(tmp_path, 0666);
+                rename(tmp_path, CLIP_OUT_PATH);
+            }
+        }
+        if (data != NULL) XFree(data);
+    }
+}
+
 int main(int argc, char **argv) {
     if (argc >= 2 && (strcmp(argv[1], "--version") == 0 || strcmp(argv[1], "-V") == 0)) {
         printf("entropic-presentd-v2\n");
@@ -570,6 +687,9 @@ int main(int argc, char **argv) {
     tiles_reset(&pending);
     tiles_mark_full(&pending, fb_w, fb_h);
 
+    ClipboardState clip;
+    clip_init(dpy, root, has_fixes, &clip);
+
     int client_fd     = -1;
     int dma_client_fd = -1;
     int x11_fd        = ConnectionNumber(dpy);
@@ -718,6 +838,16 @@ int main(int argc, char **argv) {
                             ack_seq = aseq;
                             hdr->ack_seq = ack_seq;
                         }
+                    } else if (in_msg.type == IN_CLIPBOARD_SYNC) {
+                        if (in_msg.a == 0) {
+                            clip_load_from_android(dpy, &clip);
+                        } else if (clip.win != None && clip.atom_clipboard != None) {
+                            Window owner = XGetSelectionOwner(dpy, clip.atom_clipboard);
+                            if (owner != None && owner != clip.win) {
+                                XConvertSelection(dpy, clip.atom_clipboard, clip.atom_utf8, clip.atom_prop, clip.win, CurrentTime);
+                                XFlush(dpy);
+                            }
+                        }
                     }
                 } else if (r == 0 || (r < 0 && errno != EAGAIN && errno != EWOULDBLOCK)) {
                     close(client_fd);
@@ -775,7 +905,7 @@ int main(int argc, char **argv) {
             }
         }
 
-        /* 4. Drain X11 Damage & Cursor events */
+        /* 4. Drain X11 Damage, Cursor & Clipboard Selection events */
         while (XPending(dpy) > 0) {
             XEvent ev;
             XNextEvent(dpy, &ev);
@@ -792,6 +922,16 @@ int main(int argc, char **argv) {
                     cpkt.height = hdr->cursor_h;
                     send_packet_with_fds(client_fd, &cpkt, NULL, 0);
                 }
+            } else if (has_fixes && ev.type == fix_ev + XFixesSelectionNotify) {
+                XFixesSelectionNotifyEvent *sev = (XFixesSelectionNotifyEvent *)&ev;
+                if (sev->selection == clip.atom_clipboard && sev->owner != None && sev->owner != clip.win) {
+                    XConvertSelection(dpy, clip.atom_clipboard, clip.atom_utf8, clip.atom_prop, clip.win, CurrentTime);
+                    XFlush(dpy);
+                }
+            } else if (ev.type == SelectionRequest) {
+                clip_handle_request(dpy, &clip, &ev.xselectionrequest);
+            } else if (ev.type == SelectionNotify) {
+                clip_handle_notify(dpy, &clip, &ev.xselection);
             }
         }
 
@@ -873,6 +1013,8 @@ int main(int argc, char **argv) {
     munmap(ctrl_base, CTRL_TOTAL_BYTES);
     close(ctrl_fd);
     close(xwd_fd);
+    if (clip.buf) free(clip.buf);
+    if (clip.win != None) XDestroyWindow(dpy, clip.win);
     if (dmg_region != None) XFixesDestroyRegion(dpy, dmg_region);
     if (damage != None) XDamageDestroy(dpy, damage);
     XCloseDisplay(dpy);

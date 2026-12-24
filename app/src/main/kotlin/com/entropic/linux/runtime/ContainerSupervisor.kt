@@ -202,6 +202,21 @@ class ContainerSupervisor(private val context: Context) {
         } else {
             engine
         }
+        val liveHydrantSock = File(EntropicContracts.nodeRuntimeDir(context, distroId), XlorieBridge.SOCKET_FILE_NAME)
+        val attachToHydrant = liveHydrantSock.exists()
+        val effectiveEnv = if (attachToHydrant) {
+            val dispNum = EntropicContracts.nodeDisplayNum(distroId)
+            val merged = LinkedHashMap<String, String>(extraEnv)
+            merged.putIfAbsent("DISPLAY", ":$dispNum")
+            merged.putIfAbsent("ENTROPIC_DISPLAY_NUM", dispNum.toString())
+            val dbusSock = File(EntropicContracts.nodeRuntimeDir(context, distroId), "dbus-session.sock")
+            if (dbusSock.exists()) {
+                merged.putIfAbsent("DBUS_SESSION_BUS_ADDRESS", "unix:path=/tmp/entropic/dbus-session.sock")
+            }
+            merged
+        } else {
+            extraEnv
+        }
         val pb = buildContainerProcess(
             distroId = distroId,
             rootfsDir = rootfsDir,
@@ -211,9 +226,10 @@ class ContainerSupervisor(private val context: Context) {
             activePipe = activePipe,
             abiKey = abiKey,
             prootNoSeccomp = prootNoSeccomp,
-            extraEnv = extraEnv,
+            extraEnv = effectiveEnv,
             command = command,
-            workDir = workDir
+            workDir = workDir,
+            isolatedHydrant = attachToHydrant
         )
 
         val proc = pb.start()
@@ -387,8 +403,8 @@ class ContainerSupervisor(private val context: Context) {
             val cfgMounts = PrefsStore(context).getDistroConfig(distroId).customMounts
             for (rule in cfgMounts) {
                 val hostDir = File(rule.hostPath)
-                if (!hostDir.isDirectory) continue
-                val safeName = rule.safeMountName()
+                if (!hostDir.isDirectory || hostDir.absolutePath.contains(':')) continue
+                val safeName = rule.safeMountName().replace(':', '_')
                 val guestRel = if (rule.targetRoot == MountTargetRoot.HOME) "home/entropic/$safeName" else "mnt/$safeName"
                 File(rootfsDir, guestRel).mkdirs()
                 binds += "${hostDir.absolutePath}:/$guestRel"

@@ -7,6 +7,9 @@ import java.io.File
 import java.io.RandomAccessFile
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.concurrent.locks.ReentrantReadWriteLock
+import kotlin.concurrent.read
+import kotlin.concurrent.write
 
 data class HwcStats(
     val frameSeq: Long,
@@ -44,7 +47,7 @@ data class DisplayStackReport(
 class EntropicDisplayBridge(private val context: Context) {
 
     private val statsScratch = LongArray(12)
-    private val lock = Any()
+    private val handleLock = ReentrantReadWriteLock()
 
     @Volatile private var nativeHandle: Long = 0L
     @Volatile private var currentHz: Int = 60
@@ -65,18 +68,26 @@ class EntropicDisplayBridge(private val context: Context) {
     val stateHeaderFile: File
         get() = File(activeRuntimeDir(), XlorieBridge.STATE_HDR_FILE_NAME)
 
+    val clipboardInFile: File
+        get() = File(activeRuntimeDir(), "clipboard.in")
+
+    val clipboardOutFile: File
+        get() = File(activeRuntimeDir(), "clipboard.out")
+
     fun setTargetDistro(distroId: String) {
         val prev = targetDistroId
         targetDistroId = distroId
-        val h = nativeHandle
-        if (h != 0L && prev != distroId) {
-            EntropicHwcNative.nativeSwitchSocket(h, socketFile.absolutePath)
+        handleLock.read {
+            val h = nativeHandle
+            if (h != 0L && prev != distroId) {
+                EntropicHwcNative.nativeSwitchSocket(h, socketFile.absolutePath)
+            }
         }
     }
 
     fun start(initialRefreshHz: Int = HardwareProbe(context).queryNativeRefreshHz()) {
         currentHz = initialRefreshHz.coerceIn(30, 240)
-        synchronized(lock) {
+        handleLock.write {
             if (nativeHandle != 0L) return
             if (!EntropicHwcNative.ensureLoaded()) return
             nativeHandle = EntropicHwcNative.nativeCreate(socketFile.absolutePath, currentHz)
@@ -84,132 +95,185 @@ class EntropicDisplayBridge(private val context: Context) {
     }
 
     fun stop() {
-        val h: Long
-        synchronized(lock) {
-            h = nativeHandle
+        handleLock.write {
+            val h = nativeHandle
             nativeHandle = 0L
-        }
-        if (h != 0L) {
-            EntropicHwcNative.nativeDestroy(h)
+            if (h != 0L) {
+                EntropicHwcNative.nativeDestroy(h)
+            }
         }
     }
 
     fun attachSurface(surface: Surface, surfaceControl: Any?, width: Int, height: Int, refreshHz: Int): Int {
         currentHz = refreshHz.coerceIn(30, 240)
         if (nativeHandle == 0L) start(currentHz)
-        val h = nativeHandle
-        if (h == 0L) return EntropicHwcNative.HWC_MODE_DETACHED
-        return EntropicHwcNative.nativeAttachSurface(
-            h,
-            surface,
-            surfaceControl,
-            width.coerceAtLeast(1),
-            height.coerceAtLeast(1),
-            currentHz
-        )
+        return handleLock.read {
+            val h = nativeHandle
+            if (h == 0L) return@read EntropicHwcNative.HWC_MODE_DETACHED
+            EntropicHwcNative.nativeAttachSurface(
+                h,
+                surface,
+                surfaceControl,
+                width.coerceAtLeast(1),
+                height.coerceAtLeast(1),
+                currentHz
+            )
+        }
     }
 
     fun resizeSurface(width: Int, height: Int, refreshHz: Int = currentHz) {
         currentHz = refreshHz.coerceIn(30, 240)
-        val h = nativeHandle
-        if (h != 0L) {
-            EntropicHwcNative.nativeResizeSurface(h, width.coerceAtLeast(1), height.coerceAtLeast(1), currentHz)
+        handleLock.read {
+            val h = nativeHandle
+            if (h != 0L) {
+                EntropicHwcNative.nativeResizeSurface(h, width.coerceAtLeast(1), height.coerceAtLeast(1), currentHz)
+            }
         }
     }
 
     fun detachSurface() {
-        val h = nativeHandle
-        if (h != 0L) {
-            EntropicHwcNative.nativeDetachSurface(h)
+        handleLock.read {
+            val h = nativeHandle
+            if (h != 0L) {
+                EntropicHwcNative.nativeDetachSurface(h)
+            }
         }
     }
 
     fun setPaused(paused: Boolean) {
-        val h = nativeHandle
-        if (h != 0L) {
-            EntropicHwcNative.nativeSetPaused(h, paused)
+        handleLock.read {
+            val h = nativeHandle
+            if (h != 0L) {
+                EntropicHwcNative.nativeSetPaused(h, paused)
+            }
         }
     }
 
     fun moveCursor(fx: Int, fy: Int) {
-        val h = nativeHandle
-        if (h != 0L) {
-            EntropicHwcNative.nativeMoveCursor(h, fx, fy)
+        handleLock.read {
+            val h = nativeHandle
+            if (h != 0L) {
+                EntropicHwcNative.nativeMoveCursor(h, fx, fy)
+            }
         }
     }
 
     fun sendMouseMove(x: Int, y: Int) = moveCursor(x, y)
 
     fun sendMouseButton(button: Int, down: Boolean) {
-        val h = nativeHandle
-        if (h != 0L) {
-            EntropicHwcNative.nativeSendInput(h, EntropicHwcNative.IN_MOUSE_BUTTON, button, if (down) 1 else 0)
+        handleLock.read {
+            val h = nativeHandle
+            if (h != 0L) {
+                EntropicHwcNative.nativeSendInput(h, EntropicHwcNative.IN_MOUSE_BUTTON, button, if (down) 1 else 0)
+            }
         }
     }
 
     fun sendKeyEvent(x11Keycode: Int, down: Boolean) {
-        val h = nativeHandle
-        if (h != 0L) {
-            EntropicHwcNative.nativeSendInput(h, EntropicHwcNative.IN_KEY_EVENT, x11Keycode, if (down) 1 else 0)
+        handleLock.read {
+            val h = nativeHandle
+            if (h != 0L) {
+                EntropicHwcNative.nativeSendInput(h, EntropicHwcNative.IN_KEY_EVENT, x11Keycode, if (down) 1 else 0)
+            }
         }
     }
 
     fun requestFullRefresh() {
-        val h = nativeHandle
-        if (h != 0L) {
-            EntropicHwcNative.nativeSendInput(h, EntropicHwcNative.IN_FULL_REFRESH, 0, 0)
+        handleLock.read {
+            val h = nativeHandle
+            if (h != 0L) {
+                EntropicHwcNative.nativeSendInput(h, EntropicHwcNative.IN_FULL_REFRESH, 0, 0)
+            }
         }
     }
 
     fun setHostRefreshHz(hz: Int) {
         currentHz = hz.coerceIn(30, 240)
-        val h = nativeHandle
-        if (h != 0L) {
-            EntropicHwcNative.nativeSendInput(h, EntropicHwcNative.IN_SET_REFRESH_HZ, currentHz, 0)
+        handleLock.read {
+            val h = nativeHandle
+            if (h != 0L) {
+                EntropicHwcNative.nativeSendInput(h, EntropicHwcNative.IN_SET_REFRESH_HZ, currentHz, 0)
+            }
         }
     }
 
     fun setGuestCursorHidden(hidden: Boolean) {
-        val h = nativeHandle
-        if (h != 0L) {
-            EntropicHwcNative.nativeSendInput(h, EntropicHwcNative.IN_HIDE_CURSOR, if (hidden) 1 else 0, 0)
+        handleLock.read {
+            val h = nativeHandle
+            if (h != 0L) {
+                EntropicHwcNative.nativeSendInput(h, EntropicHwcNative.IN_HIDE_CURSOR, if (hidden) 1 else 0, 0)
+            }
         }
     }
 
-    fun readStats(): HwcStats {
-        val h = nativeHandle
-        if (h == 0L) {
-            return HwcStats(
-                frameSeq = 0L,
-                fbWidth = 1280,
-                fbHeight = 720,
-                refreshHz = currentHz,
-                transportMode = EntropicHwcNative.MODE_SHM_DIRECT,
-                hwcMode = EntropicHwcNative.HWC_MODE_DETACHED,
-                socketConnected = false,
-                viewLeft = 0f,
-                viewTop = 0f,
-                viewWidth = 1f,
-                viewHeight = 1f,
-                cursorVisible = true
-            )
+    fun pushClipboardToLinux(text: String) {
+        if (text.isEmpty()) return
+        runCatching {
+            val target = clipboardInFile
+            target.parentFile?.mkdirs()
+            val tmp = File(target.parentFile, "clipboard.in.tmp")
+            tmp.writeText(text.take(256 * 1024), Charsets.UTF_8)
+            tmp.renameTo(target)
         }
-        synchronized(statsScratch) {
-            EntropicHwcNative.nativePackStats(h, statsScratch)
-            return HwcStats(
-                frameSeq = statsScratch[0],
-                fbWidth = statsScratch[1].toInt().coerceAtLeast(1),
-                fbHeight = statsScratch[2].toInt().coerceAtLeast(1),
-                refreshHz = statsScratch[3].toInt().coerceIn(30, 240),
-                transportMode = statsScratch[4].toInt(),
-                hwcMode = statsScratch[5].toInt(),
-                socketConnected = statsScratch[6] != 0L,
-                viewLeft = statsScratch[7].toFloat(),
-                viewTop = statsScratch[8].toFloat(),
-                viewWidth = statsScratch[9].toFloat().coerceAtLeast(1f),
-                viewHeight = statsScratch[10].toFloat().coerceAtLeast(1f),
-                cursorVisible = statsScratch[11] != 0L
-            )
+        handleLock.read {
+            val h = nativeHandle
+            if (h != 0L) {
+                EntropicHwcNative.nativeSendInput(h, EntropicHwcNative.IN_CLIPBOARD_SYNC, 0, 0)
+            }
+        }
+    }
+
+    fun requestClipboardFromLinux() {
+        handleLock.read {
+            val h = nativeHandle
+            if (h != 0L) {
+                EntropicHwcNative.nativeSendInput(h, EntropicHwcNative.IN_CLIPBOARD_SYNC, 1, 0)
+            }
+        }
+    }
+
+    fun readLinuxClipboardText(): String? = runCatching {
+        val f = clipboardOutFile
+        if (!f.isFile || f.length() <= 0L) return@runCatching null
+        f.readText(Charsets.UTF_8)
+    }.getOrNull()
+
+    fun readStats(): HwcStats {
+        return handleLock.read {
+            val h = nativeHandle
+            if (h == 0L) {
+                return@read HwcStats(
+                    frameSeq = 0L,
+                    fbWidth = 1280,
+                    fbHeight = 720,
+                    refreshHz = currentHz,
+                    transportMode = EntropicHwcNative.MODE_SHM_DIRECT,
+                    hwcMode = EntropicHwcNative.HWC_MODE_DETACHED,
+                    socketConnected = false,
+                    viewLeft = 0f,
+                    viewTop = 0f,
+                    viewWidth = 1f,
+                    viewHeight = 1f,
+                    cursorVisible = true
+                )
+            }
+            synchronized(statsScratch) {
+                EntropicHwcNative.nativePackStats(h, statsScratch)
+                HwcStats(
+                    frameSeq = statsScratch[0],
+                    fbWidth = statsScratch[1].toInt().coerceAtLeast(1),
+                    fbHeight = statsScratch[2].toInt().coerceAtLeast(1),
+                    refreshHz = statsScratch[3].toInt().coerceIn(30, 240),
+                    transportMode = statsScratch[4].toInt(),
+                    hwcMode = statsScratch[5].toInt(),
+                    socketConnected = statsScratch[6] != 0L,
+                    viewLeft = statsScratch[7].toFloat(),
+                    viewTop = statsScratch[8].toFloat(),
+                    viewWidth = statsScratch[9].toFloat().coerceAtLeast(1f),
+                    viewHeight = statsScratch[10].toFloat().coerceAtLeast(1f),
+                    cursorVisible = statsScratch[11] != 0L
+                )
+            }
         }
     }
 

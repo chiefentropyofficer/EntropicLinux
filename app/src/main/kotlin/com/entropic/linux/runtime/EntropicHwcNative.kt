@@ -23,6 +23,7 @@ object EntropicHwcNative {
     const val IN_HIDE_CURSOR = 5
     const val IN_SET_REFRESH_HZ = 6
     const val IN_FRAME_ACK = 7
+    const val IN_CLIPBOARD_SYNC = 8
 
     @Volatile
     private var loaded: Boolean = false

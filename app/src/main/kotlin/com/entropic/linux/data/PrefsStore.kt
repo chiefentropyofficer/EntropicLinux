@@ -6,32 +6,78 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
+import java.io.RandomAccessFile
 
 class PrefsStore(private val context: Context) {
 
     private val stateFile: File
         get() = File(EntropicContracts.configDir(context), EntropicContracts.FILE_STATE_JSON)
 
-    private fun readRoot(): JSONObject = synchronized(LOCK) {
-        if (!stateFile.isFile || stateFile.length() == 0L) return JSONObject()
-        return runCatching { JSONObject(stateFile.readText()) }.getOrElse { JSONObject() }
+    private val backupFile: File
+        get() = File(EntropicContracts.configDir(context), "${EntropicContracts.FILE_STATE_JSON}.bak")
+
+    private val lockFile: File
+        get() = File(EntropicContracts.configDir(context), "${EntropicContracts.FILE_STATE_JSON}.lock")
+
+    private fun <T> withCrossProcessLock(block: () -> T): T = synchronized(LOCK) {
+        val depth = LOCK_DEPTH.get() ?: 0
+        if (depth > 0) {
+            return block()
+        }
+        LOCK_DEPTH.set(depth + 1)
+        try {
+            lockFile.parentFile?.mkdirs()
+            RandomAccessFile(lockFile, "rw").use { raf ->
+                raf.channel.lock().use {
+                    block()
+                }
+            }
+        } finally {
+            LOCK_DEPTH.set(depth)
+        }
     }
 
-    private fun writeRoot(root: JSONObject) = synchronized(LOCK) {
+    private fun readRootUnlocked(): JSONObject {
+        if (stateFile.isFile && stateFile.length() > 0L) {
+            runCatching { return JSONObject(stateFile.readText()) }
+        }
+        if (backupFile.isFile && backupFile.length() > 0L) {
+            runCatching { return JSONObject(backupFile.readText()) }
+        }
+        return JSONObject()
+    }
+
+    private fun readRoot(): JSONObject = withCrossProcessLock { readRootUnlocked() }
+
+    private fun writeRootUnlocked(root: JSONObject) {
         val parent = stateFile.parentFile ?: EntropicContracts.configDir(context)
-        val tmp = File(parent, "${EntropicContracts.FILE_STATE_JSON}.tmp.${android.os.Process.myPid()}")
+        val payload = root.toString(2).toByteArray(Charsets.UTF_8)
+        val tmp = File(parent, "${EntropicContracts.FILE_STATE_JSON}.tmp.${android.os.Process.myPid()}.${Thread.currentThread().id}")
         FileOutputStream(tmp).use { fos ->
-            fos.write(root.toString(2).toByteArray(Charsets.UTF_8))
+            fos.write(payload)
             fos.fd.sync()
         }
+        if (stateFile.isFile && stateFile.length() > 0L) {
+            runCatching { stateFile.copyTo(backupFile, overwrite = true) }
+        }
         if (!tmp.renameTo(stateFile)) {
-            stateFile.writeText(root.toString(2))
-            tmp.delete()
+            val bakTmp = File(parent, "${EntropicContracts.FILE_STATE_JSON}.retry.${android.os.Process.myPid()}")
+            if (tmp.renameTo(bakTmp) && bakTmp.renameTo(stateFile)) {
+                return
+            }
+            runCatching { tmp.delete() }
+            runCatching { bakTmp.delete() }
         }
     }
 
-    fun getGlobalSettings(): GlobalSettings {
-        val g = readRoot().optJSONObject("global") ?: return GlobalSettings()
+    private fun writeRoot(root: JSONObject) = withCrossProcessLock { writeRootUnlocked(root) }
+
+    fun getGlobalSettings(): GlobalSettings = withCrossProcessLock {
+        parseGlobalSettings(readRootUnlocked())
+    }
+
+    private fun parseGlobalSettings(root: JSONObject): GlobalSettings {
+        val g = root.optJSONObject("global") ?: return GlobalSettings()
         return GlobalSettings(
             customRegistryUrl = g.optString("custom_registry_url", ""),
             remoteRegistryEtag = g.optString("remote_registry_etag", ""),
@@ -48,9 +94,9 @@ class PrefsStore(private val context: Context) {
         )
     }
 
-    fun updateGlobalSettings(transform: (GlobalSettings) -> GlobalSettings): GlobalSettings = synchronized(LOCK) {
-        val root = readRoot()
-        val updated = transform(getGlobalSettings())
+    fun updateGlobalSettings(transform: (GlobalSettings) -> GlobalSettings): GlobalSettings = withCrossProcessLock {
+        val root = readRootUnlocked()
+        val updated = transform(parseGlobalSettings(root))
         val g = JSONObject().apply {
             put("custom_registry_url", updated.customRegistryUrl)
             put("remote_registry_etag", updated.remoteRegistryEtag)
@@ -66,7 +112,7 @@ class PrefsStore(private val context: Context) {
             put("hw_baseline_summary", updated.hardwareBaselineSummary)
         }
         root.put("global", g)
-        writeRoot(root)
+        writeRootUnlocked(root)
         updated
     }
 
@@ -365,5 +411,6 @@ class PrefsStore(private val context: Context) {
 
     companion object {
         private val LOCK = Any()
+        private val LOCK_DEPTH = ThreadLocal<Int>()
     }
 }
