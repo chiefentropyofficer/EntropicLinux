@@ -165,6 +165,9 @@ class PrefsStore(private val context: Context) {
             probeFingerprint = d.optString("probe_fingerprint", ""),
             lastProbeRenderer = d.optString("last_probe_renderer", ""),
             launchMode = LaunchMode.fromWire(d.optString("launch_mode", LaunchMode.DESKTOP.wireValue)),
+            displayDriver = DisplayDriver.fromWire(d.optString("display_driver", "auto")),
+            latchedDisplayDriver = d.optString("latched_display_driver", "").takeIf { it.isNotBlank() }?.let { DisplayDriver.fromWire(it) },
+            displayDriverSummary = d.optString("display_driver_summary", ""),
             forceNativeResOnSoftware = d.optBoolean("force_native_res_on_software", false),
             vaapiEnabled = d.optBoolean("vaapi_enabled", true),
             pinPerfCores = d.optBoolean("pin_perf_cores", true),
@@ -229,6 +232,9 @@ class PrefsStore(private val context: Context) {
             put("probe_fingerprint", updated.probeFingerprint)
             put("last_probe_renderer", updated.lastProbeRenderer)
             put("launch_mode", updated.launchMode.wireValue)
+            put("display_driver", updated.displayDriver.wireValue)
+            put("latched_display_driver", updated.latchedDisplayDriver?.wireValue.orEmpty())
+            put("display_driver_summary", updated.displayDriverSummary)
             put("force_native_res_on_software", updated.forceNativeResOnSoftware)
             put("vaapi_enabled", updated.vaapiEnabled)
             put("pin_perf_cores", updated.pinPerfCores)

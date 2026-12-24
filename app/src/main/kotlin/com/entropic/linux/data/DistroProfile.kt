@@ -44,6 +44,28 @@ enum class LaunchMode(val wireValue: String, val displayLabel: String) {
     }
 }
 
+enum class DisplayDriver(val wireValue: String, val displayLabel: String, val isWayland: Boolean) {
+    AUTO("auto", "Auto (Staging Probe)", false),
+    WAYLAND_DMABUF("wayland_dmabuf", "Native Wayland (DMA-BUF)", true),
+    WAYLAND_SHM("wayland_shm", "Native Wayland (SHM)", true),
+    X11_ZINK_HWC("x11_zink_hwc", "X11 Turnip/Zink + HWC", false),
+    X11_SW_HWC("x11_sw_hwc", "X11 Safe 2D + HWC", false),
+    WEBVIEW_FLOOR("webview_floor", "Hardware WebView Floor", false);
+
+    companion object {
+        fun fromWire(value: String?): DisplayDriver =
+            entries.firstOrNull { it.wireValue.equals(value, ignoreCase = true) } ?: AUTO
+
+        fun demoteOneRung(current: DisplayDriver): DisplayDriver = when (current) {
+            WAYLAND_DMABUF -> WAYLAND_SHM
+            WAYLAND_SHM -> X11_ZINK_HWC
+            X11_ZINK_HWC -> X11_SW_HWC
+            X11_SW_HWC -> WEBVIEW_FLOOR
+            WEBVIEW_FLOOR, AUTO -> X11_SW_HWC
+        }
+    }
+}
+
 enum class GpuPipe(
     val wireValue: String,
     val displayLabel: String,
@@ -128,6 +150,9 @@ data class DistroRuntimeConfig(
     val probeFingerprint: String = "",
     val lastProbeRenderer: String = "",
     val launchMode: LaunchMode = LaunchMode.DESKTOP,
+    val displayDriver: DisplayDriver = DisplayDriver.AUTO,
+    val latchedDisplayDriver: DisplayDriver? = null,
+    val displayDriverSummary: String = "",
     val forceNativeResOnSoftware: Boolean = false,
     val vaapiEnabled: Boolean = true,
     val pinPerfCores: Boolean = true,

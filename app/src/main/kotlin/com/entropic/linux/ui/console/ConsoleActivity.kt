@@ -1520,10 +1520,66 @@ class ConsoleActivity : AppCompatActivity() {
         })
         container.addView(tuneCard)
 
+        val driverCard = makeCardLayout()
+        driverCard.addView(sectionHeader("Display Driver (Wayland / X11)"))
+        driverCard.addView(TextView(this).apply {
+            val activeDrv = if (activeCfg.displayDriver != com.entropic.linux.data.DisplayDriver.AUTO) {
+                activeCfg.displayDriver
+            } else {
+                activeCfg.latchedDisplayDriver ?: com.entropic.linux.data.DisplayDriver.X11_ZINK_HWC
+            }
+            val summaryLine = activeCfg.displayDriverSummary.ifBlank { "Not probed yet" }
+            text = "Policy: ${activeCfg.displayDriver.displayLabel}\nActive: ${activeDrv.displayLabel}\nProbe: $summaryLine"
+            setTextColor(ContextCompat.getColor(context, R.color.entropic_text_secondary))
+            textSize = 12f
+            setPadding(0, dp(2), 0, dp(8))
+        })
+        val drvBtns = mutableListOf<View>()
+        drvBtns += makeActionButton("Pick Driver", BtnTone.TONAL) {
+            val allDrivers = com.entropic.linux.data.DisplayDriver.entries.toTypedArray()
+            val labels = allDrivers.map { it.displayLabel }.toTypedArray()
+            AlertDialog.Builder(this)
+                .setTitle("Display Driver (${activeDef.displayName})")
+                .setSingleChoiceItems(labels, allDrivers.indexOf(activeCfg.displayDriver)) { dlg, idx ->
+                    val chosen = allDrivers[idx]
+                    prefs.updateDistroConfig(activeDef.id, activeDef.defaultDe) {
+                        it.copy(
+                            displayDriver = chosen,
+                            latchedDisplayDriver = if (chosen == com.entropic.linux.data.DisplayDriver.AUTO) it.latchedDisplayDriver else chosen
+                        )
+                    }
+                    dlg.dismiss()
+                    refreshAllUi()
+                }
+                .setNegativeButton("Close", null)
+                .show()
+        }
+        drvBtns += makeActionButton("Run Staging Probe", BtnTone.PRIMARY) {
+            val sc = com.entropic.linux.runtime.DisplayDriverSelector.probeAndSelect(
+                context = this,
+                distro = activeDef,
+                cfg = activeCfg.copy(displayDriver = com.entropic.linux.data.DisplayDriver.AUTO),
+                caps = caps,
+                effectivePipe = activeCfg.latchedPipe ?: activeCfg.gpuPipe,
+                onLog = { appendShellLine(it) }
+            )
+            prefs.updateDistroConfig(activeDef.id, activeDef.defaultDe) {
+                it.copy(
+                    displayDriver = com.entropic.linux.data.DisplayDriver.AUTO,
+                    latchedDisplayDriver = sc.selected,
+                    displayDriverSummary = sc.summary
+                )
+            }
+            Toast.makeText(this, "Selected: ${sc.selected.displayLabel}", Toast.LENGTH_LONG).show()
+            refreshAllUi()
+        }
+        driverCard.addView(makeScrollableButtonRow(drvBtns))
+        container.addView(driverCard)
+
         val catalogCard = makeCardLayout()
         catalogCard.addView(sectionHeader("More Systems & Offline Files"))
         catalogCard.addView(CheckBox(this).apply {
-            text = "Show extra Linux systems (Debian Testing, Kali, Ubuntu Rolling)"
+            text = "Show experimental & extra Linux systems (Fedora 44, openSUSE, Rocky, Alma, Void musl, Kali, Ubuntu Rolling)"
             isChecked = global.showExpandableDistros
             setTextColor(ContextCompat.getColor(context, R.color.entropic_text_primary))
             textSize = 12.5f

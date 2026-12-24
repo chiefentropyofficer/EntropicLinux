@@ -267,10 +267,18 @@ class RootfsManager(
             upperDir.mkdirs()
             EntropicContracts.scratchDir(context, distro.id).mkdirs()
 
-            onStageProgress(7, 7, "Probing uProot fast-path (App Drawer opt-in)")
+            onStageProgress(7, 7, "Running algorithmic display driver & uProot staging probe")
             val uprootOk = supervisor.probeUprootCompatibility(distro.id, config, synth, onLog)
             val chosenEngine = if (uprootOk) RuntimeEngine.UPROOT else RuntimeEngine.PROOT
             val fingerprint = supervisor.hardwareProbe.computeFingerprint(distro.mesaAbiKey, supervisor.vaultManager)
+            val driverScorecard = com.entropic.linux.runtime.DisplayDriverSelector.probeAndSelect(
+                context = context,
+                distro = distro,
+                cfg = config.copy(deFlavor = effectiveDe),
+                caps = caps,
+                effectivePipe = if (distro.libc.equals("musl", ignoreCase = true)) GpuPipe.SOFTWARE else config.gpuPipe,
+                onLog = onLog
+            )
 
             prefs.updateDistroConfig(distro.id, distro.defaultDe) {
                 it.copy(
@@ -284,6 +292,8 @@ class RootfsManager(
                     demotedPipes = emptySet(),
                     probeFingerprint = fingerprint,
                     launchMode = caps.recommendedLaunchMode,
+                    latchedDisplayDriver = driverScorecard.selected,
+                    displayDriverSummary = driverScorecard.summary,
                     installedMesaTag = installedKgslTag,
                     installedPanvkTag = installedPanvkTag,
                     lastError = ""

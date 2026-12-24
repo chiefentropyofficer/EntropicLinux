@@ -52,6 +52,7 @@ class EntropicDisplayBridge(private val context: Context) {
     @Volatile private var nativeHandle: Long = 0L
     @Volatile private var currentHz: Int = 60
     @Volatile private var targetDistroId: String? = null
+    @Volatile private var useWayland: Boolean = false
 
     private fun activeRuntimeDir(): File {
         val id = targetDistroId
@@ -63,7 +64,7 @@ class EntropicDisplayBridge(private val context: Context) {
     }
 
     val socketFile: File
-        get() = File(activeRuntimeDir(), XlorieBridge.SOCKET_FILE_NAME)
+        get() = File(activeRuntimeDir(), if (useWayland) "wayland-0" else XlorieBridge.SOCKET_FILE_NAME)
 
     val stateHeaderFile: File
         get() = File(activeRuntimeDir(), XlorieBridge.STATE_HDR_FILE_NAME)
@@ -74,13 +75,37 @@ class EntropicDisplayBridge(private val context: Context) {
     val clipboardOutFile: File
         get() = File(activeRuntimeDir(), "clipboard.out")
 
-    fun setTargetDistro(distroId: String) {
-        val prev = targetDistroId
+    fun isWaylandActive(): Boolean = useWayland
+
+    fun setTargetDistro(distroId: String, wayland: Boolean = false) {
+        val prevId = targetDistroId
+        val prevWl = useWayland
         targetDistroId = distroId
+        val wantWl = wayland && EntropicWlNative.ensureLoaded()
+        if (prevWl != wantWl) {
+            handleLock.write {
+                val oldH = nativeHandle
+                nativeHandle = 0L
+                if (oldH != 0L) {
+                    if (prevWl) EntropicWlNative.nativeDestroy(oldH) else EntropicHwcNative.nativeDestroy(oldH)
+                }
+                useWayland = wantWl
+                nativeHandle = if (wantWl) {
+                    EntropicWlNative.nativeCreate(socketFile.absolutePath, currentHz)
+                } else if (EntropicHwcNative.ensureLoaded()) {
+                    EntropicHwcNative.nativeCreate(socketFile.absolutePath, currentHz)
+                } else 0L
+            }
+            return
+        }
         handleLock.read {
             val h = nativeHandle
-            if (h != 0L && prev != distroId) {
-                EntropicHwcNative.nativeSwitchSocket(h, socketFile.absolutePath)
+            if (h != 0L && prevId != distroId) {
+                if (useWayland) {
+                    EntropicWlNative.nativeSwitchSocket(h, socketFile.absolutePath)
+                } else {
+                    EntropicHwcNative.nativeSwitchSocket(h, socketFile.absolutePath)
+                }
             }
         }
     }
@@ -89,8 +114,13 @@ class EntropicDisplayBridge(private val context: Context) {
         currentHz = initialRefreshHz.coerceIn(30, 240)
         handleLock.write {
             if (nativeHandle != 0L) return
-            if (!EntropicHwcNative.ensureLoaded()) return
-            nativeHandle = EntropicHwcNative.nativeCreate(socketFile.absolutePath, currentHz)
+            nativeHandle = if (useWayland) {
+                if (!EntropicWlNative.ensureLoaded()) return
+                EntropicWlNative.nativeCreate(socketFile.absolutePath, currentHz)
+            } else {
+                if (!EntropicHwcNative.ensureLoaded()) return
+                EntropicHwcNative.nativeCreate(socketFile.absolutePath, currentHz)
+            }
         }
     }
 
@@ -99,7 +129,7 @@ class EntropicDisplayBridge(private val context: Context) {
             val h = nativeHandle
             nativeHandle = 0L
             if (h != 0L) {
-                EntropicHwcNative.nativeDestroy(h)
+                if (useWayland) EntropicWlNative.nativeDestroy(h) else EntropicHwcNative.nativeDestroy(h)
             }
         }
     }
@@ -110,14 +140,11 @@ class EntropicDisplayBridge(private val context: Context) {
         return handleLock.read {
             val h = nativeHandle
             if (h == 0L) return@read EntropicHwcNative.HWC_MODE_DETACHED
-            EntropicHwcNative.nativeAttachSurface(
-                h,
-                surface,
-                surfaceControl,
-                width.coerceAtLeast(1),
-                height.coerceAtLeast(1),
-                currentHz
-            )
+            if (useWayland) {
+                EntropicWlNative.nativeAttachSurface(h, surface, surfaceControl, width.coerceAtLeast(1), height.coerceAtLeast(1), currentHz)
+            } else {
+                EntropicHwcNative.nativeAttachSurface(h, surface, surfaceControl, width.coerceAtLeast(1), height.coerceAtLeast(1), currentHz)
+            }
         }
     }
 
@@ -126,7 +153,11 @@ class EntropicDisplayBridge(private val context: Context) {
         handleLock.read {
             val h = nativeHandle
             if (h != 0L) {
-                EntropicHwcNative.nativeResizeSurface(h, width.coerceAtLeast(1), height.coerceAtLeast(1), currentHz)
+                if (useWayland) {
+                    EntropicWlNative.nativeResizeSurface(h, width.coerceAtLeast(1), height.coerceAtLeast(1), currentHz)
+                } else {
+                    EntropicHwcNative.nativeResizeSurface(h, width.coerceAtLeast(1), height.coerceAtLeast(1), currentHz)
+                }
             }
         }
     }
@@ -135,7 +166,7 @@ class EntropicDisplayBridge(private val context: Context) {
         handleLock.read {
             val h = nativeHandle
             if (h != 0L) {
-                EntropicHwcNative.nativeDetachSurface(h)
+                if (useWayland) EntropicWlNative.nativeDetachSurface(h) else EntropicHwcNative.nativeDetachSurface(h)
             }
         }
     }
@@ -144,7 +175,7 @@ class EntropicDisplayBridge(private val context: Context) {
         handleLock.read {
             val h = nativeHandle
             if (h != 0L) {
-                EntropicHwcNative.nativeSetPaused(h, paused)
+                if (useWayland) EntropicWlNative.nativeSetPaused(h, paused) else EntropicHwcNative.nativeSetPaused(h, paused)
             }
         }
     }
@@ -153,7 +184,7 @@ class EntropicDisplayBridge(private val context: Context) {
         handleLock.read {
             val h = nativeHandle
             if (h != 0L) {
-                EntropicHwcNative.nativeMoveCursor(h, fx, fy)
+                if (useWayland) EntropicWlNative.nativeMoveCursor(h, fx, fy) else EntropicHwcNative.nativeMoveCursor(h, fx, fy)
             }
         }
     }
@@ -164,7 +195,11 @@ class EntropicDisplayBridge(private val context: Context) {
         handleLock.read {
             val h = nativeHandle
             if (h != 0L) {
-                EntropicHwcNative.nativeSendInput(h, EntropicHwcNative.IN_MOUSE_BUTTON, button, if (down) 1 else 0)
+                if (useWayland) {
+                    EntropicWlNative.nativeSendInput(h, EntropicHwcNative.IN_MOUSE_BUTTON, button, if (down) 1 else 0)
+                } else {
+                    EntropicHwcNative.nativeSendInput(h, EntropicHwcNative.IN_MOUSE_BUTTON, button, if (down) 1 else 0)
+                }
             }
         }
     }
@@ -173,7 +208,11 @@ class EntropicDisplayBridge(private val context: Context) {
         handleLock.read {
             val h = nativeHandle
             if (h != 0L) {
-                EntropicHwcNative.nativeSendInput(h, EntropicHwcNative.IN_KEY_EVENT, x11Keycode, if (down) 1 else 0)
+                if (useWayland) {
+                    EntropicWlNative.nativeSendInput(h, EntropicHwcNative.IN_KEY_EVENT, x11Keycode, if (down) 1 else 0)
+                } else {
+                    EntropicHwcNative.nativeSendInput(h, EntropicHwcNative.IN_KEY_EVENT, x11Keycode, if (down) 1 else 0)
+                }
             }
         }
     }
@@ -182,7 +221,11 @@ class EntropicDisplayBridge(private val context: Context) {
         handleLock.read {
             val h = nativeHandle
             if (h != 0L) {
-                EntropicHwcNative.nativeSendInput(h, EntropicHwcNative.IN_FULL_REFRESH, 0, 0)
+                if (useWayland) {
+                    EntropicWlNative.nativeSendInput(h, EntropicHwcNative.IN_FULL_REFRESH, 0, 0)
+                } else {
+                    EntropicHwcNative.nativeSendInput(h, EntropicHwcNative.IN_FULL_REFRESH, 0, 0)
+                }
             }
         }
     }
@@ -192,7 +235,11 @@ class EntropicDisplayBridge(private val context: Context) {
         handleLock.read {
             val h = nativeHandle
             if (h != 0L) {
-                EntropicHwcNative.nativeSendInput(h, EntropicHwcNative.IN_SET_REFRESH_HZ, currentHz, 0)
+                if (useWayland) {
+                    EntropicWlNative.nativeSendInput(h, EntropicHwcNative.IN_SET_REFRESH_HZ, currentHz, 0)
+                } else {
+                    EntropicHwcNative.nativeSendInput(h, EntropicHwcNative.IN_SET_REFRESH_HZ, currentHz, 0)
+                }
             }
         }
     }
@@ -201,7 +248,11 @@ class EntropicDisplayBridge(private val context: Context) {
         handleLock.read {
             val h = nativeHandle
             if (h != 0L) {
-                EntropicHwcNative.nativeSendInput(h, EntropicHwcNative.IN_HIDE_CURSOR, if (hidden) 1 else 0, 0)
+                if (useWayland) {
+                    EntropicWlNative.nativeSendInput(h, EntropicHwcNative.IN_HIDE_CURSOR, if (hidden) 1 else 0, 0)
+                } else {
+                    EntropicHwcNative.nativeSendInput(h, EntropicHwcNative.IN_HIDE_CURSOR, if (hidden) 1 else 0, 0)
+                }
             }
         }
     }
@@ -217,7 +268,7 @@ class EntropicDisplayBridge(private val context: Context) {
         }
         handleLock.read {
             val h = nativeHandle
-            if (h != 0L) {
+            if (h != 0L && !useWayland) {
                 EntropicHwcNative.nativeSendInput(h, EntropicHwcNative.IN_CLIPBOARD_SYNC, 0, 0)
             }
         }
@@ -226,7 +277,7 @@ class EntropicDisplayBridge(private val context: Context) {
     fun requestClipboardFromLinux() {
         handleLock.read {
             val h = nativeHandle
-            if (h != 0L) {
+            if (h != 0L && !useWayland) {
                 EntropicHwcNative.nativeSendInput(h, EntropicHwcNative.IN_CLIPBOARD_SYNC, 1, 0)
             }
         }
@@ -258,21 +309,41 @@ class EntropicDisplayBridge(private val context: Context) {
                 )
             }
             synchronized(statsScratch) {
-                EntropicHwcNative.nativePackStats(h, statsScratch)
-                HwcStats(
-                    frameSeq = statsScratch[0],
-                    fbWidth = statsScratch[1].toInt().coerceAtLeast(1),
-                    fbHeight = statsScratch[2].toInt().coerceAtLeast(1),
-                    refreshHz = statsScratch[3].toInt().coerceIn(30, 240),
-                    transportMode = statsScratch[4].toInt(),
-                    hwcMode = statsScratch[5].toInt(),
-                    socketConnected = statsScratch[6] != 0L,
-                    viewLeft = statsScratch[7].toFloat(),
-                    viewTop = statsScratch[8].toFloat(),
-                    viewWidth = statsScratch[9].toFloat().coerceAtLeast(1f),
-                    viewHeight = statsScratch[10].toFloat().coerceAtLeast(1f),
-                    cursorVisible = statsScratch[11] != 0L
-                )
+                if (useWayland) {
+                    EntropicWlNative.nativePackStats(h, statsScratch)
+                    val fw = statsScratch[1].toInt().coerceAtLeast(1)
+                    val fh = statsScratch[2].toInt().coerceAtLeast(1)
+                    HwcStats(
+                        frameSeq = statsScratch[0],
+                        fbWidth = fw,
+                        fbHeight = fh,
+                        refreshHz = statsScratch[3].toInt().coerceIn(30, 240),
+                        transportMode = statsScratch[4].toInt(),
+                        hwcMode = statsScratch[5].toInt(),
+                        socketConnected = true,
+                        viewLeft = 0f,
+                        viewTop = 0f,
+                        viewWidth = fw.toFloat(),
+                        viewHeight = fh.toFloat(),
+                        cursorVisible = false
+                    )
+                } else {
+                    EntropicHwcNative.nativePackStats(h, statsScratch)
+                    HwcStats(
+                        frameSeq = statsScratch[0],
+                        fbWidth = statsScratch[1].toInt().coerceAtLeast(1),
+                        fbHeight = statsScratch[2].toInt().coerceAtLeast(1),
+                        refreshHz = statsScratch[3].toInt().coerceIn(30, 240),
+                        transportMode = statsScratch[4].toInt(),
+                        hwcMode = statsScratch[5].toInt(),
+                        socketConnected = statsScratch[6] != 0L,
+                        viewLeft = statsScratch[7].toFloat(),
+                        viewTop = statsScratch[8].toFloat(),
+                        viewWidth = statsScratch[9].toFloat().coerceAtLeast(1f),
+                        viewHeight = statsScratch[10].toFloat().coerceAtLeast(1f),
+                        cursorVisible = statsScratch[11] != 0L
+                    )
+                }
             }
         }
     }

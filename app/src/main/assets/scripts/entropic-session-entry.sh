@@ -83,6 +83,72 @@ if [ -e /lib/ld-musl-aarch64.so.1 ] || (ldd --version 2>&1 | grep -qi musl); the
     fi
 fi
 
+# 0b. Native Host Wayland Lane (libentropic_wl.so directly inside Android :display, zero Xvfb)
+if [ "${ENTROPIC_DISPLAY_DRIVER:-}" = "wayland_dmabuf" ] || [ "${ENTROPIC_DISPLAY_DRIVER:-}" = "wayland_shm" ]; then
+    printf '[ENTROPIC:WAYLAND] Native Host Wayland lane active (%s) — bypassing Xvfb/presentd\n' "$ENTROPIC_DISPLAY_DRIVER"
+    export XDG_RUNTIME_DIR="/tmp/entropic"
+    export WAYLAND_DISPLAY="wayland-0"
+    export XDG_SESSION_TYPE="wayland"
+    export GDK_BACKEND="wayland,x11"
+    export QT_QPA_PLATFORM="wayland;xcb"
+    export MOZ_ENABLE_WAYLAND=1
+    export ELECTRON_OZONE_PLATFORM_HINT="wayland"
+    export SDL_VIDEODRIVER="wayland,x11"
+    mkdir -p "$XDG_RUNTIME_DIR" 2>/dev/null || true
+
+    # Wait up to 8s for Android :display's libentropic_wl.so socket
+    WL_WAIT=0
+    while [ "$WL_WAIT" -lt 80 ] && [ ! -S "${XDG_RUNTIME_DIR}/${WAYLAND_DISPLAY}" ]; do
+        sleep 0.1
+        WL_WAIT=$((WL_WAIT + 1))
+    done
+    if [ ! -S "${XDG_RUNTIME_DIR}/${WAYLAND_DISPLAY}" ]; then
+        printf '[ENTROPIC:WAYLAND:WARN] Host wayland-0 socket not ready; falling back cleanly to X11 HWC lane\n'
+    else
+        printf '[ENTROPIC:WAYLAND] Connected to host %s/%s\n' "$XDG_RUNTIME_DIR" "$WAYLAND_DISPLAY"
+        # Optional rootless Xwayland bridge for legacy X11 apps inside Wayland sessions
+        XWL_PID=""
+        if command -v Xwayland >/dev/null 2>&1; then
+            Xwayland ":${ENTROPIC_DISPLAY_NUM:-0}" -rootless -noreset -ac >/tmp/entropic/xwayland.log 2>&1 &
+            XWL_PID=$!
+            export DISPLAY=":${ENTROPIC_DISPLAY_NUM:-0}"
+        fi
+        # Start isolated session D-Bus + native Wayland client/session
+        WL_CMD=""
+        if command -v foot >/dev/null 2>&1; then
+            WL_CMD="foot"
+        elif command -v xfce4-terminal >/dev/null 2>&1; then
+            WL_CMD="xfce4-terminal"
+        elif command -v qterminal >/dev/null 2>&1; then
+            WL_CMD="qterminal"
+        elif command -v mate-terminal >/dev/null 2>&1; then
+            WL_CMD="mate-terminal"
+        elif command -v firefox >/dev/null 2>&1; then
+            WL_CMD="firefox"
+        fi
+        if [ -n "$WL_CMD" ]; then
+            if command -v dbus-run-session >/dev/null 2>&1; then
+                dbus-run-session -- "$WL_CMD" >/tmp/entropic/wayland-session.log 2>&1 &
+            else
+                "$WL_CMD" >/tmp/entropic/wayland-session.log 2>&1 &
+            fi
+            WL_APP_PID=$!
+            printf '[ENTROPIC:WAYLAND] Launched native Wayland client %s (pid=%s)\n' "$WL_CMD" "$WL_APP_PID"
+            while [ ! -f /tmp/entropic/shutdown.flag ]; do
+                if ! kill -0 "$WL_APP_PID" 2>/dev/null; then
+                    break
+                fi
+                sleep 1
+            done
+        else
+            printf '[ENTROPIC:WAYLAND] Waiting for Wayland clients on %s/%s...\n' "$XDG_RUNTIME_DIR" "$WAYLAND_DISPLAY"
+            while [ ! -f /tmp/entropic/shutdown.flag ]; do sleep 2; done
+        fi
+        [ -n "$XWL_PID" ] && kill -TERM "$XWL_PID" 2>/dev/null || true
+        exit 0
+    fi
+fi
+
 # 1. Lazy idempotent bootstrap for Xvfb + entropic-presentd v2 (multi-distro: apt/apk/xbps/pacman/dnf/zypper)
 PRESENTD_BIN="/usr/local/bin/entropic-presentd"
 PRESENTD_SRC="/tmp/entropic/entropic-presentd.c"

@@ -202,7 +202,13 @@ class SynthProcGenerator(private val context: Context) {
             appendLine("export ENTROPIC_TARGET_FPS=\"${caps.nativeRefreshHz}\"")
             appendLine("export QT_SCALE_FACTOR=\"$qtScale\"")
             appendLine("export GDK_SCALE=\"$gdkScale\"")
+            val resolvedDriver = if (config.displayDriver != com.entropic.linux.data.DisplayDriver.AUTO) {
+                config.displayDriver
+            } else {
+                config.latchedDisplayDriver ?: com.entropic.linux.data.DisplayDriver.X11_ZINK_HWC
+            }
             appendLine("export ENTROPIC_ACTIVE_PIPE=\"${effectivePipe.wireValue}\"")
+            appendLine("export ENTROPIC_DISPLAY_DRIVER=\"${resolvedDriver.wireValue}\"")
             appendLine("export ENTROPIC_LAUNCH_MODE=\"${effectiveMode.wireValue}\"")
             appendLine("export ENTROPIC_SAFE_GRAPHICS=\"${if (effectivePipe == GpuPipe.SOFTWARE) 1 else 0}\"")
             appendLine("export ENTROPIC_LOW_SPEC_2D=\"${if (effectivePipe == GpuPipe.SOFTWARE && !config.forceNativeResOnSoftware) 1 else 0}\"")

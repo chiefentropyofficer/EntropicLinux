@@ -235,7 +235,7 @@ class DesktopActivity : AppCompatActivity() {
         updateTaskDescription()
 
         displayBridge = EntropicDisplayBridge(this)
-        displayBridge.setTargetDistro(distroId)
+        displayBridge.setTargetDistro(distroId, isWaylandSelected(distroId))
         glRenderer = EntropicGlRenderer(
             bridge = displayBridge,
             onFirstFrame = { w, h ->
@@ -512,7 +512,7 @@ class DesktopActivity : AppCompatActivity() {
             currentPhase == EntropicSessionService.PHASE_STOPPED ||
             currentPhase == EntropicSessionService.PHASE_STOPPING
         if (distroId != prevDistro) {
-            displayBridge.setTargetDistro(distroId)
+            displayBridge.setTargetDistro(distroId, isWaylandSelected(distroId))
         }
         if (switchingOrRestarting) {
             activeLaunchMode = newMode
@@ -551,7 +551,7 @@ class DesktopActivity : AppCompatActivity() {
             hardwareWebView?.onResume()
             probeLocalWebEndpoints()
         } else {
-            displayBridge.setTargetDistro(distroId)
+            displayBridge.setTargetDistro(distroId, isWaylandSelected(distroId))
             displayBridge.start(queryPanelRefreshHz())
             glRenderer.setRefreshHz(queryPanelRefreshHz())
         }
@@ -1375,7 +1375,7 @@ class DesktopActivity : AppCompatActivity() {
         glRenderer.setPaused(false)
         pausedOverlay?.visibility = View.GONE
         desktopFallbackOverlay.visibility = View.VISIBLE
-        displayBridge.setTargetDistro(targetDistroId)
+        displayBridge.setTargetDistro(targetDistroId, isWaylandSelected(targetDistroId))
         if (modeChanged || (newMode == LaunchMode.DESKTOP && surfaceView == null) || (newMode == LaunchMode.HEADLESS_WEB && hardwareWebView == null)) {
             mountDisplaySurface()
         }
@@ -1617,6 +1617,17 @@ class DesktopActivity : AppCompatActivity() {
         } else {
             desktopHudSecondaryScroll.visibility = View.GONE
         }
+    }
+
+    private fun isWaylandSelected(targetId: String = distroId): Boolean {
+        val def = catalog.findById(targetId)
+        val cfg = prefs.getDistroConfig(targetId, def?.defaultDe ?: DesktopFlavor.XFCE)
+        val effective = if (cfg.displayDriver != com.entropic.linux.data.DisplayDriver.AUTO) {
+            cfg.displayDriver
+        } else {
+            cfg.latchedDisplayDriver ?: com.entropic.linux.data.DisplayDriver.X11_ZINK_HWC
+        }
+        return effective.isWayland
     }
 
     private fun applyOrientationLockFromPrefs() {

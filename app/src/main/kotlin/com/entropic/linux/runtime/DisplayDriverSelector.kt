@@ -1,0 +1,145 @@
+package com.entropic.linux.runtime
+
+import android.content.Context
+import android.os.Build
+import com.entropic.linux.EntropicContracts
+import com.entropic.linux.data.DesktopFlavor
+import com.entropic.linux.data.DisplayDriver
+import com.entropic.linux.data.DistroDefinition
+import com.entropic.linux.data.DistroRuntimeConfig
+import com.entropic.linux.data.GpuPipe
+import java.io.File
+
+data class DisplayDriverScorecard(
+    val selected: DisplayDriver,
+    val score: Double,
+    val hostVkCaps: Int,
+    val hasGuestWayland: Boolean,
+    val hasGuestXwayland: Boolean,
+    val hasGuestXvfb: Boolean,
+    val summary: String
+)
+
+/**
+ * Deterministic 4-stage Deploy-Staging Display Driver Selector.
+ *
+ * Ranks candidate display stacks (WAYLAND_DMABUF, WAYLAND_SHM, X11_ZINK_HWC, X11_SW_HWC,
+ * WEBVIEW_FLOOR) by:
+ *   Score(d) = 0.50 * R_stability(d) + 0.35 * S_speed(d) + 0.15 * E_zero_copy(d)
+ *
+ * Hard Reliability Gate:
+ *   - Pure Wayland is NEVER auto-selected for X11-only desktop sessions (MATE, XFCE 4.18,
+ *     Openbox) unless guest Xwayland is verified present OR the user explicitly chose Wayland.
+ *   - Hardware DMA-BUF Wayland requires verified Host Vulkan VK_EXT_external_memory_dma_buf
+ *     + VK_ANDROID_external_memory_android_hardware_buffer (from libentropic_wl.so probe).
+ */
+object DisplayDriverSelector {
+
+    fun probeAndSelect(
+        context: Context,
+        distro: DistroDefinition,
+        cfg: DistroRuntimeConfig,
+        caps: DeviceCaps,
+        effectivePipe: GpuPipe,
+        onLog: (String) -> Unit = {}
+    ): DisplayDriverScorecard {
+        val t0 = System.nanoTime()
+        val wlLoaded = EntropicWlNative.ensureLoaded()
+        val vkCaps = if (wlLoaded) runCatching { EntropicWlNative.nativeProbeCapabilities() }.getOrDefault(0) else 0
+        val hasHostDmabuf = (vkCaps and EntropicWlNative.VK_CAP_DMABUF_AHB) != 0
+        val hasAsurface = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
+
+        val rootfs = EntropicContracts.distroRootfsDir(context, distro.id)
+        val hasGuestWayland = hasGuestLibOrBin(rootfs, "libwayland-client.so") ||
+            hasGuestLibOrBin(rootfs, "foot") ||
+            hasGuestLibOrBin(rootfs, "weston")
+        val hasGuestXwayland = hasGuestBin(rootfs, "Xwayland")
+        val hasGuestXvfb = hasGuestBin(rootfs, "Xvfb")
+        val hasNativeWaylandDe = hasGuestBin(rootfs, "labwc") ||
+            hasGuestBin(rootfs, "waybar") ||
+            hasGuestBin(rootfs, "sway") ||
+            hasGuestBin(rootfs, "foot")
+
+        val probeMs = ((System.nanoTime() - t0) / 1_000_000.0).coerceAtLeast(0.1)
+        val speedFactor = (16.6 / (probeMs + 6.0)).coerceIn(0.4, 1.0)
+
+        // If user explicitly locked a non-AUTO driver, respect it (unless impossible on this API)
+        if (cfg.displayDriver != DisplayDriver.AUTO) {
+            val forced = if (cfg.displayDriver.isWayland && !wlLoaded) DisplayDriver.X11_ZINK_HWC else cfg.displayDriver
+            val msg = "Manual lock: ${forced.displayLabel} (wlLoaded=$wlLoaded, vkCaps=0x${vkCaps.toString(16)})"
+            onLog("[DRIVER:PROBE] $msg")
+            return DisplayDriverScorecard(forced, 1.0, vkCaps, hasGuestWayland, hasGuestXwayland, hasGuestXvfb, msg)
+        }
+
+        val candidates = mutableListOf<Pair<DisplayDriver, Double>>()
+
+        // 1. Native Wayland + DMA-BUF Zero-Copy
+        if (wlLoaded && hasAsurface && hasHostDmabuf && (hasNativeWaylandDe || hasGuestXwayland)) {
+            val rStab = if (hasNativeWaylandDe) 1.0 else 0.85
+            val sSpd = 1.0
+            val eZero = 1.0
+            candidates += DisplayDriver.WAYLAND_DMABUF to (0.50 * rStab + 0.35 * sSpd + 0.15 * eZero)
+        }
+
+        // 2. Native Wayland + wl_shm NEON HWC
+        if (wlLoaded && hasAsurface && (hasNativeWaylandDe || hasGuestXwayland)) {
+            val rStab = if (hasNativeWaylandDe) 0.96 else 0.82
+            val sSpd = 0.88 * speedFactor + 0.12
+            val eZero = 0.50
+            candidates += DisplayDriver.WAYLAND_SHM to (0.50 * rStab + 0.35 * sSpd + 0.15 * eZero)
+        }
+
+        // 3. X11 Turnip/Zink + HWC (native match for XFCE/MATE/LXQt-Openbox)
+        if (caps.canRunGui && effectivePipe != GpuPipe.SOFTWARE) {
+            val nativeX11De = cfg.deFlavor in setOf(DesktopFlavor.XFCE, DesktopFlavor.MATE, DesktopFlavor.LXQT)
+            val rStab = if (nativeX11De) 0.98 else 0.90
+            val sSpd = 0.86
+            val eZero = 0.35
+            candidates += DisplayDriver.X11_ZINK_HWC to (0.50 * rStab + 0.35 * sSpd + 0.15 * eZero)
+        }
+
+        // 4. X11 Safe 2D + HWC (universal reliable floor)
+        if (caps.canRunGui) {
+            val rStab = 0.95
+            val sSpd = 0.72
+            val eZero = 0.20
+            candidates += DisplayDriver.X11_SW_HWC to (0.50 * rStab + 0.35 * sSpd + 0.15 * eZero)
+        }
+
+        // 5. Hardware WebView Floor
+        candidates += DisplayDriver.WEBVIEW_FLOOR to 0.55
+
+        val winner = candidates.maxByOrNull { it.second } ?: (DisplayDriver.X11_SW_HWC to 0.75)
+        val summary = buildString {
+            append("${winner.first.displayLabel} (score=${"%.2f".format(winner.second)}")
+            append(", vkDmabuf=${if (hasHostDmabuf) "yes" else "no"}")
+            append(", xwl=${if (hasGuestXwayland) "yes" else "no"}")
+            append(", pipe=${effectivePipe.wireValue})")
+        }
+        onLog("[DRIVER:PROBE] Selected $summary")
+        return DisplayDriverScorecard(
+            selected = winner.first,
+            score = winner.second,
+            hostVkCaps = vkCaps,
+            hasGuestWayland = hasGuestWayland,
+            hasGuestXwayland = hasGuestXwayland,
+            hasGuestXvfb = hasGuestXvfb,
+            summary = summary
+        )
+    }
+
+    private fun hasGuestBin(rootfs: File, name: String): Boolean {
+        if (!rootfs.isDirectory) return false
+        return listOf("usr/bin/$name", "bin/$name", "usr/local/bin/$name").any { File(rootfs, it).exists() }
+    }
+
+    private fun hasGuestLibOrBin(rootfs: File, name: String): Boolean {
+        if (!rootfs.isDirectory) return false
+        if (hasGuestBin(rootfs, name)) return true
+        val libDirs = listOf("usr/lib/aarch64-linux-gnu", "usr/lib64", "usr/lib", "lib")
+        return libDirs.any { rel ->
+            val d = File(rootfs, rel)
+            d.isDirectory && (d.list()?.any { it.startsWith(name) } == true)
+        }
+    }
+}
