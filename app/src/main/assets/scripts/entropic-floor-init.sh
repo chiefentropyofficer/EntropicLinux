@@ -354,10 +354,6 @@ mkdir -p /opt/entropic/gpu
 
 cat << 'EOF' > /etc/profile.d/entropic-hw.sh
 export DISPLAY="${DISPLAY:-:0}"
-export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/tmp/entropic/runtime}"
-mkdir -p "$XDG_RUNTIME_DIR" 2>/dev/null || true
-chmod 0700 "$XDG_RUNTIME_DIR" 2>/dev/null || true
-
 export XDG_CACHE_HOME="/var/tmp/entropic-cache"
 mkdir -p "$XDG_CACHE_HOME" 2>/dev/null || true
 
@@ -365,7 +361,51 @@ if [ -f /tmp/entropic/display.env ]; then
     . /tmp/entropic/display.env
 fi
 
+if [ "${ENTROPIC_DISPLAY_DRIVER:-}" = "wayland_dmabuf" ] || [ "${ENTROPIC_DISPLAY_DRIVER:-}" = "wayland_shm" ]; then
+    if [ -S /tmp/entropic/wayland-0 ]; then
+        export XDG_RUNTIME_DIR="/tmp/entropic"
+        export WAYLAND_DISPLAY="wayland-0"
+        export XDG_SESSION_TYPE="wayland"
+        export GDK_BACKEND="wayland,x11"
+        export QT_QPA_PLATFORM="wayland;xcb"
+        export SDL_VIDEODRIVER="wayland,x11"
+        unset LIBGL_DRI3_DISABLE
+    else
+        export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/tmp/entropic/runtime}"
+        export GDK_BACKEND="x11"
+    fi
+else
+    export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/tmp/entropic/runtime}"
+    export GDK_BACKEND="x11"
+    export QT_X11_NO_MITSHM=0
+    if [ "${ENTROPIC_SAFE_GRAPHICS:-0}" != "1" ]; then
+        unset LIBGL_ALWAYS_SOFTWARE QT_QUICK_BACKEND GDK_GL GSK_RENDERER
+        export LIBGL_DRI3_DISABLE=1
+        if [ -f /tmp/entropic/qt-gl.env ]; then
+            . /tmp/entropic/qt-gl.env
+        elif [ -f /usr/lib/aarch64-linux-gnu/qt6/plugins/xcbglintegrations/libqxcb-egl-integration.so ] || \
+             [ -f /usr/lib/aarch64-linux-gnu/qt5/plugins/xcbglintegrations/libqxcb-egl-integration.so ] || \
+             [ -f /usr/lib/qt6/plugins/xcbglintegrations/libqxcb-egl-integration.so ]; then
+            export QT_XCB_GL_INTEGRATION=xcb_egl
+        else
+            unset QT_XCB_GL_INTEGRATION
+        fi
+    fi
+fi
+
+mkdir -p "$XDG_RUNTIME_DIR" 2>/dev/null || true
+chmod 0700 "$XDG_RUNTIME_DIR" 2>/dev/null || true
+
+_ent_has_va=0
 if [ "${ENTROPIC_VAAPI_ENABLE:-1}" = "1" ]; then
+    for _vd in /opt/entropic/gpu/usr/lib/aarch64-linux-gnu/dri /opt/entropic/gpu/usr/lib/dri /usr/lib/aarch64-linux-gnu/dri /usr/lib/dri; do
+        if [ -f "${_vd}/termuxva_drv_video.so" ]; then
+            _ent_has_va=1
+            break
+        fi
+    done
+fi
+if [ "$_ent_has_va" = "1" ]; then
     export LIBVA_DRIVER_NAME=termuxva
     export TERMUX_VA_BRIDGE=1
     export TERMUX_VA_SOCKET=/tmp/entropic/termux-va.sock
@@ -373,9 +413,12 @@ else
     unset LIBVA_DRIVER_NAME TERMUX_VA_BRIDGE
 fi
 
-export QT_X11_NO_MITSHM=0
-export GDK_BACKEND=x11
+export SDL_AUDIODRIVER=alsa
+export AUDIODEV=default
+export PULSE_AUTOSPAWN=0
+export PIPEWIRE_RUNTIME_DIR="/nonexistent"
 export MESA_VK_WSI_PRESENT_MODE="${MESA_VK_WSI_PRESENT_MODE:-fifo}"
+
 if [ -f /usr/local/lib/libentropic_shm.so ]; then
     case ":${LD_PRELOAD:-}:" in
         *:/usr/local/lib/libentropic_shm.so:*) ;;
@@ -465,11 +508,20 @@ else
 fi
 
 cat << 'EOF' > /etc/asound.conf
-pcm.!default {
+pcm.entropic_fifo {
     type file
     slave.pcm "null"
     file "/tmp/entropic/audio.pcm"
     format "raw"
+}
+pcm.!default {
+    type plug
+    slave {
+        pcm "entropic_fifo"
+        format S16_LE
+        rate 48000
+        channels 2
+    }
 }
 ctl.!default {
     type null

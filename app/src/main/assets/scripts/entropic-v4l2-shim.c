@@ -6,6 +6,7 @@
 #include <poll.h>
 #include <pthread.h>
 #include <stdarg.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -76,6 +77,7 @@ typedef struct {
 
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 static VirtualVideoFd g_vfds[MAX_VFDS];
+static _Atomic int g_vfd_active = 0;
 
 static int (*real_open)(const char *, int, ...) = NULL;
 #ifdef __GLIBC__
@@ -99,7 +101,14 @@ static int (*real_dup2)(int, int) = NULL;
 
 static pthread_once_t g_syms_once = PTHREAD_ONCE_INIT;
 
+static void v4l2_on_child_fork(void) {
+    pthread_mutex_init(&g_lock, NULL);
+    memset(g_vfds, 0, sizeof(g_vfds));
+    atomic_store_explicit(&g_vfd_active, 0, memory_order_relaxed);
+}
+
 static void resolve_syms_once(void) {
+    pthread_atfork(NULL, NULL, v4l2_on_child_fork);
     real_open     = dlsym(RTLD_NEXT, "open");
 #ifdef __GLIBC__
     real_open64   = dlsym(RTLD_NEXT, "open64");
@@ -131,6 +140,7 @@ static inline int is_video0_path(const char *p) {
 }
 
 static inline int is_vfd(int fd) {
+    if (atomic_load_explicit(&g_vfd_active, memory_order_relaxed) <= 0) return 0;
     return fd >= 0 && fd < MAX_VFDS && g_vfds[fd].in_use;
 }
 
@@ -182,8 +192,12 @@ static void remap_ring_if_needed(VirtualVideoFd *v) {
 static void init_vfd(int fd, int flags) {
     if (fd < 0 || fd >= MAX_VFDS) return;
     VirtualVideoFd *v = &g_vfds[fd];
+    int was_in_use = v->in_use;
     memset(v, 0, sizeof(*v));
     v->in_use = 1;
+    if (!was_in_use) {
+        atomic_fetch_add_explicit(&g_vfd_active, 1, memory_order_relaxed);
+    }
     v->nonblock = (flags & O_NONBLOCK) ? 1 : 0;
     v->ctrl_fd = -1;
     v->ring_fd = -1;
@@ -314,6 +328,10 @@ int close(int fd) {
             if (v->ring_map) real_munmap(v->ring_map, v->ring_size);
             if (v->ring_fd >= 0) real_close(v->ring_fd);
             memset(v, 0, sizeof(*v));
+            int cur = atomic_load_explicit(&g_vfd_active, memory_order_relaxed);
+            while (cur > 0) {
+                if (atomic_compare_exchange_weak_explicit(&g_vfd_active, &cur, cur - 1, memory_order_relaxed, memory_order_relaxed)) break;
+            }
         }
         pthread_mutex_unlock(&g_lock);
     }
@@ -373,17 +391,19 @@ void *mmap64(void *addr, size_t length, int prot, int flags, int fd, off64_t off
 
 int munmap(void *addr, size_t length) {
     resolve_syms();
-    pthread_mutex_lock(&g_lock);
-    for (int f = 0; f < MAX_VFDS; f++) {
-        if (!g_vfds[f].in_use) continue;
-        for (int i = 0; i < MAX_BUFS; i++) {
-            if (g_vfds[f].buf_ptrs[i] == addr) {
-                g_vfds[f].buf_ptrs[i] = NULL;
-                g_vfds[f].buf_lens[i] = 0;
+    if (atomic_load_explicit(&g_vfd_active, memory_order_relaxed) > 0) {
+        pthread_mutex_lock(&g_lock);
+        for (int f = 0; f < MAX_VFDS; f++) {
+            if (!g_vfds[f].in_use) continue;
+            for (int i = 0; i < MAX_BUFS; i++) {
+                if (g_vfds[f].buf_ptrs[i] == addr) {
+                    g_vfds[f].buf_ptrs[i] = NULL;
+                    g_vfds[f].buf_lens[i] = 0;
+                }
             }
         }
+        pthread_mutex_unlock(&g_lock);
     }
-    pthread_mutex_unlock(&g_lock);
     return real_munmap(addr, length);
 }
 

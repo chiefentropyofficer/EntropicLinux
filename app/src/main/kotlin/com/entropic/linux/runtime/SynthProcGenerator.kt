@@ -295,8 +295,23 @@ class SynthProcGenerator(private val context: Context) {
             // Decoupled from SAFE_GRAPHICS: hardware MediaCodec DSP works even on Rung 6 2D
             appendLine("export ENTROPIC_VAAPI_ENABLE=\"${if (config.vaapiEnabled) 1 else 0}\"")
             appendLine("export TERMUX_VA_GPU_BACKEND=\"$vaBackend\"")
+            appendLine("export SDL_AUDIODRIVER=\"alsa\"")
+            appendLine("export AUDIODEV=\"default\"")
+            appendLine("export PULSE_AUTOSPAWN=\"0\"")
+            appendLine("export PIPEWIRE_RUNTIME_DIR=\"/nonexistent\"")
             appendLine("export ENTROPIC_PIN_PERF_CORES=\"${if (config.pinPerfCores) 1 else 0}\"")
             appendLine("export ENTROPIC_PERF_CORES=\"${caps.perfCoreMask}\"")
+            if (effectivePipe != GpuPipe.SOFTWARE) {
+                // Guarantee clean-chrome desktop panels (run_clean_gui_proc) never leak software flags into user terminals/apps
+                appendLine("unset LIBGL_ALWAYS_SOFTWARE QT_QUICK_BACKEND GDK_GL GSK_RENDERER")
+                if (resolvedDriver.isWayland) {
+                    appendLine("unset LIBGL_DRI3_DISABLE")
+                    appendLine("export WAYLAND_DISPLAY=\"wayland-0\"")
+                    appendLine("export XDG_SESSION_TYPE=\"wayland\"")
+                } else {
+                    appendLine("export LIBGL_DRI3_DISABLE=\"1\"")
+                }
+            }
             pipeEnv.forEach { (k, v) ->
                 appendLine("export $k=\"$v\"")
             }

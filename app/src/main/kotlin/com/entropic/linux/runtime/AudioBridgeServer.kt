@@ -96,7 +96,7 @@ class AudioBridgeServer(
         }
         running.set(true)
         val targetPath = fifoFile.absolutePath
-        onLog("[AUDIO] Listening on ${fifoFile.name} (48kHz stereo, ${bufferMs}ms buffer, non-blocking)")
+        onLog("[AUDIO] Listening on ${fifoFile.name} (48kHz stereo S16_LE, ${bufferMs}ms buffer, hardware-paced blocking write)")
 
         readerJob = scope.launch(Dispatchers.IO) {
             val chunk = ByteArray(4096)
@@ -119,7 +119,7 @@ class AudioBridgeServer(
                 while (isActive && running.get() && generation.get() == myGen) {
                     pfds.forEach { it.revents = 0 }
                     val ready = try {
-                        Os.poll(pfds, 200)
+                        Os.poll(pfds, 500)
                     } catch (e: ErrnoException) {
                         if (e.errno == OsConstants.EINTR) continue else break
                     }
@@ -146,29 +146,28 @@ class AudioBridgeServer(
                         }
                         if (n < 0) break
                         if (n > 0) {
-                            var off = 0
-                            var retries = 0
-                            while (off < n && running.get() && generation.get() == myGen && retries < 25) {
-                                val written = synchronized(trackLock) {
-                                    val t = audioTrack
-                                    if (t == null || !running.get() || generation.get() != myGen) {
-                                        -1
-                                    } else {
-                                        if (!playing) {
-                                            runCatching { t.play() }
-                                            playing = true
-                                        }
-                                        runCatching { t.write(chunk, off, n - off, AudioTrack.WRITE_NON_BLOCKING) }.getOrDefault(-1)
-                                    }
-                                }
-                                if (written < 0) break
-                                if (written == 0) {
-                                    retries++
-                                    runCatching { Thread.sleep(4L) }
+                            val activeTrack = synchronized(trackLock) {
+                                val t = audioTrack
+                                if (t == null || !running.get() || generation.get() != myGen) {
+                                    null
                                 } else {
-                                    off += written
-                                    retries = 0
+                                    if (!playing) {
+                                        runCatching { t.play() }
+                                        playing = true
+                                    }
+                                    t
                                 }
+                            } ?: break
+
+                            var off = 0
+                            // WRITE_BLOCKING outside trackLock naturally backpressures the Linux FIFO
+                            // at exact 48 kHz Android AAudio hardware clock speed (true A/V sync for MLT/Kdenlive).
+                            while (off < n && running.get() && generation.get() == myGen) {
+                                val written = runCatching {
+                                    activeTrack.write(chunk, off, n - off, AudioTrack.WRITE_BLOCKING)
+                                }.getOrDefault(-1)
+                                if (written <= 0) break
+                                off += written
                             }
                         }
                     }
@@ -212,6 +211,7 @@ class AudioBridgeServer(
             runCatching {
                 audioTrack?.pause()
                 audioTrack?.flush()
+                audioTrack?.stop()
                 audioTrack?.release()
             }
             audioTrack = null

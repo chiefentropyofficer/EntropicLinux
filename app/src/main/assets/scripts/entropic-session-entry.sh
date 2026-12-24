@@ -87,6 +87,110 @@ elif [ -f /tmp/entropic/entropic-systemd-shadow.sh ] && [ ! -x /usr/local/bin/sy
 fi
 mkdir -p /run/systemd/system /run/systemd/entropic-units /run/entropic-init/units /run/dbus 2>/dev/null || true
 
+# Self-heal /etc/asound.conf (48kHz S16_LE stereo plug conduit) & /etc/profile.d/entropic-hw.sh for existing rootfs
+cat << 'EASOUNDEOF' > /etc/asound.conf 2>/dev/null || true
+pcm.entropic_fifo {
+    type file
+    slave.pcm "null"
+    file "/tmp/entropic/audio.pcm"
+    format "raw"
+}
+pcm.!default {
+    type plug
+    slave {
+        pcm "entropic_fifo"
+        format S16_LE
+        rate 48000
+        channels 2
+    }
+}
+ctl.!default {
+    type null
+}
+EASOUNDEOF
+
+mkdir -p /etc/profile.d 2>/dev/null || true
+cat << 'EHWEOF' > /etc/profile.d/entropic-hw.sh 2>/dev/null || true
+export DISPLAY="${DISPLAY:-:0}"
+export XDG_CACHE_HOME="/var/tmp/entropic-cache"
+mkdir -p "$XDG_CACHE_HOME" 2>/dev/null || true
+
+if [ -f /tmp/entropic/display.env ]; then
+    . /tmp/entropic/display.env
+fi
+
+if [ "${ENTROPIC_DISPLAY_DRIVER:-}" = "wayland_dmabuf" ] || [ "${ENTROPIC_DISPLAY_DRIVER:-}" = "wayland_shm" ]; then
+    if [ -S /tmp/entropic/wayland-0 ]; then
+        export XDG_RUNTIME_DIR="/tmp/entropic"
+        export WAYLAND_DISPLAY="wayland-0"
+        export XDG_SESSION_TYPE="wayland"
+        export GDK_BACKEND="wayland,x11"
+        export QT_QPA_PLATFORM="wayland;xcb"
+        export SDL_VIDEODRIVER="wayland,x11"
+        unset LIBGL_DRI3_DISABLE
+    else
+        export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/tmp/entropic/runtime}"
+        export GDK_BACKEND="x11"
+    fi
+else
+    export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/tmp/entropic/runtime}"
+    export GDK_BACKEND="x11"
+    export QT_X11_NO_MITSHM=0
+    if [ "${ENTROPIC_SAFE_GRAPHICS:-0}" != "1" ]; then
+        unset LIBGL_ALWAYS_SOFTWARE QT_QUICK_BACKEND GDK_GL GSK_RENDERER
+        export LIBGL_DRI3_DISABLE=1
+        if [ -f /tmp/entropic/qt-gl.env ]; then
+            . /tmp/entropic/qt-gl.env
+        elif [ -f /usr/lib/aarch64-linux-gnu/qt6/plugins/xcbglintegrations/libqxcb-egl-integration.so ] || \
+             [ -f /usr/lib/aarch64-linux-gnu/qt5/plugins/xcbglintegrations/libqxcb-egl-integration.so ] || \
+             [ -f /usr/lib/qt6/plugins/xcbglintegrations/libqxcb-egl-integration.so ]; then
+            export QT_XCB_GL_INTEGRATION=xcb_egl
+        else
+            unset QT_XCB_GL_INTEGRATION
+        fi
+    fi
+fi
+
+mkdir -p "$XDG_RUNTIME_DIR" 2>/dev/null || true
+chmod 0700 "$XDG_RUNTIME_DIR" 2>/dev/null || true
+
+_ent_has_va=0
+if [ "${ENTROPIC_VAAPI_ENABLE:-1}" = "1" ]; then
+    for _vd in /opt/entropic/gpu/usr/lib/aarch64-linux-gnu/dri /opt/entropic/gpu/usr/lib/dri /usr/lib/aarch64-linux-gnu/dri /usr/lib/dri; do
+        if [ -f "${_vd}/termuxva_drv_video.so" ]; then
+            _ent_has_va=1
+            break
+        fi
+    done
+fi
+if [ "$_ent_has_va" = "1" ]; then
+    export LIBVA_DRIVER_NAME=termuxva
+    export TERMUX_VA_BRIDGE=1
+    export TERMUX_VA_SOCKET=/tmp/entropic/termux-va.sock
+else
+    unset LIBVA_DRIVER_NAME TERMUX_VA_BRIDGE
+fi
+
+export SDL_AUDIODRIVER=alsa
+export AUDIODEV=default
+export PULSE_AUTOSPAWN=0
+export PIPEWIRE_RUNTIME_DIR="/nonexistent"
+export MESA_VK_WSI_PRESENT_MODE="${MESA_VK_WSI_PRESENT_MODE:-fifo}"
+
+if [ -f /usr/local/lib/libentropic_shm.so ]; then
+    case ":${LD_PRELOAD:-}:" in
+        *:/usr/local/lib/libentropic_shm.so:*) ;;
+        *) export LD_PRELOAD="/usr/local/lib/libentropic_shm.so${LD_PRELOAD:+:${LD_PRELOAD}}" ;;
+    esac
+fi
+EHWEOF
+chmod 0644 /etc/profile.d/entropic-hw.sh 2>/dev/null || true
+if [ -f /etc/profile.d/entropic-hw.sh ]; then
+    . /etc/profile.d/entropic-hw.sh
+    [ -n "$_ENV_GUI_TIER" ] && export ENTROPIC_GUI_TIER="$_ENV_GUI_TIER"
+    [ -n "$_ENV_GUI_WM_SAFE" ] && export ENTROPIC_GUI_WM_SAFE="$_ENV_GUI_WM_SAFE"
+fi
+
 # 0a. Per-hydrant native-libc build of libVkLayer_entropic_vram.so (exact glibc/musl ABI parity)
 VK_LAYER_SO="/usr/local/lib/libVkLayer_entropic_vram.so"
 VK_LAYER_SRC="/tmp/entropic/entropic-vk-vram-layer.c"
@@ -177,17 +281,25 @@ if [ "${ENTROPIC_DISPLAY_DRIVER:-}" = "wayland_dmabuf" ] || [ "${ENTROPIC_DISPLA
     [ -z "$_WL_CC" ] && command -v cc >/dev/null 2>&1 && _WL_CC="cc"
     if [ -n "$_WL_CC" ]; then
         mkdir -p /usr/local/lib /usr/local/share 2>/dev/null || true
-        if [ -f /tmp/entropic/entropic-shm-shim.c ] && [ ! -f /usr/local/lib/libentropic_shm.so ]; then
-            env -u LD_LIBRARY_PATH -u LD_PRELOAD "$_WL_CC" -O2 -shared -fPIC /tmp/entropic/entropic-shm-shim.c \
-                -o /usr/local/lib/libentropic_shm.so.tmp.$$ -ldl -lpthread 2>/dev/null \
-                && mv -f /usr/local/lib/libentropic_shm.so.tmp.$$ /usr/local/lib/libentropic_shm.so \
-                || rm -f /usr/local/lib/libentropic_shm.so.tmp.$$ 2>/dev/null || true
+        if [ -f /tmp/entropic/entropic-shm-shim.c ]; then
+            _WL_SHM_H="$(cksum /tmp/entropic/entropic-shm-shim.c | awk '{print $1"-"$2}')"
+            if [ ! -f /usr/local/lib/libentropic_shm.so ] || [ "$(cat /usr/local/share/entropic-shm.ver 2>/dev/null || true)" != "$_WL_SHM_H" ]; then
+                env -u LD_LIBRARY_PATH -u LD_PRELOAD "$_WL_CC" -O2 -shared -fPIC /tmp/entropic/entropic-shm-shim.c \
+                    -o /usr/local/lib/libentropic_shm.so.tmp.$$ -ldl -lpthread 2>/dev/null \
+                    && mv -f /usr/local/lib/libentropic_shm.so.tmp.$$ /usr/local/lib/libentropic_shm.so \
+                    && printf '%s\n' "$_WL_SHM_H" > /usr/local/share/entropic-shm.ver \
+                    || rm -f /usr/local/lib/libentropic_shm.so.tmp.$$ 2>/dev/null || true
+            fi
         fi
-        if [ -f /tmp/entropic/entropic-v4l2-shim.c ] && [ ! -f /usr/local/lib/libentropic_v4l2.so ]; then
-            env -u LD_LIBRARY_PATH -u LD_PRELOAD "$_WL_CC" -O2 -shared -fPIC /tmp/entropic/entropic-v4l2-shim.c \
-                -o /usr/local/lib/libentropic_v4l2.so.tmp.$$ -ldl -lpthread 2>/dev/null \
-                && mv -f /usr/local/lib/libentropic_v4l2.so.tmp.$$ /usr/local/lib/libentropic_v4l2.so \
-                || rm -f /usr/local/lib/libentropic_v4l2.so.tmp.$$ 2>/dev/null || true
+        if [ -f /tmp/entropic/entropic-v4l2-shim.c ]; then
+            _WL_V4L_H="$(cksum /tmp/entropic/entropic-v4l2-shim.c | awk '{print $1"-"$2}')"
+            if [ ! -f /usr/local/lib/libentropic_v4l2.so ] || [ "$(cat /usr/local/share/entropic-v4l2.ver 2>/dev/null || true)" != "$_WL_V4L_H" ]; then
+                env -u LD_LIBRARY_PATH -u LD_PRELOAD "$_WL_CC" -O2 -shared -fPIC /tmp/entropic/entropic-v4l2-shim.c \
+                    -o /usr/local/lib/libentropic_v4l2.so.tmp.$$ -ldl -lpthread 2>/dev/null \
+                    && mv -f /usr/local/lib/libentropic_v4l2.so.tmp.$$ /usr/local/lib/libentropic_v4l2.so \
+                    && printf '%s\n' "$_WL_V4L_H" > /usr/local/share/entropic-v4l2.ver \
+                    || rm -f /usr/local/lib/libentropic_v4l2.so.tmp.$$ 2>/dev/null || true
+            fi
         fi
     fi
 
@@ -901,7 +1013,11 @@ trap cleanup_display EXIT INT TERM
 export DISPLAY="$DISP_STR"
 export QT_X11_NO_MITSHM=0
 export GDK_BACKEND=x11
+export SDL_AUDIODRIVER=alsa
+export AUDIODEV=default
+rm -f /tmp/entropic/qt-gl.env 2>/dev/null || true
 if [ "${ENTROPIC_SAFE_GRAPHICS:-0}" != "1" ]; then
+    unset LIBGL_ALWAYS_SOFTWARE QT_QUICK_BACKEND GDK_GL GSK_RENDERER
     export LIBGL_DRI3_DISABLE=1
     export MESA_VK_WSI_DEBUG="${MESA_VK_WSI_DEBUG:-sw}"
     export MESA_VK_WSI_PRESENT_MODE="${MESA_VK_WSI_PRESENT_MODE:-fifo}"
@@ -925,10 +1041,59 @@ if [ "${ENTROPIC_SAFE_GRAPHICS:-0}" != "1" ]; then
                 done
             fi
         fi
-    else
-        printf '[ENTROPIC:GPU:GATE] Active pipe=%s target=%sHz (wsi=%s mit_shm=%s)\n' \
-            "${ENTROPIC_ACTIVE_PIPE:-unknown}" "$TARGET_FPS" "$MESA_VK_WSI_PRESENT_MODE" "$SHM_ACTIVE"
     fi
+
+    # Probe live windowed X11-EGL and X11-GLX against Xvfb so Qt6 (Kdenlive) latches hardware Turnip+Zink EGL cleanly
+    _HAS_XCB_EGL=0
+    for _qplug in /usr/lib/aarch64-linux-gnu/qt6/plugins/xcbglintegrations/libqxcb-egl-integration.so \
+                  /usr/lib/aarch64-linux-gnu/qt5/plugins/xcbglintegrations/libqxcb-egl-integration.so \
+                  /usr/lib/qt6/plugins/xcbglintegrations/libqxcb-egl-integration.so; do
+        if [ -f "$_qplug" ]; then
+            _HAS_XCB_EGL=1
+            break
+        fi
+    done
+
+    _EGL_X11_OK=0
+    _EGL_X11_REND=""
+    if command -v eglinfo >/dev/null 2>&1; then
+        _EGL_OUT="$(eglinfo -p x11 -B 2>&1 || true)"
+        _EGL_X11_REND="$(printf '%s\n' "$_EGL_OUT" | grep -iE 'OpenGL.*renderer|zink|adreno|turnip' | head -n 1 || true)"
+        if printf '%s' "$_EGL_X11_REND" | grep -qiE 'zink|adreno|turnip|freedreno|mali|panvk|virgl' && \
+           ! printf '%s' "$_EGL_X11_REND" | grep -qiE 'llvmpipe|softpipe|swrast'; then
+            _EGL_X11_OK=1
+        fi
+    else
+        _EGL_X11_OK=1
+    fi
+
+    _GLX_X11_OK=0
+    _GLX_X11_REND=""
+    if command -v glxinfo >/dev/null 2>&1; then
+        _GLX_OUT="$(glxinfo -B 2>&1 || true)"
+        _GLX_X11_REND="$(printf '%s\n' "$_GLX_OUT" | grep -i 'OpenGL renderer string' | head -n 1 || true)"
+        if printf '%s' "$_GLX_X11_REND" | grep -qiE 'zink|adreno|turnip|freedreno|mali|panvk|virgl' && \
+           ! printf '%s' "$_GLX_X11_REND" | grep -qiE 'llvmpipe|softpipe|swrast'; then
+            _GLX_X11_OK=1
+        fi
+    fi
+
+    if [ "$_HAS_XCB_EGL" = "1" ] && [ "$_EGL_X11_OK" = "1" ]; then
+        export QT_XCB_GL_INTEGRATION=xcb_egl
+        printf 'export QT_XCB_GL_INTEGRATION="xcb_egl"\n' > /tmp/entropic/qt-gl.env
+    elif [ "$_GLX_X11_OK" = "1" ]; then
+        unset QT_XCB_GL_INTEGRATION
+        printf 'unset QT_XCB_GL_INTEGRATION\n' > /tmp/entropic/qt-gl.env
+    elif [ "$_HAS_XCB_EGL" = "1" ]; then
+        export QT_XCB_GL_INTEGRATION=xcb_egl
+        printf 'export QT_XCB_GL_INTEGRATION="xcb_egl"\n' > /tmp/entropic/qt-gl.env
+    else
+        unset QT_XCB_GL_INTEGRATION
+        printf 'unset QT_XCB_GL_INTEGRATION\n' > /tmp/entropic/qt-gl.env
+    fi
+    printf '[ENTROPIC:GPU:GATE] pipe=%s target=%sHz wsi=%s mit_shm=%s qt_gl=%s | X11-EGL(ok=%s)=[%s] | X11-GLX(ok=%s)=[%s]\n' \
+        "${ENTROPIC_ACTIVE_PIPE:-unknown}" "$TARGET_FPS" "$MESA_VK_WSI_PRESENT_MODE" "$SHM_ACTIVE" \
+        "${QT_XCB_GL_INTEGRATION:-xcb_glx}" "$_EGL_X11_OK" "${_EGL_X11_REND:-n/a}" "$_GLX_X11_OK" "${_GLX_X11_REND:-n/a}"
 fi
 
 # 5. Verify entropic-presentd v2 display socket came online (zombie-safe + full forensic dump on fail)
@@ -1042,7 +1207,7 @@ if [ -f /tmp/entropic/distro-hook.sh ]; then
 fi
 
 if command -v dbus-update-activation-environment >/dev/null 2>&1 && [ -n "${DBUS_SESSION_BUS_ADDRESS:-}" ]; then
-    run_clean_display_proc env \
+    env -u LD_PRELOAD -u LD_LIBRARY_PATH -u LIBGL_ALWAYS_SOFTWARE -u QT_QUICK_BACKEND -u GDK_GL -u GSK_RENDERER \
         DISPLAY="$DISPLAY" \
         DBUS_SESSION_BUS_ADDRESS="$DBUS_SESSION_BUS_ADDRESS" \
         XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" \
@@ -1051,12 +1216,30 @@ if command -v dbus-update-activation-environment >/dev/null 2>&1 && [ -n "${DBUS
         DESKTOP_SESSION="${DESKTOP_SESSION:-}" \
         XDG_DATA_DIRS="$XDG_DATA_DIRS" \
         GDK_BACKEND=x11 QT_QPA_PLATFORM="${QT_QPA_PLATFORM:-xcb}" QT_X11_NO_MITSHM=0 \
+        QT_XCB_GL_INTEGRATION="${QT_XCB_GL_INTEGRATION:-}" \
+        SDL_AUDIODRIVER=alsa AUDIODEV=default \
+        LIBGL_DRI3_DISABLE="${LIBGL_DRI3_DISABLE:-1}" \
+        MESA_LOADER_DRIVER_OVERRIDE="${MESA_LOADER_DRIVER_OVERRIDE:-}" \
+        GALLIUM_DRIVER="${GALLIUM_DRIVER:-}" \
+        VK_ICD_FILENAMES="${VK_ICD_FILENAMES:-}" \
+        VK_DRIVER_FILES="${VK_DRIVER_FILES:-}" \
+        LIBGL_DRIVERS_PATH="${LIBGL_DRIVERS_PATH:-}" \
+        __EGL_VENDOR_LIBRARY_DIRS="${__EGL_VENDOR_LIBRARY_DIRS:-}" \
+        MESA_VK_WSI_DEBUG="${MESA_VK_WSI_DEBUG:-}" \
+        MESA_VK_WSI_PRESENT_MODE="${MESA_VK_WSI_PRESENT_MODE:-fifo}" \
+        TU_DEBUG="${TU_DEBUG:-}" \
+        ZINK_DESCRIPTORS="${ZINK_DESCRIPTORS:-}" \
+        FD_DEV_FEATURES="${FD_DEV_FEATURES:-}" \
         GVFS_DISABLE_FUSE=1 GIO_USE_VOLUME_MONITOR=unix GIO_USE_VFS=local \
         GTK_A11Y=none GTK_USE_PORTAL=0 PULSE_AUTOSPAWN=0 PIPEWIRE_RUNTIME_DIR=/nonexistent \
         HOME="$HOME" USER="$USER" LANG="${LANG:-C.UTF-8}" NO_AT_BRIDGE="${NO_AT_BRIDGE:-1}" \
         dbus-update-activation-environment \
         DISPLAY XDG_RUNTIME_DIR XDG_SESSION_TYPE XDG_CURRENT_DESKTOP DESKTOP_SESSION XDG_DATA_DIRS \
-        GDK_BACKEND QT_QPA_PLATFORM QT_X11_NO_MITSHM GVFS_DISABLE_FUSE GIO_USE_VOLUME_MONITOR GIO_USE_VFS \
+        GDK_BACKEND QT_QPA_PLATFORM QT_X11_NO_MITSHM QT_XCB_GL_INTEGRATION \
+        SDL_AUDIODRIVER AUDIODEV LIBGL_DRI3_DISABLE MESA_LOADER_DRIVER_OVERRIDE GALLIUM_DRIVER \
+        VK_ICD_FILENAMES VK_DRIVER_FILES LIBGL_DRIVERS_PATH __EGL_VENDOR_LIBRARY_DIRS \
+        MESA_VK_WSI_DEBUG MESA_VK_WSI_PRESENT_MODE TU_DEBUG ZINK_DESCRIPTORS FD_DEV_FEATURES \
+        GVFS_DISABLE_FUSE GIO_USE_VOLUME_MONITOR GIO_USE_VFS \
         GTK_A11Y GTK_USE_PORTAL PULSE_AUTOSPAWN PIPEWIRE_RUNTIME_DIR HOME USER LANG NO_AT_BRIDGE \
         2>/dev/null || true
 fi

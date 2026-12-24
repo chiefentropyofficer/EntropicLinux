@@ -76,12 +76,12 @@ static pthread_once_t  g_fork_once = PTHREAD_ONCE_INIT;
 
 static pthread_once_t  g_syms_once = PTHREAD_ONCE_INIT;
 static int (*g_real_close)(int) = NULL;
-static int (*g_real_ioctl)(int, unsigned long, void *) = NULL;
+static int (*g_real_ioctl)(int, unsigned long, ...) = NULL;
 static int (*g_real_sysinfo)(struct sysinfo *) = NULL;
 
 static void resolve_shim_syms(void) {
     g_real_close   = (int (*)(int))dlsym(RTLD_NEXT, "close");
-    g_real_ioctl   = (int (*)(int, unsigned long, void *))dlsym(RTLD_NEXT, "ioctl");
+    g_real_ioctl   = (int (*)(int, unsigned long, ...))dlsym(RTLD_NEXT, "ioctl");
     g_real_sysinfo = (int (*)(struct sysinfo *))dlsym(RTLD_NEXT, "sysinfo");
 }
 
@@ -97,6 +97,16 @@ static void shim_ensure_balloon_worker(void);
 
 static void on_child_fork(void) {
     pthread_mutex_init(&g_local_mtx, NULL);
+    /* Child does NOT own parent SHM attach counts or parent flock() open file description */
+    memset(g_maps, 0, sizeof(g_maps));
+    if (g_reg != NULL && g_reg != MAP_FAILED) {
+        munmap(g_reg, sizeof(ShmRegistry));
+    }
+    if (g_reg_fd >= 0) {
+        shim_raw_close(g_reg_fd);
+    }
+    g_reg = NULL;
+    g_reg_fd = -1;
     shim_reset_child_gpu_and_balloon();
 }
 
@@ -740,7 +750,7 @@ struct ent_dma_heap_alloc {
 #define ENT_IOCTL_KGSL_GPUOBJ_FREE     _IOW(ENT_KGSL_IOC_TYPE, 0x46, struct ent_kgsl_gpuobj_free)
 #define ENT_DMA_HEAP_IOCTL_ALLOC       _IOWR('H', 0x0, struct ent_dma_heap_alloc)
 
-#define MAX_RAW_GPU_TRACK 512
+#define MAX_RAW_GPU_TRACK 4096
 typedef struct {
     unsigned int id;
     uint64_t     size;
@@ -754,6 +764,7 @@ typedef struct {
 static pthread_mutex_t g_gpu_mtx = PTHREAD_MUTEX_INITIALIZER;
 static RawGpuRec       g_gpu_recs[MAX_RAW_GPU_TRACK];
 static DmaHeapFdRec    g_dmabuf_fds[MAX_RAW_GPU_TRACK];
+static _Atomic int     g_dmabuf_active = 0;
 static ShimVramLedger *g_evr_ledger = NULL;
 
 static void shim_reset_child_gpu_and_balloon(void) {
@@ -761,6 +772,7 @@ static void shim_reset_child_gpu_and_balloon(void) {
     pthread_mutex_init(&g_gpu_mtx, NULL);
     memset(g_gpu_recs, 0, sizeof(g_gpu_recs));
     memset(g_dmabuf_fds, 0, sizeof(g_dmabuf_fds));
+    atomic_store_explicit(&g_dmabuf_active, 0, memory_order_relaxed);
     if (g_balloon_pipe[0] >= 0) { shim_raw_close(g_balloon_pipe[0]); g_balloon_pipe[0] = -1; }
     if (g_balloon_pipe[1] >= 0) { shim_raw_close(g_balloon_pipe[1]); g_balloon_pipe[1] = -1; }
     pthread_once_t fresh = PTHREAD_ONCE_INIT;
@@ -865,6 +877,7 @@ static void shim_dmabuf_record_alloc(int fd, uint64_t sz) {
     }
     pthread_mutex_unlock(&g_gpu_mtx);
     if (stored) {
+        atomic_fetch_add_explicit(&g_dmabuf_active, 1, memory_order_relaxed);
         atomic_fetch_add_explicit(&l->raw_gpu_bytes, sz, memory_order_relaxed);
     }
 }
@@ -872,15 +885,24 @@ static void shim_dmabuf_record_alloc(int fd, uint64_t sz) {
 static void shim_dmabuf_record_close(int fd) {
     if (fd < 0) return;
     uint64_t sz = 0;
+    int removed = 0;
     pthread_mutex_lock(&g_gpu_mtx);
     for (int i = 0; i < MAX_RAW_GPU_TRACK; i++) {
         if (g_dmabuf_fds[i].size > 0 && g_dmabuf_fds[i].fd == fd) {
             sz += g_dmabuf_fds[i].size;
             g_dmabuf_fds[i].fd = -1;
             g_dmabuf_fds[i].size = 0;
+            removed++;
         }
     }
     pthread_mutex_unlock(&g_gpu_mtx);
+    if (removed > 0) {
+        int cur = atomic_load_explicit(&g_dmabuf_active, memory_order_relaxed);
+        while (cur > 0) {
+            int nxt = (removed >= cur) ? 0 : (cur - removed);
+            if (atomic_compare_exchange_weak_explicit(&g_dmabuf_active, &cur, nxt, memory_order_relaxed, memory_order_relaxed)) break;
+        }
+    }
     shim_sub_raw_gpu(sz);
 }
 
@@ -906,7 +928,7 @@ static void entropic_shim_dtor(void) {
 
 int close(int fd) {
     pthread_once(&g_syms_once, resolve_shim_syms);
-    if (fd >= 0 && g_evr_ledger != NULL) {
+    if (fd >= 0 && atomic_load_explicit(&g_dmabuf_active, memory_order_relaxed) > 0 && g_evr_ledger != NULL) {
         shim_dmabuf_record_close(fd);
     }
     if (!g_real_close) {
@@ -932,8 +954,19 @@ int ioctl(int fd, int request, ...) {
     }
 
     unsigned long req = (unsigned long)request;
+    int is_gpu_ioc = (arg != NULL) && (
+        req == ENT_IOCTL_KGSL_GPUMEM_ALLOC_ID ||
+        req == ENT_IOCTL_KGSL_GPUOBJ_ALLOC ||
+        req == ENT_IOCTL_KGSL_GPUMEM_FREE_ID ||
+        req == ENT_IOCTL_KGSL_GPUOBJ_FREE ||
+        req == ENT_DMA_HEAP_IOCTL_ALLOC
+    );
+    if (!is_gpu_ioc) {
+        return g_real_ioctl(fd, req, arg);
+    }
+
     int dedup = shim_is_inside_vk_alloc();
-    if (!dedup && arg != NULL &&
+    if (!dedup &&
         (req == ENT_IOCTL_KGSL_GPUMEM_ALLOC_ID || req == ENT_IOCTL_KGSL_GPUOBJ_ALLOC || req == ENT_DMA_HEAP_IOCTL_ALLOC)) {
         uint64_t want = 0;
         if (req == ENT_IOCTL_KGSL_GPUMEM_ALLOC_ID) want = ((struct ent_kgsl_gpumem_alloc_id *)arg)->size;
@@ -941,7 +974,7 @@ int ioctl(int fd, int request, ...) {
         else if (req == ENT_DMA_HEAP_IOCTL_ALLOC) want = ((struct ent_dma_heap_alloc *)arg)->len;
 
         const char *enf = getenv("ENTROPIC_VRAM_ENFORCEMENT");
-        if (want > 0 && (!enf || strcmp(enf, "advisory") != 0)) {
+        if (want > 0 && enf && strcmp(enf, "strict") == 0) {
             ShimVramLedger *l = shim_get_vram_ledger();
             if (l && l->hard_cap_bytes > 0) {
                 uint64_t used = atomic_load_explicit(&l->vk_live_bytes, memory_order_relaxed)
@@ -956,7 +989,7 @@ int ioctl(int fd, int request, ...) {
     }
 
     int rc = g_real_ioctl(fd, req, arg);
-    if (rc == 0 && !dedup && arg != NULL) {
+    if (rc == 0 && !dedup) {
         if (req == ENT_IOCTL_KGSL_GPUMEM_ALLOC_ID) {
             struct ent_kgsl_gpumem_alloc_id *a = (struct ent_kgsl_gpumem_alloc_id *)arg;
             shim_gpu_record_alloc(a->id, (uint64_t)a->size);

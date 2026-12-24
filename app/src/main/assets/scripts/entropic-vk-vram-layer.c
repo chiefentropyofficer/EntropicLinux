@@ -106,8 +106,17 @@ typedef void     (*PFN_vkFreeMemory)(VkDevice, VkDeviceMemory, const void*);
 typedef struct VkLayerInstanceLink_ {
     struct VkLayerInstanceLink_ *pNext;
     PFN_vkGetInstanceProcAddr pfnNextGetInstanceProcAddr;
-    void *pfnNextGetPhysicalDeviceProcAddr;
+    PFN_vkGetInstanceProcAddr pfnNextGetPhysicalDeviceProcAddr;
 } VkLayerInstanceLink;
+
+typedef struct {
+    int32_t sType; /* LAYER_NEGOTIATE_INTERFACE_STRUCT = 1 */
+    const void *pNext;
+    uint32_t loaderLayerInterfaceVersion;
+    PFN_vkGetInstanceProcAddr pfnGetInstanceProcAddr;
+    PFN_vkGetDeviceProcAddr   pfnGetDeviceProcAddr;
+    PFN_vkGetInstanceProcAddr pfnGetPhysicalDeviceProcAddr;
+} VkNegotiateLayerInterface;
 
 typedef struct {
     int32_t sType;
@@ -161,6 +170,7 @@ int entropic_vk_is_in_alloc(void) {
 typedef struct {
     void *key; /* dispatch pointer (*(void**)handle) */
     PFN_vkGetInstanceProcAddr gipa;
+    PFN_vkGetInstanceProcAddr gpdpa;
     PFN_vkDestroyInstance     destroy_inst;
     PFN_vkGetPhysicalDeviceMemoryProperties  mem_props;
     PFN_vkGetPhysicalDeviceMemoryProperties2 mem_props2;
@@ -185,7 +195,7 @@ typedef struct {
 static pthread_mutex_t g_mtx = PTHREAD_MUTEX_INITIALIZER;
 static EntropicVramLedger *g_ledger = NULL;
 static uint64_t g_fallback_cap_bytes = 512ull * 1024ull * 1024ull;
-static int g_strict_wall = 1;
+static int g_strict_wall = 0;
 
 static InstDispatch g_inst_tbl[MAX_DISPATCH_SLOTS];
 static DevDispatch  g_dev_tbl[MAX_DISPATCH_SLOTS];
@@ -257,7 +267,7 @@ static EntropicVramLedger *get_ledger(void) {
         if (mb >= 64 && mb <= 4096) g_fallback_cap_bytes = (uint64_t)mb * 1024ull * 1024ull;
     }
     const char *enf = getenv("ENTROPIC_VRAM_ENFORCEMENT");
-    if (enf && strcmp(enf, "advisory") == 0) g_strict_wall = 0;
+    g_strict_wall = (enf && strcmp(enf, "strict") == 0) ? 1 : 0;
 
     int fd = open(LEDGER_PATH, O_RDWR | O_CREAT | O_CLOEXEC, 0666);
     if (fd < 0) return NULL;
@@ -526,6 +536,7 @@ static VkResult hook_vkCreateInstance(const void *pCreateInfo, const void *pAllo
     }
     if (!ci || !ci->u.pLayerInfo) return -7;
     PFN_vkGetInstanceProcAddr next_gipa = ci->u.pLayerInfo->pfnNextGetInstanceProcAddr;
+    PFN_vkGetInstanceProcAddr next_gpdpa = ci->u.pLayerInfo->pfnNextGetPhysicalDeviceProcAddr;
     ci->u.pLayerInfo = ci->u.pLayerInfo->pNext;
 
     PFN_vkCreateInstance next_ci = (PFN_vkCreateInstance)next_gipa(NULL, "vkCreateInstance");
@@ -538,9 +549,10 @@ static VkResult hook_vkCreateInstance(const void *pCreateInfo, const void *pAllo
         for (int i = 0; i < MAX_DISPATCH_SLOTS; i++) {
             if (g_inst_tbl[i].key == k || g_inst_tbl[i].key == NULL) { slot = i; break; }
         }
-        if (slot < 0) slot = 0;
+        if (slot < 0) slot = MAX_DISPATCH_SLOTS - 1;
         g_inst_tbl[slot].key = k;
         g_inst_tbl[slot].gipa = next_gipa;
+        g_inst_tbl[slot].gpdpa = next_gpdpa;
         g_inst_tbl[slot].destroy_inst = (PFN_vkDestroyInstance)next_gipa(*pInstance, "vkDestroyInstance");
         g_inst_tbl[slot].mem_props = (PFN_vkGetPhysicalDeviceMemoryProperties)next_gipa(*pInstance, "vkGetPhysicalDeviceMemoryProperties");
         g_inst_tbl[slot].mem_props2 = (PFN_vkGetPhysicalDeviceMemoryProperties2)next_gipa(*pInstance, "vkGetPhysicalDeviceMemoryProperties2");
@@ -598,6 +610,19 @@ PFN_vkVoidFunction vkGetDeviceProcAddr(VkDevice dev, const char *pName) {
 }
 
 __attribute__((visibility("default")))
+PFN_vkVoidFunction vk_layerGetPhysicalDeviceProcAddr(VkInstance inst, const char *pName) {
+    if (!pName) return NULL;
+    if (strcmp(pName, "vkGetPhysicalDeviceMemoryProperties") == 0)     return (PFN_vkVoidFunction)hook_vkGetPhysicalDeviceMemoryProperties;
+    if (strcmp(pName, "vkGetPhysicalDeviceMemoryProperties2") == 0)    return (PFN_vkVoidFunction)hook_vkGetPhysicalDeviceMemoryProperties2;
+    if (strcmp(pName, "vkGetPhysicalDeviceMemoryProperties2KHR") == 0) return (PFN_vkVoidFunction)hook_vkGetPhysicalDeviceMemoryProperties2KHR;
+    pthread_mutex_lock(&g_mtx);
+    InstDispatch *id = find_inst_dispatch_locked(inst);
+    PFN_vkGetInstanceProcAddr gpdpa = id ? id->gpdpa : NULL;
+    pthread_mutex_unlock(&g_mtx);
+    return gpdpa ? gpdpa(inst, pName) : NULL;
+}
+
+__attribute__((visibility("default")))
 PFN_vkVoidFunction vkGetInstanceProcAddr(VkInstance inst, const char *pName) {
     if (!pName) return NULL;
     if (strcmp(pName, "vkGetInstanceProcAddr") == 0) return (PFN_vkVoidFunction)vkGetInstanceProcAddr;
@@ -616,4 +641,16 @@ PFN_vkVoidFunction vkGetInstanceProcAddr(VkInstance inst, const char *pName) {
     PFN_vkGetInstanceProcAddr gipa = id ? id->gipa : NULL;
     pthread_mutex_unlock(&g_mtx);
     return gipa ? gipa(inst, pName) : NULL;
+}
+
+__attribute__((visibility("default")))
+VkResult vkNegotiateLoaderLayerInterfaceVersion(VkNegotiateLayerInterface *pVersionStruct) {
+    if (!pVersionStruct) return -7;
+    if (pVersionStruct->loaderLayerInterfaceVersion > 2u) {
+        pVersionStruct->loaderLayerInterfaceVersion = 2u;
+    }
+    pVersionStruct->pfnGetInstanceProcAddr = vkGetInstanceProcAddr;
+    pVersionStruct->pfnGetDeviceProcAddr = vkGetDeviceProcAddr;
+    pVersionStruct->pfnGetPhysicalDeviceProcAddr = vk_layerGetPhysicalDeviceProcAddr;
+    return VK_SUCCESS;
 }
