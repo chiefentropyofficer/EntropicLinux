@@ -244,6 +244,81 @@ finally:
 EBTEOF
 chmod 0755 /usr/local/bin/entropic-bt 2>/dev/null || true
 
+# Self-healing POSIX sh bwrap stand-in for PRoot (fixes gdk-pixbuf 2.44+ / Glycin on Ubuntu 26.04+, Debian Forky, Kali):
+# Android's kernel blocks unprivileged CLONE_NEWUSER/mount/pivot_root/seccomp, causing real /usr/bin/bwrap to exit 1
+# and abort every GTK3/GTK4 process (marco, mate-panel, caja, browsers) on its first PNG/SVG icon load.
+# Must be POSIX /bin/sh (dash) so it stays under Glycin's strict RLIMIT_AS memory cap.
+if [ -x /usr/bin/bwrap ] || [ -L /usr/bin/bwrap ] || [ -d /usr/libexec/glycin-loaders ] || [ -d /usr/lib/glycin-loaders ]; then
+    mkdir -p /usr/local/lib/entropic /usr/local/bin
+    cat << 'EBWRAPEOF' > /usr/local/lib/entropic/bwrap-shim
+#!/bin/sh
+# Entropic Linux rootless PRoot bubblewrap stand-in
+# Preserves inherited file descriptors (e.g. Glycin --dbus-fd) and strips namespace flags.
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --version)
+            printf 'bubblewrap 0.11.0\n'
+            exit 0
+            ;;
+        --help)
+            printf 'bwrap (entropic rootless passthrough)\n'
+            exit 0
+            ;;
+        --)
+            shift
+            break
+            ;;
+        --unshare-all|--unshare-user|--unshare-user-try|--unshare-ipc|--unshare-pid|\
+        --unshare-net|--unshare-uts|--unshare-cgroup|--unshare-cgroup-try|--share-net|\
+        --die-with-parent|--new-session|--as-pid-1|--clearenv|--disable-userns|\
+        --assert-userns-disabled|--level-prefix)
+            shift
+            ;;
+        --chdir|--dev|--proc|--tmpfs|--mqueue|--dir|--remount-ro|--unsetenv|\
+        --seccomp|--add-seccomp-fd|--info-fd|--json-status-fd|--sync-fd|--block-fd|\
+        --userns-block-fd|--userns|--userns2|--pidns|--uid|--gid|--hostname|\
+        --cap-add|--cap-drop|--perms|--size|--exec-label|--file-label|--lock-file|\
+        --args|--overlay-src|--tmp-overlay|--ro-overlay)
+            shift 2 2>/dev/null || shift $#
+            ;;
+        --bind|--bind-try|--dev-bind|--dev-bind-try|--ro-bind|--ro-bind-try|\
+        --bind-data|--ro-bind-data|--file|--symlink|--setenv|--chmod)
+            shift 3 2>/dev/null || shift $#
+            ;;
+        --overlay)
+            shift 4 2>/dev/null || shift $#
+            ;;
+        -*)
+            shift
+            ;;
+        *)
+            break
+            ;;
+    esac
+done
+[ $# -gt 0 ] || exit 0
+case "$1" in
+    true|/bin/true|/usr/bin/true)
+        # Answer Glycin's sandbox availability probe the exact way bwrap fails without userns
+        # so libglycin switches directly to SandboxMechanism::NotSandboxed for the process lifetime.
+        printf 'bwrap: Creating new namespace failed: Operation not permitted\n' >&2
+        exit 1
+        ;;
+esac
+exec "$@"
+EBWRAPEOF
+    chmod 0755 /usr/local/lib/entropic/bwrap-shim 2>/dev/null || true
+    ln -sf /usr/local/lib/entropic/bwrap-shim /usr/local/bin/bwrap 2>/dev/null || true
+    if [ -e /usr/bin/bwrap ] && [ ! -L /usr/bin/bwrap ]; then
+        if [ ! -e /usr/bin/bwrap.entropic-real ]; then
+            mv -f /usr/bin/bwrap /usr/bin/bwrap.entropic-real 2>/dev/null || true
+        else
+            rm -f /usr/bin/bwrap 2>/dev/null || true
+        fi
+    fi
+    ln -sf /usr/local/lib/entropic/bwrap-shim /usr/bin/bwrap 2>/dev/null || true
+fi
+
 # Helper: true alive check (rejects Linux zombie 'Z' state that fools kill -0)
 proc_is_alive() {
     _pid="$1"

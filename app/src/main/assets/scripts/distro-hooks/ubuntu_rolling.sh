@@ -185,7 +185,109 @@ locked=true
 EOF
     fi
 
-    # 3. Pre-configure Marco (no compositing), required session components, desktop icons, and panel tree
+    # 3. Guarantee a valid Metacity window border theme (Ubuntu 26.04 Yaru lacks <window type="normal">)
+    _marco_theme=""
+    for _cand in Menta TraditionalOk Clearlooks Raleigh Entropic; do
+        if [ -f "/usr/share/themes/${_cand}/metacity-1/metacity-theme-1.xml" ] || \
+           [ -f "/usr/share/themes/${_cand}/metacity-1/metacity-theme-2.xml" ] || \
+           [ -f "/usr/share/themes/${_cand}/metacity-1/metacity-theme-3.xml" ]; then
+            _marco_theme="$_cand"
+            break
+        fi
+    done
+    if [ -z "$_marco_theme" ]; then
+        mkdir -p /usr/share/themes/Entropic/metacity-1
+        cat << 'EMETAEOF' > /usr/share/themes/Entropic/metacity-1/metacity-theme-1.xml
+<?xml version="1.0"?>
+<metacity_theme>
+<info>
+  <name>Entropic</name>
+  <author>EntropicLinux</author>
+  <date>2026</date>
+  <description>Minimal dark fallback window frame for Ubuntu Rolling Marco</description>
+</info>
+<frame_geometry name="normal" rounded_top_left="false" rounded_top_right="false" rounded_bottom_left="false" rounded_bottom_right="false">
+  <distance name="left_width" value="2"/>
+  <distance name="right_width" value="2"/>
+  <distance name="bottom_height" value="2"/>
+  <distance name="left_titlebar_edge" value="6"/>
+  <distance name="right_titlebar_edge" value="6"/>
+  <distance name="button_width" value="20"/>
+  <distance name="button_height" value="20"/>
+  <distance name="title_vertical_pad" value="4"/>
+  <border name="title_border" left="4" right="4" top="2" bottom="2"/>
+  <border name="button_border" left="2" right="2" top="2" bottom="2"/>
+</frame_geometry>
+<draw_ops name="title_bg_focused">
+  <rectangle color="#182230" x="0" y="0" width="width" height="height" filled="true"/>
+  <line color="#00E5FF" x1="0" y1="height - 1" x2="width" y2="height - 1"/>
+</draw_ops>
+<draw_ops name="title_bg_unfocused">
+  <rectangle color="#111824" x="0" y="0" width="width" height="height" filled="true"/>
+</draw_ops>
+<draw_ops name="title_text_focused">
+  <title color="#F8FAFC" x="4" y="(height - title_height) / 2"/>
+</draw_ops>
+<draw_ops name="title_text_unfocused">
+  <title color="#94A3B8" x="4" y="(height - title_height) / 2"/>
+</draw_ops>
+<draw_ops name="btn_close">
+  <line color="#FB7185" x1="5" y1="5" x2="width - 5" y2="height - 5" width="2"/>
+  <line color="#FB7185" x1="width - 5" y1="5" x2="5" y2="height - 5" width="2"/>
+</draw_ops>
+<draw_ops name="btn_max">
+  <rectangle color="#94A3B8" x="5" y="5" width="width - 10" height="height - 10" filled="false"/>
+</draw_ops>
+<draw_ops name="btn_min">
+  <line color="#94A3B8" x1="5" y1="height - 6" x2="width - 5" y2="height - 6" width="2"/>
+</draw_ops>
+<draw_ops name="blank"/>
+<frame_style name="focused" geometry="normal">
+  <piece position="entire_background" draw_ops="title_bg_focused"/>
+  <piece position="title" draw_ops="title_text_focused"/>
+  <button function="close" state="normal" draw_ops="btn_close"/>
+  <button function="close" state="pressed" draw_ops="btn_close"/>
+  <button function="maximize" state="normal" draw_ops="btn_max"/>
+  <button function="maximize" state="pressed" draw_ops="btn_max"/>
+  <button function="minimize" state="normal" draw_ops="btn_min"/>
+  <button function="minimize" state="pressed" draw_ops="btn_min"/>
+  <button function="menu" state="normal" draw_ops="blank"/>
+  <button function="menu" state="pressed" draw_ops="blank"/>
+</frame_style>
+<frame_style name="unfocused" geometry="normal">
+  <piece position="entire_background" draw_ops="title_bg_unfocused"/>
+  <piece position="title" draw_ops="title_text_unfocused"/>
+  <button function="close" state="normal" draw_ops="btn_close"/>
+  <button function="close" state="pressed" draw_ops="btn_close"/>
+  <button function="maximize" state="normal" draw_ops="btn_max"/>
+  <button function="maximize" state="pressed" draw_ops="btn_max"/>
+  <button function="minimize" state="normal" draw_ops="btn_min"/>
+  <button function="minimize" state="pressed" draw_ops="btn_min"/>
+  <button function="menu" state="normal" draw_ops="blank"/>
+  <button function="menu" state="pressed" draw_ops="blank"/>
+</frame_style>
+<frame_style_set name="normal_set">
+  <frame focus="yes" state="normal" resize="both" style="focused"/>
+  <frame focus="no" state="normal" resize="both" style="unfocused"/>
+  <frame focus="yes" state="maximized" style="focused"/>
+  <frame focus="no" state="maximized" style="unfocused"/>
+  <frame focus="yes" state="shaded" style="focused"/>
+  <frame focus="no" state="shaded" style="unfocused"/>
+  <frame focus="yes" state="maximized_and_shaded" style="focused"/>
+  <frame focus="no" state="maximized_and_shaded" style="unfocused"/>
+</frame_style_set>
+<window type="normal" style_set="normal_set"/>
+<window type="dialog" style_set="normal_set"/>
+<window type="modal_dialog" style_set="normal_set"/>
+<window type="menu" style_set="normal_set"/>
+<window type="utility" style_set="normal_set"/>
+<window type="border" style_set="normal_set"/>
+</metacity_theme>
+EMETAEOF
+        _marco_theme="Entropic"
+    fi
+
+    # 4. Pre-configure Marco (no compositing + valid theme), required session components, desktop icons, and panel tree
     mkdir -p "${HOME}/.config/dconf" "${HOME}/.config/autostart"
     if command -v gsettings >/dev/null 2>&1; then
         run_clean_display_proc env DISPLAY="$DISPLAY" DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-}" \
@@ -200,6 +302,9 @@ EOF
         run_clean_display_proc env DISPLAY="$DISPLAY" DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-}" \
             HOME="$HOME" XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" \
             gsettings set org.mate.Marco.general compositing-manager false 2>/dev/null || true
+        run_clean_display_proc env DISPLAY="$DISPLAY" DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-}" \
+            HOME="$HOME" XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" \
+            gsettings set org.mate.Marco.general theme "$_marco_theme" 2>/dev/null || true
         run_clean_display_proc env DISPLAY="$DISPLAY" DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-}" \
             HOME="$HOME" XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" \
             gsettings set org.mate.screensaver idle-activation-enabled false 2>/dev/null || true
