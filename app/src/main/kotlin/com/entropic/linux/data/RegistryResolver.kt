@@ -203,8 +203,8 @@ class RegistryResolver(
                     http.newCall(cReq).execute().use { resp ->
                         if (!resp.isSuccessful) error("HTTP ${resp.code}")
                         val html = resp.body?.string().orEmpty()
-                        val m = Regex("""href="(chimera-linux-aarch64-ROOTFS-[^"]+-bootstrap\.tar\.gz)"""").find(html)
-                            ?: Regex("""href="(chimera-linux-aarch64-ROOTFS-[^"]+\.tar\.gz)"""").find(html)
+                        val m = Regex("href=\"(chimera-linux-aarch64-ROOTFS-[^\"]+-bootstrap\\.tar\\.gz)\"").find(html)
+                            ?: Regex("href=\"(chimera-linux-aarch64-ROOTFS-[^\"]+\\.tar\\.gz)\"").find(html)
                             ?: error("No aarch64 ROOTFS tarball found in Chimera index")
                         val fileName = m.groupValues[1]
                         val sha = fetchSha256FromSums("${chimeraBase}sha256sums.txt", fileName)
