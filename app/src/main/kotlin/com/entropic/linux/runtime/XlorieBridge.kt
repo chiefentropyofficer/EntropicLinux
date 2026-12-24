@@ -64,6 +64,7 @@ class XlorieBridge(private val context: Context) {
         File(runtimeDir, "Xvfb_screen0").delete()
         File(devShmDir, "Xvfb_screen0").delete()
         File(devShmDir, ".entropic_sysv_v2").delete()
+        File(devShmDir, ".entropic_sysv_v3").delete()
         devShmDir.listFiles()?.forEach { f ->
             if (f.name.startsWith("entropic_seg_")) f.delete()
         }
@@ -104,6 +105,7 @@ class XlorieBridge(private val context: Context) {
         File(runtimeDir, "Xvfb_screen0").delete()
         File(devShmDir, "Xvfb_screen0").delete()
         File(devShmDir, ".entropic_sysv_v2").delete()
+        File(devShmDir, ".entropic_sysv_v3").delete()
         devShmDir.listFiles()?.forEach { f ->
             if (f.name.startsWith("entropic_seg_")) f.delete()
         }

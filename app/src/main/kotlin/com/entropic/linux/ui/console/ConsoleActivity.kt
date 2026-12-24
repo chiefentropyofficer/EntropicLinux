@@ -1010,10 +1010,14 @@ class ConsoleActivity : AppCompatActivity() {
 
     private fun confirmBackupSnapshot(def: DistroDefinition) {
         if (deployInProgress) return
+        if (EntropicContracts.isSessionLive(this)) {
+            Toast.makeText(this, "Stop active/suspended Linux sessions before creating a backup.", Toast.LENGTH_LONG).show()
+            return
+        }
         val dest = rootfsManager.snapshotFileFor(def.id)
         AlertDialog.Builder(this)
             .setTitle("Backup ${def.displayName}?")
-            .setMessage("Creates a compressed rootfs snapshot (including installed Work Apps & dotfiles) at:\n${dest.absolutePath}\n\nStop active desktop sessions first.")
+            .setMessage("Creates a compressed rootfs snapshot (including installed Work Apps & dotfiles) at:\n${dest.absolutePath}")
             .setPositiveButton("Backup") { _, _ ->
                 deployInProgress = true
                 switchTab(NavTab.SHELL)
@@ -1036,10 +1040,14 @@ class ConsoleActivity : AppCompatActivity() {
 
     private fun confirmRestoreSnapshot(def: DistroDefinition) {
         if (deployInProgress) return
+        if (EntropicContracts.isSessionLive(this)) {
+            Toast.makeText(this, "Stop active/suspended Linux sessions before restoring a backup.", Toast.LENGTH_LONG).show()
+            return
+        }
         val src = rootfsManager.snapshotFileFor(def.id)
         AlertDialog.Builder(this)
             .setTitle("Restore ${def.displayName}?")
-            .setMessage("Replaces ${def.displayName}'s rootfs with:\n${src.absolutePath}\n\nStop active desktop sessions first.")
+            .setMessage("Replaces ${def.displayName}'s rootfs with:\n${src.absolutePath}")
             .setPositiveButton("Restore") { _, _ ->
                 deployInProgress = true
                 switchTab(NavTab.SHELL)

@@ -26,9 +26,7 @@ import android.os.IBinder
 import android.os.Looper
 import android.view.Display
 import android.view.Gravity
-import android.view.InputDevice
 import android.view.KeyEvent
-import android.view.MotionEvent
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import android.view.View
@@ -612,9 +610,11 @@ class DesktopActivity : AppCompatActivity() {
     }
 
     private var lastPushedClipboard: String = ""
+    @Volatile private var suppressClipboardAutoPushUntilMs: Long = 0L
 
     private fun pushAndroidClipboardToLinux(showToast: Boolean = false) {
         if (activeLaunchMode == LaunchMode.HEADLESS_WEB) return
+        if (!showToast && android.os.SystemClock.elapsedRealtime() < suppressClipboardAutoPushUntilMs) return
         val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return
         val text = cm.primaryClip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.coerceToText(this)?.toString().orEmpty()
         if (text.isBlank()) {
@@ -629,6 +629,7 @@ class DesktopActivity : AppCompatActivity() {
 
     private fun pullLinuxClipboardToAndroid() {
         if (activeLaunchMode == LaunchMode.HEADLESS_WEB) return
+        suppressClipboardAutoPushUntilMs = android.os.SystemClock.elapsedRealtime() + 1200L
         displayBridge.requestClipboardFromLinux()
         uiHandler.postDelayed({
             val txt = displayBridge.readLinuxClipboardText()
@@ -640,11 +641,12 @@ class DesktopActivity : AppCompatActivity() {
                 lastPushedClipboard = txt
                 Toast.makeText(this, "Copied Linux clipboard to Android (${txt.length} chars)", Toast.LENGTH_SHORT).show()
             }
-        }, 120L)
+        }, 160L)
     }
 
     private fun openClipboardDialog() {
         toggleHud(forceHide = true)
+        suppressClipboardAutoPushUntilMs = android.os.SystemClock.elapsedRealtime() + 1200L
         AlertDialog.Builder(this)
             .setTitle("Clipboard Sync (Android ↔ Linux)")
             .setItems(arrayOf("Send Android Clipboard → Linux", "Pull Linux Clipboard → Android")) { _, which ->
@@ -654,58 +656,11 @@ class DesktopActivity : AppCompatActivity() {
             .show()
     }
 
-    override fun onGenericMotionEvent(event: MotionEvent): Boolean {
-        if (activeLaunchMode != LaunchMode.HEADLESS_WEB &&
-            (event.source and InputDevice.SOURCE_CLASS_POINTER) != 0
-        ) {
-            when (event.actionMasked) {
-                MotionEvent.ACTION_HOVER_MOVE -> {
-                    val (fx, fy) = glRenderer.mapViewToFramebuffer(event.x, event.y)
-                    glRenderer.moveCursor(fx, fy)
-                    return true
-                }
-                MotionEvent.ACTION_SCROLL -> {
-                    val (fx, fy) = glRenderer.mapViewToFramebuffer(event.x, event.y)
-                    glRenderer.moveCursor(fx, fy)
-                    val vScroll = event.getAxisValue(MotionEvent.AXIS_VSCROLL)
-                    val hScroll = event.getAxisValue(MotionEvent.AXIS_HSCROLL)
-                    if (vScroll != 0f) {
-                        val btn = if (vScroll > 0f) 4 else 5
-                        displayBridge.sendMouseButton(btn, true)
-                        displayBridge.sendMouseButton(btn, false)
-                    }
-                    if (hScroll != 0f) {
-                        val btn = if (hScroll > 0f) 7 else 6
-                        displayBridge.sendMouseButton(btn, true)
-                        displayBridge.sendMouseButton(btn, false)
-                    }
-                    return true
-                }
-                MotionEvent.ACTION_BUTTON_PRESS, MotionEvent.ACTION_BUTTON_RELEASE -> {
-                    val down = (event.actionMasked == MotionEvent.ACTION_BUTTON_PRESS)
-                    val (fx, fy) = glRenderer.mapViewToFramebuffer(event.x, event.y)
-                    glRenderer.moveCursor(fx, fy)
-                    val x11Btn = when (event.actionButton) {
-                        MotionEvent.BUTTON_PRIMARY -> 1
-                        MotionEvent.BUTTON_TERTIARY -> 2
-                        MotionEvent.BUTTON_SECONDARY -> 3
-                        else -> 0
-                    }
-                    if (x11Btn != 0) {
-                        displayBridge.sendMouseButton(x11Btn, down)
-                        return true
-                    }
-                }
-            }
-        }
-        return super.onGenericMotionEvent(event)
-    }
-
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
         if (hasFocus) {
             if (!imeCurrentlyVisible) enterImmersiveDesktopMode()
-            uiHandler.postDelayed({ pushAndroidClipboardToLinux(showToast = false) }, 150L)
+            uiHandler.postDelayed({ pushAndroidClipboardToLinux(showToast = false) }, 220L)
         }
     }
 
@@ -1444,13 +1399,20 @@ class DesktopActivity : AppCompatActivity() {
                 .setMessage("Apply immediately by restarting this desktop display, or wait until next launch?")
                 .setPositiveButton("Apply & Restart Now") { _, _ ->
                     toggleHud(forceHide = true)
+                    val now = android.os.SystemClock.elapsedRealtime()
+                    launchRequestedAtMs = now
+                    pendingAttachUntilMs = now + 4500L
+                    sawLivePhaseThisLaunch = false
                     liveFramesReceived = false
+                    lastFrameSeq = 0L
+                    currentPhase = EntropicSessionService.PHASE_BOOTING
                     desktopFallbackOverlay.visibility = View.VISIBLE
                     startService(Intent(this, EntropicSessionService::class.java).apply {
                         action = EntropicContracts.ACTION_UPDATE_DISPLAY
                         putExtra(EntropicContracts.EXTRA_DISTRO_ID, distroId)
                         putExtra(EntropicContracts.EXTRA_RESTART_NOW, true)
                     })
+                    scheduleValveRefreshPulses()
                 }
                 .setNegativeButton("Next Launch") { _, _ ->
                     startService(Intent(this, EntropicSessionService::class.java).apply {

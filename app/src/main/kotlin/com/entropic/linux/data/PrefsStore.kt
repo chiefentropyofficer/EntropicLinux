@@ -19,7 +19,7 @@ class PrefsStore(private val context: Context) {
     private val lockFile: File
         get() = File(EntropicContracts.configDir(context), "${EntropicContracts.FILE_STATE_JSON}.lock")
 
-    private fun <T> withCrossProcessLock(block: () -> T): T = synchronized(LOCK) {
+    private inline fun <T> withCrossProcessLock(block: () -> T): T = synchronized(LOCK) {
         val depth = LOCK_DEPTH.get() ?: 0
         if (depth > 0) {
             return block()
@@ -192,8 +192,8 @@ class PrefsStore(private val context: Context) {
         distroId: String,
         defaultDe: DesktopFlavor = DesktopFlavor.XFCE,
         transform: (DistroRuntimeConfig) -> DistroRuntimeConfig
-    ): DistroRuntimeConfig = synchronized(LOCK) {
-        val root = readRoot()
+    ): DistroRuntimeConfig = withCrossProcessLock {
+        val root = readRootUnlocked()
         val distrosObj = root.optJSONObject("distros") ?: JSONObject().also { root.put("distros", it) }
         val existingObj = distrosObj.optJSONObject(distroId)
         val preservedSigkills = existingObj?.optJSONArray("sigkill_timestamps") ?: JSONArray()
@@ -253,25 +253,25 @@ class PrefsStore(private val context: Context) {
             put("heal_fingerprint", preservedHealFp)
         }
         distrosObj.put(distroId, d)
-        writeRoot(root)
+        writeRootUnlocked(root)
         updated
     }
 
-    fun snapshotDistroConfig(distroId: String): String? = synchronized(LOCK) {
-        readRoot().optJSONObject("distros")?.optJSONObject(distroId)?.toString()
+    fun snapshotDistroConfig(distroId: String): String? = withCrossProcessLock {
+        readRootUnlocked().optJSONObject("distros")?.optJSONObject(distroId)?.toString()
     }
 
-    fun restoreDistroConfig(distroId: String, snapshotJson: String): Boolean = synchronized(LOCK) {
+    fun restoreDistroConfig(distroId: String, snapshotJson: String): Boolean = withCrossProcessLock {
         val parsed = runCatching { JSONObject(snapshotJson) }.getOrNull() ?: return false
-        val root = readRoot()
+        val root = readRootUnlocked()
         val distrosObj = root.optJSONObject("distros") ?: JSONObject().also { root.put("distros", it) }
         distrosObj.put(distroId, parsed)
-        writeRoot(root)
+        writeRootUnlocked(root)
         true
     }
 
-    fun getAttemptedHealRules(distroId: String, fingerprint: String): Set<String> = synchronized(LOCK) {
-        val d = readRoot().optJSONObject("distros")?.optJSONObject(distroId) ?: return emptySet()
+    fun getAttemptedHealRules(distroId: String, fingerprint: String): Set<String> = withCrossProcessLock {
+        val d = readRootUnlocked().optJSONObject("distros")?.optJSONObject(distroId) ?: return emptySet()
         if (d.optString("heal_fingerprint", "") != fingerprint) return emptySet()
         val arr = d.optJSONArray("heal_attempted_rules") ?: return emptySet()
         buildSet {
@@ -282,8 +282,8 @@ class PrefsStore(private val context: Context) {
         }
     }
 
-    fun recordAttemptedHealRules(distroId: String, fingerprint: String, ruleIds: Collection<String>) = synchronized(LOCK) {
-        val root = readRoot()
+    fun recordAttemptedHealRules(distroId: String, fingerprint: String, ruleIds: Collection<String>) = withCrossProcessLock {
+        val root = readRootUnlocked()
         val distrosObj = root.optJSONObject("distros") ?: JSONObject().also { root.put("distros", it) }
         val d = distrosObj.optJSONObject(distroId) ?: JSONObject().also { distrosObj.put(distroId, it) }
         val existing = if (d.optString("heal_fingerprint", "") == fingerprint) {
@@ -300,14 +300,14 @@ class PrefsStore(private val context: Context) {
         val merged = JSONArray().apply { (existing + ruleIds).forEach { put(it) } }
         d.put("heal_fingerprint", fingerprint)
         d.put("heal_attempted_rules", merged)
-        writeRoot(root)
+        writeRootUnlocked(root)
     }
 
-    fun clearAttemptedHealRules(distroId: String) = synchronized(LOCK) {
-        val root = readRoot()
-        val d = root.optJSONObject("distros")?.optJSONObject(distroId) ?: return@synchronized
+    fun clearAttemptedHealRules(distroId: String) = withCrossProcessLock {
+        val root = readRootUnlocked()
+        val d = root.optJSONObject("distros")?.optJSONObject(distroId) ?: return
         d.put("heal_attempted_rules", JSONArray())
-        writeRoot(root)
+        writeRootUnlocked(root)
     }
 
     fun latchResolvedPipe(
@@ -352,9 +352,9 @@ class PrefsStore(private val context: Context) {
         )
     }
 
-    fun recordRecentSigkill(distroId: String, windowMs: Long = 60_000L): Int = synchronized(LOCK) {
+    fun recordRecentSigkill(distroId: String, windowMs: Long = 60_000L): Int = withCrossProcessLock {
         val now = System.currentTimeMillis()
-        val root = readRoot()
+        val root = readRootUnlocked()
         val distrosObj = root.optJSONObject("distros") ?: JSONObject().also { root.put("distros", it) }
         val d = distrosObj.optJSONObject(distroId) ?: JSONObject().also { distrosObj.put(distroId, it) }
         val prev = d.optJSONArray("sigkill_timestamps") ?: JSONArray()
@@ -365,13 +365,13 @@ class PrefsStore(private val context: Context) {
         }
         kept.put(now)
         d.put("sigkill_timestamps", kept)
-        writeRoot(root)
+        writeRootUnlocked(root)
         kept.length()
     }
 
-    fun recentSigkillCount(distroId: String, windowMs: Long = 60_000L): Int = synchronized(LOCK) {
+    fun recentSigkillCount(distroId: String, windowMs: Long = 60_000L): Int = withCrossProcessLock {
         val now = System.currentTimeMillis()
-        val arr = readRoot().optJSONObject("distros")
+        val arr = readRootUnlocked().optJSONObject("distros")
             ?.optJSONObject(distroId)
             ?.optJSONArray("sigkill_timestamps") ?: return 0
         var count = 0
@@ -382,11 +382,11 @@ class PrefsStore(private val context: Context) {
         count
     }
 
-    fun clearRecentSigkills(distroId: String) = synchronized(LOCK) {
-        val root = readRoot()
-        val d = root.optJSONObject("distros")?.optJSONObject(distroId) ?: return@synchronized
+    fun clearRecentSigkills(distroId: String) = withCrossProcessLock {
+        val root = readRootUnlocked()
+        val d = root.optJSONObject("distros")?.optJSONObject(distroId) ?: return
         d.put("sigkill_timestamps", JSONArray())
-        writeRoot(root)
+        writeRootUnlocked(root)
     }
 
     fun recordCrashTombstone(distroId: String, engine: RuntimeEngine, exitCode: Int, stderrTail: String) {

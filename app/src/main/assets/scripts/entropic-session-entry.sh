@@ -471,7 +471,7 @@ rm -f "/tmp/.X${DISP_NUM}-lock" "/tmp/.X11-unix/X${DISP_NUM}" \
       /tmp/entropic/presentd.log /tmp/entropic/xvfb.log \
       /tmp/entropic/session.pids /tmp/entropic/shutdown.flag \
       /tmp/entropic/.presentd-build.lock /tmp/entropic/.shm-build.lock /tmp/entropic/.v4l2-build.lock \
-      /dev/shm/.entropic_sysv_v2 /dev/shm/entropic_seg_* 2>/dev/null || true
+      /dev/shm/.entropic_sysv_v2 /dev/shm/.entropic_sysv_v3 /dev/shm/entropic_seg_* 2>/dev/null || true
 
 FB_DIR="/dev/shm"
 if [ ! -d "$FB_DIR" ] || [ ! -w "$FB_DIR" ]; then
@@ -566,7 +566,7 @@ cleanup_display() {
           /tmp/entropic/entropic-dmabuf.sock /tmp/entropic/entropic-display.hdr \
           /tmp/entropic/dbus-session.sock \
           /tmp/entropic/session.pids \
-          /dev/shm/.entropic_sysv_v2 /dev/shm/entropic_seg_* 2>/dev/null || true
+          /dev/shm/.entropic_sysv_v2 /dev/shm/.entropic_sysv_v3 /dev/shm/entropic_seg_* 2>/dev/null || true
     if [ -f /tmp/entropic/shutdown.flag ]; then
         rm -f /tmp/entropic/shutdown.flag 2>/dev/null || true
         exit 0

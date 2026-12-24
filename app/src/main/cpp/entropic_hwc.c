@@ -2042,6 +2042,21 @@ static void *hwc_worker_loop(void *arg) {
         }
 
         ctx->last_conn_errno = 0;
+        last_acked_seq = 0ull;
+        pthread_mutex_lock(&ctx->cb_shared->mtx);
+        ctx->cb_shared->valve_gen++;
+        ctx->cb_shared->completed_seq = 0ull;
+        pthread_mutex_unlock(&ctx->cb_shared->mtx);
+        pthread_mutex_lock(&ctx->surf_mtx);
+        for (uint32_t i = 0; i < DESKTOP_SLOTS; i++) {
+            ctx->slots[i].last_seq = 0ull;
+        }
+        for (uint32_t i = 0; i < TILE_HISTORY_DEPTH; i++) {
+            ctx->hist_seqs[i] = 0ull;
+        }
+        pthread_mutex_unlock(&ctx->surf_mtx);
+        atomic_store_explicit(&ctx->latest_seq, 0ull, memory_order_release);
+
         int fl = fcntl(fd, F_GETFL, 0);
         if (fl >= 0) fcntl(fd, F_SETFL, fl | O_NONBLOCK);
 

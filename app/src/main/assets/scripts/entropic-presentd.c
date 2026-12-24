@@ -410,9 +410,29 @@ typedef struct {
     Atom     atom_utf8;
     Atom     atom_targets;
     Atom     atom_prop;
+    int      pending_utf8;
     char    *buf;
     size_t   len;
 } ClipboardState;
+
+static void clip_write_out_file(const void *data, size_t len) {
+    if (!data || len == 0) return;
+    char tmp_path[128];
+    snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", CLIP_OUT_PATH);
+    int fd = open(tmp_path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0666);
+    if (fd >= 0) {
+        size_t to_write = (len > CLIP_MAX_BYTES) ? CLIP_MAX_BYTES : len;
+        size_t off = 0;
+        while (off < to_write) {
+            ssize_t w = write(fd, (const uint8_t *)data + off, to_write - off);
+            if (w <= 0) break;
+            off += (size_t)w;
+        }
+        close(fd);
+        chmod(tmp_path, 0666);
+        rename(tmp_path, CLIP_OUT_PATH);
+    }
+}
 
 static void clip_init(Display *dpy, Window root, int has_fixes, ClipboardState *cs) {
     memset(cs, 0, sizeof(*cs));
@@ -454,9 +474,21 @@ static void clip_load_from_android(Display *dpy, ClipboardState *cs) {
     free(cs->buf);
     cs->buf = nbuf;
     cs->len = got;
+    cs->pending_utf8 = 0;
+    clip_write_out_file(cs->buf, cs->len);
     XSetSelectionOwner(dpy, cs->atom_clipboard, cs->win, CurrentTime);
     XSetSelectionOwner(dpy, cs->atom_primary, cs->win, CurrentTime);
     XFlush(dpy);
+}
+
+static void clip_request_linux_selection(Display *dpy, ClipboardState *cs) {
+    if (cs->win == None || cs->atom_clipboard == None) return;
+    Window owner = XGetSelectionOwner(dpy, cs->atom_clipboard);
+    if (owner != None && owner != cs->win) {
+        cs->pending_utf8 = 1;
+        XConvertSelection(dpy, cs->atom_clipboard, cs->atom_utf8, cs->atom_prop, cs->win, CurrentTime);
+        XFlush(dpy);
+    }
 }
 
 static void clip_handle_request(Display *dpy, ClipboardState *cs, const XSelectionRequestEvent *req) {
@@ -488,7 +520,16 @@ static void clip_handle_request(Display *dpy, ClipboardState *cs, const XSelecti
 }
 
 static void clip_handle_notify(Display *dpy, ClipboardState *cs, const XSelectionEvent *ev) {
-    if (ev->property == None || cs->win == None) return;
+    if (cs->win == None) return;
+    if (ev->property == None) {
+        if (cs->pending_utf8 && ev->target == cs->atom_utf8) {
+            cs->pending_utf8 = 0;
+            XConvertSelection(dpy, cs->atom_clipboard, XA_STRING, cs->atom_prop, cs->win, CurrentTime);
+            XFlush(dpy);
+        }
+        return;
+    }
+    cs->pending_utf8 = 0;
     Atom actual_type = None;
     int actual_fmt = 0;
     unsigned long nitems = 0, bytes_after = 0;
@@ -496,18 +537,7 @@ static void clip_handle_notify(Display *dpy, ClipboardState *cs, const XSelectio
     if (XGetWindowProperty(dpy, cs->win, ev->property, 0, (long)(CLIP_MAX_BYTES / 4u), True,
                            AnyPropertyType, &actual_type, &actual_fmt, &nitems, &bytes_after, &data) == Success) {
         if (data != NULL && actual_fmt == 8 && nitems > 0) {
-            char tmp_path[128];
-            snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", CLIP_OUT_PATH);
-            int fd = open(tmp_path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0666);
-            if (fd >= 0) {
-                size_t to_write = (size_t)nitems;
-                if (to_write > CLIP_MAX_BYTES) to_write = CLIP_MAX_BYTES;
-                ssize_t w = write(fd, data, to_write);
-                (void)w;
-                close(fd);
-                chmod(tmp_path, 0666);
-                rename(tmp_path, CLIP_OUT_PATH);
-            }
+            clip_write_out_file(data, (size_t)nitems);
         }
         if (data != NULL) XFree(data);
     }
@@ -841,12 +871,8 @@ int main(int argc, char **argv) {
                     } else if (in_msg.type == IN_CLIPBOARD_SYNC) {
                         if (in_msg.a == 0) {
                             clip_load_from_android(dpy, &clip);
-                        } else if (clip.win != None && clip.atom_clipboard != None) {
-                            Window owner = XGetSelectionOwner(dpy, clip.atom_clipboard);
-                            if (owner != None && owner != clip.win) {
-                                XConvertSelection(dpy, clip.atom_clipboard, clip.atom_utf8, clip.atom_prop, clip.win, CurrentTime);
-                                XFlush(dpy);
-                            }
+                        } else {
+                            clip_request_linux_selection(dpy, &clip);
                         }
                     }
                 } else if (r == 0 || (r < 0 && errno != EAGAIN && errno != EWOULDBLOCK)) {
@@ -925,8 +951,7 @@ int main(int argc, char **argv) {
             } else if (has_fixes && ev.type == fix_ev + XFixesSelectionNotify) {
                 XFixesSelectionNotifyEvent *sev = (XFixesSelectionNotifyEvent *)&ev;
                 if (sev->selection == clip.atom_clipboard && sev->owner != None && sev->owner != clip.win) {
-                    XConvertSelection(dpy, clip.atom_clipboard, clip.atom_utf8, clip.atom_prop, clip.win, CurrentTime);
-                    XFlush(dpy);
+                    clip_request_linux_selection(dpy, &clip);
                 }
             } else if (ev.type == SelectionRequest) {
                 clip_handle_request(dpy, &clip, &ev.xselectionrequest);

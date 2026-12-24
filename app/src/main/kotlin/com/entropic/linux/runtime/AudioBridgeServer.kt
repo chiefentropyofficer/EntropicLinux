@@ -18,15 +18,20 @@ import java.io.File
 import java.io.FileDescriptor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 class AudioBridgeServer(
     private val context: Context,
     @Suppress("UNUSED_PARAMETER") private val supervisor: ContainerSupervisor
 ) {
     private val running = AtomicBoolean(false)
+    private val generation = AtomicLong(0L)
     private val trackLock = Any()
+    private val pipeLock = Any()
     private var readerJob: Job? = null
     private var audioTrack: AudioTrack? = null
+    private var wakePipeRead: FileDescriptor? = null
+    private var wakePipeWrite: FileDescriptor? = null
 
     @Volatile private var activeRuntimeDir: File? = null
 
@@ -82,7 +87,13 @@ class AudioBridgeServer(
             return
         }
 
+        val pipeFds = runCatching { Os.pipe() }.getOrNull()
+        val myGen = generation.incrementAndGet()
         synchronized(trackLock) { audioTrack = track }
+        synchronized(pipeLock) {
+            wakePipeRead = pipeFds?.getOrNull(0)
+            wakePipeWrite = pipeFds?.getOrNull(1)
+        }
         running.set(true)
         val targetPath = fifoFile.absolutePath
         onLog("[AUDIO] Listening on ${fifoFile.name} (48kHz stereo, ${bufferMs}ms buffer, non-blocking)")
@@ -91,31 +102,43 @@ class AudioBridgeServer(
             val chunk = ByteArray(4096)
             var fd: FileDescriptor? = null
             var playing = false
+            val wakeR = pipeFds?.getOrNull(0)
             try {
                 // O_RDWR | O_NONBLOCK opens FIFO immediately without blocking and avoids EOF spin when idle
                 fd = Os.open(targetPath, OsConstants.O_RDWR or OsConstants.O_NONBLOCK, 0)
-                val pfd = arrayOf(StructPollfd().apply {
-                    this.fd = fd
-                    events = OsConstants.POLLIN.toShort()
-                })
-                while (isActive && running.get()) {
-                    pfd[0].revents = 0
+                val pfds = if (wakeR != null) {
+                    arrayOf(
+                        StructPollfd().apply { this.fd = fd; events = OsConstants.POLLIN.toShort() },
+                        StructPollfd().apply { this.fd = wakeR; events = OsConstants.POLLIN.toShort() }
+                    )
+                } else {
+                    arrayOf(
+                        StructPollfd().apply { this.fd = fd; events = OsConstants.POLLIN.toShort() }
+                    )
+                }
+                while (isActive && running.get() && generation.get() == myGen) {
+                    pfds.forEach { it.revents = 0 }
                     val ready = try {
-                        Os.poll(pfd, 200)
+                        Os.poll(pfds, 200)
                     } catch (e: ErrnoException) {
                         if (e.errno == OsConstants.EINTR) continue else break
                     }
-                    if (!running.get()) break
+                    if (!running.get() || generation.get() != myGen) break
+                    if (pfds.size > 1 && (pfds[1].revents.toInt() and (OsConstants.POLLIN or OsConstants.POLLHUP or OsConstants.POLLNVAL)) != 0) {
+                        break
+                    }
                     if (ready <= 0) {
                         if (playing) {
                             synchronized(trackLock) {
-                                runCatching { audioTrack?.pause(); audioTrack?.flush() }
+                                if (generation.get() == myGen) {
+                                    runCatching { audioTrack?.pause(); audioTrack?.flush() }
+                                }
                             }
                             playing = false
                         }
                         continue
                     }
-                    if ((pfd[0].revents.toInt() and OsConstants.POLLIN) != 0) {
+                    if ((pfds[0].revents.toInt() and OsConstants.POLLIN) != 0) {
                         val n = try {
                             Os.read(fd, chunk, 0, chunk.size)
                         } catch (e: ErrnoException) {
@@ -123,27 +146,51 @@ class AudioBridgeServer(
                         }
                         if (n < 0) break
                         if (n > 0) {
-                            synchronized(trackLock) {
-                                val t = audioTrack
-                                if (t != null && running.get()) {
-                                    if (!playing) {
-                                        runCatching { t.play() }
-                                        playing = true
+                            var off = 0
+                            var retries = 0
+                            while (off < n && running.get() && generation.get() == myGen && retries < 25) {
+                                val written = synchronized(trackLock) {
+                                    val t = audioTrack
+                                    if (t == null || !running.get() || generation.get() != myGen) {
+                                        -1
+                                    } else {
+                                        if (!playing) {
+                                            runCatching { t.play() }
+                                            playing = true
+                                        }
+                                        runCatching { t.write(chunk, off, n - off, AudioTrack.WRITE_NON_BLOCKING) }.getOrDefault(-1)
                                     }
-                                    runCatching { t.write(chunk, 0, n, AudioTrack.WRITE_NON_BLOCKING) }
+                                }
+                                if (written < 0) break
+                                if (written == 0) {
+                                    retries++
+                                    runCatching { Thread.sleep(4L) }
+                                } else {
+                                    off += written
+                                    retries = 0
                                 }
                             }
                         }
                     }
                 }
             } catch (err: Throwable) {
-                if (running.get()) {
+                if (running.get() && generation.get() == myGen) {
                     onLog("[AUDIO:WARN] FIFO audio loop ended: ${err.message}")
                 }
             } finally {
                 if (fd != null) runCatching { Os.close(fd) }
+                if (wakeR != null) runCatching { Os.close(wakeR) }
+                synchronized(pipeLock) {
+                    if (wakePipeRead === wakeR) {
+                        runCatching { wakePipeWrite?.let { Os.close(it) } }
+                        wakePipeRead = null
+                        wakePipeWrite = null
+                    }
+                }
                 synchronized(trackLock) {
-                    runCatching { audioTrack?.pause(); audioTrack?.flush() }
+                    if (generation.get() == myGen) {
+                        runCatching { audioTrack?.pause(); audioTrack?.flush() }
+                    }
                 }
             }
         }
@@ -151,6 +198,14 @@ class AudioBridgeServer(
 
     fun stop() {
         running.set(false)
+        generation.incrementAndGet()
+        synchronized(pipeLock) {
+            wakePipeWrite?.let { wfd ->
+                runCatching { Os.write(wfd, byteArrayOf(1), 0, 1) }
+                runCatching { Os.close(wfd) }
+            }
+            wakePipeWrite = null
+        }
         readerJob?.cancel()
         readerJob = null
         synchronized(trackLock) {

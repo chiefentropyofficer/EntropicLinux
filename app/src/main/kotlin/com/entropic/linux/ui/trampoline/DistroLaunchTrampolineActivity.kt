@@ -54,7 +54,7 @@ class DistroLaunchTrampolineActivity : Activity() {
             }
         }
 
-        val isInternalCaller = callingPackage == packageName
+        val isInternalCaller = isInternalAppCaller()
         val safeGraphics = if (isInternalCaller) intent.getBooleanExtra(EntropicContracts.EXTRA_SAFE_GRAPHICS, false) else false
         val forceProot = if (isInternalCaller) intent.getBooleanExtra(EntropicContracts.EXTRA_FORCE_PROOT, false) else false
         val targetMode = cfg.launchMode
@@ -80,8 +80,16 @@ class DistroLaunchTrampolineActivity : Activity() {
         finish()
     }
 
+    private fun isInternalAppCaller(): Boolean {
+        if (callingPackage == packageName) return true
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            if (runCatching { launchedFromPackage == packageName }.getOrDefault(false)) return true
+        }
+        return referrer?.host == packageName
+    }
+
     private fun resolveTargetDistroId(catalog: DistroCatalog): String? {
-        if (callingPackage == packageName) {
+        if (isInternalAppCaller()) {
             intent.getStringExtra(EntropicContracts.EXTRA_DISTRO_ID)
                 ?.takeIf { it.isNotBlank() }
                 ?.let { return it }

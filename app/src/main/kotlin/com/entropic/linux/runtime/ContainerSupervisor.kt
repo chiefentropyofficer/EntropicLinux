@@ -203,7 +203,7 @@ class ContainerSupervisor(private val context: Context) {
             engine
         }
         val liveHydrantSock = File(EntropicContracts.nodeRuntimeDir(context, distroId), XlorieBridge.SOCKET_FILE_NAME)
-        val attachToHydrant = liveHydrantSock.exists()
+        val attachToHydrant = EntropicContracts.isSessionLive(context) && liveHydrantSock.exists()
         val effectiveEnv = if (attachToHydrant) {
             val dispNum = EntropicContracts.nodeDisplayNum(distroId)
             val merged = LinkedHashMap<String, String>(extraEnv)

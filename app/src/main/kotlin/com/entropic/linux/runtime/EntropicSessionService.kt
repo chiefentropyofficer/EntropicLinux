@@ -83,6 +83,8 @@ class EntropicSessionService : Service() {
         @Volatile var lastActiveMs: Long = System.currentTimeMillis(),
         @Volatile var lastAttachReqMs: Long = System.currentTimeMillis(),
         @Volatile var suspendPending: Boolean = false,
+        @Volatile var cachedPidCount: Int = 0,
+        @Volatile var cachedRssMb: Long = 0L,
         val token: AtomicLong = AtomicLong(0L),
         val shutdownRequested: AtomicBoolean = AtomicBoolean(false)
     )
@@ -103,6 +105,7 @@ class EntropicSessionService : Service() {
     @Volatile private var attachedDistroId: String? = null
     @Volatile private var hosesAttachedDistroId: String? = null
     @Volatile private var wakeLock: PowerManager.WakeLock? = null
+    @Volatile private var telemetryJob: Job? = null
     private var logWriter: PrintWriter? = null
     private val valveLock = Any()
 
@@ -676,6 +679,8 @@ class EntropicSessionService : Service() {
     }
 
     private fun finalizeServiceStoppedLocked() {
+        telemetryJob?.cancel()
+        telemetryJob = null
         unplugHosesLocked()
         attachedDistroId = null
         clearActiveSessionState()
@@ -1033,19 +1038,73 @@ class EntropicSessionService : Service() {
         }
     }
 
-    private fun measureNodeResources(node: DistroNode): Pair<Int, Long> {
-        val rootPid = node.process?.let { extractProcessPid(it) } ?: return 0 to 0L
-        val pids = LinkedHashSet<Int>()
-        pids.add(rootPid)
-        pids.addAll(collectDescendantPids(rootPid, excludeDefunct = true))
-        val pageSizeBytes = runCatching { Os.sysconf(OsConstants._SC_PAGESIZE) }.getOrDefault(4096L).coerceAtLeast(4096L)
-        var rssBytes = 0L
-        for (pid in pids) {
-            val statm = runCatching { File("/proc/$pid/statm").readText().trim() }.getOrNull() ?: continue
-            val rssPages = statm.split(Regex("\\s+")).getOrNull(1)?.toLongOrNull() ?: continue
-            rssBytes += rssPages * pageSizeBytes
+    private fun ensureTelemetryLoopLocked() {
+        if (telemetryJob?.isActive == true) return
+        telemetryJob = serviceScope.launch {
+            while (nodes.isNotEmpty()) {
+                refreshAllNodeResourcesOnce()
+                writeNodesStateJson()
+                delay(4_000L)
+            }
         }
-        return pids.size to (rssBytes / (1024L * 1024L))
+    }
+
+    private fun refreshAllNodeResourcesOnce() {
+        val snapshot = nodes.values.toList()
+        if (snapshot.isEmpty()) return
+        val childrenMap = HashMap<Int, MutableList<Int>>()
+        val livePids = HashSet<Int>()
+        val rssPagesMap = HashMap<Int, Long>()
+        runCatching {
+            val procDir = File("/proc")
+            procDir.listFiles()?.forEach { entry ->
+                val name = entry.name
+                if (name.isEmpty() || !name.all { it.isDigit() }) return@forEach
+                val pid = name.toIntOrNull() ?: return@forEach
+                val stat = runCatching { File(entry, "stat").readText() }.getOrNull() ?: return@forEach
+                val rp = stat.lastIndexOf(')')
+                if (rp <= 0 || rp + 2 >= stat.length) return@forEach
+                val tailParts = stat.substring(rp + 2).trim().split(Regex("\\s+"))
+                val state = tailParts.getOrNull(0) ?: ""
+                val ppid = tailParts.getOrNull(1)?.toIntOrNull() ?: return@forEach
+                childrenMap.getOrPut(ppid) { mutableListOf() }.add(pid)
+                if (state != "Z" && state != "X") {
+                    livePids.add(pid)
+                    val rssPages = tailParts.getOrNull(21)?.toLongOrNull() ?: 0L
+                    if (rssPages > 0L) rssPagesMap[pid] = rssPages
+                }
+            }
+        }
+        val pageSizeBytes = runCatching { Os.sysconf(OsConstants._SC_PAGESIZE) }.getOrDefault(4096L).coerceAtLeast(4096L)
+        for (node in snapshot) {
+            val rootPid = node.process?.let { extractProcessPid(it) }
+            if (rootPid == null || rootPid <= 1) {
+                node.cachedPidCount = 0
+                node.cachedRssMb = 0L
+                continue
+            }
+            val visited = HashSet<Int>()
+            val queue = ArrayDeque<Int>()
+            visited.add(rootPid)
+            queue.addLast(rootPid)
+            var count = if (rootPid in livePids) 1 else 0
+            var rssPagesTotal = rssPagesMap[rootPid] ?: 0L
+            while (queue.isNotEmpty()) {
+                val cur = queue.removeFirst()
+                val kids = childrenMap[cur] ?: continue
+                for (k in kids) {
+                    if (visited.add(k)) {
+                        if (k in livePids) {
+                            count++
+                            rssPagesTotal += rssPagesMap[k] ?: 0L
+                        }
+                        queue.addLast(k)
+                    }
+                }
+            }
+            node.cachedPidCount = count
+            node.cachedRssMb = (rssPagesTotal * pageSizeBytes) / (1024L * 1024L)
+        }
     }
 
     private fun writeCurrentSessionJson() {
@@ -1076,7 +1135,6 @@ class EntropicSessionService : Service() {
         val file = File(EntropicContracts.entropicRuntimeDir(this), EntropicContracts.FILE_NODES_STATE)
         val arr = JSONArray()
         nodes.values.sortedByDescending { it.lastActiveMs }.forEach { n ->
-            val (pidCount, rssMb) = measureNodeResources(n)
             arr.put(JSONObject().apply {
                 put("distro_id", n.distroId)
                 put("distro_name", n.displayLabel)
@@ -1086,8 +1144,8 @@ class EntropicSessionService : Service() {
                 put("pipe", n.pipe.wireValue)
                 put("renderer", n.rendererSummary)
                 put("launch_mode", n.launchMode.wireValue)
-                put("pid_count", pidCount)
-                put("rss_mb", rssMb)
+                put("pid_count", n.cachedPidCount)
+                put("rss_mb", n.cachedRssMb)
                 put("last_active_ms", n.lastActiveMs)
             })
         }
@@ -1097,6 +1155,9 @@ class EntropicSessionService : Service() {
             put("updated_ms", System.currentTimeMillis())
         }
         atomicWriteJson(file, root.toString(2))
+        if (nodes.isNotEmpty() && telemetryJob?.isActive != true) {
+            ensureTelemetryLoopLocked()
+        }
     }
 
     private fun clearActiveSessionState() {
@@ -1118,6 +1179,7 @@ class EntropicSessionService : Service() {
         runCatching { File(rt, ".shm-build.lock").deleteRecursively() }
         runCatching { File(rt, ".v4l2-build.lock").deleteRecursively() }
         runCatching { File(shm, ".entropic_sysv_v2").delete() }
+        runCatching { File(shm, ".entropic_sysv_v3").delete() }
         runCatching { shm.listFiles()?.forEach { if (it.name.startsWith("entropic_seg_")) it.delete() } }
     }
 
@@ -1296,6 +1358,8 @@ class EntropicSessionService : Service() {
     }
 
     override fun onDestroy() {
+        telemetryJob?.cancel()
+        telemetryJob = null
         nodes.values.forEach { node ->
             node.shutdownJob?.cancel()
             node.shutdownRequested.set(false)

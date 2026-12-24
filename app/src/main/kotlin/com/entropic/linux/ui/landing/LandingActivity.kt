@@ -92,16 +92,53 @@ class LandingActivity : AppCompatActivity() {
         renderLaunchpad()
     }
 
-    private fun handleIncomingShareIntent(srcIntent: Intent?) {
-        if (srcIntent?.action != Intent.ACTION_SEND) return
-        val uri: Uri? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            srcIntent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
+    private fun allocateUniqueInboxFile(inboxDir: File, rawName: String?): File {
+        val cleaned = rawName.orEmpty()
+            .replace(Regex("[^A-Za-z0-9._-]"), "_")
+            .trimStart('.')
+            .take(96)
+        val safeBase = if (cleaned.isBlank() || cleaned == "." || cleaned == "..") {
+            "shared_${System.currentTimeMillis()}"
         } else {
-            @Suppress("DEPRECATION")
-            srcIntent.getParcelableExtra(Intent.EXTRA_STREAM)
+            cleaned
+        }
+        var candidate = File(inboxDir, safeBase)
+        if (!candidate.exists()) return candidate
+        val dot = safeBase.lastIndexOf('.')
+        val stem = if (dot > 0) safeBase.substring(0, dot) else safeBase
+        val ext = if (dot > 0) safeBase.substring(dot) else ""
+        var idx = 1
+        while (candidate.exists() && idx < 1000) {
+            candidate = File(inboxDir, "${stem}_${idx}${ext}")
+            idx++
+        }
+        return candidate
+    }
+
+    private fun handleIncomingShareIntent(srcIntent: Intent?) {
+        val action = srcIntent?.action ?: return
+        if (action != Intent.ACTION_SEND && action != Intent.ACTION_SEND_MULTIPLE) return
+
+        val uris = mutableListOf<Uri>()
+        if (action == Intent.ACTION_SEND) {
+            val single: Uri? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                srcIntent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
+            } else {
+                @Suppress("DEPRECATION")
+                srcIntent.getParcelableExtra(Intent.EXTRA_STREAM)
+            }
+            if (single != null) uris += single
+        } else {
+            val list: ArrayList<Uri>? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                srcIntent.getParcelableArrayListExtra(Intent.EXTRA_STREAM, Uri::class.java)
+            } else {
+                @Suppress("DEPRECATION")
+                srcIntent.getParcelableArrayListExtra(Intent.EXTRA_STREAM)
+            }
+            if (list != null) uris.addAll(list)
         }
         val plainText = srcIntent.getStringExtra(Intent.EXTRA_TEXT)
-        if (uri == null && plainText.isNullOrBlank()) return
+        if (uris.isEmpty() && plainText.isNullOrBlank()) return
 
         val targetDistro = catalog.allDistros().firstOrNull { def ->
             val cfg = prefs.getDistroConfig(def.id, def.defaultDe)
@@ -117,36 +154,39 @@ class LandingActivity : AppCompatActivity() {
         srcIntent.action = Intent.ACTION_MAIN
 
         lifecycleScope.launch {
-            val savedPath = withContext(Dispatchers.IO) {
+            val savedNames = withContext(Dispatchers.IO) {
                 val inboxDir = File(EntropicContracts.distroBaseDir(this@LandingActivity, targetDistro.id), "home/entropic/Inbox")
                 inboxDir.mkdirs()
-                if (uri != null) {
-                    val rawName = runCatching {
-                        contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
-                            if (c.moveToFirst()) c.getString(0) else null
-                        }
-                    }.getOrNull()?.replace(Regex("[^A-Za-z0-9._-]"), "_")?.take(96)
-                        ?: "shared_${System.currentTimeMillis()}"
-                    val dest = File(inboxDir, rawName)
-                    runCatching {
-                        contentResolver.openInputStream(uri)?.use { inp ->
-                            dest.outputStream().use { out -> inp.copyTo(out) }
-                        }
-                        "~/Inbox/${dest.name}"
-                    }.getOrNull()
+                val outList = mutableListOf<String>()
+                if (uris.isNotEmpty()) {
+                    for (uri in uris) {
+                        val rawName = runCatching {
+                            contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                                if (c.moveToFirst()) c.getString(0) else null
+                            }
+                        }.getOrNull()
+                        val dest = allocateUniqueInboxFile(inboxDir, rawName)
+                        val ok = runCatching {
+                            contentResolver.openInputStream(uri)?.use { inp ->
+                                dest.outputStream().use { out -> inp.copyTo(out) }
+                            } != null
+                        }.getOrDefault(false)
+                        if (ok) outList += dest.name else dest.delete()
+                    }
                 } else {
-                    val dest = File(inboxDir, "shared_note_${System.currentTimeMillis()}.txt")
-                    runCatching {
-                        dest.writeText(plainText.orEmpty(), Charsets.UTF_8)
-                        "~/Inbox/${dest.name}"
-                    }.getOrNull()
+                    val dest = allocateUniqueInboxFile(inboxDir, "shared_note_${System.currentTimeMillis()}.txt")
+                    if (runCatching { dest.writeText(plainText.orEmpty(), Charsets.UTF_8); true }.getOrDefault(false)) {
+                        outList += dest.name
+                    }
                 }
+                outList
             }
-            if (savedPath != null) {
-                Toast.makeText(this@LandingActivity, "Saved to ${targetDistro.displayName}: $savedPath", Toast.LENGTH_LONG).show()
-            } else {
-                Toast.makeText(this@LandingActivity, "Could not copy shared file into ${targetDistro.displayName}.", Toast.LENGTH_SHORT).show()
+            val msg = when {
+                savedNames.size == 1 -> "Saved to ${targetDistro.displayName}: ~/Inbox/${savedNames.first()}"
+                savedNames.size > 1 -> "Saved ${savedNames.size} files to ${targetDistro.displayName}: ~/Inbox/"
+                else -> "Could not copy shared file(s) into ${targetDistro.displayName}."
             }
+            Toast.makeText(this@LandingActivity, msg, Toast.LENGTH_LONG).show()
         }
     }
 
@@ -208,7 +248,9 @@ class LandingActivity : AppCompatActivity() {
             textSize = 12f
             setTextColor(Color.parseColor("#00E5FF"))
             setOnClickListener {
-                if (!isPhantomCapUnlocked()) {
+                if (isPhantomCapUnlocked()) {
+                    Toast.makeText(this@LandingActivity, "Child process restrictions disabled (96-process cap active)", Toast.LENGTH_SHORT).show()
+                } else {
                     AlertDialog.Builder(this@LandingActivity)
                         .setTitle("Unlock 3+ Concurrent Linux Distros")
                         .setMessage(

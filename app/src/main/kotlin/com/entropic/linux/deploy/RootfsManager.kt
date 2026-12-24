@@ -396,8 +396,13 @@ class RootfsManager(
         }
 
     fun snapshotFileFor(distroId: String): File {
-        val dir = File("/sdcard/Download/EntropicLinux").apply { mkdirs() }
-        return File(dir, "${distroId}-snapshot.tar.gz")
+        val publicDir = File("/sdcard/Download/EntropicLinux")
+        val targetDir = if (android.os.Environment.isExternalStorageManager()) {
+            publicDir.apply { mkdirs() }
+        } else {
+            (context.getExternalFilesDir("backups") ?: File(context.filesDir, "backups")).apply { mkdirs() }
+        }
+        return File(targetDir, "${distroId}-snapshot.tar.gz")
     }
 
     suspend fun exportDistroSnapshot(distro: DistroDefinition, onLog: (String) -> Unit): File? =
@@ -418,6 +423,11 @@ class RootfsManager(
             val cmd = listOf(
                 supervisor.bsdtarBin.absolutePath,
                 "-czf", tmpFile.absolutePath,
+                "--exclude=./var/cache/apt/archives/*",
+                "--exclude=./tmp/*",
+                "--exclude=./dev/*",
+                "--exclude=./proc/*",
+                "--exclude=./sys/*",
                 "-C", baseDir.absolutePath,
                 "."
             )
