@@ -609,7 +609,7 @@ static void entropic_init_balloon_worker(void) {
         memset(&sa, 0, sizeof(sa));
         sa.sa_handler = entropic_sigrt_handler;
         sa.sa_flags = SA_RESTART;
-        sigaction(SIGRTMIN + 2, &sa, NULL);
+        sigaction(SIGURG, &sa, NULL);
     }
     pthread_attr_destroy(&attr);
 }
@@ -716,8 +716,14 @@ typedef struct {
     uint64_t     size;
 } RawGpuRec;
 
+typedef struct {
+    int      fd;
+    uint64_t size;
+} DmaHeapFdRec;
+
 static pthread_mutex_t g_gpu_mtx = PTHREAD_MUTEX_INITIALIZER;
 static RawGpuRec       g_gpu_recs[MAX_RAW_GPU_TRACK];
+static DmaHeapFdRec    g_dmabuf_fds[MAX_RAW_GPU_TRACK];
 static ShimVramLedger *g_evr_ledger = NULL;
 
 static ShimVramLedger *shim_get_vram_ledger(void) {
@@ -741,6 +747,19 @@ static ShimVramLedger *shim_get_vram_ledger(void) {
     return l;
 }
 
+static void shim_sub_raw_gpu(uint64_t sz) {
+    if (sz == 0) return;
+    ShimVramLedger *l = shim_get_vram_ledger();
+    if (!l) return;
+    uint64_t cur = atomic_load_explicit(&l->raw_gpu_bytes, memory_order_relaxed);
+    while (cur > 0) {
+        uint64_t nxt = (sz >= cur) ? 0ull : (cur - sz);
+        if (atomic_compare_exchange_weak_explicit(&l->raw_gpu_bytes, &cur, nxt, memory_order_relaxed, memory_order_relaxed)) {
+            break;
+        }
+    }
+}
+
 static int shim_is_inside_vk_alloc(void) {
     static int checked = 0;
     static int (*fn)(void) = NULL;
@@ -752,20 +771,22 @@ static int shim_is_inside_vk_alloc(void) {
 }
 
 static void shim_gpu_record_alloc(unsigned int id, uint64_t sz) {
-    if (sz == 0) return;
+    if (sz == 0 || id == 0) return;
     ShimVramLedger *l = shim_get_vram_ledger();
     if (!l) return;
-    atomic_fetch_add_explicit(&l->raw_gpu_bytes, sz, memory_order_relaxed);
-    if (id != 0) {
-        pthread_mutex_lock(&g_gpu_mtx);
-        for (int i = 0; i < MAX_RAW_GPU_TRACK; i++) {
-            if (g_gpu_recs[i].id == 0) {
-                g_gpu_recs[i].id = id;
-                g_gpu_recs[i].size = sz;
-                break;
-            }
+    int stored = 0;
+    pthread_mutex_lock(&g_gpu_mtx);
+    for (int i = 0; i < MAX_RAW_GPU_TRACK; i++) {
+        if (g_gpu_recs[i].id == 0) {
+            g_gpu_recs[i].id = id;
+            g_gpu_recs[i].size = sz;
+            stored = 1;
+            break;
         }
-        pthread_mutex_unlock(&g_gpu_mtx);
+    }
+    pthread_mutex_unlock(&g_gpu_mtx);
+    if (stored) {
+        atomic_fetch_add_explicit(&l->raw_gpu_bytes, sz, memory_order_relaxed);
     }
 }
 
@@ -782,13 +803,77 @@ static void shim_gpu_record_free(unsigned int id) {
         }
     }
     pthread_mutex_unlock(&g_gpu_mtx);
-    if (sz > 0) {
-        ShimVramLedger *l = shim_get_vram_ledger();
-        if (l) {
-            uint64_t cur = atomic_load_explicit(&l->raw_gpu_bytes, memory_order_relaxed);
-            atomic_fetch_sub_explicit(&l->raw_gpu_bytes, (sz > cur) ? cur : sz, memory_order_relaxed);
+    shim_sub_raw_gpu(sz);
+}
+
+static void shim_dmabuf_record_alloc(int fd, uint64_t sz) {
+    if (fd < 0 || sz == 0) return;
+    ShimVramLedger *l = shim_get_vram_ledger();
+    if (!l) return;
+    int stored = 0;
+    pthread_mutex_lock(&g_gpu_mtx);
+    for (int i = 0; i < MAX_RAW_GPU_TRACK; i++) {
+        if (g_dmabuf_fds[i].size == 0) {
+            g_dmabuf_fds[i].fd = fd;
+            g_dmabuf_fds[i].size = sz;
+            stored = 1;
+            break;
         }
     }
+    pthread_mutex_unlock(&g_gpu_mtx);
+    if (stored) {
+        atomic_fetch_add_explicit(&l->raw_gpu_bytes, sz, memory_order_relaxed);
+    }
+}
+
+static void shim_dmabuf_record_close(int fd) {
+    if (fd < 0) return;
+    uint64_t sz = 0;
+    pthread_mutex_lock(&g_gpu_mtx);
+    for (int i = 0; i < MAX_RAW_GPU_TRACK; i++) {
+        if (g_dmabuf_fds[i].size > 0 && g_dmabuf_fds[i].fd == fd) {
+            sz += g_dmabuf_fds[i].size;
+            g_dmabuf_fds[i].fd = -1;
+            g_dmabuf_fds[i].size = 0;
+        }
+    }
+    pthread_mutex_unlock(&g_gpu_mtx);
+    shim_sub_raw_gpu(sz);
+}
+
+__attribute__((destructor))
+static void entropic_shim_dtor(void) {
+    uint64_t leaked = 0;
+    pthread_mutex_lock(&g_gpu_mtx);
+    for (int i = 0; i < MAX_RAW_GPU_TRACK; i++) {
+        if (g_gpu_recs[i].id != 0) {
+            leaked += g_gpu_recs[i].size;
+            g_gpu_recs[i].id = 0;
+            g_gpu_recs[i].size = 0;
+        }
+        if (g_dmabuf_fds[i].size > 0) {
+            leaked += g_dmabuf_fds[i].size;
+            g_dmabuf_fds[i].fd = -1;
+            g_dmabuf_fds[i].size = 0;
+        }
+    }
+    pthread_mutex_unlock(&g_gpu_mtx);
+    shim_sub_raw_gpu(leaked);
+}
+
+int close(int fd) {
+    static int (*real_close)(int) = NULL;
+    if (!real_close) {
+        real_close = (int (*)(int))dlsym(RTLD_NEXT, "close");
+    }
+    if (fd >= 0 && g_evr_ledger != NULL) {
+        shim_dmabuf_record_close(fd);
+    }
+    if (!real_close) {
+        errno = ENOSYS;
+        return -1;
+    }
+    return real_close(fd);
 }
 
 #ifdef __GLIBC__
@@ -849,7 +934,7 @@ int ioctl(int fd, int request, ...) {
             shim_gpu_record_free(f->id);
         } else if (req == ENT_DMA_HEAP_IOCTL_ALLOC) {
             struct ent_dma_heap_alloc *d = (struct ent_dma_heap_alloc *)arg;
-            shim_gpu_record_alloc(0, d->len);
+            shim_dmabuf_record_alloc((int)d->fd, d->len);
         }
     }
     return rc;

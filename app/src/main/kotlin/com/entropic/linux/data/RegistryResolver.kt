@@ -237,11 +237,37 @@ class RegistryResolver(
             val body = resp.body?.string() ?: error("Empty response from LXC Simplestreams")
             val root = JSONObject(body)
             val products = root.optJSONObject("products") ?: error("Malformed images.json: missing 'products'")
-            val product = products.optJSONObject(distro.lxcProductKey)
-                ?: error("Product '${distro.lxcProductKey}' not found in live LXC index. Refresh remote registry or import local rootfs.")
+            var matchedKey = distro.lxcProductKey
+            var product = products.optJSONObject(matchedKey)
+            if (product == null) {
+                val parts = distro.lxcProductKey.split(':')
+                val osPrefix = parts.getOrNull(0).orEmpty()
+                val wantVariant = parts.getOrNull(3).orEmpty().ifBlank { "default" }
+                if (osPrefix.isNotBlank()) {
+                    val allKeys = buildList {
+                        val it = products.keys()
+                        while (it.hasNext()) add(it.next())
+                    }
+                    val exactVariantMatches = allKeys.filter {
+                        it.startsWith("$osPrefix:") && it.endsWith(":arm64:$wantVariant")
+                    }.sortedDescending()
+                    val anyArm64Matches = allKeys.filter {
+                        it.startsWith("$osPrefix:") && it.contains(":arm64:")
+                    }.sortedDescending()
+                    val fallbackKey = exactVariantMatches.firstOrNull() ?: anyArm64Matches.firstOrNull()
+                    if (fallbackKey != null) {
+                        matchedKey = fallbackKey
+                        product = products.optJSONObject(fallbackKey)
+                        onLog("[RESOLVER] Upstream LXC rollover: '${distro.lxcProductKey}' -> auto-matched '$fallbackKey'")
+                    }
+                }
+            }
+            if (product == null) {
+                error("Product '${distro.lxcProductKey}' not found in live LXC index. Refresh remote registry or import local rootfs.")
+            }
 
             val versions = product.optJSONObject("versions")
-                ?: error("No published versions for '${distro.lxcProductKey}'")
+                ?: error("No published versions for '$matchedKey'")
 
             val sortedVersionKeys = buildList {
                 val keys = versions.keys()

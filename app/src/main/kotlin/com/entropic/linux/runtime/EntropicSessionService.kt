@@ -463,13 +463,14 @@ class EntropicSessionService : Service() {
                 if (kb > 0) {
                     logLine("[VALVE:zRAM] Ballooned ${kb / 1024} MB of suspended '${node.distroId}' pages into kernel zRAM.")
                 } else if (kb < 0 && guestTargets.isNotEmpty() && node.phase == PHASE_PAUSED) {
-                    // Kernel seccomp blocked SYS_process_madvise: wake briefly, fire SIGRTMIN+2 (36) so guest
-                    // entropic-shm-shim.c runs in-process madvise(MADV_PAGEOUT), then re-freeze if still paused.
+                    // Kernel seccomp blocked SYS_process_madvise: wake briefly, fire SIGURG (23 — default IGNORE
+                    // on unshimmed processes and ABI-identical across glibc/musl/Bionic) so guest entropic-shm-shim.c
+                    // runs in-process madvise(MADV_PAGEOUT), then re-freeze if still paused.
                     synchronized(valveLock) {
                         if (node.phase != PHASE_PAUSED) return@launch
                         if (prootPid != null && prootPid > 1 && prootPid != myPid) sendPosixSignal(prootPid, OsConstants.SIGCONT)
                         for (p in guestTargets) sendPosixSignal(p, OsConstants.SIGCONT)
-                        for (p in guestTargets) sendPosixSignal(p, SIGRTMIN_BALLOON)
+                        for (p in guestTargets) sendPosixSignal(p, SIGURG_BALLOON)
                     }
                     delay(140L)
                     synchronized(valveLock) {
@@ -478,7 +479,7 @@ class EntropicSessionService : Service() {
                             if (prootPid != null && prootPid > 1 && prootPid != myPid) sendPosixSignal(prootPid, OsConstants.SIGSTOP)
                         }
                     }
-                    logLine("[VALVE:zRAM] Triggered guest SIGRTMIN+2 self-balloon fallback for '${node.distroId}' (${guestTargets.size} procs).")
+                    logLine("[VALVE:zRAM] Triggered guest SIGURG self-balloon fallback for '${node.distroId}' (${guestTargets.size} procs).")
                 }
             }
         }
@@ -1374,17 +1375,30 @@ class EntropicSessionService : Service() {
         if (!ledger.isFile || ledger.length() < 64L) return
         runCatching {
             java.io.RandomAccessFile(ledger, "rw").use { raf ->
-                val buf = ByteArray(64)
+                val hdr = ByteArray(4)
                 raf.seek(0)
-                if (raf.read(buf) == 64) {
-                    val bb = java.nio.ByteBuffer.wrap(buf).order(java.nio.ByteOrder.LITTLE_ENDIAN)
-                    if (bb.getInt(0) == 0x45565231) {
-                        bb.putInt(4, pressureLevel)
-                        if (shadowBytes >= 0L) bb.putLong(32, shadowBytes)
-                        bb.putLong(40, dynamicBudgetBytes.coerceAtLeast(0L))
-                        raf.seek(0)
-                        raf.write(buf)
-                    }
+                if (raf.read(hdr) != 4) return@use
+                val magic = java.nio.ByteBuffer.wrap(hdr).order(java.nio.ByteOrder.LITTLE_ENDIAN).getInt(0)
+                if (magic != 0x45565231) return@use
+                // Write ONLY host-owned slices (offset 4: pressure_level, offset 32: host_shadow_bytes,
+                // offset 40: host_dynamic_budget) — never overwrite guest atomic counters at offsets 16..31.
+                val pBuf = java.nio.ByteBuffer.allocate(4).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+                    .putInt(pressureLevel).array()
+                raf.seek(4)
+                raf.write(pBuf)
+                if (shadowBytes >= 0L) {
+                    val sBuf = java.nio.ByteBuffer.allocate(16).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+                        .putLong(shadowBytes)
+                        .putLong(dynamicBudgetBytes.coerceAtLeast(0L))
+                        .array()
+                    raf.seek(32)
+                    raf.write(sBuf)
+                } else {
+                    val dBuf = java.nio.ByteBuffer.allocate(8).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+                        .putLong(dynamicBudgetBytes.coerceAtLeast(0L))
+                        .array()
+                    raf.seek(40)
+                    raf.write(dBuf)
                 }
             }
         }
@@ -1757,6 +1771,6 @@ class EntropicSessionService : Service() {
         private const val MIN_AVAIL_RAM_MB = 650L
         private const val MAX_PHANTOM_SAFE_CHILDREN = 24
         private const val MAX_UNRESTRICTED_CHILDREN = 96
-        private const val SIGRTMIN_BALLOON = 36
+        private const val SIGURG_BALLOON = 23
     }
 }

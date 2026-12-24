@@ -61,8 +61,12 @@ object StorageGate {
         }
         val distrosRoot = EntropicContracts.distrosDir(context)
         distrosRoot.listFiles()?.forEach { d ->
-            val staging = File(d, ".staging")
-            if (staging.exists()) total += dirSize(staging)
+            if (d.name.endsWith(".staging")) {
+                total += dirSize(d)
+                return@forEach
+            }
+            val legacyStaging = File(d, ".staging")
+            if (legacyStaging.exists()) total += dirSize(legacyStaging)
             val base = File(d, "base")
             if (base.isDirectory) {
                 for (rel in PKG_CACHE_REL_PATHS) {
@@ -81,6 +85,10 @@ object StorageGate {
         }
         val distrosRoot = EntropicContracts.distrosDir(context)
         distrosRoot.listFiles()?.forEach { d ->
+            if (d.name.endsWith(".staging")) {
+                runCatching { d.deleteRecursively() }
+                return@forEach
+            }
             runCatching { File(d, ".staging").deleteRecursively() }
             val base = File(d, "base")
             if (base.isDirectory) {

@@ -429,8 +429,8 @@ class RootfsManager(
 
     suspend fun wipeDistro(distro: DistroDefinition, onLog: (String) -> Unit): Boolean =
         withContext(Dispatchers.IO) {
-            if (EntropicContracts.isSessionLive(context)) {
-                onLog("[WIPE:WARN] Stop the active :session before wiping a distro.")
+            if (EntropicContracts.isDistroLive(context, distro.id)) {
+                onLog("[WIPE:WARN] Stop ${distro.displayName}'s active/suspended session before wiping it.")
                 return@withContext false
             }
             onLog("[WIPE] Removing rootfs, overlay, hydrant state, and scratch for ${distro.displayName}...")
@@ -467,8 +467,8 @@ class RootfsManager(
 
     suspend fun exportDistroSnapshot(distro: DistroDefinition, onLog: (String) -> Unit): File? =
         withContext(Dispatchers.IO) {
-            if (EntropicContracts.isSessionLive(context)) {
-                onLog("[SNAPSHOT:WARN] Stop active desktop sessions before exporting a clean snapshot.")
+            if (EntropicContracts.isDistroLive(context, distro.id)) {
+                onLog("[SNAPSHOT:WARN] Stop ${distro.displayName} before exporting a clean snapshot.")
                 return@withContext null
             }
             val baseDir = EntropicContracts.distroBaseDir(context, distro.id)
@@ -510,8 +510,8 @@ class RootfsManager(
 
     suspend fun importDistroSnapshot(distro: DistroDefinition, onLog: (String) -> Unit): Boolean =
         withContext(Dispatchers.IO) {
-            if (EntropicContracts.isSessionLive(context)) {
-                onLog("[SNAPSHOT:WARN] Stop active desktop sessions before restoring a snapshot.")
+            if (EntropicContracts.isDistroLive(context, distro.id)) {
+                onLog("[SNAPSHOT:WARN] Stop ${distro.displayName} before restoring a snapshot.")
                 return@withContext false
             }
             val srcFile = snapshotFileFor(distro.id)
@@ -554,8 +554,8 @@ class RootfsManager(
         onLog: (String) -> Unit,
         onStageProgress: (Int, Int, String) -> Unit
     ): DeployOutcome = withContext(Dispatchers.IO) {
-        if (EntropicContracts.isSessionLive(context)) {
-            val msg = "Stop the active desktop session before installing the Workstation Suite."
+        if (EntropicContracts.isDistroLive(context, distro.id)) {
+            val msg = "Stop ${distro.displayName} before installing the Workstation Suite."
             onLog("[WORKSUITE:WARN] $msg")
             return@withContext DeployOutcome(false, distro.id, msg)
         }
@@ -619,8 +619,8 @@ class RootfsManager(
         onLog: (String) -> Unit,
         onStageProgress: (Int, Int, String) -> Unit
     ): DeployOutcome = withContext(Dispatchers.IO) {
-        if (EntropicContracts.isSessionLive(context)) {
-            val msg = "Stop active/suspended desktop sessions before switching GUI skin in-place."
+        if (EntropicContracts.isDistroLive(context, distro.id)) {
+            val msg = "Stop ${distro.displayName} before switching its GUI skin in-place."
             onLog("[GUI:WARN] $msg")
             return@withContext DeployOutcome(false, distro.id, msg)
         }
@@ -678,7 +678,7 @@ class RootfsManager(
                         apt-get -o Dpkg::Options::=--force-unsafe-io install -y --no-install-recommends arc-theme papirus-icon-theme plank 2>/dev/null || true
                         apt-get clean 2>/dev/null || true
                     elif command -v apk >/dev/null 2>&1; then
-                        apk add --no-cache adwaita-icon-theme papirus-icon-theme plank 2>/dev/null || true
+                        apk add --no-cache adwaita-icon-theme papirus-icon-theme plank 2>/dev/null || apk add --no-cache adwaita-icon-theme 2>/dev/null || true
                     elif command -v xbps-install >/dev/null 2>&1; then
                         xbps-install -Sy void-artwork arc-theme papirus-icon-theme plank 2>/dev/null || true
                     elif command -v pacman >/dev/null 2>&1; then
@@ -687,6 +687,10 @@ class RootfsManager(
                         dnf install -y --setopt=install_weak_deps=False adwaita-icon-theme plank 2>/dev/null || true
                     elif command -v zypper >/dev/null 2>&1; then
                         zypper --non-interactive install --no-recommends papirus-icon-theme plank 2>/dev/null || true
+                    elif command -v emerge >/dev/null 2>&1; then
+                        emerge --getbinpkgonly --noreplace x11-themes/arc-theme x11-themes/papirus-icon-theme 2>/dev/null || true
+                    elif command -v nix-env >/dev/null 2>&1; then
+                        NIX_REMOTE=local nix-env -iA nixpkgs.arc-theme nixpkgs.papirus-icon-theme 2>/dev/null || true
                     fi
                 fi
                 printf '\n[ENTROPIC:STAGE 2/2] Refreshing icon & font caches (/home/entropic preserved)\n'

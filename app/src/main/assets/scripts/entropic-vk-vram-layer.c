@@ -154,25 +154,84 @@ int entropic_vk_is_in_alloc(void) {
     return entropic_in_vk_alloc;
 }
 
+#define MAX_DISPATCH_SLOTS 32
+#define INITIAL_ALLOC_CAP  1024u
+#define MAX_ALLOC_CAP      65536u
+
+typedef struct {
+    void *key; /* dispatch pointer (*(void**)handle) */
+    PFN_vkGetInstanceProcAddr gipa;
+    PFN_vkDestroyInstance     destroy_inst;
+    PFN_vkGetPhysicalDeviceMemoryProperties  mem_props;
+    PFN_vkGetPhysicalDeviceMemoryProperties2 mem_props2;
+    PFN_vkGetPhysicalDeviceMemoryProperties2 mem_props2_khr;
+} InstDispatch;
+
+typedef struct {
+    void *key; /* dispatch pointer (*(void**)VkDevice) */
+    VkDevice                  dev;
+    PFN_vkGetDeviceProcAddr   gdpa;
+    PFN_vkDestroyDevice       destroy_dev;
+    PFN_vkAllocateMemory      alloc_mem;
+    PFN_vkFreeMemory          free_mem;
+} DevDispatch;
+
+typedef struct {
+    VkDevice       dev;
+    VkDeviceMemory handle;
+    uint64_t       size;
+} TrackedAlloc;
+
 static pthread_mutex_t g_mtx = PTHREAD_MUTEX_INITIALIZER;
 static EntropicVramLedger *g_ledger = NULL;
 static uint64_t g_fallback_cap_bytes = 512ull * 1024ull * 1024ull;
 static int g_strict_wall = 1;
 
-static PFN_vkGetInstanceProcAddr g_next_gipa = NULL;
-static PFN_vkGetDeviceProcAddr   g_next_gdpa = NULL;
-static PFN_vkGetPhysicalDeviceMemoryProperties  g_next_mem_props = NULL;
-static PFN_vkGetPhysicalDeviceMemoryProperties2 g_next_mem_props2 = NULL;
-static PFN_vkGetPhysicalDeviceMemoryProperties2 g_next_mem_props2_khr = NULL;
-static PFN_vkAllocateMemory g_next_alloc = NULL;
-static PFN_vkFreeMemory     g_next_free = NULL;
+static InstDispatch g_inst_tbl[MAX_DISPATCH_SLOTS];
+static DevDispatch  g_dev_tbl[MAX_DISPATCH_SLOTS];
+static TrackedAlloc *g_allocs = NULL;
+static size_t        g_alloc_cap = 0;
 
-typedef struct {
-    VkDeviceMemory handle;
-    uint64_t       size;
-} TrackedAlloc;
+static void *vk_dispatch_key(void *obj) {
+    return obj ? *(void **)obj : NULL;
+}
 
-static TrackedAlloc g_allocs[MAX_TRACKED];
+static InstDispatch *find_inst_dispatch_locked(void *obj) {
+    void *k = vk_dispatch_key(obj);
+    if (k) {
+        for (int i = 0; i < MAX_DISPATCH_SLOTS; i++) {
+            if (g_inst_tbl[i].key == k) return &g_inst_tbl[i];
+        }
+    }
+    for (int i = 0; i < MAX_DISPATCH_SLOTS; i++) {
+        if (g_inst_tbl[i].key != NULL) return &g_inst_tbl[i];
+    }
+    return NULL;
+}
+
+static DevDispatch *find_dev_dispatch_locked(VkDevice dev) {
+    void *k = vk_dispatch_key(dev);
+    if (k) {
+        for (int i = 0; i < MAX_DISPATCH_SLOTS; i++) {
+            if (g_dev_tbl[i].key == k) return &g_dev_tbl[i];
+        }
+    }
+    for (int i = 0; i < MAX_DISPATCH_SLOTS; i++) {
+        if (g_dev_tbl[i].key != NULL) return &g_dev_tbl[i];
+    }
+    return NULL;
+}
+
+static void sub_vk_live_bytes(EntropicVramLedger *l, uint64_t freed) {
+    if (!l || freed == 0) return;
+    uint64_t cur = atomic_load_explicit(&l->vk_live_bytes, memory_order_relaxed);
+    while (cur > 0) {
+        uint64_t nxt = (freed >= cur) ? 0ull : (cur - freed);
+        if (atomic_compare_exchange_weak_explicit(&l->vk_live_bytes, &cur, nxt, memory_order_relaxed, memory_order_relaxed)) {
+            break;
+        }
+    }
+}
 
 static EntropicVramLedger *get_ledger(void) {
     if (g_ledger) return g_ledger;
@@ -233,7 +292,11 @@ static void clamp_mem_props(VkPhysicalDeviceMemoryProperties *props) {
 static void hook_vkGetPhysicalDeviceMemoryProperties(
     VkPhysicalDevice pd, VkPhysicalDeviceMemoryProperties *pProps
 ) {
-    if (g_next_mem_props) g_next_mem_props(pd, pProps);
+    pthread_mutex_lock(&g_mtx);
+    InstDispatch *id = find_inst_dispatch_locked(pd);
+    PFN_vkGetPhysicalDeviceMemoryProperties fn = id ? id->mem_props : NULL;
+    pthread_mutex_unlock(&g_mtx);
+    if (fn) fn(pd, pProps);
     clamp_mem_props(pProps);
 }
 
@@ -257,22 +320,66 @@ static void patch_mem_props2(VkPhysicalDeviceMemoryProperties2 *pProps2) {
 static void hook_vkGetPhysicalDeviceMemoryProperties2(
     VkPhysicalDevice pd, VkPhysicalDeviceMemoryProperties2 *pProps2
 ) {
-    if (g_next_mem_props2) g_next_mem_props2(pd, pProps2);
+    pthread_mutex_lock(&g_mtx);
+    InstDispatch *id = find_inst_dispatch_locked(pd);
+    PFN_vkGetPhysicalDeviceMemoryProperties2 fn = id ? id->mem_props2 : NULL;
+    pthread_mutex_unlock(&g_mtx);
+    if (fn) fn(pd, pProps2);
     patch_mem_props2(pProps2);
 }
 
 static void hook_vkGetPhysicalDeviceMemoryProperties2KHR(
     VkPhysicalDevice pd, VkPhysicalDeviceMemoryProperties2 *pProps2
 ) {
-    if (g_next_mem_props2_khr) g_next_mem_props2_khr(pd, pProps2);
-    else if (g_next_mem_props2) g_next_mem_props2(pd, pProps2);
+    pthread_mutex_lock(&g_mtx);
+    InstDispatch *id = find_inst_dispatch_locked(pd);
+    PFN_vkGetPhysicalDeviceMemoryProperties2 fn = id ? (id->mem_props2_khr ? id->mem_props2_khr : id->mem_props2) : NULL;
+    pthread_mutex_unlock(&g_mtx);
+    if (fn) fn(pd, pProps2);
     patch_mem_props2(pProps2);
+}
+
+static int track_alloc_locked(VkDevice dev, VkDeviceMemory handle, uint64_t req) {
+    if (!g_allocs) {
+        g_allocs = (TrackedAlloc *)calloc(INITIAL_ALLOC_CAP, sizeof(TrackedAlloc));
+        if (!g_allocs) return 0;
+        g_alloc_cap = INITIAL_ALLOC_CAP;
+    }
+    for (size_t i = 0; i < g_alloc_cap; i++) {
+        if (g_allocs[i].handle == 0) {
+            g_allocs[i].dev = dev;
+            g_allocs[i].handle = handle;
+            g_allocs[i].size = req;
+            return 1;
+        }
+    }
+    if (g_alloc_cap < MAX_ALLOC_CAP) {
+        size_t new_cap = g_alloc_cap * 2u;
+        if (new_cap > MAX_ALLOC_CAP) new_cap = MAX_ALLOC_CAP;
+        TrackedAlloc *grown = (TrackedAlloc *)realloc(g_allocs, new_cap * sizeof(TrackedAlloc));
+        if (grown) {
+            memset(grown + g_alloc_cap, 0, (new_cap - g_alloc_cap) * sizeof(TrackedAlloc));
+            size_t slot = g_alloc_cap;
+            g_allocs = grown;
+            g_alloc_cap = new_cap;
+            g_allocs[slot].dev = dev;
+            g_allocs[slot].handle = handle;
+            g_allocs[slot].size = req;
+            return 1;
+        }
+    }
+    return 0;
 }
 
 static VkResult hook_vkAllocateMemory(
     VkDevice dev, const VkMemoryAllocateInfo *pInfo, const void *pAlloc, VkDeviceMemory *pMem
 ) {
-    if (!g_next_alloc) return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    pthread_mutex_lock(&g_mtx);
+    DevDispatch *dd = find_dev_dispatch_locked(dev);
+    PFN_vkAllocateMemory fn = dd ? dd->alloc_mem : NULL;
+    pthread_mutex_unlock(&g_mtx);
+    if (!fn) return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+
     uint64_t req = pInfo ? (uint64_t)pInfo->allocationSize : 0ull;
     EntropicVramLedger *l = get_ledger();
     if (g_strict_wall && l && req > 0) {
@@ -284,48 +391,115 @@ static VkResult hook_vkAllocateMemory(
     }
 
     entropic_in_vk_alloc++;
-    VkResult res = g_next_alloc(dev, pInfo, pAlloc, pMem);
+    VkResult res = fn(dev, pInfo, pAlloc, pMem);
     entropic_in_vk_alloc--;
 
     if (res == VK_SUCCESS && pMem && *pMem && req > 0) {
-        if (l) atomic_fetch_add_explicit(&l->vk_live_bytes, req, memory_order_relaxed);
         pthread_mutex_lock(&g_mtx);
-        for (int i = 0; i < MAX_TRACKED; i++) {
-            if (g_allocs[i].handle == 0) {
-                g_allocs[i].handle = *pMem;
-                g_allocs[i].size = req;
-                break;
-            }
-        }
+        int tracked = track_alloc_locked(dev, *pMem, req);
         pthread_mutex_unlock(&g_mtx);
+        if (tracked && l) {
+            atomic_fetch_add_explicit(&l->vk_live_bytes, req, memory_order_relaxed);
+        }
     }
     return res;
 }
 
 static void hook_vkFreeMemory(VkDevice dev, VkDeviceMemory mem, const void *pAlloc) {
     uint64_t freed = 0;
-    if (mem) {
-        pthread_mutex_lock(&g_mtx);
-        for (int i = 0; i < MAX_TRACKED; i++) {
-            if (g_allocs[i].handle == mem) {
+    pthread_mutex_lock(&g_mtx);
+    DevDispatch *dd = find_dev_dispatch_locked(dev);
+    PFN_vkFreeMemory fn = dd ? dd->free_mem : NULL;
+    if (mem && g_allocs) {
+        for (size_t i = 0; i < g_alloc_cap; i++) {
+            if (g_allocs[i].handle == mem && (g_allocs[i].dev == dev || !dev)) {
                 freed = g_allocs[i].size;
+                g_allocs[i].dev = NULL;
                 g_allocs[i].handle = 0;
                 g_allocs[i].size = 0;
                 break;
             }
         }
-        pthread_mutex_unlock(&g_mtx);
-        EntropicVramLedger *l = get_ledger();
-        if (l && freed > 0) {
-            uint64_t cur = atomic_load_explicit(&l->vk_live_bytes, memory_order_relaxed);
-            uint64_t sub = (freed > cur) ? cur : freed;
-            atomic_fetch_sub_explicit(&l->vk_live_bytes, sub, memory_order_relaxed);
+    }
+    pthread_mutex_unlock(&g_mtx);
+
+    if (freed > 0) {
+        sub_vk_live_bytes(get_ledger(), freed);
+    }
+    if (fn) {
+        entropic_in_vk_alloc++;
+        fn(dev, mem, pAlloc);
+        entropic_in_vk_alloc--;
+    }
+}
+
+static void hook_vkDestroyDevice(VkDevice dev, const void *pAlloc) {
+    uint64_t reclaimed = 0;
+    PFN_vkDestroyDevice fn = NULL;
+    void *k = vk_dispatch_key(dev);
+
+    pthread_mutex_lock(&g_mtx);
+    if (g_allocs && dev) {
+        for (size_t i = 0; i < g_alloc_cap; i++) {
+            if (g_allocs[i].handle != 0 && g_allocs[i].dev == dev) {
+                reclaimed += g_allocs[i].size;
+                g_allocs[i].dev = NULL;
+                g_allocs[i].handle = 0;
+                g_allocs[i].size = 0;
+            }
         }
     }
-    if (g_next_free) {
-        entropic_in_vk_alloc++;
-        g_next_free(dev, mem, pAlloc);
-        entropic_in_vk_alloc--;
+    for (int i = 0; i < MAX_DISPATCH_SLOTS; i++) {
+        if (g_dev_tbl[i].key == k && k != NULL) {
+            fn = g_dev_tbl[i].destroy_dev;
+            memset(&g_dev_tbl[i], 0, sizeof(g_dev_tbl[i]));
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_mtx);
+
+    if (reclaimed > 0) {
+        sub_vk_live_bytes(get_ledger(), reclaimed);
+    }
+    if (fn) fn(dev, pAlloc);
+}
+
+static void hook_vkDestroyInstance(VkInstance inst, const void *pAlloc) {
+    PFN_vkDestroyInstance fn = NULL;
+    void *k = vk_dispatch_key(inst);
+
+    pthread_mutex_lock(&g_mtx);
+    for (int i = 0; i < MAX_DISPATCH_SLOTS; i++) {
+        if (g_inst_tbl[i].key == k && k != NULL) {
+            fn = g_inst_tbl[i].destroy_inst;
+            memset(&g_inst_tbl[i], 0, sizeof(g_inst_tbl[i]));
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_mtx);
+
+    if (fn) fn(inst, pAlloc);
+}
+
+__attribute__((destructor))
+static void entropic_vk_layer_dtor(void) {
+    uint64_t leaked = 0;
+    pthread_mutex_lock(&g_mtx);
+    if (g_allocs) {
+        for (size_t i = 0; i < g_alloc_cap; i++) {
+            if (g_allocs[i].handle != 0) {
+                leaked += g_allocs[i].size;
+                g_allocs[i].handle = 0;
+                g_allocs[i].size = 0;
+            }
+        }
+        free(g_allocs);
+        g_allocs = NULL;
+        g_alloc_cap = 0;
+    }
+    pthread_mutex_unlock(&g_mtx);
+    if (leaked > 0 && g_ledger) {
+        sub_vk_live_bytes(g_ledger, leaked);
     }
 }
 
@@ -342,10 +516,20 @@ static VkResult hook_vkCreateInstance(const void *pCreateInfo, const void *pAllo
     if (!next_ci) return -7;
     VkResult res = next_ci(pCreateInfo, pAllocator, pInstance);
     if (res == VK_SUCCESS && pInstance && *pInstance) {
-        g_next_gipa = next_gipa;
-        g_next_mem_props = (PFN_vkGetPhysicalDeviceMemoryProperties)next_gipa(*pInstance, "vkGetPhysicalDeviceMemoryProperties");
-        g_next_mem_props2 = (PFN_vkGetPhysicalDeviceMemoryProperties2)next_gipa(*pInstance, "vkGetPhysicalDeviceMemoryProperties2");
-        g_next_mem_props2_khr = (PFN_vkGetPhysicalDeviceMemoryProperties2)next_gipa(*pInstance, "vkGetPhysicalDeviceMemoryProperties2KHR");
+        void *k = vk_dispatch_key(*pInstance);
+        pthread_mutex_lock(&g_mtx);
+        int slot = -1;
+        for (int i = 0; i < MAX_DISPATCH_SLOTS; i++) {
+            if (g_inst_tbl[i].key == k || g_inst_tbl[i].key == NULL) { slot = i; break; }
+        }
+        if (slot < 0) slot = 0;
+        g_inst_tbl[slot].key = k;
+        g_inst_tbl[slot].gipa = next_gipa;
+        g_inst_tbl[slot].destroy_inst = (PFN_vkDestroyInstance)next_gipa(*pInstance, "vkDestroyInstance");
+        g_inst_tbl[slot].mem_props = (PFN_vkGetPhysicalDeviceMemoryProperties)next_gipa(*pInstance, "vkGetPhysicalDeviceMemoryProperties");
+        g_inst_tbl[slot].mem_props2 = (PFN_vkGetPhysicalDeviceMemoryProperties2)next_gipa(*pInstance, "vkGetPhysicalDeviceMemoryProperties2");
+        g_inst_tbl[slot].mem_props2_khr = (PFN_vkGetPhysicalDeviceMemoryProperties2)next_gipa(*pInstance, "vkGetPhysicalDeviceMemoryProperties2KHR");
+        pthread_mutex_unlock(&g_mtx);
         get_ledger();
     }
     return res;
@@ -365,9 +549,20 @@ static VkResult hook_vkCreateDevice(VkPhysicalDevice pd, const void *pCreateInfo
     if (!next_cd) return -7;
     VkResult res = next_cd(pd, pCreateInfo, pAllocator, pDevice);
     if (res == VK_SUCCESS && pDevice && *pDevice) {
-        g_next_gdpa = next_gdpa;
-        g_next_alloc = (PFN_vkAllocateMemory)next_gdpa(*pDevice, "vkAllocateMemory");
-        g_next_free  = (PFN_vkFreeMemory)next_gdpa(*pDevice, "vkFreeMemory");
+        void *k = vk_dispatch_key(*pDevice);
+        pthread_mutex_lock(&g_mtx);
+        int slot = -1;
+        for (int i = 0; i < MAX_DISPATCH_SLOTS; i++) {
+            if (g_dev_tbl[i].key == k || g_dev_tbl[i].key == NULL) { slot = i; break; }
+        }
+        if (slot < 0) slot = 0;
+        g_dev_tbl[slot].key = k;
+        g_dev_tbl[slot].dev = *pDevice;
+        g_dev_tbl[slot].gdpa = next_gdpa;
+        g_dev_tbl[slot].destroy_dev = (PFN_vkDestroyDevice)next_gdpa(*pDevice, "vkDestroyDevice");
+        g_dev_tbl[slot].alloc_mem = (PFN_vkAllocateMemory)next_gdpa(*pDevice, "vkAllocateMemory");
+        g_dev_tbl[slot].free_mem = (PFN_vkFreeMemory)next_gdpa(*pDevice, "vkFreeMemory");
+        pthread_mutex_unlock(&g_mtx);
     }
     return res;
 }
@@ -376,9 +571,14 @@ __attribute__((visibility("default")))
 PFN_vkVoidFunction vkGetDeviceProcAddr(VkDevice dev, const char *pName) {
     if (!pName) return NULL;
     if (strcmp(pName, "vkGetDeviceProcAddr") == 0) return (PFN_vkVoidFunction)vkGetDeviceProcAddr;
+    if (strcmp(pName, "vkDestroyDevice") == 0)     return (PFN_vkVoidFunction)hook_vkDestroyDevice;
     if (strcmp(pName, "vkAllocateMemory") == 0)    return (PFN_vkVoidFunction)hook_vkAllocateMemory;
     if (strcmp(pName, "vkFreeMemory") == 0)        return (PFN_vkVoidFunction)hook_vkFreeMemory;
-    return g_next_gdpa ? g_next_gdpa(dev, pName) : NULL;
+    pthread_mutex_lock(&g_mtx);
+    DevDispatch *dd = find_dev_dispatch_locked(dev);
+    PFN_vkGetDeviceProcAddr gdpa = dd ? dd->gdpa : NULL;
+    pthread_mutex_unlock(&g_mtx);
+    return gdpa ? gdpa(dev, pName) : NULL;
 }
 
 __attribute__((visibility("default")))
@@ -386,12 +586,18 @@ PFN_vkVoidFunction vkGetInstanceProcAddr(VkInstance inst, const char *pName) {
     if (!pName) return NULL;
     if (strcmp(pName, "vkGetInstanceProcAddr") == 0) return (PFN_vkVoidFunction)vkGetInstanceProcAddr;
     if (strcmp(pName, "vkCreateInstance") == 0)      return (PFN_vkVoidFunction)hook_vkCreateInstance;
+    if (strcmp(pName, "vkDestroyInstance") == 0)     return (PFN_vkVoidFunction)hook_vkDestroyInstance;
     if (strcmp(pName, "vkCreateDevice") == 0)        return (PFN_vkVoidFunction)hook_vkCreateDevice;
+    if (strcmp(pName, "vkDestroyDevice") == 0)       return (PFN_vkVoidFunction)hook_vkDestroyDevice;
     if (strcmp(pName, "vkGetDeviceProcAddr") == 0)   return (PFN_vkVoidFunction)vkGetDeviceProcAddr;
     if (strcmp(pName, "vkGetPhysicalDeviceMemoryProperties") == 0)     return (PFN_vkVoidFunction)hook_vkGetPhysicalDeviceMemoryProperties;
     if (strcmp(pName, "vkGetPhysicalDeviceMemoryProperties2") == 0)    return (PFN_vkVoidFunction)hook_vkGetPhysicalDeviceMemoryProperties2;
     if (strcmp(pName, "vkGetPhysicalDeviceMemoryProperties2KHR") == 0) return (PFN_vkVoidFunction)hook_vkGetPhysicalDeviceMemoryProperties2KHR;
     if (strcmp(pName, "vkAllocateMemory") == 0)      return (PFN_vkVoidFunction)hook_vkAllocateMemory;
     if (strcmp(pName, "vkFreeMemory") == 0)          return (PFN_vkVoidFunction)hook_vkFreeMemory;
-    return g_next_gipa ? g_next_gipa(inst, pName) : NULL;
+    pthread_mutex_lock(&g_mtx);
+    InstDispatch *id = find_inst_dispatch_locked(inst);
+    PFN_vkGetInstanceProcAddr gipa = id ? id->gipa : NULL;
+    pthread_mutex_unlock(&g_mtx);
+    return gipa ? gipa(inst, pName) : NULL;
 }

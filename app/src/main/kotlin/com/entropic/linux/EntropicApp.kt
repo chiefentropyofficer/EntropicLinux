@@ -98,7 +98,23 @@ object EntropicContracts {
         "debian_testing" -> 13
         "kali_arm64" -> 14
         "ubuntu_rolling" -> 15
-        else -> 20 + ((distroId.hashCode() and 0x7FFFFFFF) % 40)
+        "elementary_pantheon" -> 16
+        "mint_cinnamon" -> 17
+        "void_glibc" -> 18
+        "alpine_arm64" -> 19
+        "arch_arm64" -> 20
+        "parrot_arm64" -> 21
+        "pop_cosmic" -> 22
+        "chimera_arm64" -> 23
+        "fedora_arm64" -> 24
+        "opensuse_tumbleweed" -> 25
+        "rocky_arm64" -> 26
+        "alma_arm64" -> 27
+        "oracle_arm64" -> 28
+        "void_musl" -> 29
+        "gentoo_openrc" -> 30
+        "nixos_arm64" -> 31
+        else -> 32 + ((distroId.hashCode() and 0x7FFFFFFF) % 40)
     }
 
     fun nodeDisplayString(distroId: String): String = ":${nodeDisplayNum(distroId)}"
@@ -139,6 +155,25 @@ object EntropicContracts {
         if (!isSessionProcessRunning(context)) return false
         val phase = readSessionPhase(context)
         return phase != "STOPPED"
+    }
+
+    /** Returns true only if the specific [distroId] hydrant is currently booting, running, or suspended. */
+    fun isDistroLive(context: Context, distroId: String): Boolean {
+        if (!isSessionLive(context)) return false
+        val nodesFile = File(entropicRuntimeDir(context), FILE_NODES_STATE)
+        if (!nodesFile.isFile) return true
+        return runCatching {
+            val root = org.json.JSONObject(nodesFile.readText())
+            val arr = root.optJSONArray("nodes") ?: return@runCatching false
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                if (obj.optString("distro_id") == distroId) {
+                    val ph = obj.optString("phase", "STOPPED").uppercase()
+                    return@runCatching ph != "STOPPED"
+                }
+            }
+            false
+        }.getOrDefault(true)
     }
 
     fun currentProcessName(context: Context): String {

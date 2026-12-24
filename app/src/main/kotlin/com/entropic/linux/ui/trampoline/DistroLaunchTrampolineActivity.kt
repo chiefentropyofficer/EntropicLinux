@@ -89,10 +89,13 @@ class DistroLaunchTrampolineActivity : Activity() {
     }
 
     private fun resolveTargetDistroId(catalog: DistroCatalog): String? {
-        if (isInternalAppCaller()) {
-            intent.getStringExtra(EntropicContracts.EXTRA_DISTRO_ID)
-                ?.takeIf { it.isNotBlank() }
-                ?.let { return it }
+        val extraId = intent.getStringExtra(EntropicContracts.EXTRA_DISTRO_ID)?.takeIf { it.isNotBlank() }
+        if (isInternalAppCaller() && extraId != null) {
+            return extraId
+        }
+        // Accept pinned Home launcher shortcuts (ShortcutManagerCompat) ONLY for validated catalog distro IDs
+        if (extraId != null && intent.action == Intent.ACTION_VIEW && catalog.findById(extraId) != null) {
+            return extraId
         }
 
         // Primary alias match: immune to OEM getActivityInfo resolving target instead of alias

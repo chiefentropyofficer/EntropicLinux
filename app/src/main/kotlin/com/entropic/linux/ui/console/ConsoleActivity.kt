@@ -1400,8 +1400,8 @@ class ConsoleActivity : AppCompatActivity() {
 
     private fun confirmBackupSnapshot(def: DistroDefinition) {
         if (deployInProgress) return
-        if (EntropicContracts.isSessionLive(this)) {
-            Toast.makeText(this, "Stop active/suspended Linux sessions before creating a backup.", Toast.LENGTH_LONG).show()
+        if (EntropicContracts.isDistroLive(this, def.id)) {
+            Toast.makeText(this, "Stop ${def.displayName} before creating a backup.", Toast.LENGTH_LONG).show()
             return
         }
         val dest = rootfsManager.snapshotFileFor(def.id)
@@ -1430,8 +1430,8 @@ class ConsoleActivity : AppCompatActivity() {
 
     private fun confirmRestoreSnapshot(def: DistroDefinition) {
         if (deployInProgress) return
-        if (EntropicContracts.isSessionLive(this)) {
-            Toast.makeText(this, "Stop active/suspended Linux sessions before restoring a backup.", Toast.LENGTH_LONG).show()
+        if (EntropicContracts.isDistroLive(this, def.id)) {
+            Toast.makeText(this, "Stop ${def.displayName} before restoring a backup.", Toast.LENGTH_LONG).show()
             return
         }
         val src = rootfsManager.snapshotFileFor(def.id)
@@ -1995,11 +1995,11 @@ class ConsoleActivity : AppCompatActivity() {
                     return@makeActionButton
                 }
                 if (activeCfg.isDeployed && EntropicContracts.isDistroFilesystemReady(this, activeDef.id)) {
-                    if (EntropicContracts.isSessionLive(this)) {
+                    if (EntropicContracts.isDistroLive(this, activeDef.id)) {
                         showVerboseSystemPopup(
-                            title = "Stop Active Session First",
-                            message = "Stop running or suspended Linux desktops before applying ${nextTier.displayLabel} in-place.",
-                            actionTaken = "All files in /home/entropic remain untouched during the in-place GUI switch."
+                            title = "Stop ${activeDef.displayName} First",
+                            message = "Stop ${activeDef.displayName} before applying ${nextTier.displayLabel} in-place.",
+                            actionTaken = "Other suspended distros can stay running; all files in /home/entropic remain untouched."
                         )
                         return@makeActionButton
                     }
@@ -2050,12 +2050,13 @@ class ConsoleActivity : AppCompatActivity() {
         val catalogCard = makeCardLayout()
         catalogCard.addView(sectionHeader("More Systems & Offline Files"))
         catalogCard.addView(CheckBox(this).apply {
-            text = "Show experimental & extra Linux systems (Fedora 44, openSUSE, Rocky, Alma, Void musl, Kali, Ubuntu Rolling)"
+            text = "Show all 12 experimental & expandable Linux systems (Debian Testing, Parrot, Pop!_OS/COSMIC, Chimera, Fedora 44, openSUSE, Rocky, Alma, Oracle, Void musl, Gentoo, NixOS)"
             isChecked = global.showExpandableDistros
             setTextColor(ContextCompat.getColor(context, R.color.entropic_text_primary))
             textSize = 12.5f
             setOnCheckedChangeListener { _, checked ->
                 prefs.updateGlobalSettings { it.copy(showExpandableDistros = checked) }
+                refreshAllUi()
             }
         })
         val regInput = EditText(this).apply {

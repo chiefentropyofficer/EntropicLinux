@@ -393,8 +393,20 @@ class DesktopActivity : AppCompatActivity() {
         if (isFatal) {
             holdingFatalRecoveryPopup = true
         } else {
-            // Re-sync display bridge immediately when self-healing steps down Wayland <-> X11
-            runCatching { displayBridge.setTargetDistro(distroId) }
+            // Re-sync display lane immediately when self-healing steps down Wayland -> X11 -> WebView Floor
+            val nextMode = resolveLaunchMode(null)
+            if (nextMode != activeLaunchMode) {
+                activeLaunchMode = nextMode
+                mountDisplaySurface()
+                if (nextMode == LaunchMode.HEADLESS_WEB) {
+                    probeLocalWebEndpoints()
+                }
+            } else if (activeLaunchMode == LaunchMode.DESKTOP) {
+                runCatching {
+                    syncDisplayBridgeVram(distroId)
+                    displayBridge.setTargetDistro(distroId, isWaylandSelected(distroId))
+                }
+            }
         }
         runCatching { activeSelfHealDialog?.dismiss() }
 

@@ -44,6 +44,18 @@ ACTION="${1:-status}"
 NAME="${2:-}"
 shift 2 2>/dev/null || true
 
+if [ "$ACTION" = "list" ]; then
+    for _f in "$UNIT_DIR"/*.pid; do
+        [ -f "$_f" ] || continue
+        _k="$(basename "$_f" .pid)"
+        _p="$(cat "$_f" 2>/dev/null || true)"
+        if [ -n "$_p" ] && kill -0 "$_p" 2>/dev/null; then
+            printf '%s active pid=%s\n' "$_k" "$_p"
+        fi
+    done
+    exit 0
+fi
+
 [ -n "$NAME" ] || exit 0
 KEY="$(printf '%s' "$NAME" | sed 's/\.service$//' | tr '/:@ ' '____')"
 PF="${UNIT_DIR}/${KEY}.pid"
@@ -102,17 +114,6 @@ case "$ACTION" in
             printf '%s: inactive\n' "$NAME"
             exit 3
         fi
-        ;;
-    list)
-        for _f in "$UNIT_DIR"/*.pid; do
-            [ -f "$_f" ] || continue
-            _k="$(basename "$_f" .pid)"
-            _p="$(cat "$_f" 2>/dev/null || true)"
-            if [ -n "$_p" ] && kill -0 "$_p" 2>/dev/null; then
-                printf '%s active pid=%s\n' "$_k" "$_p"
-            fi
-        done
-        exit 0
         ;;
 esac
 exit 0

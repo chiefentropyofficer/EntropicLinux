@@ -361,7 +361,7 @@ typedef struct {
     int32_t            ptr_y;
     uint32_t           kbd_mods;
     uint32_t           kbd_mods_locked;
-    size_t             vram_budget_bytes;
+    _Atomic size_t     vram_budget_bytes;
     bool               pending_resize_notify;
     bool               pending_pause_notify;
 
@@ -968,7 +968,7 @@ static void wl_dispatch_packet(EntropicWlCtx *ctx, WlClient *c, uint32_t obj_id,
                 int fd = wl_pop_fd(c);
                 uint32_t pid = args[0];
                 size_t sz = (size_t)args[1];
-                size_t max_pool = ctx->vram_budget_bytes / 2u;
+                size_t max_pool = atomic_load_explicit(&ctx->vram_budget_bytes, memory_order_acquire) / 2u;
                 if (max_pool < 64u * 1024u * 1024u) max_pool = 64u * 1024u * 1024u;
                 if (max_pool > 1024u * 1024u * 1024u) max_pool = 1024u * 1024u * 1024u;
                 int idx = -1;
@@ -1023,7 +1023,7 @@ static void wl_dispatch_packet(EntropicWlCtx *ctx, WlClient *c, uint32_t obj_id,
                 if (o->aux >= 0 && o->aux < WL_MAX_SHM_POOLS) {
                     WlShmPool *p = &c->pools[o->aux];
                     size_t nsz = (size_t)args[0];
-                    size_t max_pool = ctx->vram_budget_bytes / 2u;
+                    size_t max_pool = atomic_load_explicit(&ctx->vram_budget_bytes, memory_order_acquire) / 2u;
                     if (max_pool < 64u * 1024u * 1024u) max_pool = 64u * 1024u * 1024u;
                     if (max_pool > 1024u * 1024u * 1024u) max_pool = 1024u * 1024u * 1024u;
                     if (p->in_use && p->fd >= 0 && nsz > p->size && nsz <= max_pool) {
@@ -1587,7 +1587,7 @@ static jlong jni_wlCreate(JNIEnv *env, jclass clazz, jstring jSockPath, jint ini
     ctx->wake_efd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
     for (int i = 0; i < WL_MAX_CLIENTS; i++) ctx->clients[i].fd = -1;
     ctx->vk_caps = probe_host_vulkan_dmabuf_support();
-    ctx->vram_budget_bytes = 512ull * 1024ull * 1024ull;
+    atomic_store_explicit(&ctx->vram_budget_bytes, 512ull * 1024ull * 1024ull, memory_order_release);
     atomic_store_explicit(&ctx->running, true, memory_order_release);
     atomic_store_explicit(&ctx->host_refresh_hz, (initialHz >= 30 && initialHz <= 240) ? (int)initialHz : 60, memory_order_relaxed);
 
@@ -1713,9 +1713,7 @@ static void jni_wlSetVramBudget(JNIEnv *env, jclass clazz, jlong handle, jint vr
     EntropicWlCtx *ctx = (EntropicWlCtx *)(uintptr_t)handle;
     if (!ctx) return;
     int clamped = (vramMb < 64) ? 64 : (vramMb > 4096) ? 4096 : (int)vramMb;
-    pthread_mutex_lock(&ctx->mtx);
-    ctx->vram_budget_bytes = (size_t)clamped * 1024ull * 1024ull;
-    pthread_mutex_unlock(&ctx->mtx);
+    atomic_store_explicit(&ctx->vram_budget_bytes, (size_t)clamped * 1024ull * 1024ull, memory_order_release);
 }
 
 static void wl_enqueue_input(EntropicWlCtx *ctx, uint32_t type, int32_t a, int32_t b) {

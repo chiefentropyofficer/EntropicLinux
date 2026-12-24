@@ -199,13 +199,53 @@ object DistroIconCustomizer {
                 statusTv.text = "Reset to built-in ${def.displayName} icon."
             }
         }
+        val hasManifestAlias = def.aliasClass.isNotBlank()
+        val pinHomeShortcut: (String) -> Unit = { label ->
+            val launchIntent = android.content.Intent(
+                activity,
+                com.entropic.linux.ui.trampoline.DistroLaunchTrampolineActivity::class.java
+            ).apply {
+                action = android.content.Intent.ACTION_VIEW
+                putExtra(com.entropic.linux.EntropicContracts.EXTRA_DISTRO_ID, def.id)
+                addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            val iconCompat = if (selectedBitmap != null) {
+                androidx.core.graphics.drawable.IconCompat.createWithBitmap(selectedBitmap!!)
+            } else {
+                androidx.core.graphics.drawable.IconCompat.createWithResource(activity, def.iconResId)
+            }
+            val shortcut = androidx.core.content.pm.ShortcutInfoCompat.Builder(activity, "entropic_${def.id}")
+                .setShortLabel(label.ifBlank { def.displayName })
+                .setLongLabel(label.ifBlank { def.displayName })
+                .setIcon(iconCompat)
+                .setIntent(launchIntent)
+                .build()
+            val ok = runCatching {
+                androidx.core.content.pm.ShortcutManagerCompat.requestPinShortcut(activity, shortcut, null)
+            }.getOrDefault(false)
+            Toast.makeText(
+                activity,
+                if (ok) "Pinned '$label' shortcut to Home screen." else "Launcher does not support pinned shortcuts.",
+                Toast.LENGTH_LONG
+            ).show()
+        }
+
         val btnDrawerAlias = Button(activity).apply {
-            text = if (cfg.aliasEnabled) "Hide Drawer Icon" else "Show in App Drawer"
+            text = if (hasManifestAlias) {
+                if (cfg.aliasEnabled) "Hide Drawer Icon" else "Show in App Drawer"
+            } else {
+                "Pin Home Shortcut"
+            }
             isAllCaps = false
             setOnClickListener {
-                val outcome = aliasManager.setAliasDesiredState(def.id, !cfg.aliasEnabled)
-                Toast.makeText(activity, "App Drawer icon: $outcome", Toast.LENGTH_SHORT).show()
-                onUpdated()
+                if (hasManifestAlias) {
+                    val outcome = aliasManager.setAliasDesiredState(def.id, !cfg.aliasEnabled)
+                    Toast.makeText(activity, "App Drawer icon: $outcome", Toast.LENGTH_SHORT).show()
+                    onUpdated()
+                } else {
+                    val label = nameInput.text.toString().trim().ifBlank { def.displayName }
+                    pinHomeShortcut(label)
+                }
             }
         }
         extraRow.addView(btnReset)
@@ -233,13 +273,18 @@ object DistroIconCustomizer {
             return label
         }
 
+        val positiveTitle = if (hasManifestAlias) "Save & Enable Drawer Icon" else "Save & Pin Shortcut"
         AlertDialog.Builder(activity)
             .setTitle("Customize ${def.displayName}")
             .setView(scroll)
-            .setPositiveButton("Save & Enable Drawer Icon") { _, _ ->
+            .setPositiveButton(positiveTitle) { _, _ ->
                 val label = persistSelection()
-                val outcome = aliasManager.setAliasDesiredState(def.id, true)
-                Toast.makeText(activity, "Saved '$label' • App Drawer: $outcome", Toast.LENGTH_LONG).show()
+                if (hasManifestAlias) {
+                    val outcome = aliasManager.setAliasDesiredState(def.id, true)
+                    Toast.makeText(activity, "Saved '$label' • App Drawer: $outcome", Toast.LENGTH_LONG).show()
+                } else {
+                    pinHomeShortcut(label)
+                }
             }
             .setNeutralButton("Save Only") { _, _ ->
                 persistSelection()

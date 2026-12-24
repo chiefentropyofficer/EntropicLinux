@@ -160,7 +160,36 @@ if [ "${ENTROPIC_DISPLAY_DRIVER:-}" = "wayland_dmabuf" ] || [ "${ENTROPIC_DISPLA
     export MOZ_ENABLE_WAYLAND=1
     export ELECTRON_OZONE_PLATFORM_HINT="wayland"
     export SDL_VIDEODRIVER="wayland,x11"
-    mkdir -p "$XDG_RUNTIME_DIR" 2>/dev/null || true
+    export GVFS_DISABLE_FUSE=1
+    export GIO_USE_VOLUME_MONITOR=unix
+    export GIO_USE_VFS=local
+    export NO_AT_BRIDGE="${NO_AT_BRIDGE:-1}"
+    export GTK_A11Y="${GTK_A11Y:-none}"
+    export GTK_USE_PORTAL=0
+    export PULSE_AUTOSPAWN=0
+    export PIPEWIRE_RUNTIME_DIR="/nonexistent"
+    mkdir -p "$XDG_RUNTIME_DIR" "${HOME}/.config" "${HOME}/.cache" "${HOME}/.local/share" 2>/dev/null || true
+
+    # Ensure guest SHM/UMA/V4L2 LD_PRELOAD shims are built even on Wayland-first boots
+    _WL_CC=""
+    command -v gcc >/dev/null 2>&1 && _WL_CC="gcc"
+    [ -z "$_WL_CC" ] && command -v clang >/dev/null 2>&1 && _WL_CC="clang"
+    [ -z "$_WL_CC" ] && command -v cc >/dev/null 2>&1 && _WL_CC="cc"
+    if [ -n "$_WL_CC" ]; then
+        mkdir -p /usr/local/lib /usr/local/share 2>/dev/null || true
+        if [ -f /tmp/entropic/entropic-shm-shim.c ] && [ ! -f /usr/local/lib/libentropic_shm.so ]; then
+            env -u LD_LIBRARY_PATH -u LD_PRELOAD "$_WL_CC" -O2 -shared -fPIC /tmp/entropic/entropic-shm-shim.c \
+                -o /usr/local/lib/libentropic_shm.so.tmp.$$ -ldl -lpthread 2>/dev/null \
+                && mv -f /usr/local/lib/libentropic_shm.so.tmp.$$ /usr/local/lib/libentropic_shm.so \
+                || rm -f /usr/local/lib/libentropic_shm.so.tmp.$$ 2>/dev/null || true
+        fi
+        if [ -f /tmp/entropic/entropic-v4l2-shim.c ] && [ ! -f /usr/local/lib/libentropic_v4l2.so ]; then
+            env -u LD_LIBRARY_PATH -u LD_PRELOAD "$_WL_CC" -O2 -shared -fPIC /tmp/entropic/entropic-v4l2-shim.c \
+                -o /usr/local/lib/libentropic_v4l2.so.tmp.$$ -ldl -lpthread 2>/dev/null \
+                && mv -f /usr/local/lib/libentropic_v4l2.so.tmp.$$ /usr/local/lib/libentropic_v4l2.so \
+                || rm -f /usr/local/lib/libentropic_v4l2.so.tmp.$$ 2>/dev/null || true
+        fi
+    fi
 
     # Wait up to 8s for Android :display's libentropic_wl.so socket
     WL_WAIT=0
@@ -172,45 +201,119 @@ if [ "${ENTROPIC_DISPLAY_DRIVER:-}" = "wayland_dmabuf" ] || [ "${ENTROPIC_DISPLA
         printf '[ENTROPIC:WAYLAND:WARN] Host wayland-0 socket not ready; falling back cleanly to X11 HWC lane\n'
     else
         printf '[ENTROPIC:WAYLAND] Connected to host %s/%s\n' "$XDG_RUNTIME_DIR" "$WAYLAND_DISPLAY"
-        # Optional rootless Xwayland bridge for legacy X11 apps inside Wayland sessions
+        WL_DBUS_PID=""
+        rm -f /tmp/entropic/dbus-session.sock 2>/dev/null || true
+        if command -v dbus-daemon >/dev/null 2>&1; then
+            env -u LD_PRELOAD dbus-daemon --session --address="unix:path=/tmp/entropic/dbus-session.sock" --nofork --nopidfile \
+                >/tmp/entropic/dbus.log 2>&1 &
+            WL_DBUS_PID=$!
+            _WD=0
+            while [ "$_WD" -lt 25 ] && [ ! -S /tmp/entropic/dbus-session.sock ]; do
+                sleep 0.1; _WD=$((_WD + 1))
+            done
+            if [ -S /tmp/entropic/dbus-session.sock ]; then
+                export DBUS_SESSION_BUS_ADDRESS="unix:path=/tmp/entropic/dbus-session.sock"
+                export DBUS_SESSION_BUS_PID="$WL_DBUS_PID"
+            fi
+        fi
+
+        # Optional rootless Xwayland bridge for X11 desktop panels/apps inside Wayland sessions
         XWL_PID=""
         if command -v Xwayland >/dev/null 2>&1; then
-            Xwayland ":${ENTROPIC_DISPLAY_NUM:-0}" -rootless -noreset -ac >/tmp/entropic/xwayland.log 2>&1 &
+            env -u LD_PRELOAD Xwayland ":${ENTROPIC_DISPLAY_NUM:-0}" -rootless -noreset -ac >/tmp/entropic/xwayland.log 2>&1 &
             XWL_PID=$!
             export DISPLAY=":${ENTROPIC_DISPLAY_NUM:-0}"
         fi
-        # Start isolated session D-Bus + native Wayland client/session
-        WL_CMD=""
-        if command -v foot >/dev/null 2>&1; then
-            WL_CMD="foot"
-        elif command -v xfce4-terminal >/dev/null 2>&1; then
-            WL_CMD="xfce4-terminal"
-        elif command -v qterminal >/dev/null 2>&1; then
-            WL_CMD="qterminal"
-        elif command -v mate-terminal >/dev/null 2>&1; then
-            WL_CMD="mate-terminal"
-        elif command -v firefox >/dev/null 2>&1; then
-            WL_CMD="firefox"
-        fi
-        if [ -n "$WL_CMD" ]; then
-            if command -v dbus-run-session >/dev/null 2>&1; then
-                dbus-run-session -- "$WL_CMD" >/tmp/entropic/wayland-session.log 2>&1 &
-            else
-                "$WL_CMD" >/tmp/entropic/wayland-session.log 2>&1 &
+
+        # Source bespoke per-distro hook (keeping Wayland env intact)
+        if [ -f /tmp/entropic/distro-hook.sh ]; then
+            . /tmp/entropic/distro-hook.sh
+            if type entropic_distro_prepare >/dev/null 2>&1; then
+                entropic_distro_prepare || true
+            elif type distro_pre_start >/dev/null 2>&1; then
+                distro_pre_start || true
             fi
-            WL_APP_PID=$!
-            printf '[ENTROPIC:WAYLAND] Launched native Wayland client %s (pid=%s)\n' "$WL_CMD" "$WL_APP_PID"
-            while [ ! -f /tmp/entropic/shutdown.flag ]; do
-                if ! kill -0 "$WL_APP_PID" 2>/dev/null; then
+            export XDG_SESSION_TYPE="wayland"
+            export GDK_BACKEND="wayland,x11"
+            export QT_QPA_PLATFORM="wayland;xcb"
+        fi
+
+        if command -v dbus-update-activation-environment >/dev/null 2>&1 && [ -n "${DBUS_SESSION_BUS_ADDRESS:-}" ]; then
+            dbus-update-activation-environment \
+                WAYLAND_DISPLAY DISPLAY XDG_RUNTIME_DIR XDG_SESSION_TYPE GDK_BACKEND QT_QPA_PLATFORM \
+                MOZ_ENABLE_WAYLAND HOME USER LANG NO_AT_BRIDGE 2>/dev/null || true
+        fi
+
+        _WL_PRELOAD=""
+        [ -f /usr/local/lib/libentropic_shm.so ] && _WL_PRELOAD="/usr/local/lib/libentropic_shm.so"
+        if [ -f /usr/local/lib/libentropic_v4l2.so ]; then
+            _WL_PRELOAD="${_WL_PRELOAD:+${_WL_PRELOAD}:}/usr/local/lib/libentropic_v4l2.so"
+        fi
+        [ -n "$_WL_PRELOAD" ] && export LD_PRELOAD="${_WL_PRELOAD}${LD_PRELOAD:+:${LD_PRELOAD}}"
+
+        WL_PANEL_PID=""
+        if [ -n "$XWL_PID" ]; then
+            for _pnl in xfce4-panel lxqt-panel mate-panel; do
+                if command -v "$_pnl" >/dev/null 2>&1; then
+                    GDK_BACKEND=x11 "$_pnl" >/tmp/entropic/wayland-panel.log 2>&1 &
+                    WL_PANEL_PID=$!
                     break
                 fi
-                sleep 1
             done
-        else
-            printf '[ENTROPIC:WAYLAND] Waiting for Wayland clients on %s/%s...\n' "$XDG_RUNTIME_DIR" "$WAYLAND_DISPLAY"
-            while [ ! -f /tmp/entropic/shutdown.flag ]; do sleep 2; done
         fi
+        WL_DOCK_PID=""
+        if [ "${ENTROPIC_GUI_TIER:-thin}" = "fat" ] && [ -n "${ENTROPIC_FAT_DOCK:-}" ] && command -v "$ENTROPIC_FAT_DOCK" >/dev/null 2>&1; then
+            "$ENTROPIC_FAT_DOCK" >/tmp/entropic/wayland-dock.log 2>&1 &
+            WL_DOCK_PID=$!
+        fi
+
+        WL_CMD=""
+        for _cand in foot xfce4-terminal qterminal mate-terminal firefox; do
+            if command -v "$_cand" >/dev/null 2>&1; then
+                WL_CMD="$_cand"
+                break
+            fi
+        done
+
+        # Record PIDs for Stop Valve suspend/resume + clean shutdown
+        printf '%s\n%s\n%s\n%s\n' "${WL_DBUS_PID:-}" "${XWL_PID:-}" "${WL_PANEL_PID:-}" "${WL_DOCK_PID:-}" \
+            | awk 'NF>0' > /tmp/entropic/session.pids 2>/dev/null || true
+
+        WL_START_EPOCH="$(date +%s 2>/dev/null || echo 0)"
+        WL_FAST_FAILS=0
+        while [ ! -f /tmp/entropic/shutdown.flag ]; do
+            if [ -n "$WL_CMD" ]; then
+                _T0="$(date +%s 2>/dev/null || echo 0)"
+                "$WL_CMD" >/tmp/entropic/wayland-session.log 2>&1 &
+                WL_APP_PID=$!
+                printf '%s\n' "$WL_APP_PID" >> /tmp/entropic/session.pids 2>/dev/null || true
+                printf '[ENTROPIC:WAYLAND] Launched native Wayland client %s (pid=%s)\n' "$WL_CMD" "$WL_APP_PID"
+                set +e
+                wait "$WL_APP_PID"
+                WL_RC=$?
+                set -e
+                _T1="$(date +%s 2>/dev/null || echo 99)"
+                if [ -f /tmp/entropic/shutdown.flag ]; then break; fi
+                if [ $((_T1 - _T0)) -lt 4 ] && [ "$WL_RC" -ne 0 ]; then
+                    WL_FAST_FAILS=$((WL_FAST_FAILS + 1))
+                    if [ "$WL_FAST_FAILS" -ge 2 ]; then
+                        printf '[ENTROPIC:WAYLAND:ERR] Wayland client %s crashed repeatedly (rc=%s)\n' "$WL_CMD" "$WL_RC"
+                        [ -n "$WL_DOCK_PID" ] && kill -TERM "$WL_DOCK_PID" 2>/dev/null || true
+                        [ -n "$WL_PANEL_PID" ] && kill -TERM "$WL_PANEL_PID" 2>/dev/null || true
+                        [ -n "$XWL_PID" ] && kill -TERM "$XWL_PID" 2>/dev/null || true
+                        [ -n "$WL_DBUS_PID" ] && kill -TERM "$WL_DBUS_PID" 2>/dev/null || true
+                        exit "$WL_RC"
+                    fi
+                fi
+                sleep 0.5
+            else
+                sleep 2
+            fi
+        done
+        [ -n "$WL_DOCK_PID" ] && kill -TERM "$WL_DOCK_PID" 2>/dev/null || true
+        [ -n "$WL_PANEL_PID" ] && kill -TERM "$WL_PANEL_PID" 2>/dev/null || true
         [ -n "$XWL_PID" ] && kill -TERM "$XWL_PID" 2>/dev/null || true
+        [ -n "$WL_DBUS_PID" ] && kill -TERM "$WL_DBUS_PID" 2>/dev/null || true
         exit 0
     fi
 fi
