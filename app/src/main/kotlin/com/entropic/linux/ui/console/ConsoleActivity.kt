@@ -476,7 +476,7 @@ class ConsoleActivity : AppCompatActivity() {
         val showControls = sessionRunning && sessionPhase != EntropicSessionService.PHASE_STOPPED
         btnStopActiveSession.visibility = if (showControls) View.VISIBLE else View.GONE
         btnPauseActiveSession?.visibility = if (showControls) View.VISIBLE else View.GONE
-        btnPauseActiveSession?.text = if (sessionPhase == EntropicSessionService.PHASE_PAUSED) "Resume" else "Pause"
+        btnPauseActiveSession?.text = if (sessionPhase == EntropicSessionService.PHASE_PAUSED) "Continue" else "Suspend"
 
         val gateOk = readiness.allRequiredGranted && caps.canDeploy
         val gateColor = ContextCompat.getColor(
@@ -1928,7 +1928,7 @@ class ConsoleActivity : AppCompatActivity() {
                     addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
                 })
             },
-            makeActionButton(if (isPaused) "Resume" else "Suspend", BtnTone.TONAL) { togglePauseFromConsole(distroId) },
+            makeActionButton(if (isPaused) "Continue" else "Suspend", BtnTone.TONAL) { togglePauseFromConsole(distroId) },
             makeActionButton("Stop", BtnTone.DANGER) { sendGracefulShutdownFromConsole(distroId) }
         )
         if (nodeCount > 1) {

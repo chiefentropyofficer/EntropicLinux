@@ -95,6 +95,7 @@ class EntropicSessionService : Service() {
 
     private val nodes = ConcurrentHashMap<String, DistroNode>()
     @Volatile private var attachedDistroId: String? = null
+    @Volatile private var hosesAttachedDistroId: String? = null
     @Volatile private var wakeLock: PowerManager.WakeLock? = null
     private var logWriter: PrintWriter? = null
     private val valveLock = Any()
@@ -402,6 +403,7 @@ class EntropicSessionService : Service() {
     }
 
     private fun plugHosesLocked(node: DistroNode) {
+        if (hosesAttachedDistroId == node.distroId) return
         audioBridge.start(serviceScope, node.audioBufferMs, ::logLine, targetRuntimeDir = node.runtimeDir)
         if (node.vaapiEnabled) {
             vaServer.start(serviceScope, ::logLine, targetRuntimeDir = node.runtimeDir)
@@ -411,6 +413,7 @@ class EntropicSessionService : Service() {
         node.vaapiOn = vaServer.isRunning()
         cameraBridge.start(::logLine, targetRuntimeDir = node.runtimeDir)
         radioBridge.start(::logLine, targetRuntimeDir = node.runtimeDir)
+        hosesAttachedDistroId = node.distroId
     }
 
     private fun unplugHosesLocked() {
@@ -418,6 +421,7 @@ class EntropicSessionService : Service() {
         vaServer.stop()
         cameraBridge.stop()
         radioBridge.stop()
+        hosesAttachedDistroId = null
     }
 
     private fun enforceRamAdmissionGuardLocked(incomingDistroId: String) {
@@ -1005,7 +1009,7 @@ class EntropicSessionService : Service() {
             .setOngoing(true)
             .setSilent(true)
             .setContentIntent(contentPending)
-            .addAction(0, if (isPaused) "Resume" else "Suspend", togglePending)
+            .addAction(0, if (isPaused) "Continue" else "Suspend", togglePending)
             .addAction(0, if (nodes.size > 1) "Stop All" else "Shutdown", shutdownPending)
 
         val customIcon = AliasManager.customIconFile(this, distroId)

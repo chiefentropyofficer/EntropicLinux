@@ -124,6 +124,9 @@ class DesktopActivity : AppCompatActivity() {
     private var currentPhase: String = EntropicSessionService.PHASE_BOOTING
     private var launchRequestedAtMs: Long = 0L
     private var sawLivePhaseThisLaunch: Boolean = false
+    private var userExplicitlyPaused: Boolean = false
+    private var shuttingDownThisDistro: Boolean = false
+    private var pendingAttachUntilMs: Long = 0L
 
     private val uiHandler = Handler(Looper.getMainLooper())
     private val refreshTask = object : Runnable {
@@ -148,6 +151,10 @@ class DesktopActivity : AppCompatActivity() {
             val eventDistroId = intent?.getStringExtra(EntropicContracts.EXTRA_DISTRO_ID).orEmpty()
             val phase = intent?.getStringExtra(EntropicContracts.EXTRA_SESSION_PHASE).orEmpty()
             if (eventDistroId.isBlank() || eventDistroId == distroId) {
+                if (phase == EntropicSessionService.PHASE_RUNNING) {
+                    pendingAttachUntilMs = 0L
+                    userExplicitlyPaused = false
+                }
                 if (phase.isNotBlank()) applyPhaseUi(phase, fromBroadcast = true)
             }
             refreshStatus()
@@ -165,8 +172,12 @@ class DesktopActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        launchRequestedAtMs = android.os.SystemClock.elapsedRealtime()
+        val now = android.os.SystemClock.elapsedRealtime()
+        launchRequestedAtMs = now
+        pendingAttachUntilMs = now + 2200L
         sawLivePhaseThisLaunch = false
+        userExplicitlyPaused = false
+        shuttingDownThisDistro = false
         window.decorView.setBackgroundColor(Color.parseColor("#0B0F14"))
         setContentView(R.layout.activity_desktop)
 
@@ -308,7 +319,10 @@ class DesktopActivity : AppCompatActivity() {
     }.getOrNull()
 
     private fun ensureDesktopSessionRunning() {
-        launchRequestedAtMs = android.os.SystemClock.elapsedRealtime()
+        val now = android.os.SystemClock.elapsedRealtime()
+        launchRequestedAtMs = now
+        pendingAttachUntilMs = now + 2200L
+        shuttingDownThisDistro = false
         val sessionLive = EntropicContracts.isSessionLive(this)
         val phase = EntropicContracts.readSessionPhase(this)
         // Always seed BOOTING when starting fresh or superseding a stopping/stopped session
@@ -336,6 +350,12 @@ class DesktopActivity : AppCompatActivity() {
         })
     }
 
+    private fun scheduleValveRefreshPulses() {
+        if (activeLaunchMode != LaunchMode.DESKTOP) return
+        uiHandler.postDelayed({ if (!userExplicitlyPaused && !shuttingDownThisDistro) displayBridge.requestFullRefresh() }, 120L)
+        uiHandler.postDelayed({ if (!userExplicitlyPaused && !shuttingDownThisDistro) displayBridge.requestFullRefresh() }, 360L)
+    }
+
     private fun applyPhaseUi(phase: String, fromBroadcast: Boolean = false) {
         if (phase == EntropicSessionService.PHASE_BOOTING ||
             phase == EntropicSessionService.PHASE_RUNNING ||
@@ -345,11 +365,15 @@ class DesktopActivity : AppCompatActivity() {
         }
         when (phase) {
             EntropicSessionService.PHASE_PAUSED -> {
+                // Ignore stale PAUSED snapshots while a seamless valve switch or auto-continue is in flight
+                if (!userExplicitlyPaused && android.os.SystemClock.elapsedRealtime() < pendingAttachUntilMs) {
+                    return
+                }
                 currentPhase = phase
                 glRenderer.setPaused(true)
-                btnHudPause?.text = "Resume"
-                tvPausedTitle?.text = "${displayDistroName()} Paused"
-                tvPausedDetail?.text = "Open apps & RAM state are preserved at ~0% CPU."
+                btnHudPause?.text = "Continue"
+                tvPausedTitle?.text = "${displayDistroName()} Suspended"
+                tvPausedDetail?.text = "Open apps & RAM state are preserved at 0% CPU."
                 pausedOverlay?.visibility = View.VISIBLE
                 desktopFallbackOverlay.visibility = View.GONE
             }
@@ -375,13 +399,13 @@ class DesktopActivity : AppCompatActivity() {
             else -> {
                 currentPhase = phase
                 glRenderer.setPaused(false)
-                btnHudPause?.text = "Pause"
+                btnHudPause?.text = "Suspend"
                 pausedOverlay?.visibility = View.GONE
+                if (activeLaunchMode == LaunchMode.DESKTOP) {
+                    displayBridge.requestFullRefresh()
+                }
                 if (liveFramesReceived) {
                     desktopFallbackOverlay.visibility = View.GONE
-                    if (activeLaunchMode == LaunchMode.DESKTOP) {
-                        displayBridge.requestFullRefresh()
-                    }
                 }
             }
         }
@@ -391,8 +415,12 @@ class DesktopActivity : AppCompatActivity() {
         super.onNewIntent(intent)
         setIntent(intent)
         val prevDistro = distroId
-        launchRequestedAtMs = android.os.SystemClock.elapsedRealtime()
+        val now = android.os.SystemClock.elapsedRealtime()
+        launchRequestedAtMs = now
+        pendingAttachUntilMs = now + 2200L
         sawLivePhaseThisLaunch = false
+        userExplicitlyPaused = false
+        shuttingDownThisDistro = false
         intent.getStringExtra(EntropicContracts.EXTRA_DISTRO_ID)
             ?.takeIf { it.isNotBlank() }
             ?.let { distroId = it }
@@ -409,6 +437,7 @@ class DesktopActivity : AppCompatActivity() {
             activeLaunchMode = newMode
             liveFramesReceived = false
             lastFrameSeq = 0L
+            currentPhase = EntropicSessionService.PHASE_BOOTING
             glRenderer.setPaused(false)
             pausedOverlay?.visibility = View.GONE
             desktopFallbackOverlay.visibility = View.VISIBLE
@@ -418,6 +447,7 @@ class DesktopActivity : AppCompatActivity() {
         }
         updateTaskDescription()
         ensureDesktopSessionRunning()
+        scheduleValveRefreshPulses()
         refreshStatus()
     }
 
@@ -439,10 +469,20 @@ class DesktopActivity : AppCompatActivity() {
             hardwareWebView?.onResume()
             probeLocalWebEndpoints()
         } else {
+            displayBridge.setTargetDistro(distroId)
             displayBridge.start(queryPanelRefreshHz())
             glRenderer.setRefreshHz(queryPanelRefreshHz())
         }
-        applyPhaseUi(EntropicContracts.readSessionPhase(this), fromBroadcast = false)
+        if (!userExplicitlyPaused && !shuttingDownThisDistro) {
+            // Seamlessly re-open the Stop Valve whenever the user returns to this display
+            pendingAttachUntilMs = android.os.SystemClock.elapsedRealtime() + 2200L
+            glRenderer.setPaused(false)
+            pausedOverlay?.visibility = View.GONE
+            ensureDesktopSessionRunning()
+            scheduleValveRefreshPulses()
+        } else {
+            applyPhaseUi(EntropicContracts.readSessionPhase(this), fromBroadcast = false)
+        }
         uiHandler.post(refreshTask)
     }
 
@@ -458,6 +498,23 @@ class DesktopActivity : AppCompatActivity() {
         pointerEngine.releaseAllButtons()
         hideSoftKeyboard()
         super.onPause()
+    }
+
+    override fun onStop() {
+        super.onStop()
+        // Auto-suspend when the display cuts / leaves the foreground (Home, Recents, Landing, Screen Off)
+        // so the hydrant immediately drops to 0% CPU and Android hardware hoses are freed cleanly.
+        if (!isChangingConfigurations &&
+            !shuttingDownThisDistro &&
+            currentPhase != EntropicSessionService.PHASE_STOPPING &&
+            currentPhase != EntropicSessionService.PHASE_STOPPED
+        ) {
+            glRenderer.setPaused(true)
+            startService(Intent(this, EntropicSessionService::class.java).apply {
+                action = EntropicContracts.ACTION_SUSPEND_NODE
+                putExtra(EntropicContracts.EXTRA_DISTRO_ID, distroId)
+            })
+        }
     }
 
     override fun onDestroy() {
@@ -639,14 +696,14 @@ class DesktopActivity : AppCompatActivity() {
             isFocusable = true
         }
         val pTitle = TextView(this).apply {
-            text = "${displayDistroName()} Paused"
+            text = "${displayDistroName()} Suspended"
             textSize = 18f
             setTypeface(null, Typeface.BOLD)
             setTextColor(Color.parseColor("#7CE8FF"))
             gravity = Gravity.CENTER
         }
         val pDetail = TextView(this).apply {
-            text = "Open apps & RAM state are preserved at ~0% CPU."
+            text = "Open apps & RAM state are preserved at 0% CPU."
             textSize = 13f
             setTextColor(Color.parseColor("#CBD5E1"))
             gravity = Gravity.CENTER
@@ -665,7 +722,7 @@ class DesktopActivity : AppCompatActivity() {
             setPadding((18 * d).toInt(), (8 * d).toInt(), (18 * d).toInt(), (8 * d).toInt())
             setOnClickListener { act() }
         }
-        pBtns.addView(makeOverlayBtn("Resume", "#00E5FF", "#0B0F14") { sendResume() },
+        pBtns.addView(makeOverlayBtn("Continue", "#00E5FF", "#0B0F14") { sendResume() },
             LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { marginEnd = (12 * d).toInt() })
         pBtns.addView(makeOverlayBtn("Manager", "#1E293B", "#E2E8F0") { openManager() },
             LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { marginEnd = (12 * d).toInt() })
@@ -750,6 +807,8 @@ class DesktopActivity : AppCompatActivity() {
 
     private fun sendPause() {
         toggleHud(forceHide = true)
+        userExplicitlyPaused = true
+        pendingAttachUntilMs = 0L
         startService(Intent(this, EntropicSessionService::class.java).apply {
             action = EntropicContracts.ACTION_PAUSE_SESSION
             putExtra(EntropicContracts.EXTRA_DISTRO_ID, distroId)
@@ -758,14 +817,21 @@ class DesktopActivity : AppCompatActivity() {
 
     private fun sendResume() {
         toggleHud(forceHide = true)
+        userExplicitlyPaused = false
+        pendingAttachUntilMs = android.os.SystemClock.elapsedRealtime() + 2200L
+        glRenderer.setPaused(false)
+        pausedOverlay?.visibility = View.GONE
         startService(Intent(this, EntropicSessionService::class.java).apply {
             action = EntropicContracts.ACTION_RESUME_SESSION
             putExtra(EntropicContracts.EXTRA_DISTRO_ID, distroId)
         })
+        scheduleValveRefreshPulses()
     }
 
     private fun sendGracefulShutdown() {
         toggleHud(forceHide = true)
+        shuttingDownThisDistro = true
+        userExplicitlyPaused = false
         applyPhaseUi(EntropicSessionService.PHASE_STOPPING)
         if (serviceBound) {
             runCatching { unbindService(sessionConnection) }
@@ -1084,14 +1150,14 @@ class DesktopActivity : AppCompatActivity() {
             val disp = EntropicContracts.nodeDisplayString(def.id)
             when {
                 def.id == distroId && node?.optString("phase") != EntropicSessionService.PHASE_PAUSED -> "● $name ($disp) — Active"
-                node?.optString("phase") == EntropicSessionService.PHASE_PAUSED -> "◐ $name ($disp) — Suspended (Instant)"
+                node?.optString("phase") == EntropicSessionService.PHASE_PAUSED -> "◐ $name ($disp) — Suspended (Continue)"
                 node != null -> "● $name ($disp) — Live"
-                else -> "○ $name ($disp) — Cold Boot"
+                else -> "○ $name ($disp) — Launch"
             }
         }.toTypedArray()
 
         val builder = AlertDialog.Builder(this)
-            .setTitle("Switch Linux Hydrant (Stop Valve)")
+            .setTitle("Switch Linux System")
             .setItems(labels) { _, which ->
                 val target = installed[which]
                 if (target.id == distroId) {
@@ -1103,6 +1169,8 @@ class DesktopActivity : AppCompatActivity() {
             .setNegativeButton("Close", null)
         if (liveMap.size > 1) {
             builder.setNeutralButton("Stop All Nodes") { _, _ ->
+                shuttingDownThisDistro = true
+                userExplicitlyPaused = false
                 applyPhaseUi(EntropicSessionService.PHASE_STOPPING)
                 if (serviceBound) {
                     runCatching { unbindService(sessionConnection) }
@@ -1123,10 +1191,15 @@ class DesktopActivity : AppCompatActivity() {
         val newMode = resolveLaunchMode(null)
         val modeChanged = (newMode != activeLaunchMode)
         activeLaunchMode = newMode
-        launchRequestedAtMs = android.os.SystemClock.elapsedRealtime()
+        val now = android.os.SystemClock.elapsedRealtime()
+        launchRequestedAtMs = now
+        pendingAttachUntilMs = now + 2200L
         sawLivePhaseThisLaunch = false
+        userExplicitlyPaused = false
+        shuttingDownThisDistro = false
         liveFramesReceived = false
         lastFrameSeq = 0L
+        currentPhase = EntropicSessionService.PHASE_BOOTING
         glRenderer.setPaused(false)
         pausedOverlay?.visibility = View.GONE
         desktopFallbackOverlay.visibility = View.VISIBLE
@@ -1136,8 +1209,9 @@ class DesktopActivity : AppCompatActivity() {
         }
         updateTaskDescription()
         ensureDesktopSessionRunning()
+        scheduleValveRefreshPulses()
         refreshStatus()
-        Toast.makeText(this, "Switching valve to ${displayDistroName()}...", Toast.LENGTH_SHORT).show()
+        Toast.makeText(this, "Switching to ${displayDistroName()}...", Toast.LENGTH_SHORT).show()
     }
 
     private fun setupHudControls() {
@@ -1171,7 +1245,7 @@ class DesktopActivity : AppCompatActivity() {
         desktopHudBar.addView(camBtn, 4, hudLp())
         btnHudCam = camBtn
 
-        val pauseBtn = makeHudBtn("Pause", "#FBBF24") {
+        val pauseBtn = makeHudBtn("Suspend", "#FBBF24") {
             if (currentPhase == EntropicSessionService.PHASE_PAUSED) sendResume() else sendPause()
         }
         val shutdownIdx = desktopHudBar.indexOfChild(btnHudShutdown).coerceAtLeast(0)

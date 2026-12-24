@@ -305,7 +305,7 @@ class LandingActivity : AppCompatActivity() {
                 setTextColor(Color.parseColor(if (isAttachedRunning) "#7CE8FF" else "#FBBF24"))
                 layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
             })
-            pill.addView(miniBtn(if (isAttachedRunning) "Open" else "Attach", "#00E5FF", "#080C12") {
+            pill.addView(miniBtn(if (isAttachedRunning) "Open" else "Continue", "#00E5FF", "#080C12") {
                 if (def != null) launchDistroDirect(def) else openDesktopWindow(node.distroId)
             })
             if (isAttachedRunning) {
@@ -442,7 +442,7 @@ class LandingActivity : AppCompatActivity() {
             addView(TextView(context).apply {
                 text = when {
                     isRunning -> "Active • Tap to open"
-                    isPaused -> "Suspended • Tap to attach"
+                    isPaused -> "Suspended • Tap to continue"
                     else -> "Tap to launch"
                 }
                 textSize = 11f
