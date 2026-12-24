@@ -2355,7 +2355,7 @@ class ConsoleActivity : AppCompatActivity() {
                 val activeId = prefs.getGlobalSettings().activeDistroId
                 runCatching { File(EntropicContracts.nodeRuntimeDir(this, activeId), "cam.cfg").writeText("$nextLens\n") }
                 runCatching { File(EntropicContracts.entropicRuntimeDir(this), "cam.cfg").writeText("$nextLens\n") }
-                if (EntropicContracts.isSessionLive(this)) {
+                if (EntropicContracts.isDistroLive(this, activeId)) {
                     startService(Intent(this, EntropicSessionService::class.java).apply {
                         action = EntropicContracts.ACTION_UPDATE_CAMERA
                         putExtra(EntropicContracts.EXTRA_DISTRO_ID, activeId)

@@ -569,7 +569,7 @@ class SystemDiagnosticsRunner(
         }
 
         val gates = supervisor.hardwareProbe.evaluateGpuGates(caps, distro.mesaAbiKey, supervisor.vaultManager).associateBy { it.pipe }
-        val sessionRunning = EntropicContracts.isSessionLive(context)
+        val sessionRunning = EntropicContracts.isDistroLive(context, distro.id)
 
         for (pipe in GpuPipe.orderedByPriority) {
             val gate = gates[pipe]
