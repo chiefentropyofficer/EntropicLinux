@@ -374,7 +374,7 @@ class EntropicSessionService : Service() {
         }
         node.pausedPids = frozen
 
-        if (keepAttachedSlot) {
+        if (keepAttachedSlot || nodes.values.none { it.phase == PHASE_RUNNING || it.phase == PHASE_BOOTING }) {
             writeGlobalPhase(PHASE_PAUSED)
         }
         if (nodes.values.none { it.phase == PHASE_RUNNING || it.phase == PHASE_BOOTING }) {

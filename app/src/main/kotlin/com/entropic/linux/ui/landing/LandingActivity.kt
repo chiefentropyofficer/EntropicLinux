@@ -607,6 +607,11 @@ class LandingActivity : AppCompatActivity() {
                 appendLine("--- Panel Rescue Log ---")
                 runCatching { panelRescueLog.readLines().takeLast(20).forEach { appendLine(it) } }
             }
+            val cajaRescueLog = File(rtDir, "caja-rescue.log")
+            if (cajaRescueLog.isFile && cajaRescueLog.length() > 0L) {
+                appendLine("--- Caja Rescue Log ---")
+                runCatching { cajaRescueLog.readLines().takeLast(20).forEach { appendLine(it) } }
+            }
             appendLine("--- Session Log Tail ---")
             if (sessionLog.isFile) sessionLog.readLines().takeLast(80).forEach { appendLine(it) } else appendLine("(none)")
         }

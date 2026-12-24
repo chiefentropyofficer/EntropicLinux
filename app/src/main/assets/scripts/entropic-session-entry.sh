@@ -277,6 +277,32 @@ run_clean_display_proc() {
         "$@"
 }
 
+# Clean GUI runner for desktop shell processes (mate-session, marco, mate-panel, caja):
+# strips GPU vault LD_LIBRARY_PATH to prevent glibc/Mesa ABI skew, while PRESERVING
+# libentropic_shm.so in LD_PRELOAD so X11 MIT-SHM shmget() never triggers Android seccomp SIGSYS.
+run_clean_gui_proc() {
+    if [ -n "${PRELOAD_CHAIN:-}" ]; then
+        env -u LD_LIBRARY_PATH \
+            -u MESA_LOADER_DRIVER_OVERRIDE \
+            -u GALLIUM_DRIVER \
+            -u VK_ICD_FILENAMES \
+            -u VK_DRIVER_FILES \
+            -u LIBGL_DRIVERS_PATH \
+            -u LIBVA_DRIVERS_PATH \
+            -u __EGL_VENDOR_LIBRARY_DIRS \
+            -u FD_DEV_FEATURES \
+            -u TU_DEBUG \
+            -u ZINK_DESCRIPTORS \
+            -u MESA_VK_WSI_DEBUG \
+            -u MESA_VK_WSI_PRESENT_MODE \
+            LD_PRELOAD="$PRELOAD_CHAIN" \
+            LIBGL_ALWAYS_SOFTWARE=1 \
+            "$@"
+    else
+        run_clean_display_proc "$@"
+    fi
+}
+
 # 2. Start headless Xvfb on per-hydrant display slot (isolated from GPU vault & other hydrants)
 DISP_NUM="${ENTROPIC_DISPLAY_NUM:-0}"
 DISP_STR=":${DISP_NUM}"
@@ -574,10 +600,10 @@ printf '[ENTROPIC:DESKTOP] Starting %s on DISPLAY=%s (distro=%s HWC=%sHz clean_s
     "$SESSION_CMD" "$DISPLAY" "${ENTROPIC_DISTRO_ID:-unknown}" "$TARGET_FPS" "$ENTROPIC_CLEAN_SESSION_SHELL"
 set +e
 if [ "$ENTROPIC_CLEAN_SESSION_SHELL" = "1" ]; then
-    run_clean_display_proc env \
+    run_clean_gui_proc env \
         DISPLAY="$DISPLAY" \
         DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-}" \
-        HOME="$HOME" USER="$USER" \
+        HOME="$HOME" USER="$USER" PATH="$PATH" \
         XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" \
         XDG_SESSION_TYPE="${XDG_SESSION_TYPE:-x11}" \
         XDG_CURRENT_DESKTOP="${XDG_CURRENT_DESKTOP:-}" \
