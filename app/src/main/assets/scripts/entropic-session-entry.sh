@@ -142,6 +142,9 @@ else
     if [ "${ENTROPIC_SAFE_GRAPHICS:-0}" != "1" ]; then
         unset LIBGL_ALWAYS_SOFTWARE QT_QUICK_BACKEND GDK_GL GSK_RENDERER
         export LIBGL_DRI3_DISABLE=1
+        if [ -f /tmp/entropic/egl_vendor.d/50_mesa.json ] && [ -f /usr/local/lib/libEGL_entropic.so ]; then
+            export __EGL_VENDOR_LIBRARY_DIRS="/tmp/entropic/egl_vendor.d"
+        fi
         if [ -f /tmp/entropic/qt-gl.env ]; then
             . /tmp/entropic/qt-gl.env
         elif [ -f /usr/lib/aarch64-linux-gnu/qt6/plugins/xcbglintegrations/libqxcb-egl-integration.so ] || \
@@ -626,6 +629,55 @@ if [ -f "$V4L2_SRC" ] && [ -n "$GUEST_CC" ]; then
     fi
 fi
 
+# 1c. Compile libglvnd EGL Vendor Proxy ICD (/usr/local/lib/libEGL_entropic.so)
+# Bridges Turnip+Zink / Freedreno GPU backbuffers onto DRI3=0 Xvfb MIT-SHM windows with zero LD_PRELOAD blast radius
+EGL_PRESENT_SO="/usr/local/lib/libEGL_entropic.so"
+EGL_PRESENT_SRC="/tmp/entropic/entropic-egl-present.c"
+EGL_PRESENT_VER="/usr/local/share/entropic-egl-present.ver"
+if [ -f "$EGL_PRESENT_SRC" ] && [ -n "$GUEST_CC" ]; then
+    EGL_HASH="$(cksum "$EGL_PRESENT_SRC" | awk '{print $1"-"$2}')"
+    if [ ! -f "$EGL_PRESENT_SO" ] || [ "$(cat "$EGL_PRESENT_VER" 2>/dev/null || true)" != "$EGL_HASH" ]; then
+        ELOCK="/tmp/entropic/.egl-present-build.lock"
+        EW=0
+        while ! mkdir "$ELOCK" 2>/dev/null; do
+            sleep 0.2; EW=$((EW + 1))
+            [ "$EW" -ge 100 ] && { rmdir "$ELOCK" 2>/dev/null || true; break; }
+        done
+        if [ ! -f "$EGL_PRESENT_SO" ] || [ "$(cat "$EGL_PRESENT_VER" 2>/dev/null || true)" != "$EGL_HASH" ]; then
+            mkdir -p /usr/local/lib /usr/local/share
+            if env -u LD_LIBRARY_PATH -u LD_PRELOAD "$GUEST_CC" -O2 -shared -fPIC -Wall -Wextra "$EGL_PRESENT_SRC" -o "${EGL_PRESENT_SO}.tmp.$$" -ldl -lpthread 2>/tmp/entropic/egl-present-build.log; then
+                mv -f "${EGL_PRESENT_SO}.tmp.$$" "$EGL_PRESENT_SO"
+                chmod 0755 "$EGL_PRESENT_SO"
+                printf '%s\n' "$EGL_HASH" > "$EGL_PRESENT_VER"
+                printf '[ENTROPIC:EGL] Compiled %s cleanly (hash=%s)\n' "$EGL_PRESENT_SO" "$EGL_HASH"
+            else
+                rm -f "${EGL_PRESENT_SO}.tmp.$$" 2>/dev/null || true
+                printf '[ENTROPIC:EGL:WARN] EGL present proxy compile warning (desktop continues):\n'
+                cat /tmp/entropic/egl-present-build.log 2>/dev/null | head -n 12 || true
+            fi
+        fi
+        rmdir "$ELOCK" 2>/dev/null || true
+    fi
+fi
+rm -rf /tmp/entropic/egl_vendor.d 2>/dev/null || true
+if [ "${ENTROPIC_SAFE_GRAPHICS:-0}" != "1" ] && [ -f "$EGL_PRESENT_SO" ]; then
+    if [ -f /opt/entropic/gpu/usr/lib/aarch64-linux-gnu/libEGL_mesa.so.0 ] || \
+       [ -f /usr/lib/aarch64-linux-gnu/libEGL_mesa.so.0 ] || \
+       [ -f /usr/lib/libEGL_mesa.so.0 ]; then
+        mkdir -p /tmp/entropic/egl_vendor.d
+        cat << 'EGLVEOF' > /tmp/entropic/egl_vendor.d/50_mesa.json
+{
+    "file_format_version" : "1.0.0",
+    "ICD" : {
+        "library_path" : "/usr/local/lib/libEGL_entropic.so"
+    }
+}
+EGLVEOF
+        export __EGL_VENDOR_LIBRARY_DIRS="/tmp/entropic/egl_vendor.d"
+        printf '[ENTROPIC:EGL] Activated libglvnd X11 present proxy (%s)\n' "$EGL_PRESENT_SO"
+    fi
+fi
+
 cat << 'ECAMEOF' > /usr/local/bin/entropic-cam
 #!/bin/sh
 CFG="/tmp/entropic/cam.cfg"
@@ -925,7 +977,7 @@ rm -f "/tmp/.X${DISP_NUM}-lock" "/tmp/.X11-unix/X${DISP_NUM}" \
       /tmp/entropic/entropic-dmabuf.sock /tmp/entropic/entropic-display.hdr \
       /tmp/entropic/presentd.log /tmp/entropic/xvfb.log \
       /tmp/entropic/session.pids /tmp/entropic/shutdown.flag \
-      /tmp/entropic/.presentd-build.lock /tmp/entropic/.shm-build.lock /tmp/entropic/.v4l2-build.lock \
+      /tmp/entropic/.presentd-build.lock /tmp/entropic/.shm-build.lock /tmp/entropic/.v4l2-build.lock /tmp/entropic/.egl-present-build.lock \
       /dev/shm/.entropic_sysv_v2 /dev/shm/.entropic_sysv_v3 /dev/shm/entropic_seg_* 2>/dev/null || true
 
 FB_DIR="/dev/shm"

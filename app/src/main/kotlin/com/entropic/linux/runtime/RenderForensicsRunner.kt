@@ -99,6 +99,7 @@ class RenderForensicsRunner(
         dumpFile(out, "xvfb.log (tail)", File(rtDir, "xvfb.log"), 20, tail = true)
         dumpFile(out, "shm-build.log", File(rtDir, "shm-build.log"), 20)
         dumpFile(out, "v4l2-build.log", File(rtDir, "v4l2-build.log"), 20)
+        dumpFile(out, "egl-present-build.log", File(rtDir, "egl-present-build.log"), 20)
 
         if (!rootfs.isDirectory) {
             emit("\n[ERR] Rootfs directory missing: ${rootfs.absolutePath}")
@@ -114,6 +115,12 @@ class RenderForensicsRunner(
             }
         }.onFailure { err ->
             emit("[WARN] Failed staging entropic-render-probe.c: ${err.message}")
+        }
+        val eglProxySrc = File(stageRt, "entropic-egl-present.c")
+        runCatching {
+            context.assets.open("scripts/entropic-egl-present.c").use { inp ->
+                eglProxySrc.outputStream().use { fos -> inp.copyTo(fos) }
+            }
         }
 
         val synth = synthGenerator.generateAll(
@@ -171,7 +178,7 @@ echo ""
 echo "=== [L2] GPU VAULT & ICDs ==="
 ls -la /opt/entropic/gpu/usr/lib/aarch64-linux-gnu 2>/dev/null | head -n 40
 ls -la /opt/entropic/gpu/usr/lib/aarch64-linux-gnu/dri 2>/dev/null | head -n 30
-for j in /opt/entropic/gpu/usr/share/vulkan/icd.d/*.json /opt/entropic/gpu/usr/share/glvnd/egl_vendor.d/*.json /tmp/entropic/vk_layers/*.json; do
+for j in /tmp/entropic/egl_vendor.d/*.json /opt/entropic/gpu/usr/share/vulkan/icd.d/*.json /opt/entropic/gpu/usr/share/glvnd/egl_vendor.d/*.json /tmp/entropic/vk_layers/*.json; do
     [ -f "${'$'}j" ] && { echo "--- ${'$'}j ---"; cat "${'$'}j"; }
 done
 
@@ -199,7 +206,7 @@ echo "=== [L2] VULKAN / EGL / GLX INFO ==="
 VK_LOADER_DEBUG=error vulkaninfo --summary 2>&1 | head -n 35
 
 OWN_XVFB_PID=""
-if [ ! -S "/tmp/.X11-unix/X$wantDispNum" ]; then
+if [ "$wantDispNum" = "88" ] || [ ! -S "/tmp/.X11-unix/X$wantDispNum" ]; then
     rm -f "/tmp/.X$wantDispNum-lock" "/tmp/.X11-unix/X$wantDispNum" 2>/dev/null || true
     echo "[FORENSICS] Starting temporary Xvfb $wantDisp for isolated pixel probe..."
     env -u LD_LIBRARY_PATH -u LD_PRELOAD LIBGL_ALWAYS_SOFTWARE=1 \
@@ -210,6 +217,26 @@ if [ ! -S "/tmp/.X11-unix/X$wantDispNum" ]; then
 fi
 export DISPLAY="$wantDisp"
 
+CC_BIN="${'$'}(command -v gcc || command -v clang || command -v cc || true)"
+if [ -f /tmp/entropic/entropic-egl-present.c ] && [ -n "${'$'}CC_BIN" ]; then
+    _EH="${'$'}(cksum /tmp/entropic/entropic-egl-present.c | awk '{print ${'$'}1"-"${'$'}2}')"
+    if [ ! -f /usr/local/lib/libEGL_entropic.so ] || [ "${'$'}(cat /usr/local/share/entropic-egl-present.ver 2>/dev/null || true)" != "${'$'}_EH" ]; then
+        mkdir -p /usr/local/lib /usr/local/share
+        if env -u LD_LIBRARY_PATH -u LD_PRELOAD "${'$'}CC_BIN" -O2 -shared -fPIC -Wall -Wextra /tmp/entropic/entropic-egl-present.c -o /usr/local/lib/libEGL_entropic.so.tmp -ldl -lpthread 2>&1; then
+            mv -f /usr/local/lib/libEGL_entropic.so.tmp /usr/local/lib/libEGL_entropic.so
+            chmod 0755 /usr/local/lib/libEGL_entropic.so
+            printf '%s\n' "${'$'}_EH" > /usr/local/share/entropic-egl-present.ver
+        else
+            rm -f /usr/local/lib/libEGL_entropic.so.tmp 2>/dev/null || true
+        fi
+    fi
+    if [ -f /usr/local/lib/libEGL_entropic.so ]; then
+        mkdir -p /tmp/entropic/egl_vendor.d
+        printf '{\n    "file_format_version" : "1.0.0",\n    "ICD" : {\n        "library_path" : "/usr/local/lib/libEGL_entropic.so"\n    }\n}\n' > /tmp/entropic/egl_vendor.d/50_mesa.json
+        export __EGL_VENDOR_LIBRARY_DIRS="/tmp/entropic/egl_vendor.d"
+    fi
+fi
+
 echo "--- eglinfo -p x11 -B ---"
 eglinfo -p x11 -B 2>&1 | head -n 35
 echo "--- glxinfo -B ---"
@@ -219,15 +246,17 @@ echo ""
 echo "=== [L3] LIVE PIXEL-READBACK MATRIX (entropic-render-probe) ==="
 PROBE_BIN="/tmp/entropic/entropic-render-probe"
 PROBE_SRC="/tmp/entropic/entropic-render-probe.c"
-CC_BIN="${'$'}(command -v gcc || command -v clang || command -v cc || true)"
 if [ -f "${'$'}PROBE_SRC" ] && [ -n "${'$'}CC_BIN" ]; then
     if env -u LD_LIBRARY_PATH -u LD_PRELOAD "${'$'}CC_BIN" -O2 "${'$'}PROBE_SRC" -o "${'$'}PROBE_BIN" -lX11 -ldl 2>&1; then
         chmod 0755 "${'$'}PROBE_BIN"
         echo "--- [X11 INFO & CPU CONTROL] ---"
         "${'$'}PROBE_BIN" --info 2>&1
 
-        echo "--- [COMBO A] Current Turnip+Zink env (EGL Desktop GL) ---"
+        echo "--- [COMBO A] Current Turnip+Zink env (EGL Desktop GL via libEGL_entropic) ---"
         timeout 8 "${'$'}PROBE_BIN" --egl 2>&1
+
+        echo "--- [COMBO A0] Baseline WITHOUT proxy (ENTROPIC_EGL_PRESENT=0) ---"
+        timeout 8 env ENTROPIC_EGL_PRESENT=0 "${'$'}PROBE_BIN" --egl 2>&1
 
         echo "--- [COMBO B] WITHOUT MESA_VK_WSI_DEBUG=sw (EGL Desktop GL) ---"
         timeout 8 env -u MESA_VK_WSI_DEBUG "${'$'}PROBE_BIN" --egl 2>&1

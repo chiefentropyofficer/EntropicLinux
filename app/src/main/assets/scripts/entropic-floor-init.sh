@@ -384,6 +384,9 @@ else
     if [ "${ENTROPIC_SAFE_GRAPHICS:-0}" != "1" ]; then
         unset LIBGL_ALWAYS_SOFTWARE QT_QUICK_BACKEND GDK_GL GSK_RENDERER
         export LIBGL_DRI3_DISABLE=1
+        if [ -f /tmp/entropic/egl_vendor.d/50_mesa.json ] && [ -f /usr/local/lib/libEGL_entropic.so ]; then
+            export __EGL_VENDOR_LIBRARY_DIRS="/tmp/entropic/egl_vendor.d"
+        fi
         if [ -f /tmp/entropic/qt-gl.env ]; then
             . /tmp/entropic/qt-gl.env
         elif [ -f /usr/lib/aarch64-linux-gnu/qt6/plugins/xcbglintegrations/libqxcb-egl-integration.so ] || \

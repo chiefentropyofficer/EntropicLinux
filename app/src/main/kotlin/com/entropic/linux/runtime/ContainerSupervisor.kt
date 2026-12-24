@@ -301,6 +301,12 @@ class ContainerSupervisor(private val context: Context) {
         context.assets.open("scripts/entropic-v4l2-shim.c").use { input ->
             v4l2Src.outputStream().use { output -> input.copyTo(output) }
         }
+        val eglPresentSrc = File(nodeRuntime, "entropic-egl-present.c")
+        runCatching {
+            context.assets.open("scripts/entropic-egl-present.c").use { input ->
+                eglPresentSrc.outputStream().use { output -> input.copyTo(output) }
+            }
+        }
         val shadowOut = File(nodeRuntime, "entropic-systemd-shadow.sh")
         runCatching {
             context.assets.open("scripts/entropic-systemd-shadow.sh").use { input ->
