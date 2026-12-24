@@ -86,8 +86,18 @@ class ConsoleActivity : AppCompatActivity() {
     private lateinit var btnStopActiveSession: MaterialButton
     private var btnPauseActiveSession: MaterialButton? = null
     private var sessionReceiverRegistered = false
+    private var activeConsoleAlert: AlertDialog? = null
     private val sessionStateReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action == EntropicContracts.ACTION_SELF_HEAL_EVENT) {
+                val severity = intent.getStringExtra(EntropicContracts.EXTRA_HEAL_SEVERITY).orEmpty()
+                val title = intent.getStringExtra(EntropicContracts.EXTRA_HEAL_TITLE).orEmpty()
+                val message = intent.getStringExtra(EntropicContracts.EXTRA_HEAL_MESSAGE).orEmpty()
+                val action = intent.getStringExtra(EntropicContracts.EXTRA_HEAL_ACTION).orEmpty()
+                val logTail = intent.getStringExtra(EntropicContracts.EXTRA_HEAL_LOG_TAIL).orEmpty()
+                val exitCode = intent.getIntExtra(EntropicContracts.EXTRA_HEAL_EXIT_CODE, -1)
+                showVerboseSystemPopup(severity, title, message, action, logTail, exitCode)
+            }
             refreshAllUi()
         }
     }
@@ -303,10 +313,14 @@ class ConsoleActivity : AppCompatActivity() {
         super.onResume()
         if (!sessionReceiverRegistered) {
             runCatching {
+                val filter = IntentFilter().apply {
+                    addAction(EntropicContracts.ACTION_SESSION_STATE_CHANGED)
+                    addAction(EntropicContracts.ACTION_SELF_HEAL_EVENT)
+                }
                 ContextCompat.registerReceiver(
                     this,
                     sessionStateReceiver,
-                    IntentFilter(EntropicContracts.ACTION_SESSION_STATE_CHANGED),
+                    filter,
                     ContextCompat.RECEIVER_NOT_EXPORTED
                 )
                 sessionReceiverRegistered = true
@@ -839,9 +853,72 @@ class ConsoleActivity : AppCompatActivity() {
             if (outcome.success) {
                 runGuidedSystemCheck(def, DiagScope.FULL_ALL)
             } else {
-                Toast.makeText(this@ConsoleActivity, outcome.summary, Toast.LENGTH_LONG).show()
+                showVerboseSystemPopup(
+                    severity = "fatal",
+                    title = "Install Interrupted — ${def.displayName}",
+                    message = outcome.summary,
+                    actionTaken = "Check your network connection or free storage, then tap Retry Install to resume cleanly from cache.",
+                    logTail = "",
+                    exitCode = 1,
+                    retryDef = def
+                )
             }
         }
+    }
+
+    private fun showVerboseSystemPopup(
+        severity: String,
+        title: String,
+        message: String,
+        actionTaken: String,
+        logTail: String,
+        exitCode: Int,
+        retryDef: DistroDefinition? = null
+    ) {
+        if (isFinishing || isDestroyed) return
+        runCatching { activeConsoleAlert?.dismiss() }
+        val body = buildString {
+            append(message)
+            if (actionTaken.isNotBlank()) {
+                append("\n\nAction: ")
+                append(actionTaken)
+            }
+            if (logTail.isNotBlank()) {
+                append("\n\n--- Technical Trace (exit ")
+                append(exitCode)
+                append(") ---\n")
+                append(logTail)
+            }
+        }
+        val builder = AlertDialog.Builder(this)
+            .setTitle(title.ifBlank { if (severity == "fatal") "EntropicLinux Notice" else "Self-Healing Active" })
+            .setMessage(body)
+        if (retryDef != null) {
+            builder.setPositiveButton("Retry Install") { dlg, _ ->
+                dlg.dismiss()
+                startDeployment(retryDef)
+            }
+        } else if (exitCode == 137) {
+            builder.setPositiveButton("Developer Options") { dlg, _ ->
+                dlg.dismiss()
+                runCatching {
+                    startActivity(Intent(android.provider.Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS))
+                }.onFailure {
+                    runCatching { startActivity(Intent(android.provider.Settings.ACTION_SETTINGS)) }
+                }
+            }
+        } else {
+            builder.setPositiveButton("OK") { dlg, _ -> dlg.dismiss() }
+        }
+        builder.setNeutralButton("Copy Details") { _, _ ->
+            val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager
+            cm?.setPrimaryClip(android.content.ClipData.newPlainText("EntropicLinux Trace", body))
+            Toast.makeText(this, "Details copied to clipboard.", Toast.LENGTH_SHORT).show()
+        }
+        if (retryDef != null || exitCode == 137) {
+            builder.setNegativeButton("Dismiss") { dlg, _ -> dlg.dismiss() }
+        }
+        activeConsoleAlert = builder.show()
     }
 
     private fun runGuidedSystemCheck(def: DistroDefinition, scope: DiagScope) {

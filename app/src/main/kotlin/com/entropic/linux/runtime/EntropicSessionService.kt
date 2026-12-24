@@ -530,15 +530,15 @@ class EntropicSessionService : Service() {
             "Android 32-child cap ($childCount/$childCap) — enable 'Disable child process restrictions' in Developer Options for 3+ concurrent distros"
         }
         logLine("[VALVE:GUARD] FreeRAM=${availMb}MB ChildProcs=$childCount/$childCap (phantomDisabled=$phantomDisabled) — gracefully saving & closing oldest suspended hydrant '${lruSuspended.distroId}' ($reason).")
-        Handler(Looper.getMainLooper()).post {
-            runCatching {
-                Toast.makeText(
-                    applicationContext,
-                    "Saved & closed ${lruSuspended.displayLabel} ($reason)",
-                    Toast.LENGTH_LONG
-                ).show()
-            }
-        }
+        broadcastSelfHealEvent(
+            distroId = incomingDistroId,
+            severity = "warning",
+            title = "Memory & Process Guard Active",
+            message = "Saved & closed oldest suspended system (${lruSuspended.displayLabel}) to protect your active desktop from Android LMKD / Phantom Process kills ($reason).",
+            actionTaken = "Continuing launch of your selected desktop cleanly.",
+            logTail = "FreeRAM=${availMb}MB | ChildProcs=$childCount/$childCap | phantomMonitorDisabled=$phantomDisabled",
+            exitCode = 0
+        )
         shutdownNode(lruSuspended.distroId)
     }
 
@@ -810,12 +810,14 @@ class EntropicSessionService : Service() {
             node.engine = effectiveEngine
             node.rendererSummary = rendererSummary
 
+            var activeMode = effectiveMode
             var attempt = 0
-            while (attempt < 2) {
+            while (attempt < 5) {
                 attempt++
                 if (node.token.get() != myToken || node.shutdownRequested.get()) break
                 node.pipe = effectivePipe
-                val isLowSpec2D = effectivePipe == GpuPipe.SOFTWARE && !cfg.forceNativeResOnSoftware && effectiveMode == LaunchMode.DESKTOP
+                node.launchMode = activeMode
+                val isLowSpec2D = effectivePipe == GpuPipe.SOFTWARE && !cfg.forceNativeResOnSoftware && activeMode == LaunchMode.DESKTOP
                 node.vaapiOn = vaServer.isRunning()
                 node.lowSpec720p = isLowSpec2D
 
@@ -826,7 +828,7 @@ class EntropicSessionService : Service() {
                     abiKey = def.mesaAbiKey,
                     caps = caps,
                     ladderResolver = supervisor.ladderResolver,
-                    launchModeOverride = effectiveMode,
+                    launchModeOverride = activeMode,
                     distroId = def.id
                 )
 
@@ -838,7 +840,7 @@ class EntropicSessionService : Service() {
                     updateNotification(def.id, buildCurrentNotifText())
                     broadcastState(PHASE_RUNNING, def.id)
                 }
-                logLine("[SESSION] Starting hydrant ${node.displayLabel} (DISPLAY=:${node.displayNum}, ${buildCurrentNotifText()})")
+                logLine("[SESSION] Starting hydrant ${node.displayLabel} (attempt $attempt/5, DISPLAY=:${node.displayNum}, ${buildCurrentNotifText()})")
 
                 val bootMs = System.currentTimeMillis()
                 val tail = ArrayDeque<String>(60)
@@ -851,7 +853,7 @@ class EntropicSessionService : Service() {
                         engine = effectiveEngine,
                         synth = synth,
                         activePipe = effectivePipe,
-                        launchMode = effectiveMode,
+                        launchMode = activeMode,
                         safeGraphics = (effectivePipe == GpuPipe.SOFTWARE)
                     )
                     node.process = proc
@@ -885,7 +887,8 @@ class EntropicSessionService : Service() {
                 }
 
                 val survivedMs = System.currentTimeMillis() - bootMs
-                logLine("[SESSION] Hydrant '${def.id}' exited code=$exitCode after ${survivedMs}ms (phase=${node.phase})")
+                val tailSnippet = tail.toList().takeLast(14).joinToString("\n")
+                logLine("[SESSION] Hydrant '${def.id}' exited code=$exitCode after ${survivedMs}ms (attempt=$attempt, phase=${node.phase})")
 
                 if (node.token.get() != myToken || node.shutdownRequested.get() || node.phase == PHASE_STOPPING || node.phase == PHASE_STOPPED) {
                     logLine("[SESSION] Ignoring intentional/superseded exit for '${def.id}' (code=$exitCode).")
@@ -900,12 +903,21 @@ class EntropicSessionService : Service() {
                 if (exitCode == 137) {
                     val kills = prefs.recordRecentSigkill(def.id, 60_000L)
                     val msg = if (kills >= 2) {
-                        "Android stopped the desktop $kills times. Open Setup and disable child process restrictions."
+                        "Android terminated ${node.displayLabel} $kills times (SIGKILL 137 — Phantom Process / LMKD limit). Disable 'Child process restrictions' in Android Developer Options."
                     } else {
-                        "Desktop was closed by Android (code 137). Check battery and process settings."
+                        "Android closed ${node.displayLabel} (SIGKILL 137). Usually caused by Android's 32-child process cap or battery/RAM restrictions."
                     }
                     prefs.updateDistroConfig(def.id, def.defaultDe) { it.copy(lastError = msg) }
                     prefs.recordCrashTombstone(def.id, effectiveEngine, exitCode, tail.joinToString("\n"))
+                    broadcastSelfHealEvent(
+                        distroId = def.id,
+                        severity = "fatal",
+                        title = "Android Process Limit Hit (Code 137)",
+                        message = msg,
+                        actionTaken = "Open Developer Options to disable child process restrictions, or retry in Safe 2D.",
+                        logTail = tailSnippet,
+                        exitCode = exitCode
+                    )
                     break
                 }
 
@@ -914,45 +926,142 @@ class EntropicSessionService : Service() {
                 } else {
                     cfg.latchedDisplayDriver ?: com.entropic.linux.data.DisplayDriver.X11_ZINK_HWC
                 }
+
+                // 1. Wayland rapid-exit -> auto-demote one rung and continue automatically
                 if (activeDriver.isWayland && survivedMs <= SURVIVAL_WINDOW_MS) {
                     val demoted = com.entropic.linux.data.DisplayDriver.demoteOneRung(activeDriver)
-                    val reason = "${activeDriver.displayLabel} exited rapidly (code $exitCode after ${survivedMs}ms); stepping down to ${demoted.displayLabel}."
-                    logLine("[DRIVER:DEMOTE] $reason")
+                    val reason = "${activeDriver.displayLabel} exited rapidly (code $exitCode after ${survivedMs}ms)."
+                    val action = "Automatically switching to ${demoted.displayLabel} and retrying..."
+                    logLine("[DRIVER:DEMOTE] $reason $action")
                     cfg = prefs.updateDistroConfig(def.id, def.defaultDe) {
                         it.copy(
                             displayDriver = demoted,
                             latchedDisplayDriver = demoted,
                             displayDriverSummary = "Auto-demoted ${activeDriver.displayLabel} -> ${demoted.displayLabel} (exit $exitCode)",
-                            lastError = reason
+                            lastError = "$reason $action"
                         )
                     }
                     prefs.recordCrashTombstone(def.id, effectiveEngine, exitCode, tail.joinToString("\n"))
-                    if (attempt == 1 && !demoted.isWayland) {
-                        continue
+                    if (demoted == com.entropic.linux.data.DisplayDriver.WEBVIEW_FLOOR) {
+                        activeMode = LaunchMode.HEADLESS_WEB
                     }
-                    break
+                    broadcastSelfHealEvent(
+                        distroId = def.id,
+                        severity = "healing",
+                        title = "Display Driver Self-Healing",
+                        message = reason,
+                        actionTaken = action,
+                        logTail = tailSnippet,
+                        exitCode = exitCode
+                    )
+                    scrubHydrantLocks(def.id)
+                    continue
                 }
 
+                // 2. GPU / accelerated pipe rapid-exit -> first retry fence-off, then step down to next GpuPipe and continue!
                 val isGpuFaultExit = exitCode == 134 || exitCode == 139 || exitCode == 159
-                if (isGpuFaultExit && survivedMs <= SURVIVAL_WINDOW_MS && effectivePipe != GpuPipe.SOFTWARE) {
-                    val canFenceRetry = attempt == 1 &&
+                if (survivedMs <= SURVIVAL_WINDOW_MS && effectivePipe != GpuPipe.SOFTWARE) {
+                    val canFenceRetry = isGpuFaultExit &&
                         !cfg.dri3DisablePresentWaitFence &&
                         (effectivePipe == GpuPipe.FREEDRENO || effectivePipe == GpuPipe.TURNIP_ZINK || effectivePipe == GpuPipe.PANVK_ZINK)
                     if (canFenceRetry) {
-                        logLine("[LATCH] Retrying ${effectivePipe.displayLabel} with present fence disabled...")
+                        val action = "Disabling DRI3 present-wait fence on ${effectivePipe.displayLabel} and restarting automatically..."
+                        logLine("[LATCH] $action")
                         cfg = prefs.updateDistroConfig(def.id, def.defaultDe) {
-                            it.copy(dri3DisablePresentWaitFence = true)
+                            it.copy(dri3DisablePresentWaitFence = true, lastError = action)
                         }
+                        broadcastSelfHealEvent(
+                            distroId = def.id,
+                            severity = "healing",
+                            title = "GPU Sync Self-Healing",
+                            message = "${effectivePipe.displayLabel} faulted during frame sync (code $exitCode after ${survivedMs}ms).",
+                            actionTaken = action,
+                            logTail = tailSnippet,
+                            exitCode = exitCode
+                        )
+                        scrubHydrantLocks(def.id)
                         continue
                     } else {
-                        val reason = "${effectivePipe.displayLabel} stopped quickly (code $exitCode); stepping to next graphics mode."
-                        prefs.recordPipeDemotion(def.id, effectivePipe, reason, def.defaultDe)
+                        val failedPipe = effectivePipe
+                        val nextPipe = when (failedPipe) {
+                            GpuPipe.TURNIP_ZINK -> if (caps.kgslRw) GpuPipe.FREEDRENO else GpuPipe.SOFTWARE
+                            GpuPipe.FREEDRENO, GpuPipe.PANVK_ZINK -> if (caps.hasVirglServer) GpuPipe.VIRGL else GpuPipe.SOFTWARE
+                            GpuPipe.VENUS_ZINK -> if (caps.hasVirglServer) GpuPipe.VIRGL else GpuPipe.SOFTWARE
+                            GpuPipe.VIRGL, GpuPipe.SOFTWARE -> GpuPipe.SOFTWARE
+                        }
+                        val reason = "${failedPipe.displayLabel} exited rapidly (code $exitCode after ${survivedMs}ms)."
+                        val action = "Automatically stepping down to ${nextPipe.displayLabel} and retrying boot..."
+                        logLine("[LATCH:DEMOTE] $reason $action")
+                        cfg = prefs.recordPipeDemotion(def.id, failedPipe, "$reason $action", def.defaultDe)
                         prefs.recordCrashTombstone(def.id, effectiveEngine, exitCode, tail.joinToString("\n"))
-                        break
+
+                        if (nextPipe.requiresVirglDaemon) {
+                            val daemonOk = supervisor.ladderResolver.ensureVirglDaemonReady(
+                                venusMode = (nextPipe == GpuPipe.VENUS_ZINK),
+                                timeoutMs = 1500L,
+                                onLog = ::logLine
+                            )
+                            effectivePipe = if (daemonOk) nextPipe else GpuPipe.SOFTWARE
+                        } else {
+                            supervisor.ladderResolver.stopVirglDaemon()
+                            effectivePipe = nextPipe
+                        }
+                        rendererSummary = effectivePipe.displayLabel
+                        node.rendererSummary = rendererSummary
+                        broadcastSelfHealEvent(
+                            distroId = def.id,
+                            severity = "healing",
+                            title = "GPU Pipeline Auto-Fallback",
+                            message = reason,
+                            actionTaken = "Automatically switching to ${effectivePipe.displayLabel} and restarting...",
+                            logTail = tailSnippet,
+                            exitCode = exitCode
+                        )
+                        scrubHydrantLocks(def.id)
+                        continue
                     }
                 }
 
+                // 3. Already on Safe 2D Desktop & still exiting rapidly -> step down to WebView Floor GUI
+                if (survivedMs <= SURVIVAL_WINDOW_MS && activeMode == LaunchMode.DESKTOP) {
+                    val reason = "Desktop X11 floor exited rapidly (code $exitCode after ${survivedMs}ms)."
+                    val action = "Activating Hardware WebView GUI Floor automatically so you still have a working session..."
+                    logLine("[FLOOR:DEMOTE] $reason $action")
+                    activeMode = LaunchMode.HEADLESS_WEB
+                    cfg = prefs.updateDistroConfig(def.id, def.defaultDe) {
+                        it.copy(
+                            displayDriver = com.entropic.linux.data.DisplayDriver.WEBVIEW_FLOOR,
+                            latchedDisplayDriver = com.entropic.linux.data.DisplayDriver.WEBVIEW_FLOOR,
+                            lastError = "$reason $action"
+                        )
+                    }
+                    prefs.recordCrashTombstone(def.id, effectiveEngine, exitCode, tail.joinToString("\n"))
+                    broadcastSelfHealEvent(
+                        distroId = def.id,
+                        severity = "healing",
+                        title = "Emergency GUI Floor Activated",
+                        message = reason,
+                        actionTaken = action,
+                        logTail = tailSnippet,
+                        exitCode = exitCode
+                    )
+                    scrubHydrantLocks(def.id)
+                    continue
+                }
+
+                // 4. Exhausted all automatic rungs or late crash -> surface verbose recovery popup
+                val fatalMsg = "${node.displayLabel} stopped unexpectedly (exit code $exitCode after ${survivedMs}ms)."
+                prefs.updateDistroConfig(def.id, def.defaultDe) { it.copy(lastError = fatalMsg) }
                 prefs.recordCrashTombstone(def.id, effectiveEngine, exitCode, tail.joinToString("\n"))
+                broadcastSelfHealEvent(
+                    distroId = def.id,
+                    severity = "fatal",
+                    title = "Desktop Session Interrupted (Code $exitCode)",
+                    message = fatalMsg,
+                    actionTaken = "All automatic fallback tiers were tried. Review the technical log below or retry in Safe 2D.",
+                    logTail = tailSnippet,
+                    exitCode = exitCode
+                )
                 break
             }
 
@@ -1023,6 +1132,28 @@ class EntropicSessionService : Service() {
                 .setPackage(packageName)
                 .putExtra(EntropicContracts.EXTRA_SESSION_PHASE, phase)
                 .putExtra(EntropicContracts.EXTRA_DISTRO_ID, distroId)
+        )
+    }
+
+    private fun broadcastSelfHealEvent(
+        distroId: String,
+        severity: String,
+        title: String,
+        message: String,
+        actionTaken: String,
+        logTail: String,
+        exitCode: Int
+    ) {
+        sendBroadcast(
+            Intent(EntropicContracts.ACTION_SELF_HEAL_EVENT)
+                .setPackage(packageName)
+                .putExtra(EntropicContracts.EXTRA_DISTRO_ID, distroId)
+                .putExtra(EntropicContracts.EXTRA_HEAL_SEVERITY, severity)
+                .putExtra(EntropicContracts.EXTRA_HEAL_TITLE, title)
+                .putExtra(EntropicContracts.EXTRA_HEAL_MESSAGE, message)
+                .putExtra(EntropicContracts.EXTRA_HEAL_ACTION, actionTaken)
+                .putExtra(EntropicContracts.EXTRA_HEAL_LOG_TAIL, logTail)
+                .putExtra(EntropicContracts.EXTRA_HEAL_EXIT_CODE, exitCode)
         )
     }
 

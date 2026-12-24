@@ -142,6 +142,8 @@ class DesktopActivity : AppCompatActivity() {
     private var pendingAttachUntilMs: Long = 0L
     private var lastStartDispatchMs: Long = 0L
     private var lastStartDispatchDistro: String = ""
+    private var activeSelfHealDialog: AlertDialog? = null
+    private var holdingFatalRecoveryPopup: Boolean = false
 
     private val uiHandler = Handler(Looper.getMainLooper())
     private val refreshTask = object : Runnable {
@@ -163,6 +165,19 @@ class DesktopActivity : AppCompatActivity() {
 
     private val sessionStateReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action == EntropicContracts.ACTION_SELF_HEAL_EVENT) {
+                val evDistro = intent.getStringExtra(EntropicContracts.EXTRA_DISTRO_ID).orEmpty()
+                if (evDistro.isBlank() || evDistro == distroId) {
+                    val severity = intent.getStringExtra(EntropicContracts.EXTRA_HEAL_SEVERITY).orEmpty()
+                    val title = intent.getStringExtra(EntropicContracts.EXTRA_HEAL_TITLE).orEmpty()
+                    val message = intent.getStringExtra(EntropicContracts.EXTRA_HEAL_MESSAGE).orEmpty()
+                    val action = intent.getStringExtra(EntropicContracts.EXTRA_HEAL_ACTION).orEmpty()
+                    val logTail = intent.getStringExtra(EntropicContracts.EXTRA_HEAL_LOG_TAIL).orEmpty()
+                    val exitCode = intent.getIntExtra(EntropicContracts.EXTRA_HEAL_EXIT_CODE, -1)
+                    showSelfHealPopup(severity, title, message, action, logTail, exitCode)
+                }
+                return
+            }
             if (intent?.action == EntropicContracts.ACTION_OPEN_HOST_SETTINGS) {
                 when (intent.getStringExtra(EntropicContracts.EXTRA_HOST_SETTINGS_ACTION)) {
                     "wifi_panel" -> HostRadioBridge.openWifiPanel(this@DesktopActivity)
@@ -181,6 +196,7 @@ class DesktopActivity : AppCompatActivity() {
                 if (phase == EntropicSessionService.PHASE_RUNNING) {
                     pendingAttachUntilMs = 0L
                     userExplicitlyPaused = false
+                    holdingFatalRecoveryPopup = false
                 }
                 if (phase.isNotBlank()) applyPhaseUi(phase, fromBroadcast = true)
             }
@@ -243,6 +259,9 @@ class DesktopActivity : AppCompatActivity() {
                     liveFramesReceived = true
                     if (currentPhase != EntropicSessionService.PHASE_PAUSED && currentPhase != EntropicSessionService.PHASE_STOPPING) {
                         desktopFallbackOverlay.visibility = View.GONE
+                        if (!holdingFatalRecoveryPopup) {
+                            runCatching { activeSelfHealDialog?.dismiss() }
+                        }
                     }
                     tvHudDistro.text = "${displayDistroName()} • ${w}x${h} • ${glRenderer.activeTransportBadge} ${glRenderer.refreshHz}Hz"
                 }
@@ -331,6 +350,7 @@ class DesktopActivity : AppCompatActivity() {
             val filter = IntentFilter().apply {
                 addAction(EntropicContracts.ACTION_SESSION_STATE_CHANGED)
                 addAction(EntropicContracts.ACTION_OPEN_HOST_SETTINGS)
+                addAction(EntropicContracts.ACTION_SELF_HEAL_EVENT)
             }
             ContextCompat.registerReceiver(
                 this,
@@ -357,6 +377,89 @@ class DesktopActivity : AppCompatActivity() {
         }
         val caps = HardwareProbe(this).probe()
         return if (!caps.canRunGui) LaunchMode.HEADLESS_WEB else cfg.launchMode
+    }
+
+    private fun showSelfHealPopup(
+        severity: String,
+        title: String,
+        message: String,
+        actionTaken: String,
+        logTail: String,
+        exitCode: Int
+    ) {
+        if (isFinishing || isDestroyed) return
+        val isFatal = severity.equals("fatal", ignoreCase = true)
+        if (isFatal) {
+            holdingFatalRecoveryPopup = true
+        } else {
+            // Re-sync display bridge immediately when self-healing steps down Wayland <-> X11
+            runCatching { displayBridge.setTargetDistro(distroId) }
+        }
+        runCatching { activeSelfHealDialog?.dismiss() }
+
+        val fullReport = buildString {
+            append(message)
+            if (actionTaken.isNotBlank()) {
+                append("\n\nAction: ")
+                append(actionTaken)
+            }
+            if (logTail.isNotBlank()) {
+                append("\n\n--- Technical Trace (exit ")
+                append(exitCode)
+                append(") ---\n")
+                append(logTail)
+            }
+        }
+
+        val builder = AlertDialog.Builder(this)
+            .setTitle(title.ifBlank { if (isFatal) "Desktop Recovery Required" else "Self-Healing Active" })
+            .setMessage(fullReport)
+            .setCancelable(!isFatal)
+
+        if (isFatal) {
+            builder.setPositiveButton("Retry in Safe 2D") { dlg, _ ->
+                dlg.dismiss()
+                holdingFatalRecoveryPopup = false
+                liveFramesReceived = false
+                currentPhase = EntropicSessionService.PHASE_BOOTING
+                launchRequestedAtMs = android.os.SystemClock.elapsedRealtime()
+                displayBridge.setTargetDistro(distroId)
+                ContextCompat.startForegroundService(this, Intent(this, EntropicSessionService::class.java).apply {
+                    action = EntropicContracts.ACTION_START_SESSION
+                    putExtra(EntropicContracts.EXTRA_DISTRO_ID, distroId)
+                    putExtra(EntropicContracts.EXTRA_SAFE_GRAPHICS, true)
+                })
+            }
+            if (exitCode == 137) {
+                builder.setNeutralButton("Developer Options") { _, _ ->
+                    runCatching {
+                        startActivity(Intent(android.provider.Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS))
+                    }.onFailure {
+                        runCatching { startActivity(Intent(android.provider.Settings.ACTION_SETTINGS)) }
+                    }
+                }
+            } else {
+                builder.setNeutralButton("Copy Log") { _, _ ->
+                    val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager
+                    cm?.setPrimaryClip(android.content.ClipData.newPlainText("EntropicLinux Recovery Log", fullReport))
+                    Toast.makeText(this, "Recovery trace copied to clipboard.", Toast.LENGTH_SHORT).show()
+                }
+            }
+            builder.setNegativeButton("Back to Console") { dlg, _ ->
+                dlg.dismiss()
+                holdingFatalRecoveryPopup = false
+                if (isTaskRoot) finishAndRemoveTask() else finish()
+            }
+        } else {
+            builder.setPositiveButton("Continue Watching") { dlg, _ -> dlg.dismiss() }
+            builder.setNeutralButton("Copy Trace") { _, _ ->
+                val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager
+                cm?.setPrimaryClip(android.content.ClipData.newPlainText("EntropicLinux Self-Heal Trace", fullReport))
+                Toast.makeText(this, "Self-heal trace copied.", Toast.LENGTH_SHORT).show()
+            }
+        }
+
+        activeSelfHealDialog = builder.show()
     }
 
     private fun queryPanelRefreshHz(): Int = runCatching {
@@ -471,8 +574,8 @@ class DesktopActivity : AppCompatActivity() {
             }
             EntropicSessionService.PHASE_STOPPED -> {
                 val now = android.os.SystemClock.elapsedRealtime()
-                if (now < pendingAttachUntilMs) {
-                    currentPhase = EntropicSessionService.PHASE_BOOTING
+                if (now < pendingAttachUntilMs || holdingFatalRecoveryPopup) {
+                    currentPhase = if (holdingFatalRecoveryPopup) phase else EntropicSessionService.PHASE_BOOTING
                     return
                 }
                 val elapsedMs = now - launchRequestedAtMs
@@ -495,6 +598,9 @@ class DesktopActivity : AppCompatActivity() {
                 }
                 if (liveFramesReceived) {
                     desktopFallbackOverlay.visibility = View.GONE
+                    if (!holdingFatalRecoveryPopup) {
+                        runCatching { activeSelfHealDialog?.dismiss() }
+                    }
                 }
             }
         }
@@ -1285,6 +1391,9 @@ class DesktopActivity : AppCompatActivity() {
             liveFramesReceived = true
             if (currentPhase != EntropicSessionService.PHASE_PAUSED && currentPhase != EntropicSessionService.PHASE_STOPPING) {
                 desktopFallbackOverlay.visibility = View.GONE
+                if (!holdingFatalRecoveryPopup) {
+                    runCatching { activeSelfHealDialog?.dismiss() }
+                }
             }
         }
 
