@@ -8,6 +8,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.res.ColorStateList
+import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.Typeface
 import android.os.BatteryManager
@@ -315,6 +316,7 @@ class ConsoleActivity : AppCompatActivity() {
             aliasManager.syncAllAliases()
         }
         checkCrashTombstone()
+        applyOrientationChrome()
         refreshAllUi()
     }
 
@@ -324,6 +326,55 @@ class ConsoleActivity : AppCompatActivity() {
             sessionReceiverRegistered = false
         }
         super.onPause()
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        applyOrientationChrome()
+        refreshAllUi()
+    }
+
+    private fun isLandscape(): Boolean =
+        resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
+
+    private fun applyOrientationChrome() {
+        val land = isLandscape()
+        val brand = findViewById<TextView?>(R.id.tvBrandTitle)
+        brand?.visibility = if (land) View.GONE else View.VISIBLE
+        topTelemetryBar.minimumHeight = if (land) dp(38) else dp(52)
+        topTelemetryBar.setPadding(dp(8), if (land) dp(3) else dp(6), dp(8), if (land) dp(3) else dp(6))
+    }
+
+    private fun addResponsiveCards(container: LinearLayout, cards: List<View>) {
+        if (!isLandscape() || cards.size <= 1) {
+            cards.forEach { container.addView(it) }
+            return
+        }
+        var i = 0
+        while (i < cards.size) {
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                )
+            }
+            for (c in 0 until 2) {
+                val idx = i + c
+                if (idx < cards.size) {
+                    val card = cards[idx]
+                    val lp = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                        bottomMargin = dp(10)
+                        if (c == 0) marginEnd = dp(10)
+                    }
+                    row.addView(card, lp)
+                } else {
+                    row.addView(View(this), LinearLayout.LayoutParams(0, 1, 1f))
+                }
+            }
+            container.addView(row)
+            i += 2
+        }
     }
 
     private fun setupShellRecycler() {
@@ -538,6 +589,7 @@ class ConsoleActivity : AppCompatActivity() {
         })
 
         val report = permissionGate.evaluate()
+        val permCards = mutableListOf<View>()
         for (item in report.items) {
             val card = makeCardLayout()
             val isExpanded = !item.granted || item.id in expandedPermissionIds
@@ -612,8 +664,9 @@ class ConsoleActivity : AppCompatActivity() {
                 }
                 card.addView(makeScrollableButtonRow(actions))
             }
-            container.addView(card)
+            permCards += card
         }
+        addResponsiveCards(container, permCards)
     }
 
     private fun handlePermissionAction(id: PermissionGateId) {
@@ -640,6 +693,7 @@ class ConsoleActivity : AppCompatActivity() {
 
         val global = prefs.getGlobalSettings()
         val distros = catalog.visibleDistros(includeExpandable = global.showExpandableDistros)
+        val distroCards = mutableListOf<View>()
 
         for (def in distros) {
             val cfg = prefs.getDistroConfig(def.id, def.defaultDe)
@@ -748,8 +802,9 @@ class ConsoleActivity : AppCompatActivity() {
                 }
             }
             card.addView(makeScrollableButtonRow(buttons))
-            container.addView(card)
+            distroCards += card
         }
+        addResponsiveCards(container, distroCards)
     }
 
     private fun startDeployment(def: DistroDefinition) {

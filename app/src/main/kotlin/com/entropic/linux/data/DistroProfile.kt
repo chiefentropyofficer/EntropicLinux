@@ -137,6 +137,7 @@ data class DistroRuntimeConfig(
     val displayWidth: Int = 1920,
     val displayHeight: Int = 1080,
     val displayDpi: Int = 120,
+    val displayOrientation: String = "landscape",
     val audioBufferMs: Int = 50,
     val localRootfsPath: String = "",
     val localMesaPath: String = "",

@@ -177,6 +177,7 @@ class PrefsStore(private val context: Context) {
             displayWidth = d.optInt("display_width", 1920),
             displayHeight = d.optInt("display_height", 1080),
             displayDpi = d.optInt("display_dpi", 120),
+            displayOrientation = d.optString("display_orientation", "landscape").let { if (it == "portrait") "portrait" else "landscape" },
             audioBufferMs = d.optInt("audio_buffer_ms", 50).coerceIn(30, 120),
             localRootfsPath = d.optString("local_rootfs_path", ""),
             localMesaPath = d.optString("local_mesa_path", ""),
@@ -240,6 +241,7 @@ class PrefsStore(private val context: Context) {
             put("display_width", updated.displayWidth)
             put("display_height", updated.displayHeight)
             put("display_dpi", updated.displayDpi)
+            put("display_orientation", if (updated.displayOrientation == "portrait") "portrait" else "landscape")
             put("audio_buffer_ms", updated.audioBufferMs)
             put("local_rootfs_path", updated.localRootfsPath)
             put("local_mesa_path", updated.localMesaPath)

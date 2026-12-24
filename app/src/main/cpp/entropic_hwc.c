@@ -310,6 +310,12 @@ typedef struct {
     bool               cursor_visible;
     bool               cursor_buffer_valid;
 
+    /* High-polling mouse motion coalescing (protected by io_mtx) */
+    uint64_t           last_move_send_ns;
+    bool               has_pending_move;
+    int32_t            pending_move_x;
+    int32_t            pending_move_y;
+
     VkDmabufBridge     vk;
 } EntropicHwcCtx;
 
@@ -595,6 +601,40 @@ static void neon_copy_tile_swizzle(
     }
 }
 
+/* Flush any coalesced IN_MOUSE_MOVE while holding ctx->io_mtx */
+static void flush_pending_move_locked(EntropicHwcCtx *ctx) {
+    if (!ctx->has_pending_move) return;
+    InputMsg mv;
+    mv.type = IN_MOUSE_MOVE;
+    mv.a = ctx->pending_move_x;
+    mv.b = ctx->pending_move_y;
+    mv.c = 0;
+    mv.d = 0;
+    mv.e = 0;
+    ctx->has_pending_move = false;
+    ctx->last_move_send_ns = hwc_now_ns();
+
+    if (ctx->sock_fd >= 0 && ctx->in_head == ctx->in_tail) {
+        ssize_t n = send(ctx->sock_fd, &mv, sizeof(mv), MSG_DONTWAIT | MSG_NOSIGNAL);
+        if (n == (ssize_t)sizeof(mv)) return;
+        if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK) return;
+    }
+    if (ctx->in_head != ctx->in_tail) {
+        uint32_t prev = (ctx->in_tail + INPUT_RING_CAP - 1u) % INPUT_RING_CAP;
+        if (ctx->in_ring[prev].type == IN_MOUSE_MOVE) {
+            ctx->in_ring[prev].a = mv.a;
+            ctx->in_ring[prev].b = mv.b;
+            return;
+        }
+    }
+    uint32_t next_tail = (ctx->in_tail + 1u) % INPUT_RING_CAP;
+    if (next_tail == ctx->in_head) {
+        ctx->in_head = (ctx->in_head + 1u) % INPUT_RING_CAP;
+    }
+    ctx->in_ring[ctx->in_tail] = mv;
+    ctx->in_tail = next_tail;
+}
+
 /* Queue or transmit a 24-byte InputMsg to entropic-presentd */
 static void send_or_queue_input(EntropicHwcCtx *ctx, uint32_t type, int32_t a, int32_t b, int32_t c) {
     InputMsg msg;
@@ -605,7 +645,30 @@ static void send_or_queue_input(EntropicHwcCtx *ctx, uint32_t type, int32_t a, i
     msg.d = 0;
     msg.e = 0;
 
+    bool should_wake = false;
     pthread_mutex_lock(&ctx->io_mtx);
+    if (type == IN_MOUSE_MOVE) {
+        uint64_t now = hwc_now_ns();
+        if (ctx->sock_fd >= 0 && ctx->last_move_send_ns != 0ull && (now - ctx->last_move_send_ns) < 3500000ull) {
+            bool was_pending = ctx->has_pending_move;
+            ctx->has_pending_move = true;
+            ctx->pending_move_x = a;
+            ctx->pending_move_y = b;
+            pthread_mutex_unlock(&ctx->io_mtx);
+            if (!was_pending && ctx->wake_efd >= 0) {
+                uint64_t one = 1ull;
+                ssize_t w = write(ctx->wake_efd, &one, sizeof(one));
+                (void)w;
+            }
+            return;
+        }
+        ctx->has_pending_move = false;
+        ctx->last_move_send_ns = now;
+    } else if (ctx->has_pending_move) {
+        /* Guarantee exact cursor coordinate lands before any click/scroll/key */
+        flush_pending_move_locked(ctx);
+    }
+
     if (ctx->sock_fd >= 0 && ctx->in_head == ctx->in_tail) {
         ssize_t n = send(ctx->sock_fd, &msg, sizeof(msg), MSG_DONTWAIT | MSG_NOSIGNAL);
         if (n == (ssize_t)sizeof(msg)) {
@@ -633,9 +696,10 @@ static void send_or_queue_input(EntropicHwcCtx *ctx, uint32_t type, int32_t a, i
     }
     ctx->in_ring[ctx->in_tail] = msg;
     ctx->in_tail = next_tail;
+    should_wake = true;
     pthread_mutex_unlock(&ctx->io_mtx);
 
-    if (ctx->wake_efd >= 0) {
+    if (should_wake && ctx->wake_efd >= 0) {
         uint64_t one = 1ull;
         ssize_t w = write(ctx->wake_efd, &one, sizeof(one));
         (void)w;
@@ -644,6 +708,9 @@ static void send_or_queue_input(EntropicHwcCtx *ctx, uint32_t type, int32_t a, i
 
 static void flush_queued_inputs(EntropicHwcCtx *ctx) {
     pthread_mutex_lock(&ctx->io_mtx);
+    if (ctx->has_pending_move && (hwc_now_ns() - ctx->last_move_send_ns) >= 3500000ull) {
+        flush_pending_move_locked(ctx);
+    }
     while (ctx->sock_fd >= 0 && ctx->in_head != ctx->in_tail) {
         const InputMsg *m = &ctx->in_ring[ctx->in_head];
         ssize_t n = send(ctx->sock_fd, m, sizeof(*m), MSG_DONTWAIT | MSG_NOSIGNAL);
@@ -2062,6 +2129,8 @@ static void *hwc_worker_loop(void *arg) {
 
         pthread_mutex_lock(&ctx->io_mtx);
         ctx->sock_fd = fd;
+        ctx->has_pending_move = false;
+        ctx->last_move_send_ns = 0ull;
         pthread_mutex_unlock(&ctx->io_mtx);
         atomic_store_explicit(&ctx->socket_connected, true, memory_order_release);
         hwc_trace(ctx, "CONNECT_OK fd=%d path=%s", fd, ctx->sock_path);
@@ -2085,11 +2154,20 @@ static void *hwc_worker_loop(void *arg) {
             pfds[2].events = POLLIN;
             pfds[2].revents = 0;
 
-            int pr = poll(pfds, 3, -1);
+            int poll_timeout = -1;
+            pthread_mutex_lock(&ctx->io_mtx);
+            if (ctx->has_pending_move) poll_timeout = 4;
+            pthread_mutex_unlock(&ctx->io_mtx);
+
+            int pr = poll(pfds, 3, poll_timeout);
             if (pr < 0) {
                 if (errno == EINTR) continue;
                 hwc_trace(ctx, "POLL_ERR errno=%d (%s)", errno, strerror(errno));
                 break;
+            }
+            if (pr == 0) {
+                flush_queued_inputs(ctx);
+                continue;
             }
 
             if (pfds[1].revents & POLLIN) {

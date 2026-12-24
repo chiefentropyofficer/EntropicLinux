@@ -195,7 +195,7 @@
             android:launchMode="singleTask"
             android:process=":display"
             android:resizeableActivity="true"
-            android:screenOrientation="sensorLandscape"
+            android:screenOrientation="unspecified"
             android:taskAffinity="com.entropic.linux.distro"
             android:theme="@style/Theme.EntropicLinux.Desktop"
             android:windowSoftInputMode="stateAlwaysHidden|adjustNothing" />

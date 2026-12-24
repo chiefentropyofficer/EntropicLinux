@@ -1,6 +1,8 @@
 package com.entropic.linux.runtime
 
 import android.content.Context
+import android.graphics.Color
+import android.graphics.drawable.GradientDrawable
 import android.view.InputDevice
 import android.view.MotionEvent
 import android.view.View
@@ -8,32 +10,92 @@ import com.entropic.linux.EntropicContracts
 import org.json.JSONObject
 import java.io.File
 
+enum class MouseMenuPolicy(val wire: String, val label: String) {
+    AUTO("auto", "Auto (Mouse Right-Click / Touch Hold)"),
+    FORCE_MOUSE("force_mouse", "Force Mouse (Right-Click Only)"),
+    TOUCH_ONLY("touch_only", "Touch Hold Only");
+
+    companion object {
+        fun fromWire(v: String?): MouseMenuPolicy =
+            entries.firstOrNull { it.wire.equals(v, ignoreCase = true) } ?: AUTO
+    }
+}
+
 object AdaptiveInput {
+    @Volatile
+    var policy: MouseMenuPolicy = MouseMenuPolicy.AUTO
+
+    fun hasConnectedHardwareMouse(): Boolean {
+        return runCatching {
+            val ids = InputDevice.getDeviceIds()
+            for (id in ids) {
+                val dev = InputDevice.getDevice(id) ?: continue
+                if (dev.isVirtual) continue
+                val src = dev.sources
+                if ((src and InputDevice.SOURCE_MOUSE) == InputDevice.SOURCE_MOUSE ||
+                    (src and InputDevice.SOURCE_MOUSE_RELATIVE) == InputDevice.SOURCE_MOUSE_RELATIVE ||
+                    (src and InputDevice.SOURCE_TOUCHPAD) == InputDevice.SOURCE_TOUCHPAD ||
+                    (src and InputDevice.SOURCE_TRACKBALL) == InputDevice.SOURCE_TRACKBALL
+                ) {
+                    return@runCatching true
+                }
+            }
+            false
+        }.getOrDefault(false)
+    }
+
     fun isMouseEvent(ev: MotionEvent?): Boolean {
         if (ev == null) return false
-        if ((ev.source and InputDevice.SOURCE_MOUSE) == InputDevice.SOURCE_MOUSE) return true
-        if ((ev.source and InputDevice.SOURCE_MOUSE_RELATIVE) == InputDevice.SOURCE_MOUSE_RELATIVE) return true
-        return ev.pointerCount > 0 && ev.getToolType(0) == MotionEvent.TOOL_TYPE_MOUSE
+        if (policy == MouseMenuPolicy.TOUCH_ONLY) return false
+        val src = ev.source
+        if ((src and InputDevice.SOURCE_MOUSE) == InputDevice.SOURCE_MOUSE) return true
+        if ((src and InputDevice.SOURCE_MOUSE_RELATIVE) == InputDevice.SOURCE_MOUSE_RELATIVE) return true
+        if ((src and InputDevice.SOURCE_TOUCHPAD) == InputDevice.SOURCE_TOUCHPAD) return true
+        if ((src and InputDevice.SOURCE_TRACKBALL) == InputDevice.SOURCE_TRACKBALL) return true
+        if (ev.pointerCount > 0 && ev.getToolType(0) == MotionEvent.TOOL_TYPE_MOUSE) return true
+        if (ev.buttonState != 0 || ev.actionButton != 0) return true
+        if (policy == MouseMenuPolicy.FORCE_MOUSE) return true
+        return false
     }
 }
 
 /**
- * Adaptive menu trigger for Touch vs Bluetooth/USB Mouse:
+ * Adaptive menu trigger for Touch vs Bluetooth/USB Mouse with instant zero-animation hover highlight:
  *  - Touch finger: long-press opens [onMenu].
  *  - Hardware mouse: right-click (BUTTON_SECONDARY / context-click) opens [onMenu] immediately,
- *    and holding left-click does NOT trigger Android's touch long-press menu.
+ *    holding left-click suppresses Android's touch long-press menu (even for HID mice that spoof
+ *    TOOL_TYPE_FINGER when FORCE_MOUSE is active or a physical mouse buttonState is present), and
+ *    hovering swaps any flat GradientDrawable 1dp border to #00E5FF without animation.
  */
 fun View.setAdaptiveMenuTrigger(onMenu: () -> Unit) {
     var lastPointerWasMouse = false
     var lastMenuAtMs = 0L
+    val strokePx = (resources.displayMetrics.density).toInt().coerceAtLeast(1)
+    val restBorderColor = Color.parseColor("#233042")
+    val hoverBorderColor = Color.parseColor("#00E5FF")
+
     fun fireMenuOnce() {
         val now = android.os.SystemClock.uptimeMillis()
         if (now - lastMenuAtMs < 260L) return
         lastMenuAtMs = now
         onMenu()
     }
-    setOnHoverListener { _, ev ->
-        if (AdaptiveInput.isMouseEvent(ev)) lastPointerWasMouse = true
+
+    setOnHoverListener { v, ev ->
+        if (AdaptiveInput.isMouseEvent(ev)) {
+            lastPointerWasMouse = true
+            val bg = v.background
+            if (bg is GradientDrawable) {
+                when (ev.actionMasked) {
+                    MotionEvent.ACTION_HOVER_ENTER -> bg.mutate().let {
+                        if (it is GradientDrawable) it.setStroke(strokePx, hoverBorderColor)
+                    }
+                    MotionEvent.ACTION_HOVER_EXIT -> bg.mutate().let {
+                        if (it is GradientDrawable) it.setStroke(strokePx, restBorderColor)
+                    }
+                }
+            }
+        }
         false
     }
     setOnTouchListener { _, ev ->
@@ -66,8 +128,12 @@ fun View.setAdaptiveMenuTrigger(onMenu: () -> Unit) {
         true
     }
     setOnLongClickListener {
-        if (lastPointerWasMouse) {
-            // Hardware mouse: suppress Android long-press menu; user right-clicks for menus.
+        val suppressTouchLongPress = when (AdaptiveInput.policy) {
+            MouseMenuPolicy.FORCE_MOUSE -> true
+            MouseMenuPolicy.TOUCH_ONLY -> false
+            MouseMenuPolicy.AUTO -> lastPointerWasMouse
+        }
+        if (suppressTouchLongPress) {
             true
         } else {
             fireMenuOnce()
@@ -112,7 +178,8 @@ data class InteractionSettings(
     val fourFingerKeyboard: Boolean = true,
     val showModifierStrip: Boolean = true,
     val tapToClick: Boolean = true,
-    val cameraLens: String = "front"
+    val cameraLens: String = "front",
+    val mouseMenuPolicy: MouseMenuPolicy = MouseMenuPolicy.AUTO
 )
 
 object InteractionStore {
@@ -123,8 +190,11 @@ object InteractionStore {
 
     fun load(context: Context): InteractionSettings {
         val f = file(context)
-        if (!f.isFile) return InteractionSettings()
-        return runCatching {
+        if (!f.isFile) {
+            AdaptiveInput.policy = MouseMenuPolicy.AUTO
+            return InteractionSettings()
+        }
+        val loaded = runCatching {
             val j = JSONObject(f.readText())
             InteractionSettings(
                 touchMode = TouchControlMode.fromWire(j.optString("touch_mode", "trackpad")),
@@ -134,12 +204,16 @@ object InteractionStore {
                 fourFingerKeyboard = j.optBoolean("four_finger_keyboard", true),
                 showModifierStrip = j.optBoolean("show_modifier_strip", true),
                 tapToClick = j.optBoolean("tap_to_click", true),
-                cameraLens = j.optString("camera_lens", "front").ifBlank { "front" }
+                cameraLens = j.optString("camera_lens", "front").ifBlank { "front" },
+                mouseMenuPolicy = MouseMenuPolicy.fromWire(j.optString("mouse_menu_policy", "auto"))
             )
         }.getOrDefault(InteractionSettings())
+        AdaptiveInput.policy = loaded.mouseMenuPolicy
+        return loaded
     }
 
     fun save(context: Context, settings: InteractionSettings) {
+        AdaptiveInput.policy = settings.mouseMenuPolicy
         val j = JSONObject().apply {
             put("touch_mode", settings.touchMode.wire)
             put("trackpad_sensitivity", settings.trackpadSensitivity.toDouble())
@@ -149,6 +223,7 @@ object InteractionStore {
             put("show_modifier_strip", settings.showModifierStrip)
             put("tap_to_click", settings.tapToClick)
             put("camera_lens", settings.cameraLens)
+            put("mouse_menu_policy", settings.mouseMenuPolicy.wire)
         }
         runCatching { file(context).writeText(j.toString(2)) }
     }

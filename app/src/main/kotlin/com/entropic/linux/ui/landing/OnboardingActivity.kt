@@ -2,6 +2,7 @@ package com.entropic.linux.ui.landing
 
 import android.Manifest
 import android.content.Intent
+import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
@@ -75,13 +76,13 @@ class OnboardingActivity : AppCompatActivity() {
 
         rootContainer = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setBackgroundColor(Color.parseColor("#080C12"))
+            setBackgroundColor(Color.parseColor("#090D12"))
         }
 
         val topBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(20), dp(14), dp(20), dp(10))
+            setPadding(dp(20), dp(10), dp(20), dp(8))
         }
         topBar.addView(TextView(this).apply {
             text = "ENTROPIC // SETUP"
@@ -94,7 +95,7 @@ class OnboardingActivity : AppCompatActivity() {
             textSize = 11.5f
             setTypeface(null, Typeface.BOLD)
             setTextColor(Color.parseColor("#CBD5E1"))
-            background = pillBg("#152030", "#24354D", 20)
+            background = pillBg("#111720", "#233042", 8)
             setPadding(dp(12), dp(5), dp(12), dp(5))
         }
         topBar.addView(tvStepPill)
@@ -102,7 +103,7 @@ class OnboardingActivity : AppCompatActivity() {
 
         stepHost = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(20), dp(8), dp(20), dp(24))
+            setPadding(dp(20), dp(6), dp(20), dp(18))
         }
         val scroll = ScrollView(this).apply {
             isFillViewport = true
@@ -118,6 +119,43 @@ class OnboardingActivity : AppCompatActivity() {
 
         setContentView(rootContainer)
         renderStep()
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        renderStep()
+    }
+
+    private fun isLandscape(): Boolean =
+        resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
+
+    private fun addResponsiveCards(cards: List<View>) {
+        if (!isLandscape() || cards.size <= 1) {
+            cards.forEach { stepHost.addView(it) }
+            return
+        }
+        var i = 0
+        while (i < cards.size) {
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+            }
+            for (c in 0 until 2) {
+                val idx = i + c
+                if (idx < cards.size) {
+                    val card = cards[idx]
+                    val lp = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                        topMargin = dp(8)
+                        if (c == 0) marginEnd = dp(10)
+                    }
+                    row.addView(card, lp)
+                } else {
+                    row.addView(View(this), LinearLayout.LayoutParams(0, 1, 1f))
+                }
+            }
+            stepHost.addView(row)
+            i += 2
+        }
     }
 
     override fun onResume() {
@@ -142,29 +180,30 @@ class OnboardingActivity : AppCompatActivity() {
         stepHost.addView(titleText("Configure Entropic Linux"))
         stepHost.addView(subText("Choose a fast baremetal default or dial in your pointer, camera, and controls first."))
 
-        stepHost.addView(choiceCard(
-            badge = "RECOMMENDED",
-            badgeColor = "#10B981",
-            title = "Quick Setup",
-            detail = "Trackpad glide cursor, 4-finger bonk keyboard, native-Hz HWC direct scanout, and default /sdcard access.",
-            accentHex = "#00E5FF"
-        ) {
-            deepMode = false
-            step = 2
-            renderStep()
-        })
-
-        stepHost.addView(choiceCard(
-            badge = "CUSTOM",
-            badgeColor = "#38BDF8",
-            title = "Deep Setup",
-            detail = "Pick your pointer control style (Trackpad, Direct Touch, Direct Cursor, Single-Handed) and default webcam lens before starting.",
-            accentHex = "#334155"
-        ) {
-            deepMode = true
-            step = 1
-            renderStep()
-        })
+        addResponsiveCards(listOf(
+            choiceCard(
+                badge = "RECOMMENDED",
+                badgeColor = "#10B981",
+                title = "Quick Setup",
+                detail = "Trackpad glide cursor, 4-finger bonk keyboard, native-Hz HWC direct scanout, and default /sdcard access.",
+                accentHex = "#00E5FF"
+            ) {
+                deepMode = false
+                step = 2
+                renderStep()
+            },
+            choiceCard(
+                badge = "CUSTOM",
+                badgeColor = "#38BDF8",
+                title = "Deep Setup",
+                detail = "Pick your pointer control style (Trackpad, Direct Touch, Direct Cursor, Single-Handed) and default webcam lens before starting.",
+                accentHex = "#233042"
+            ) {
+                deepMode = true
+                step = 1
+                renderStep()
+            }
+        ))
     }
 
     private fun renderDeepConfig() {
@@ -222,6 +261,7 @@ class OnboardingActivity : AppCompatActivity() {
         stepHost.addView(titleText("Phone Permissions"))
         stepHost.addView(subText("Grant storage and background permissions once so Linux runs smoothly without Android killing it."))
 
+        val permCards = mutableListOf<View>()
         for (item in report.items) {
             val c = cardBox()
             c.addView(TextView(this).apply {
@@ -256,8 +296,9 @@ class OnboardingActivity : AppCompatActivity() {
                 }
                 c.addView(row)
             }
-            stepHost.addView(c)
+            permCards += c
         }
+        addResponsiveCards(permCards)
 
         stepHost.addView(navRow(
             "Back",

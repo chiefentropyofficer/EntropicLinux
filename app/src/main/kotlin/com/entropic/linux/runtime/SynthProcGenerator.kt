@@ -95,10 +95,15 @@ class SynthProcGenerator(private val context: Context) {
         effectivePipe: GpuPipe
     ): Triple<Int, Int, Int> {
         val isLowSpec2D = effectivePipe == GpuPipe.SOFTWARE && !config.forceNativeResOnSoftware
-        return if (isLowSpec2D) {
-            Triple(1280, 720, 96)
+        val baseW = if (isLowSpec2D) 1280 else config.displayWidth
+        val baseH = if (isLowSpec2D) 720 else config.displayHeight
+        val dpi = if (isLowSpec2D) 96 else config.displayDpi
+        val hi = maxOf(baseW, baseH)
+        val lo = minOf(baseW, baseH)
+        return if (config.displayOrientation == "portrait") {
+            Triple(lo, hi, dpi)
         } else {
-            Triple(config.displayWidth, config.displayHeight, config.displayDpi)
+            Triple(hi, lo, dpi)
         }
     }
 

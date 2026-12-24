@@ -11,6 +11,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.ServiceConnection
+import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
@@ -67,6 +68,7 @@ import com.entropic.linux.runtime.HostRadioBridge
 import com.entropic.linux.runtime.InteractionSettings
 import com.entropic.linux.runtime.InteractionStore
 import com.entropic.linux.runtime.setAdaptiveMenuTrigger
+import com.entropic.linux.runtime.MouseMenuPolicy
 import com.entropic.linux.runtime.TouchControlMode
 import com.entropic.linux.runtime.X11KeyTranslator
 import com.entropic.linux.ui.console.ConsoleActivity
@@ -111,6 +113,7 @@ class DesktopActivity : AppCompatActivity() {
     private var displayListenerRegistered: Boolean = false
     private var btnHudInput: Button? = null
     private var btnHudCam: Button? = null
+    private var btnHudOrient: Button? = null
     private var btnHudKb: Button? = null
     private var btnHudNodes: Button? = null
     private var btnHudPause: Button? = null
@@ -270,6 +273,7 @@ class DesktopActivity : AppCompatActivity() {
             }
         }).apply { settings = interaction }
 
+        applyOrientationLockFromPrefs()
         enterImmersiveDesktopMode()
         mountDisplaySurface()
         mountImeSinkAndOverlays()
@@ -522,6 +526,7 @@ class DesktopActivity : AppCompatActivity() {
                 mountDisplaySurface()
             }
         }
+        applyOrientationLockFromPrefs()
         updateTaskDescription()
         ensureDesktopSessionRunning(force = true)
         scheduleValveRefreshPulses()
@@ -911,6 +916,32 @@ class DesktopActivity : AppCompatActivity() {
         imeModifierBar = modBar
 
         window.decorView.setOnApplyWindowInsetsListener { v, insets ->
+            val cutout = insets.displayCutout
+            if (cutout != null) {
+                val safeTop = cutout.safeInsetTop
+                val safeRight = cutout.safeInsetRight
+                val safeLeft = cutout.safeInsetLeft
+                (hudTriggerZone.layoutParams as? FrameLayout.LayoutParams)?.let { lp ->
+                    val newEnd = (14 * d).toInt() + safeRight
+                    val newTop = safeTop
+                    if (lp.marginEnd != newEnd || lp.topMargin != newTop) {
+                        lp.marginEnd = newEnd
+                        lp.topMargin = newTop
+                        hudTriggerZone.layoutParams = lp
+                    }
+                }
+                (desktopHudBar.layoutParams as? FrameLayout.LayoutParams)?.let { lp ->
+                    val newTop = (26 * d).toInt() + safeTop
+                    val newStart = (8 * d).toInt() + safeLeft
+                    val newEnd = (8 * d).toInt() + safeRight
+                    if (lp.topMargin != newTop || lp.marginStart != newStart || lp.marginEnd != newEnd) {
+                        lp.topMargin = newTop
+                        lp.marginStart = newStart
+                        lp.marginEnd = newEnd
+                        desktopHudBar.layoutParams = lp
+                    }
+                }
+            }
             val imeVisible = insets.isVisible(WindowInsets.Type.ime())
             val imeBottom = insets.getInsets(WindowInsets.Type.ime()).bottom
             if (imeVisible) {
@@ -1108,6 +1139,7 @@ class DesktopActivity : AppCompatActivity() {
             "Keyboard Modifier Strip (ESC/CTRL/ALT): ${if (s.showModifierStrip) "On" else "Off"}",
             "Tap-to-Click: ${if (s.tapToClick) "On" else "Off"}",
             "Webcam Lens: ${formatCamLabel(s.cameraLens)}",
+            "Mouse Right-Click Policy: ${s.mouseMenuPolicy.label}",
             "Toggle Keyboard Now",
             "Wi-Fi Network Sheet",
             "Bluetooth Devices"
@@ -1143,9 +1175,18 @@ class DesktopActivity : AppCompatActivity() {
                 4 -> { updateInteraction(s.copy(showModifierStrip = !s.showModifierStrip)); openInteractionDialog() }
                 5 -> { updateInteraction(s.copy(tapToClick = !s.tapToClick)); openInteractionDialog() }
                 6 -> { cycleCameraLens() }
-                7 -> { toggleSoftKeyboard() }
-                8 -> { HostRadioBridge.openWifiPanel(this) }
-                9 -> { HostRadioBridge.openBluetoothSettings(this) }
+                7 -> {
+                    val nextPolicy = when (s.mouseMenuPolicy) {
+                        MouseMenuPolicy.AUTO -> MouseMenuPolicy.FORCE_MOUSE
+                        MouseMenuPolicy.FORCE_MOUSE -> MouseMenuPolicy.TOUCH_ONLY
+                        MouseMenuPolicy.TOUCH_ONLY -> MouseMenuPolicy.AUTO
+                    }
+                    updateInteraction(s.copy(mouseMenuPolicy = nextPolicy))
+                    openInteractionDialog()
+                }
+                8 -> { toggleSoftKeyboard() }
+                9 -> { HostRadioBridge.openWifiPanel(this) }
+                10 -> { HostRadioBridge.openBluetoothSettings(this) }
             }
         }
         .setNegativeButton("Close", null)
@@ -1207,6 +1248,7 @@ class DesktopActivity : AppCompatActivity() {
         }
         val name = displayDistroName()
         btnHudDpiCycle.text = "DPI: ${cfg.displayDpi}"
+        btnHudOrient?.text = if (cfg.displayOrientation == "portrait") "Port" else "Land"
         refreshHudNodeChips()
 
         if (activeLaunchMode == LaunchMode.HEADLESS_WEB) {
@@ -1495,10 +1537,17 @@ class DesktopActivity : AppCompatActivity() {
         }
         desktopHudPrimaryRow.addView(moreBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, (32 * d).toInt()))
 
-        // Tier 2: Secondary controls (Cam inserted before DPI; Shutdown isolated on the right)
+        // Tier 2: Secondary controls (Orient + Cam inserted before DPI; Shutdown isolated on the right)
+        val def0 = catalog.findById(distroId)
+        val cfg0 = prefs.getDistroConfig(distroId, def0?.defaultDe ?: DesktopFlavor.XFCE)
+        val orientBtn = makeHudBtn(if (cfg0.displayOrientation == "portrait") "Port" else "Land", "#00E5FF") {
+            promptOrientationToggle()
+        }
         val camBtn = makeHudBtn(formatCamLabel(interaction.cameraLens), "#8B9BB0") { cycleCameraLens() }
         val dpiIdx = desktopHudSecondaryRow.indexOfChild(btnHudDpiCycle).coerceAtLeast(1)
-        desktopHudSecondaryRow.addView(camBtn, dpiIdx, hudLp())
+        desktopHudSecondaryRow.addView(orientBtn, dpiIdx, hudLp())
+        desktopHudSecondaryRow.addView(camBtn, dpiIdx + 1, hudLp())
+        btnHudOrient = orientBtn
         btnHudCam = camBtn
 
         // 1-tap bezel notch toggles HUD immediately (zero secret double-tap)
@@ -1568,6 +1617,62 @@ class DesktopActivity : AppCompatActivity() {
         } else {
             desktopHudSecondaryScroll.visibility = View.GONE
         }
+    }
+
+    private fun applyOrientationLockFromPrefs() {
+        val def = catalog.findById(distroId)
+        val cfg = prefs.getDistroConfig(distroId, def?.defaultDe ?: DesktopFlavor.XFCE)
+        val target = if (cfg.displayOrientation == "portrait") {
+            ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
+        } else {
+            ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+        }
+        if (requestedOrientation != target) {
+            requestedOrientation = target
+        }
+    }
+
+    private fun promptOrientationToggle() {
+        val def = catalog.findById(distroId)
+        val cfg = prefs.getDistroConfig(distroId, def?.defaultDe ?: DesktopFlavor.XFCE)
+        val nextOrient = if (cfg.displayOrientation == "portrait") "landscape" else "portrait"
+        val label = if (nextOrient == "portrait") "Portrait" else "Landscape"
+        AlertDialog.Builder(this)
+            .setTitle("Switch Display to $label")
+            .setMessage("Apply Native $label swaps Xvfb resolution 1:1 (restarts desktop panels cleanly). Flip View Only rotates immediately without closing running apps.")
+            .setPositiveButton("Apply Native (Restart Display)") { _, _ ->
+                prefs.updateDistroConfig(distroId, def?.defaultDe ?: DesktopFlavor.XFCE) {
+                    it.copy(displayOrientation = nextOrient)
+                }
+                applyOrientationLockFromPrefs()
+                toggleHud(forceHide = true)
+                val now = android.os.SystemClock.elapsedRealtime()
+                launchRequestedAtMs = now
+                pendingAttachUntilMs = now + 4500L
+                sawLivePhaseThisLaunch = false
+                liveFramesReceived = false
+                lastFrameSeq = 0L
+                currentPhase = EntropicSessionService.PHASE_BOOTING
+                desktopFallbackOverlay.visibility = View.VISIBLE
+                startService(Intent(this, EntropicSessionService::class.java).apply {
+                    action = EntropicContracts.ACTION_UPDATE_DISPLAY
+                    putExtra(EntropicContracts.EXTRA_DISTRO_ID, distroId)
+                    putExtra(EntropicContracts.EXTRA_RESTART_NOW, true)
+                })
+                scheduleValveRefreshPulses()
+                refreshStatus()
+            }
+            .setNeutralButton("Flip View Only (Keep Apps)") { _, _ ->
+                requestedOrientation = if (nextOrient == "portrait") {
+                    ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
+                } else {
+                    ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                }
+                btnHudOrient?.text = if (nextOrient == "portrait") "Port" else "Land"
+                toggleHud(forceHide = true)
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
     }
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
