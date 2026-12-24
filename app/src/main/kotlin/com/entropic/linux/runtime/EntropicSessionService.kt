@@ -909,6 +909,30 @@ class EntropicSessionService : Service() {
                     break
                 }
 
+                val activeDriver = if (cfg.displayDriver != com.entropic.linux.data.DisplayDriver.AUTO) {
+                    cfg.displayDriver
+                } else {
+                    cfg.latchedDisplayDriver ?: com.entropic.linux.data.DisplayDriver.X11_ZINK_HWC
+                }
+                if (activeDriver.isWayland && survivedMs <= SURVIVAL_WINDOW_MS) {
+                    val demoted = com.entropic.linux.data.DisplayDriver.demoteOneRung(activeDriver)
+                    val reason = "${activeDriver.displayLabel} exited rapidly (code $exitCode after ${survivedMs}ms); stepping down to ${demoted.displayLabel}."
+                    logLine("[DRIVER:DEMOTE] $reason")
+                    cfg = prefs.updateDistroConfig(def.id, def.defaultDe) {
+                        it.copy(
+                            displayDriver = demoted,
+                            latchedDisplayDriver = demoted,
+                            displayDriverSummary = "Auto-demoted ${activeDriver.displayLabel} -> ${demoted.displayLabel} (exit $exitCode)",
+                            lastError = reason
+                        )
+                    }
+                    prefs.recordCrashTombstone(def.id, effectiveEngine, exitCode, tail.joinToString("\n"))
+                    if (attempt == 1 && !demoted.isWayland) {
+                        continue
+                    }
+                    break
+                }
+
                 val isGpuFaultExit = exitCode == 134 || exitCode == 139 || exitCode == 159
                 if (isGpuFaultExit && survivedMs <= SURVIVAL_WINDOW_MS && effectivePipe != GpuPipe.SOFTWARE) {
                     val canFenceRetry = attempt == 1 &&
@@ -1041,10 +1065,36 @@ class EntropicSessionService : Service() {
     private fun ensureTelemetryLoopLocked() {
         if (telemetryJob?.isActive == true) return
         telemetryJob = serviceScope.launch {
+            var tick = 0
             while (nodes.isNotEmpty()) {
-                refreshAllNodeResourcesOnce()
-                writeNodesStateJson()
-                delay(4_000L)
+                pollGuestPowerRequests()
+                if (tick % 2 == 0) {
+                    refreshAllNodeResourcesOnce()
+                    writeNodesStateJson()
+                }
+                tick++
+                delay(2_000L)
+            }
+        }
+    }
+
+    private fun pollGuestPowerRequests() {
+        val snapshot = nodes.values.toList()
+        for (node in snapshot) {
+            if (node.shutdownRequested.get()) continue
+            val reqFile = File(node.runtimeDir, "host-power.req")
+            if (!reqFile.isFile) continue
+            val cmd = runCatching { reqFile.readText().trim().lowercase() }.getOrNull().orEmpty()
+            runCatching { reqFile.delete() }
+            when (cmd) {
+                "poweroff", "halt", "shutdown", "reboot" -> {
+                    logLine("[POWER] Guest '${node.distroId}' requested '$cmd' via systemd shadow -> shutting down hydrant.")
+                    shutdownNode(node.distroId)
+                }
+                "suspend", "hibernate", "hybrid-sleep", "suspend-then-hibernate" -> {
+                    logLine("[POWER] Guest '${node.distroId}' requested '$cmd' via systemd shadow -> closing valve & suspending hydrant.")
+                    closeValveAndSuspend(node.distroId, keepAttachedSlot = false, explicit = true)
+                }
             }
         }
     }
@@ -1175,6 +1225,8 @@ class EntropicSessionService : Service() {
         runCatching { File(rt, EntropicContracts.FILE_SHUTDOWN_FLAG).delete() }
         runCatching { File(rt, XlorieBridge.STATE_HDR_FILE_NAME).delete() }
         runCatching { File(rt, XlorieBridge.DMABUF_SOCKET_FILE_NAME).delete() }
+        runCatching { File(rt, "wayland-0").delete() }
+        runCatching { File(rt, "host-power.req").delete() }
         runCatching { File(rt, ".presentd-build.lock").deleteRecursively() }
         runCatching { File(rt, ".shm-build.lock").deleteRecursively() }
         runCatching { File(rt, ".v4l2-build.lock").deleteRecursively() }

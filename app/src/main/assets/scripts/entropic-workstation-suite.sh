@@ -12,11 +12,50 @@ export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 export LC_ALL=C.UTF-8
 export LANG=C.UTF-8
 
-cleanup_apt() {
-    apt-get clean 2>/dev/null || true
-    rm -rf /var/lib/apt/lists/* 2>/dev/null || true
+detect_pkg_mgr() {
+    if command -v apt-get >/dev/null 2>&1; then
+        printf 'apt'
+    elif command -v apk >/dev/null 2>&1; then
+        printf 'apk'
+    elif command -v xbps-install >/dev/null 2>&1; then
+        printf 'xbps'
+    elif command -v pacman >/dev/null 2>&1; then
+        printf 'pacman'
+    elif command -v dnf >/dev/null 2>&1; then
+        printf 'dnf'
+    elif command -v zypper >/dev/null 2>&1; then
+        printf 'zypper'
+    else
+        printf 'unknown'
+    fi
 }
-trap cleanup_apt EXIT
+
+PKG_MGR="$(detect_pkg_mgr)"
+
+cleanup_pkg_cache() {
+    case "$PKG_MGR" in
+        apt)
+            apt-get clean 2>/dev/null || true
+            rm -rf /var/lib/apt/lists/* 2>/dev/null || true
+            ;;
+        apk)
+            rm -rf /var/cache/apk/* 2>/dev/null || true
+            ;;
+        xbps)
+            rm -rf /var/cache/xbps/* 2>/dev/null || true
+            ;;
+        pacman)
+            rm -rf /var/cache/pacman/pkg/* 2>/dev/null || true
+            ;;
+        dnf)
+            dnf clean all 2>/dev/null || true
+            ;;
+        zypper)
+            zypper clean --all 2>/dev/null || true
+            ;;
+    esac
+}
+trap cleanup_pkg_cache EXIT
 
 log_stage() {
     printf '\n[ENTROPIC:STAGE %s] %s\n' "$1" "$2"
@@ -98,80 +137,200 @@ EOF
     return 1
 }
 
-log_stage "1/5" "Refreshing APT package indexes (${DISTRO_ID})"
-apt-get update -y
+if [ "$PKG_MGR" = "apt" ]; then
+    log_stage "1/5" "Refreshing APT package indexes (${DISTRO_ID})"
+    apt-get update -y
 
-log_stage "2/5" "Installing best-in-class Terminal & Dev CLI (Tilix, tmux, btop, Neovim, Geany, Git)"
-case "$DISTRO_ID" in
-    debian_trixie|debian_testing)
-        apt_try tilix tmux htop btop ripgrep fd-find git neovim geany mc unzip p7zip-full python3-pip build-essential \
-            || apt_try qterminal tmux htop git neovim geany unzip build-essential
-        ;;
-    *)
-        apt_try tilix tmux htop btop ripgrep fd-find git neovim geany mc unzip p7zip-full python3-pip build-essential \
-            || apt_try terminator tmux htop git neovim geany unzip build-essential
-        ;;
-esac
-apt-get clean 2>/dev/null || true
+    log_stage "2/5" "Installing best-in-class Terminal & Dev CLI (Tilix, tmux, btop, Neovim, Geany, Git)"
+    case "$DISTRO_ID" in
+        debian_trixie|debian_testing)
+            apt_try tilix tmux htop btop ripgrep fd-find git neovim geany mc unzip p7zip-full python3-pip build-essential \
+                || apt_try qterminal tmux htop git neovim geany unzip build-essential
+            ;;
+        *)
+            apt_try tilix tmux htop btop ripgrep fd-find git neovim geany mc unzip p7zip-full python3-pip build-essential \
+                || apt_try terminator tmux htop git neovim geany unzip build-essential
+            ;;
+    esac
+    apt-get clean 2>/dev/null || true
 
-log_stage "3/5" "Installing distro-native Web Browser with upgrade-proof PRoot wrappers (${DISTRO_ID})"
-case "$DISTRO_ID" in
-    devuan_excalibur|debian_trixie|debian_testing|kali_arm64)
-        if apt_try chromium; then
-            install_chromium_proot_wrapper
-            printf '[WORKSUITE] Native ARM64 Chromium installed + /usr/local/bin & /usr/local/share overrides active\n'
-        else
-            printf '[WORKSUITE:WARN] chromium unavailable; trying firefox-esr + falkon\n'
-            apt_try firefox-esr || true
-            if apt_try falkon; then install_falkon_proot_wrapper; fi
-        fi
-        ;;
-    ubuntu_lts|ubuntu_rolling)
-        # Ubuntu's default chromium-browser is a Snap stub (blocked by nosnap.pref).
-        # Install native ARM64 Falkon (QtWebEngine Chromium) + native Mozilla APT Firefox (.deb, pin 1000).
-        if apt_try falkon; then
-            install_falkon_proot_wrapper
-            printf '[WORKSUITE] Native ARM64 Falkon (Chromium engine) installed + QTWEBENGINE sandbox wrapper active\n'
-        fi
-        install_mozilla_firefox_apt_ubuntu || printf '[WORKSUITE:WARN] Mozilla APT unreachable; Falkon ready\n'
-        ;;
-    *)
-        if apt_try chromium; then
-            install_chromium_proot_wrapper
-        elif apt_try falkon; then
-            install_falkon_proot_wrapper
-        fi
-        ;;
-esac
-apt-get clean 2>/dev/null || true
+    log_stage "3/5" "Installing distro-native Web Browser with upgrade-proof PRoot wrappers (${DISTRO_ID})"
+    case "$DISTRO_ID" in
+        devuan_excalibur|debian_trixie|debian_testing|kali_arm64)
+            if apt_try chromium; then
+                install_chromium_proot_wrapper
+                printf '[WORKSUITE] Native ARM64 Chromium installed + /usr/local/bin & /usr/local/share overrides active\n'
+            else
+                printf '[WORKSUITE:WARN] chromium unavailable; trying firefox-esr + falkon\n'
+                apt_try firefox-esr || true
+                if apt_try falkon; then install_falkon_proot_wrapper; fi
+            fi
+            ;;
+        ubuntu_lts|ubuntu_rolling)
+            # Ubuntu's default chromium-browser is a Snap stub (blocked by nosnap.pref).
+            # Install native ARM64 Falkon (QtWebEngine Chromium) + native Mozilla APT Firefox (.deb, pin 1000).
+            if apt_try falkon; then
+                install_falkon_proot_wrapper
+                printf '[WORKSUITE] Native ARM64 Falkon (Chromium engine) installed + QTWEBENGINE sandbox wrapper active\n'
+            fi
+            install_mozilla_firefox_apt_ubuntu || printf '[WORKSUITE:WARN] Mozilla APT unreachable; Falkon ready\n'
+            ;;
+        *)
+            if apt_try chromium; then
+                install_chromium_proot_wrapper
+            elif apt_try falkon; then
+                install_falkon_proot_wrapper
+            fi
+            ;;
+    esac
+    apt-get clean 2>/dev/null || true
 
-log_stage "4/5" "Installing LibreOffice Suite (Writer, Calc, Impress) matched to ${DE_FLAVOR}"
-case "$DE_FLAVOR" in
-    lxqt)
-        apt_try libreoffice-writer libreoffice-calc libreoffice-impress libreoffice-qt6 \
-            || apt_try libreoffice-writer libreoffice-calc libreoffice-impress libreoffice-gtk3
-        ;;
-    *)
-        apt_try libreoffice-writer libreoffice-calc libreoffice-impress libreoffice-gtk3 \
-            || apt_try libreoffice-writer libreoffice-calc libreoffice-impress
-        ;;
-esac
-apt-get clean 2>/dev/null || true
+    log_stage "4/5" "Installing LibreOffice Suite (Writer, Calc, Impress) matched to ${DE_FLAVOR}"
+    case "$DE_FLAVOR" in
+        lxqt)
+            apt_try libreoffice-writer libreoffice-calc libreoffice-impress libreoffice-qt6 \
+                || apt_try libreoffice-writer libreoffice-calc libreoffice-impress libreoffice-gtk3
+            ;;
+        *)
+            apt_try libreoffice-writer libreoffice-calc libreoffice-impress libreoffice-gtk3 \
+                || apt_try libreoffice-writer libreoffice-calc libreoffice-impress
+            ;;
+    esac
+    apt-get clean 2>/dev/null || true
 
-log_stage "5/5" "Installing PDF, Graphics, Media & Archive tools (Evince/Qpdfview, GIMP, VLC)"
-case "$DE_FLAVOR" in
-    lxqt)
-        apt_try qpdfview gimp vlc xarchiver || apt_try gimp vlc || true
-        ;;
-    *)
-        apt_try evince gimp vlc file-roller || apt_try evince gimp vlc || true
-        ;;
-esac
-apt-get clean 2>/dev/null || true
+    log_stage "5/5" "Installing PDF, Graphics, Media & Archive tools (Evince/Qpdfview, GIMP, VLC)"
+    case "$DE_FLAVOR" in
+        lxqt)
+            apt_try qpdfview gimp vlc xarchiver || apt_try gimp vlc || true
+            ;;
+        *)
+            apt_try evince gimp vlc file-roller || apt_try evince gimp vlc || true
+            ;;
+    esac
+    apt-get clean 2>/dev/null || true
+
+elif [ "$PKG_MGR" = "apk" ]; then
+    log_stage "1/5" "Refreshing Alpine APK repositories (${DISTRO_ID})"
+    apk update
+
+    log_stage "2/5" "Installing Terminal & Dev CLI (tmux, htop, neovim, geany, git, build-base)"
+    apk add --no-cache tmux htop ripgrep git neovim geany unzip p7zip build-base || \
+        apk add --no-cache tmux htop git neovim geany unzip || true
+
+    log_stage "3/5" "Installing Web Browser with PRoot wrappers (Firefox / Chromium)"
+    if apk add --no-cache firefox; then
+        printf '[WORKSUITE] Installed Alpine native Firefox\n'
+    elif apk add --no-cache chromium; then
+        install_chromium_proot_wrapper
+    fi
+    write_browser_profile_env
+
+    log_stage "4/5" "Installing LibreOffice Suite"
+    apk add --no-cache libreoffice-writer libreoffice-calc libreoffice-impress || \
+        apk add --no-cache libreoffice || true
+
+    log_stage "5/5" "Installing PDF, Graphics & Media tools (Evince, GIMP, VLC)"
+    apk add --no-cache evince gimp vlc || apk add --no-cache gimp || true
+
+elif [ "$PKG_MGR" = "xbps" ]; then
+    log_stage "1/5" "Synchronizing Void XBPS repositories (${DISTRO_ID})"
+    xbps-install -Sy
+
+    log_stage "2/5" "Installing Terminal & Dev CLI (tmux, htop, btop, neovim, geany, git)"
+    xbps-install -y tmux htop btop ripgrep git neovim geany unzip p7zip base-devel || \
+        xbps-install -y tmux htop git neovim geany unzip || true
+
+    log_stage "3/5" "Installing Web Browser with PRoot wrappers (Firefox / Falkon)"
+    if xbps-install -y firefox; then
+        printf '[WORKSUITE] Installed Void native Firefox\n'
+    elif xbps-install -y falkon; then
+        install_falkon_proot_wrapper
+    fi
+    write_browser_profile_env
+
+    log_stage "4/5" "Installing LibreOffice Suite"
+    xbps-install -y libreoffice-writer libreoffice-calc libreoffice-impress || \
+        xbps-install -y libreoffice || true
+
+    log_stage "5/5" "Installing PDF, Graphics & Media tools (Evince, GIMP, VLC)"
+    xbps-install -y evince gimp vlc || xbps-install -y gimp || true
+
+elif [ "$PKG_MGR" = "pacman" ]; then
+    log_stage "1/5" "Refreshing Arch Linux ARM pacman databases (${DISTRO_ID})"
+    pacman -Sy --noconfirm
+
+    log_stage "2/5" "Installing Terminal & Dev CLI (tmux, htop, btop, neovim, geany, git)"
+    pacman -S --noconfirm --needed tmux htop btop ripgrep git neovim geany unzip p7zip base-devel || \
+        pacman -S --noconfirm --needed tmux htop git neovim geany unzip || true
+
+    log_stage "3/5" "Installing Web Browser with PRoot wrappers (Firefox / Chromium)"
+    if pacman -S --noconfirm --needed firefox; then
+        printf '[WORKSUITE] Installed Arch ARM Firefox\n'
+    elif pacman -S --noconfirm --needed chromium; then
+        install_chromium_proot_wrapper
+    fi
+    write_browser_profile_env
+
+    log_stage "4/5" "Installing LibreOffice Suite"
+    pacman -S --noconfirm --needed libreoffice-fresh || \
+        pacman -S --noconfirm --needed libreoffice-still || true
+
+    log_stage "5/5" "Installing PDF, Graphics & Media tools (Evince, GIMP, VLC)"
+    pacman -S --noconfirm --needed evince gimp vlc || pacman -S --noconfirm --needed gimp || true
+
+elif [ "$PKG_MGR" = "dnf" ]; then
+    log_stage "1/5" "Refreshing DNF metadata (${DISTRO_ID})"
+    dnf makecache -y || true
+
+    log_stage "2/5" "Installing Terminal & Dev CLI (tmux, htop, neovim, geany, git)"
+    dnf install -y --setopt=install_weak_deps=False tmux htop ripgrep git neovim geany unzip gcc make || \
+        dnf install -y --setopt=install_weak_deps=False tmux htop git neovim unzip || true
+
+    log_stage "3/5" "Installing Web Browser with PRoot wrappers (Firefox / Falkon)"
+    if dnf install -y --setopt=install_weak_deps=False firefox; then
+        printf '[WORKSUITE] Installed native Firefox (DNF)\n'
+    elif dnf install -y --setopt=install_weak_deps=False falkon; then
+        install_falkon_proot_wrapper
+    fi
+    write_browser_profile_env
+
+    log_stage "4/5" "Installing LibreOffice Suite"
+    dnf install -y --setopt=install_weak_deps=False libreoffice-writer libreoffice-calc libreoffice-impress || true
+
+    log_stage "5/5" "Installing PDF, Graphics & Media tools (Evince, GIMP)"
+    dnf install -y --setopt=install_weak_deps=False evince gimp || true
+
+elif [ "$PKG_MGR" = "zypper" ]; then
+    log_stage "1/5" "Refreshing openSUSE Zypper repositories (${DISTRO_ID})"
+    zypper --non-interactive refresh || true
+
+    log_stage "2/5" "Installing Terminal & Dev CLI (tmux, htop, neovim, geany, git)"
+    zypper --non-interactive install --no-recommends tmux htop ripgrep git neovim geany unzip gcc make || \
+        zypper --non-interactive install --no-recommends tmux htop git neovim unzip || true
+
+    log_stage "3/5" "Installing Web Browser with PRoot wrappers (MozillaFirefox / Chromium)"
+    if zypper --non-interactive install --no-recommends MozillaFirefox; then
+        printf '[WORKSUITE] Installed openSUSE native Firefox\n'
+    elif zypper --non-interactive install --no-recommends chromium; then
+        install_chromium_proot_wrapper
+    fi
+    write_browser_profile_env
+
+    log_stage "4/5" "Installing LibreOffice Suite"
+    zypper --non-interactive install --no-recommends libreoffice-writer libreoffice-calc libreoffice-impress || true
+
+    log_stage "5/5" "Installing PDF, Graphics & Media tools (Evince, GIMP, VLC)"
+    zypper --non-interactive install --no-recommends evince gimp vlc || \
+        zypper --non-interactive install --no-recommends gimp || true
+
+else
+    printf '[WORKSUITE:ERR] Unsupported package manager inside %s\n' "$DISTRO_ID"
+    exit 1
+fi
 
 # Refresh XDG application menus & icon caches
 update-desktop-database /usr/local/share/applications 2>/dev/null || true
 update-desktop-database /usr/share/applications 2>/dev/null || true
 gtk-update-icon-cache -f /usr/share/icons/hicolor 2>/dev/null || true
 
-printf '\n[ENTROPIC:COMPLETE] Workstation Suite installed cleanly for %s (%s)\n' "$DISTRO_ID" "$DE_FLAVOR"
+printf '\n[ENTROPIC:COMPLETE] Workstation Suite installed cleanly for %s (%s via %s)\n' "$DISTRO_ID" "$DE_FLAVOR" "$PKG_MGR"

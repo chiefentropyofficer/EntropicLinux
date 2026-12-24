@@ -2548,6 +2548,8 @@ static void jni_nativeSwitchSocket(JNIEnv *env, jclass clazz, jlong handle, jstr
         ctx->pending_sock_path[sizeof(ctx->pending_sock_path) - 1] = '\0';
         ctx->in_head = 0;
         ctx->in_tail = 0;
+        ctx->has_pending_move = false;
+        ctx->last_move_send_ns = 0ull;
         atomic_store_explicit(&ctx->latest_seq, 0ull, memory_order_release);
         atomic_store_explicit(&ctx->switch_requested, true, memory_order_release);
         changed = true;

@@ -347,6 +347,14 @@ class DesktopActivity : AppCompatActivity() {
         if (!extra.isNullOrBlank()) return LaunchMode.fromWire(extra)
         val def = catalog.findById(distroId)
         val cfg = prefs.getDistroConfig(distroId, def?.defaultDe ?: DesktopFlavor.XFCE)
+        val effectiveDriver = if (cfg.displayDriver != com.entropic.linux.data.DisplayDriver.AUTO) {
+            cfg.displayDriver
+        } else {
+            cfg.latchedDisplayDriver ?: com.entropic.linux.data.DisplayDriver.X11_ZINK_HWC
+        }
+        if (effectiveDriver == com.entropic.linux.data.DisplayDriver.WEBVIEW_FLOOR) {
+            return LaunchMode.HEADLESS_WEB
+        }
         val caps = HardwareProbe(this).probe()
         return if (!caps.canRunGui) LaunchMode.HEADLESS_WEB else cfg.launchMode
     }

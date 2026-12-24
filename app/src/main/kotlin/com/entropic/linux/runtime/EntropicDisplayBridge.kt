@@ -53,6 +53,10 @@ class EntropicDisplayBridge(private val context: Context) {
     @Volatile private var currentHz: Int = 60
     @Volatile private var targetDistroId: String? = null
     @Volatile private var useWayland: Boolean = false
+    private var attachedSurface: Surface? = null
+    private var attachedSurfaceControl: Any? = null
+    private var attachedWidth: Int = 0
+    private var attachedHeight: Int = 0
 
     private fun activeRuntimeDir(): File {
         val id = targetDistroId
@@ -90,11 +94,22 @@ class EntropicDisplayBridge(private val context: Context) {
                     if (prevWl) EntropicWlNative.nativeDestroy(oldH) else EntropicHwcNative.nativeDestroy(oldH)
                 }
                 useWayland = wantWl
-                nativeHandle = if (wantWl) {
+                val newH = if (wantWl) {
                     EntropicWlNative.nativeCreate(socketFile.absolutePath, currentHz)
                 } else if (EntropicHwcNative.ensureLoaded()) {
                     EntropicHwcNative.nativeCreate(socketFile.absolutePath, currentHz)
                 } else 0L
+                nativeHandle = newH
+                val surf = attachedSurface
+                if (newH != 0L && surf != null && surf.isValid) {
+                    val w = attachedWidth.coerceAtLeast(1)
+                    val h = attachedHeight.coerceAtLeast(1)
+                    if (wantWl) {
+                        EntropicWlNative.nativeAttachSurface(newH, surf, attachedSurfaceControl, w, h, currentHz)
+                    } else {
+                        EntropicHwcNative.nativeAttachSurface(newH, surf, attachedSurfaceControl, w, h, currentHz)
+                    }
+                }
             }
             return
         }
@@ -128,6 +143,8 @@ class EntropicDisplayBridge(private val context: Context) {
         handleLock.write {
             val h = nativeHandle
             nativeHandle = 0L
+            attachedSurface = null
+            attachedSurfaceControl = null
             if (h != 0L) {
                 if (useWayland) EntropicWlNative.nativeDestroy(h) else EntropicHwcNative.nativeDestroy(h)
             }
@@ -137,33 +154,41 @@ class EntropicDisplayBridge(private val context: Context) {
     fun attachSurface(surface: Surface, surfaceControl: Any?, width: Int, height: Int, refreshHz: Int): Int {
         currentHz = refreshHz.coerceIn(30, 240)
         if (nativeHandle == 0L) start(currentHz)
-        return handleLock.read {
+        return handleLock.write {
+            attachedSurface = surface
+            attachedSurfaceControl = surfaceControl
+            attachedWidth = width.coerceAtLeast(1)
+            attachedHeight = height.coerceAtLeast(1)
             val h = nativeHandle
-            if (h == 0L) return@read EntropicHwcNative.HWC_MODE_DETACHED
+            if (h == 0L) return@write EntropicHwcNative.HWC_MODE_DETACHED
             if (useWayland) {
-                EntropicWlNative.nativeAttachSurface(h, surface, surfaceControl, width.coerceAtLeast(1), height.coerceAtLeast(1), currentHz)
+                EntropicWlNative.nativeAttachSurface(h, surface, surfaceControl, attachedWidth, attachedHeight, currentHz)
             } else {
-                EntropicHwcNative.nativeAttachSurface(h, surface, surfaceControl, width.coerceAtLeast(1), height.coerceAtLeast(1), currentHz)
+                EntropicHwcNative.nativeAttachSurface(h, surface, surfaceControl, attachedWidth, attachedHeight, currentHz)
             }
         }
     }
 
     fun resizeSurface(width: Int, height: Int, refreshHz: Int = currentHz) {
         currentHz = refreshHz.coerceIn(30, 240)
-        handleLock.read {
+        handleLock.write {
+            attachedWidth = width.coerceAtLeast(1)
+            attachedHeight = height.coerceAtLeast(1)
             val h = nativeHandle
             if (h != 0L) {
                 if (useWayland) {
-                    EntropicWlNative.nativeResizeSurface(h, width.coerceAtLeast(1), height.coerceAtLeast(1), currentHz)
+                    EntropicWlNative.nativeResizeSurface(h, attachedWidth, attachedHeight, currentHz)
                 } else {
-                    EntropicHwcNative.nativeResizeSurface(h, width.coerceAtLeast(1), height.coerceAtLeast(1), currentHz)
+                    EntropicHwcNative.nativeResizeSurface(h, attachedWidth, attachedHeight, currentHz)
                 }
             }
         }
     }
 
     fun detachSurface() {
-        handleLock.read {
+        handleLock.write {
+            attachedSurface = null
+            attachedSurfaceControl = null
             val h = nativeHandle
             if (h != 0L) {
                 if (useWayland) EntropicWlNative.nativeDetachSurface(h) else EntropicHwcNative.nativeDetachSurface(h)

@@ -220,6 +220,7 @@ typedef enum {
     OBJ_REGION,
     OBJ_CALLBACK,
     OBJ_XDG_WM_BASE,
+    OBJ_XDG_POSITIONER,
     OBJ_XDG_SURFACE,
     OBJ_XDG_TOPLEVEL,
     OBJ_XDG_POPUP,
@@ -279,6 +280,7 @@ typedef struct {
     uint32_t obj_id;
     uint32_t xdg_surf_id;
     uint32_t xdg_toplevel_id;
+    uint32_t xdg_popup_id;
     uint32_t layer_surf_id;
     int32_t  pending_buf_idx;
     int32_t  committed_buf_idx;
@@ -300,6 +302,7 @@ typedef struct WlClient {
     int            rx_fd_head;
     int            rx_fd_tail;
     uint32_t       next_serial;
+    uint32_t       next_server_id;
 
     WlObj          objs[WL_MAX_OBJECTS];
     WlShmPool      pools[WL_MAX_SHM_POOLS];
@@ -357,6 +360,7 @@ typedef struct {
     int32_t            ptr_x;
     int32_t            ptr_y;
     uint32_t           kbd_mods;
+    uint32_t           kbd_mods_locked;
     bool               pending_resize_notify;
     bool               pending_pause_notify;
 
@@ -577,90 +581,241 @@ static bool wl_ensure_ahb_locked(EntropicWlCtx *ctx, uint32_t w, uint32_t h) {
     return true;
 }
 
-static void wl_neon_bgrx_to_rgbx(uint8_t *dst, uint32_t dst_stride, const uint8_t *src, uint32_t src_stride, uint32_t w, uint32_t h) {
-    static const uint8_t k_swiz[16] = { 2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15 };
-    uint8x16_t tbl = vld1q_u8(k_swiz);
-    uint8x16_t aff = vreinterpretq_u8_u32(vdupq_n_u32(0xFF000000u));
-    for (uint32_t y = 0; y < h; y++) {
-        const uint8_t *s = src + (size_t)y * src_stride;
-        uint8_t *d = dst + (size_t)y * dst_stride;
-        uint32_t x = 0;
-        for (; x + 16u <= w; x += 16u) {
-            uint8x16_t v0 = vld1q_u8(s);
-            uint8x16_t v1 = vld1q_u8(s + 16);
-            uint8x16_t v2 = vld1q_u8(s + 32);
-            uint8x16_t v3 = vld1q_u8(s + 48);
-            vst1q_u8(d,      vorrq_u8(vqtbl1q_u8(v0, tbl), aff));
-            vst1q_u8(d + 16, vorrq_u8(vqtbl1q_u8(v1, tbl), aff));
-            vst1q_u8(d + 32, vorrq_u8(vqtbl1q_u8(v2, tbl), aff));
-            vst1q_u8(d + 48, vorrq_u8(vqtbl1q_u8(v3, tbl), aff));
-            s += 64; d += 64;
+static void wl_neon_blit_rect(
+    uint8_t *dst_base, uint32_t dst_stride, uint32_t dst_w, uint32_t dst_h,
+    const uint8_t *src_base, uint32_t src_stride, uint32_t src_w, uint32_t src_h,
+    int32_t dx, int32_t dy, bool alpha_blend
+) {
+    if (!dst_base || !src_base || src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0) return;
+
+    int32_t x0 = dx;
+    int32_t y0 = dy;
+    int32_t sx0 = 0;
+    int32_t sy0 = 0;
+    int32_t bw = (int32_t)src_w;
+    int32_t bh = (int32_t)src_h;
+
+    if (x0 < 0) { sx0 = -x0; bw += x0; x0 = 0; }
+    if (y0 < 0) { sy0 = -y0; bh += y0; y0 = 0; }
+    if (x0 + bw > (int32_t)dst_w) bw = (int32_t)dst_w - x0;
+    if (y0 + bh > (int32_t)dst_h) bh = (int32_t)dst_h - y0;
+    if (bw <= 0 || bh <= 0) return;
+
+    uint32_t cw = (uint32_t)bw;
+    uint32_t ch = (uint32_t)bh;
+
+    if (!alpha_blend) {
+        static const uint8_t k_swiz[16] = { 2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15 };
+        uint8x16_t tbl = vld1q_u8(k_swiz);
+        uint8x16_t aff = vreinterpretq_u8_u32(vdupq_n_u32(0xFF000000u));
+        for (uint32_t y = 0; y < ch; y++) {
+            const uint8_t *s = src_base + (size_t)(sy0 + (int32_t)y) * src_stride + (size_t)sx0 * 4u;
+            uint8_t *d = dst_base + (size_t)(y0 + (int32_t)y) * dst_stride + (size_t)x0 * 4u;
+            uint32_t x = 0;
+            for (; x + 16u <= cw; x += 16u) {
+                uint8x16_t v0 = vld1q_u8(s);
+                uint8x16_t v1 = vld1q_u8(s + 16);
+                uint8x16_t v2 = vld1q_u8(s + 32);
+                uint8x16_t v3 = vld1q_u8(s + 48);
+                vst1q_u8(d,      vorrq_u8(vqtbl1q_u8(v0, tbl), aff));
+                vst1q_u8(d + 16, vorrq_u8(vqtbl1q_u8(v1, tbl), aff));
+                vst1q_u8(d + 32, vorrq_u8(vqtbl1q_u8(v2, tbl), aff));
+                vst1q_u8(d + 48, vorrq_u8(vqtbl1q_u8(v3, tbl), aff));
+                s += 64; d += 64;
+            }
+            for (; x < cw; x++) {
+                d[0] = s[2]; d[1] = s[1]; d[2] = s[0]; d[3] = 0xFFu;
+                s += 4; d += 4;
+            }
         }
-        for (; x < w; x++) {
-            d[0] = s[2]; d[1] = s[1]; d[2] = s[0]; d[3] = 0xFFu;
-            s += 4; d += 4;
+    } else {
+        /* Premultiplied ARGB8888 (BGRA little-endian) SrcOver onto opaque RGBA destination */
+        for (uint32_t y = 0; y < ch; y++) {
+            const uint8_t *s = src_base + (size_t)(sy0 + (int32_t)y) * src_stride + (size_t)sx0 * 4u;
+            uint8_t *d = dst_base + (size_t)(y0 + (int32_t)y) * dst_stride + (size_t)x0 * 4u;
+            for (uint32_t x = 0; x < cw; x++) {
+                uint32_t sa = s[3];
+                if (sa == 255u) {
+                    d[0] = s[2]; d[1] = s[1]; d[2] = s[0]; d[3] = 0xFFu;
+                } else if (sa > 0u) {
+                    uint32_t inv = 255u - sa;
+                    uint32_t r = (uint32_t)s[2] + (((uint32_t)d[0] * inv + 127u) / 255u);
+                    uint32_t g = (uint32_t)s[1] + (((uint32_t)d[1] * inv + 127u) / 255u);
+                    uint32_t b = (uint32_t)s[0] + (((uint32_t)d[2] * inv + 127u) / 255u);
+                    d[0] = (uint8_t)(r > 255u ? 255u : r);
+                    d[1] = (uint8_t)(g > 255u ? 255u : g);
+                    d[2] = (uint8_t)(b > 255u ? 255u : b);
+                    d[3] = 0xFFu;
+                }
+                s += 4; d += 4;
+            }
         }
     }
 }
 
-static void wl_present_buffer_locked(EntropicWlCtx *ctx, WlClient *c, WlBuffer *buf) {
-    if (!buf || !buf->in_use || buf->width <= 0 || buf->height <= 0) return;
+static void wl_fill_obsidian(uint8_t *dst_base, uint32_t dst_stride, uint32_t w, uint32_t h) {
+    /* Flat matte-obsidian #0B0F14 -> R=0x0B, G=0x0F, B=0x14, A=0xFF */
+    uint32x4_t px = vdupq_n_u32(0xFF140F0Bu);
+    for (uint32_t y = 0; y < h; y++) {
+        uint8_t *row = dst_base + (size_t)y * dst_stride;
+        uint32_t x = 0;
+        for (; x + 4u <= w; x += 4u) {
+            vst1q_u32((uint32_t *)(row + x * 4u), px);
+        }
+        for (; x < w; x++) {
+            row[x * 4u + 0] = 0x0Bu;
+            row[x * 4u + 1] = 0x0Fu;
+            row[x * 4u + 2] = 0x14u;
+            row[x * 4u + 3] = 0xFFu;
+        }
+    }
+}
+
+static bool wl_composite_into_target_locked(
+    EntropicWlCtx *ctx, uint8_t *dst_vaddr, uint32_t dst_stride, uint32_t dst_w, uint32_t dst_h,
+    bool *out_used_dmabuf
+) {
+    *out_used_dmabuf = false;
+    bool any_drawn = false;
+
+    /* Count mapped surfaces to skip clear when a single full-canvas opaque surface covers everything */
+    int mapped_count = 0;
+    bool single_covers = false;
+    for (int ci = 0; ci < WL_MAX_CLIENTS; ci++) {
+        WlClient *c = &ctx->clients[ci];
+        if (!c->active) continue;
+        for (int si = 0; si < WL_MAX_SURFACES; si++) {
+            WlSurface *s = &c->surfaces[si];
+            if (!s->in_use || !s->mapped || s->committed_buf_idx < 0 || s->committed_buf_idx >= WL_MAX_BUFFERS) continue;
+            WlBuffer *b = &c->buffers[s->committed_buf_idx];
+            if (!b->in_use || b->width <= 0 || b->height <= 0) continue;
+            mapped_count++;
+            if (mapped_count == 1 && s->layer_surf_id == 0 && s->xdg_popup_id == 0 &&
+                s->x == 0 && s->y == 0 && (uint32_t)b->width >= dst_w && (uint32_t)b->height >= dst_h) {
+                single_covers = true;
+            }
+        }
+    }
+    if (mapped_count == 0) return false;
+    if (!single_covers || mapped_count > 1) {
+        wl_fill_obsidian(dst_vaddr, dst_stride, dst_w, dst_h);
+    }
+
+    /* Z-order passes: 0 = toplevel/base windows, 1 = layer-shell panels/bars, 2 = xdg_popup menus */
+    for (int pass = 0; pass < 3; pass++) {
+        for (int ci = 0; ci < WL_MAX_CLIENTS; ci++) {
+            WlClient *c = &ctx->clients[ci];
+            if (!c->active) continue;
+            for (int si = 0; si < WL_MAX_SURFACES; si++) {
+                WlSurface *s = &c->surfaces[si];
+                if (!s->in_use || !s->mapped || s->committed_buf_idx < 0 || s->committed_buf_idx >= WL_MAX_BUFFERS) continue;
+                int role_pass = (s->xdg_popup_id != 0) ? 2 : (s->layer_surf_id != 0) ? 1 : 0;
+                if (role_pass != pass) continue;
+
+                WlBuffer *buf = &c->buffers[s->committed_buf_idx];
+                if (!buf->in_use || buf->width <= 0 || buf->height <= 0 || buf->stride <= 0) continue;
+
+                const uint8_t *src_ptr = NULL;
+                void *dmabuf_map = NULL;
+                size_t dmabuf_map_len = 0;
+                uint32_t src_stride = (uint32_t)buf->stride;
+
+                if (!buf->is_dmabuf) {
+                    if (buf->pool_idx < 0 || buf->pool_idx >= WL_MAX_SHM_POOLS) continue;
+                    WlShmPool *pool = &c->pools[buf->pool_idx];
+                    if (!pool->in_use || !pool->base) continue;
+                    size_t need = (size_t)buf->offset + (size_t)src_stride * (size_t)buf->height;
+                    if (need > pool->size) continue;
+                    src_ptr = (const uint8_t *)pool->base + buf->offset;
+                } else {
+                    if (buf->dmabuf_fd < 0) continue;
+                    dmabuf_map_len = (size_t)buf->offset + (size_t)src_stride * (size_t)buf->height;
+                    dmabuf_map = mmap(NULL, dmabuf_map_len, PROT_READ, MAP_SHARED, buf->dmabuf_fd, 0);
+                    if (dmabuf_map == MAP_FAILED) continue;
+                    src_ptr = (const uint8_t *)dmabuf_map + buf->offset;
+                    *out_used_dmabuf = true;
+                }
+
+                bool has_alpha = (pass > 0) &&
+                    (buf->format == WL_SHM_FMT_ARGB8888 || buf->format == DRM_FORMAT_ARGB8888);
+                wl_neon_blit_rect(
+                    dst_vaddr, dst_stride, dst_w, dst_h,
+                    src_ptr, src_stride, (uint32_t)buf->width, (uint32_t)buf->height,
+                    s->x, s->y, has_alpha
+                );
+                any_drawn = true;
+
+                if (dmabuf_map && dmabuf_map != MAP_FAILED) {
+                    munmap(dmabuf_map, dmabuf_map_len);
+                }
+            }
+        }
+    }
+    return any_drawn;
+}
+
+static void wl_composite_scene_locked(EntropicWlCtx *ctx) {
     if (atomic_load_explicit(&ctx->paused, memory_order_relaxed)) return;
     if (!ctx->desktop_sc && !ctx->anw) return;
 
-    const uint8_t *src_ptr = NULL;
-    void *dmabuf_map = NULL;
-    size_t dmabuf_map_len = 0;
-    uint32_t src_stride = (uint32_t)buf->stride;
-
-    if (!buf->is_dmabuf) {
-        if (buf->pool_idx < 0 || buf->pool_idx >= WL_MAX_SHM_POOLS) return;
-        WlShmPool *pool = &c->pools[buf->pool_idx];
-        if (!pool->in_use || !pool->base) return;
-        size_t need = (size_t)buf->offset + (size_t)src_stride * (size_t)buf->height;
-        if (need > pool->size) return;
-        src_ptr = (const uint8_t *)pool->base + buf->offset;
-        atomic_store_explicit(&ctx->transport_mode, 1 /* SHM */, memory_order_relaxed);
-    } else {
-        if (buf->dmabuf_fd < 0) return;
-        dmabuf_map_len = (size_t)buf->offset + (size_t)src_stride * (size_t)buf->height;
-        dmabuf_map = mmap(NULL, dmabuf_map_len, PROT_READ, MAP_SHARED, buf->dmabuf_fd, 0);
-        if (dmabuf_map == MAP_FAILED) return;
-        src_ptr = (const uint8_t *)dmabuf_map + buf->offset;
-        atomic_store_explicit(&ctx->transport_mode, 2 /* DMABUF */, memory_order_relaxed);
+    /* Determine composite canvas size: use surface_w x surface_h when multi-surface, else match sole surface */
+    uint32_t mapped_count = 0;
+    uint32_t sole_w = 0, sole_h = 0;
+    for (int ci = 0; ci < WL_MAX_CLIENTS; ci++) {
+        WlClient *c = &ctx->clients[ci];
+        if (!c->active) continue;
+        for (int si = 0; si < WL_MAX_SURFACES; si++) {
+            WlSurface *s = &c->surfaces[si];
+            if (s->in_use && s->mapped && s->w > 0 && s->h > 0) {
+                mapped_count++;
+                if (mapped_count == 1) { sole_w = (uint32_t)s->w; sole_h = (uint32_t)s->h; }
+            }
+        }
     }
+    if (mapped_count == 0) return;
 
-    uint32_t w = (uint32_t)buf->width;
-    uint32_t h = (uint32_t)buf->height;
+    uint32_t w = (mapped_count == 1 && sole_w > 0 && sole_h > 0)
+        ? sole_w
+        : ((ctx->surface_w > 0) ? (uint32_t)ctx->surface_w : sole_w);
+    uint32_t h = (mapped_count == 1 && sole_w > 0 && sole_h > 0)
+        ? sole_h
+        : ((ctx->surface_h > 0) ? (uint32_t)ctx->surface_h : sole_h);
+    if (w == 0 || h == 0) return;
+
     ctx->fb_w = w;
     ctx->fb_h = h;
 
+    bool used_dmabuf = false;
     if (ctx->desktop_sc && wl_ensure_ahb_locked(ctx, w, h)) {
         int slot = (ctx->active_slot + 1) % WL_AHB_SLOTS;
         AHardwareBuffer *ahb = ctx->ahb[slot];
         void *dst_vaddr = NULL;
         if (AHardwareBuffer_lock(ahb, AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN, -1, NULL, &dst_vaddr) == 0 && dst_vaddr) {
-            wl_neon_bgrx_to_rgbx((uint8_t *)dst_vaddr, ctx->ahb_stride[slot] * 4u, src_ptr, src_stride, w, h);
+            bool ok = wl_composite_into_target_locked(ctx, (uint8_t *)dst_vaddr, ctx->ahb_stride[slot] * 4u, w, h, &used_dmabuf);
             int fence = -1;
             AHardwareBuffer_unlock(ahb, &fence);
+            if (ok) {
+                ARect src_rect = { 0, 0, (int32_t)w, (int32_t)h };
+                int32_t sw = (ctx->surface_w > 0) ? ctx->surface_w : (int32_t)w;
+                int32_t sh = (ctx->surface_h > 0) ? ctx->surface_h : (int32_t)h;
+                ARect dst_rect = { 0, 0, sw, sh };
 
-            ARect src_rect = { 0, 0, (int32_t)w, (int32_t)h };
-            int32_t sw = (ctx->surface_w > 0) ? ctx->surface_w : (int32_t)w;
-            int32_t sh = (ctx->surface_h > 0) ? ctx->surface_h : (int32_t)h;
-            ARect dst_rect = { 0, 0, sw, sh };
+                ASurfaceTransaction *tx = ASurfaceTransaction_create();
+                ASurfaceTransaction_setBuffer(tx, ctx->desktop_sc, ahb, fence);
+                ASurfaceTransaction_setBufferTransparency(tx, ctx->desktop_sc, ASURFACE_TRANSACTION_TRANSPARENCY_OPAQUE);
+                ASurfaceTransaction_setDamageRegion(tx, ctx->desktop_sc, NULL, 0);
+                ASurfaceTransaction_setGeometry(tx, ctx->desktop_sc, &src_rect, &dst_rect, 0);
+                ASurfaceTransaction_setVisibility(tx, ctx->desktop_sc, ASURFACE_TRANSACTION_VISIBILITY_SHOW);
+                ASurfaceTransaction_apply(tx);
+                ASurfaceTransaction_delete(tx);
 
-            ASurfaceTransaction *tx = ASurfaceTransaction_create();
-            ASurfaceTransaction_setBuffer(tx, ctx->desktop_sc, ahb, fence);
-            ASurfaceTransaction_setBufferTransparency(tx, ctx->desktop_sc, ASURFACE_TRANSACTION_TRANSPARENCY_OPAQUE);
-            ASurfaceTransaction_setDamageRegion(tx, ctx->desktop_sc, NULL, 0);
-            ASurfaceTransaction_setGeometry(tx, ctx->desktop_sc, &src_rect, &dst_rect, 0);
-            ASurfaceTransaction_setVisibility(tx, ctx->desktop_sc, ASURFACE_TRANSACTION_VISIBILITY_SHOW);
-            ASurfaceTransaction_apply(tx);
-            ASurfaceTransaction_delete(tx);
-
-            ctx->active_slot = slot;
-            atomic_store_explicit(&ctx->hwc_mode, buf->is_dmabuf ? HWC_MODE_VK_DMABUF : HWC_MODE_ASURFACE, memory_order_release);
-            atomic_fetch_add_explicit(&ctx->frame_seq, 1ull, memory_order_release);
+                ctx->active_slot = slot;
+                atomic_store_explicit(&ctx->transport_mode, used_dmabuf ? 2 : 1, memory_order_relaxed);
+                atomic_store_explicit(&ctx->hwc_mode, used_dmabuf ? HWC_MODE_VK_DMABUF : HWC_MODE_ASURFACE, memory_order_release);
+                atomic_fetch_add_explicit(&ctx->frame_seq, 1ull, memory_order_release);
+            } else if (fence >= 0) {
+                close(fence);
+            }
         }
     } else if (ctx->anw) {
         ANativeWindow_setBuffersGeometry(ctx->anw, (int32_t)w, (int32_t)h, AHARDWAREBUFFER_FORMAT_R8G8B8X8_UNORM);
@@ -668,15 +823,14 @@ static void wl_present_buffer_locked(EntropicWlCtx *ctx, WlClient *c, WlBuffer *
         if (ANativeWindow_lock(ctx->anw, &nb, NULL) == 0 && nb.bits) {
             uint32_t cw = (w < (uint32_t)nb.width) ? w : (uint32_t)nb.width;
             uint32_t ch = (h < (uint32_t)nb.height) ? h : (uint32_t)nb.height;
-            wl_neon_bgrx_to_rgbx((uint8_t *)nb.bits, (uint32_t)nb.stride * 4u, src_ptr, src_stride, cw, ch);
+            bool ok = wl_composite_into_target_locked(ctx, (uint8_t *)nb.bits, (uint32_t)nb.stride * 4u, cw, ch, &used_dmabuf);
             ANativeWindow_unlockAndPost(ctx->anw);
-            atomic_store_explicit(&ctx->hwc_mode, HWC_MODE_ANW_DIRECT, memory_order_release);
-            atomic_fetch_add_explicit(&ctx->frame_seq, 1ull, memory_order_release);
+            if (ok) {
+                atomic_store_explicit(&ctx->transport_mode, used_dmabuf ? 2 : 1, memory_order_relaxed);
+                atomic_store_explicit(&ctx->hwc_mode, HWC_MODE_ANW_DIRECT, memory_order_release);
+                atomic_fetch_add_explicit(&ctx->frame_seq, 1ull, memory_order_release);
+            }
         }
-    }
-
-    if (dmabuf_map && dmabuf_map != MAP_FAILED) {
-        munmap(dmabuf_map, dmabuf_map_len);
     }
 }
 
@@ -800,6 +954,8 @@ static void wl_dispatch_packet(EntropicWlCtx *ctx, WlClient *c, uint32_t obj_id,
                     c->surfaces[idx].committed_buf_idx = -1;
                     wl_add_obj(c, args[0], OBJ_SURFACE, idx);
                     c->focused_surf_id = args[0];
+                    c->pointer_entered = false;
+                    c->kbd_entered = false;
                 }
             } else if (op == 1 && nwords >= 1) { /* create_region */
                 wl_add_obj(c, args[0], OBJ_REGION, 0);
@@ -903,6 +1059,36 @@ static void wl_dispatch_packet(EntropicWlCtx *ctx, WlClient *c, uint32_t obj_id,
                 } else if (fd >= 0) {
                     close(fd);
                 }
+            } else if (op == 2 && nwords >= 4) { /* create(w, h, fmt, flags) -> created(new_id) or failed */
+                int bidx = -1;
+                for (int i = 0; i < WL_MAX_BUFFERS; i++) if (!c->buffers[i].in_use) { bidx = i; break; }
+                if (bidx >= 0 && o->aux >= 0 && o->aux < 16 && c->dmabuf_params[o->aux].fd >= 0) {
+                    uint32_t new_id = 0xFF000000u + (++c->next_server_id);
+                    WlBuffer *b = &c->buffers[bidx];
+                    memset(b, 0, sizeof(*b));
+                    b->in_use = true;
+                    b->obj_id = new_id;
+                    b->is_dmabuf = true;
+                    b->pool_idx = -1;
+                    b->dmabuf_fd = c->dmabuf_params[o->aux].fd;
+                    c->dmabuf_params[o->aux].fd = -1;
+                    b->offset = (uint32_t)c->dmabuf_params[o->aux].offset;
+                    b->stride = c->dmabuf_params[o->aux].stride;
+                    b->width = (int32_t)args[0];
+                    b->height = (int32_t)args[1];
+                    b->format = args[2];
+                    if (wl_add_obj(c, new_id, OBJ_BUFFER, bidx)) {
+                        uint32_t cp[1] = { new_id };
+                        wl_send_msg(c, obj_id, 0 /* created */, cp, 1, -1);
+                    } else {
+                        if (b->dmabuf_fd >= 0) close(b->dmabuf_fd);
+                        b->in_use = false;
+                        b->dmabuf_fd = -1;
+                        wl_send_msg(c, obj_id, 1 /* failed */, NULL, 0, -1);
+                    }
+                } else {
+                    wl_send_msg(c, obj_id, 1 /* failed */, NULL, 0, -1);
+                }
             } else if (op == 3 && nwords >= 5) { /* create_immed(buf_id, w, h, fmt, flags) */
                 int bidx = -1;
                 for (int i = 0; i < WL_MAX_BUFFERS; i++) if (!c->buffers[i].in_use) { bidx = i; break; }
@@ -947,15 +1133,37 @@ static void wl_dispatch_packet(EntropicWlCtx *ctx, WlClient *c, uint32_t obj_id,
             {
                 WlSurface *s = &c->surfaces[o->aux];
                 if (op == 0) { /* destroy */
+                    bool was_mapped = s->mapped;
                     s->in_use = false;
+                    s->mapped = false;
+                    s->pending_buf_idx = -1;
+                    s->committed_buf_idx = -1;
+                    if (c->focused_surf_id == obj_id) {
+                        c->focused_surf_id = 0;
+                        c->pointer_entered = false;
+                        c->kbd_entered = false;
+                        for (int si = 0; si < WL_MAX_SURFACES; si++) {
+                            if (c->surfaces[si].in_use && c->surfaces[si].mapped) {
+                                c->focused_surf_id = c->surfaces[si].obj_id;
+                                break;
+                            }
+                        }
+                    }
                     wl_del_obj(c, obj_id);
+                    if (was_mapped) wl_composite_scene_locked(ctx);
                 } else if (op == 1 && nwords >= 3) { /* attach(buf_id, x, y) */
                     uint32_t bid = args[0];
                     if (bid == 0) {
                         s->pending_buf_idx = -1;
                     } else {
                         WlObj *bo = wl_find_obj(c, bid);
-                        if (bo && bo->kind == OBJ_BUFFER) s->pending_buf_idx = bo->aux;
+                        if (bo && bo->kind == OBJ_BUFFER) {
+                            s->pending_buf_idx = bo->aux;
+                            if (s->xdg_popup_id != 0 || s->layer_surf_id != 0) {
+                                s->x += (int32_t)args[1];
+                                s->y += (int32_t)args[2];
+                            }
+                        }
                     }
                 } else if (op == 3 && nwords >= 1) { /* frame(callback_id) */
                     s->pending_cb_id = args[0];
@@ -970,8 +1178,12 @@ static void wl_dispatch_packet(EntropicWlCtx *ctx, WlClient *c, uint32_t obj_id,
                         s->mapped = true;
                         s->w = b->width;
                         s->h = b->height;
-                        wl_present_buffer_locked(ctx, c, b);
+                        wl_composite_scene_locked(ctx);
                         wl_send_msg(c, b->obj_id, 0 /* wl_buffer::release */, NULL, 0, -1);
+                    } else if (s->pending_buf_idx == -1 && s->mapped) {
+                        s->mapped = false;
+                        s->committed_buf_idx = -1;
+                        wl_composite_scene_locked(ctx);
                     }
                     if (s->pending_cb_id != 0) {
                         uint32_t cb = s->pending_cb_id;
@@ -986,7 +1198,9 @@ static void wl_dispatch_packet(EntropicWlCtx *ctx, WlClient *c, uint32_t obj_id,
 
         case OBJ_XDG_WM_BASE:
             if (op == 0) wl_del_obj(c, obj_id);
-            else if (op == 2 && nwords >= 2) { /* get_xdg_surface(id, wl_surface_id) */
+            else if (op == 1 && nwords >= 1) { /* create_positioner(id) */
+                wl_add_obj(c, args[0], OBJ_XDG_POSITIONER, 0);
+            } else if (op == 2 && nwords >= 2) { /* get_xdg_surface(id, wl_surface_id) */
                 WlObj *so = wl_find_obj(c, args[1]);
                 if (so && so->kind == OBJ_SURFACE) {
                     c->surfaces[so->aux].xdg_surf_id = args[0];
@@ -1003,8 +1217,19 @@ static void wl_dispatch_packet(EntropicWlCtx *ctx, WlClient *c, uint32_t obj_id,
                     wl_add_obj(c, args[0], OBJ_XDG_TOPLEVEL, o->aux);
                     wl_send_toplevel_configure(ctx, c, &c->surfaces[o->aux]);
                 }
-            } else if (op == 2 && nwords >= 1) { /* get_popup(id, ...) */
-                wl_add_obj(c, args[0], OBJ_XDG_POPUP, o->aux);
+            } else if (op == 2 && nwords >= 1) { /* get_popup(id, parent, positioner) */
+                if (o->aux >= 0 && o->aux < WL_MAX_SURFACES) {
+                    c->surfaces[o->aux].xdg_popup_id = args[0];
+                    c->surfaces[o->aux].x = ctx->ptr_x;
+                    c->surfaces[o->aux].y = ctx->ptr_y;
+                    wl_add_obj(c, args[0], OBJ_XDG_POPUP, o->aux);
+                    uint32_t pp[4] = { (uint32_t)ctx->ptr_x, (uint32_t)ctx->ptr_y, 240u, 200u };
+                    wl_send_msg(c, args[0], 0 /* xdg_popup::configure */, pp, 4, -1);
+                    uint32_t sp[1] = { ++c->next_serial };
+                    wl_send_msg(c, obj_id, 0 /* xdg_surface::configure */, sp, 1, -1);
+                } else {
+                    wl_add_obj(c, args[0], OBJ_XDG_POPUP, o->aux);
+                }
             }
             break;
 
@@ -1060,6 +1285,7 @@ static void wl_dispatch_packet(EntropicWlCtx *ctx, WlClient *c, uint32_t obj_id,
             else if (op == 1 && nwords >= 1) wl_add_obj(c, args[0], OBJ_DATA_DEVICE, 0);
             break;
 
+        case OBJ_XDG_POSITIONER:
         case OBJ_REGION:
         case OBJ_POINTER:
         case OBJ_KEYBOARD:
@@ -1102,6 +1328,26 @@ static void wl_flush_inputs_to_clients_locked(EntropicWlCtx *ctx) {
         ctx->in_head = (ctx->in_head + 1u) % 128u;
 
         uint32_t ts = wl_now_ms();
+        uint32_t evdev = 0u;
+        bool mods_changed = false;
+        if (type == IN_KEY_EVENT) {
+            evdev = (a >= 8) ? (uint32_t)(a - 8) : (uint32_t)a;
+            uint32_t old_dep = ctx->kbd_mods;
+            uint32_t old_lck = ctx->kbd_mods_locked;
+            uint32_t bit = 0u;
+            if (evdev == 42u || evdev == 54u) bit = 0x01u;       /* Shift */
+            else if (evdev == 29u || evdev == 97u) bit = 0x04u;  /* Control */
+            else if (evdev == 56u || evdev == 100u) bit = 0x08u; /* Alt / Mod1 */
+            else if (evdev == 125u || evdev == 126u) bit = 0x40u;/* Super / Mod4 */
+            if (bit != 0u) {
+                if (b != 0) ctx->kbd_mods |= bit;
+                else ctx->kbd_mods &= ~bit;
+            } else if (evdev == 58u && b != 0) {
+                ctx->kbd_mods_locked ^= 0x02u; /* CapsLock */
+            }
+            mods_changed = (ctx->kbd_mods != old_dep) || (ctx->kbd_mods_locked != old_lck);
+        }
+
         for (int i = 0; i < WL_MAX_CLIENTS; i++) {
             WlClient *c = &ctx->clients[i];
             if (!c->active || c->focused_surf_id == 0) continue;
@@ -1133,12 +1379,16 @@ static void wl_flush_inputs_to_clients_locked(EntropicWlCtx *ctx) {
                 if (!c->kbd_entered) {
                     uint32_t ep[3] = { ++c->next_serial, c->focused_surf_id, 0u };
                     wl_send_msg(c, c->keyboard_id, 1 /* enter */, ep, 3, -1);
+                    uint32_t modp[5] = { ++c->next_serial, ctx->kbd_mods, 0u, ctx->kbd_mods_locked, 0u };
+                    wl_send_msg(c, c->keyboard_id, 4 /* modifiers */, modp, 5, -1);
                     c->kbd_entered = true;
                 }
-                /* Convert X11 keycode (evdev+8) directly back to raw Linux evdev keycode */
-                uint32_t evdev = (a >= 8) ? (uint32_t)(a - 8) : (uint32_t)a;
                 uint32_t kp[4] = { ++c->next_serial, ts, evdev, (uint32_t)(b ? 1u : 0u) };
                 wl_send_msg(c, c->keyboard_id, 3 /* key */, kp, 4, -1);
+                if (mods_changed) {
+                    uint32_t modp[5] = { ++c->next_serial, ctx->kbd_mods, 0u, ctx->kbd_mods_locked, 0u };
+                    wl_send_msg(c, c->keyboard_id, 4 /* modifiers */, modp, 5, -1);
+                }
             }
         }
     }
