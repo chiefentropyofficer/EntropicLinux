@@ -160,7 +160,7 @@ static void dump_x11_info(Display *dpy) {
     for (int i = 0; i < nvis && i < 12; i++) {
         printf(" [id=0x%lx(%lu) depth=%d class=%d r=0x%lx g=0x%lx b=0x%lx]",
                (unsigned long)vi[i].visualid, (unsigned long)vi[i].visualid,
-               vi[i].depth, vi[i].c_class, vi[i].red_mask, vi[i].green_mask, vi[i].blue_mask);
+               vi[i].depth, vi[i].class, vi[i].red_mask, vi[i].green_mask, vi[i].blue_mask);
     }
     printf("\n");
     if (vi) XFree(vi);

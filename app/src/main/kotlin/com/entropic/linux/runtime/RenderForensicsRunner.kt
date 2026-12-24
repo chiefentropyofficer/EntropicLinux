@@ -241,6 +241,15 @@ if [ -f "${'$'}PROBE_SRC" ] && [ -n "${'$'}CC_BIN" ]; then
         echo "--- [COMBO F] GLX (current env vs unset LIBGL_DRI3_DISABLE) ---"
         timeout 8 "${'$'}PROBE_BIN" --glx 2>&1
         timeout 8 env -u LIBGL_DRI3_DISABLE "${'$'}PROBE_BIN" --glx 2>&1
+
+        echo "--- [COMBO G] Turnip+Zink WITHOUT Samsung UBWC hint (TU_DEBUG=noconform,noubwc,sysmem) ---"
+        timeout 8 env -u FD_DEV_FEATURES TU_DEBUG=noconform,noubwc,sysmem "${'$'}PROBE_BIN" --egl 2>&1
+
+        echo "--- [COMBO H] Direct KGSL Freedreno (GALLIUM_DRIVER=freedreno, MESA_LOADER_DRIVER_OVERRIDE=kgsl) ---"
+        timeout 8 env MESA_LOADER_DRIVER_OVERRIDE=kgsl GALLIUM_DRIVER=freedreno "${'$'}PROBE_BIN" --egl 2>&1
+
+        echo "--- [COMBO I] System Mesa 25 (no /opt/entropic/gpu LD_LIBRARY_PATH, still Turnip Vulkan ICD) ---"
+        timeout 8 env -u LD_LIBRARY_PATH -u LIBGL_DRIVERS_PATH -u __EGL_VENDOR_LIBRARY_DIRS "${'$'}PROBE_BIN" --egl 2>&1
     else
         echo "[ERR] Failed compiling entropic-render-probe.c"
     fi
@@ -249,12 +258,12 @@ else
 fi
 
 echo ""
-echo "=== [L4] BOUNDED KDENLIVE QT6/RHI/BACKINGSTORE TRACE (12s) ==="
+echo "=== [L4] BOUNDED KDENLIVE QT6/RHI/BACKINGSTORE TRACE (22s) ==="
 if [ -n "${'$'}KBIN" ]; then
-    timeout -s INT 12 env \
+    timeout -s INT 22 env \
         QT_LOGGING_RULES="qt.qpa.gl=true;qt.qpa.xcb=true;qt.rhi.*=true;qt.scenegraph.*=true;qt.qpa.backingstore=true" \
         EGL_LOG_LEVEL=debug MESA_DEBUG=1 VK_LOADER_DEBUG=error \
-        "${'$'}KBIN" 2>&1 | grep -vE 'plugin not available:|QML Image: Failed to get image|udisks2: Failed enumerating' | head -n 140
+        "${'$'}KBIN" 2>&1 | grep -vE 'plugin not available:|QML Image: Failed to get image|udisks2: Failed enumerating' | head -n 180
     echo "[KDENLIVE_RC=${'$'}?]"
 else
     echo "kdenlive not installed in this distro."
