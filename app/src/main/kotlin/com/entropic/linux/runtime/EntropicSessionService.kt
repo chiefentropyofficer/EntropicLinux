@@ -77,6 +77,8 @@ class EntropicSessionService : Service() {
         @Volatile var audioBufferMs: Int = 50,
         @Volatile var vaapiEnabled: Boolean = true,
         @Volatile var lastActiveMs: Long = System.currentTimeMillis(),
+        @Volatile var lastAttachReqMs: Long = System.currentTimeMillis(),
+        @Volatile var suspendPending: Boolean = false,
         val token: AtomicLong = AtomicLong(0L),
         val shutdownRequested: AtomicBoolean = AtomicBoolean(false)
     )
@@ -143,8 +145,13 @@ class EntropicSessionService : Service() {
                 val targetId = intent.getStringExtra(EntropicContracts.EXTRA_DISTRO_ID)
                     ?.takeIf { it.isNotBlank() }
                     ?: attachedDistroId
+                val explicit = intent.getBooleanExtra(EXTRA_EXPLICIT_SUSPEND, intent.action == EntropicContracts.ACTION_PAUSE_SESSION)
                 if (!targetId.isNullOrBlank()) {
-                    closeValveAndSuspend(targetId, keepAttachedSlot = (intent.action == EntropicContracts.ACTION_PAUSE_SESSION))
+                    closeValveAndSuspend(
+                        distroId = targetId,
+                        keepAttachedSlot = (intent.action == EntropicContracts.ACTION_PAUSE_SESSION),
+                        explicit = explicit
+                    )
                 }
                 return START_STICKY
             }
@@ -232,9 +239,8 @@ class EntropicSessionService : Service() {
      * Opens the Stop Valve onto [distroId]:
      *   1. If another hydrant currently holds the Android hardware hose, freezes it (SIGSTOP)
      *      and unplugs all Android bridges from it without killing its process tree.
-     *   2. If [distroId] is already alive & suspended (or running), replugs all Android hoses
-     *      onto its runtime dir and wakes it with SIGCONT (<150ms hot switch).
-     *   3. Otherwise enforces the RAM admission guard and boots [distroId] into its own hydrant.
+     *   2. If [distroId] is already booting, running, or suspended, keeps/resumes it (<150ms hot switch).
+     *   3. Otherwise enforces RAM + Android child-process admission guard and cold-boots [distroId].
      */
     private fun openValveAndAttach(
         distroId: String,
@@ -244,13 +250,16 @@ class EntropicSessionService : Service() {
     ) {
         if (logWriter == null) openSessionLog()
         val requestedMode = modeOverride ?: LaunchMode.DESKTOP
+        val nowMs = System.currentTimeMillis()
 
         synchronized(valveLock) {
             // 1. Suspend outgoing hydrant cleanly so Android hardware hoses are freed
             val outgoingId = attachedDistroId
             if (!outgoingId.isNullOrBlank() && outgoingId != distroId) {
                 val outNode = nodes[outgoingId]
-                if (outNode != null && outNode.process?.isAlive == true && !outNode.shutdownRequested.get()) {
+                if (outNode != null && !outNode.shutdownRequested.get() &&
+                    (outNode.process?.isAlive == true || (outNode.phase == PHASE_BOOTING && outNode.sessionJob?.isActive == true))
+                ) {
                     closeValveAndSuspendLocked(outNode, keepAttachedSlot = false)
                 } else {
                     unplugHosesLocked()
@@ -258,16 +267,21 @@ class EntropicSessionService : Service() {
                 }
             }
 
-            // 2. Check if target hydrant is already alive and healthy -> HOT ATTACH!
+            // 2. Check if target hydrant is already booting, alive, or suspended -> HOT ATTACH (never kill mid-boot!)
             val existing = nodes[distroId]
             val procAlive = existing?.process?.isAlive == true
+            val midBootAlive = existing != null &&
+                (existing.phase == PHASE_BOOTING || existing.phase == PHASE_RUNNING) &&
+                existing.sessionJob?.isActive == true &&
+                !existing.shutdownRequested.get()
             val sockHealthy = existing != null && (
                 existing.launchMode != LaunchMode.DESKTOP ||
                     existing.phase == PHASE_BOOTING ||
+                    midBootAlive ||
                     File(existing.runtimeDir, XlorieBridge.SOCKET_FILE_NAME).exists()
                 )
             val canHotAttach = existing != null &&
-                procAlive &&
+                (procAlive || midBootAlive) &&
                 sockHealthy &&
                 !existing.shutdownRequested.get() &&
                 (existing.phase == PHASE_BOOTING || existing.phase == PHASE_RUNNING || existing.phase == PHASE_PAUSED) &&
@@ -277,15 +291,24 @@ class EntropicSessionService : Service() {
 
             if (canHotAttach && existing != null) {
                 attachedDistroId = distroId
-                existing.lastActiveMs = System.currentTimeMillis()
+                existing.suspendPending = false
+                existing.lastActiveMs = nowMs
+                existing.lastAttachReqMs = nowMs
                 acquireWakeLock()
-                plugHosesLocked(existing)
+                if (procAlive) {
+                    plugHosesLocked(existing)
+                }
                 if (existing.phase == PHASE_PAUSED) {
-                    wakeNodeProcessesLocked(existing)
-                    existing.phase = PHASE_RUNNING
-                    logLine("[VALVE] Hot-attached hoses & resumed hydrant '$distroId' (SIGCONT, DISPLAY=:${existing.displayNum}).")
+                    if (procAlive) {
+                        wakeNodeProcessesLocked(existing)
+                        existing.phase = PHASE_RUNNING
+                        logLine("[VALVE] Hot-attached hoses & continued hydrant '$distroId' (SIGCONT, DISPLAY=:${existing.displayNum}).")
+                    } else {
+                        existing.phase = PHASE_BOOTING
+                        logLine("[VALVE] Cleared pending suspend on booting hydrant '$distroId'.")
+                    }
                 } else {
-                    logLine("[VALVE] Re-attached active hydrant '$distroId' (phase=${existing.phase}, notification restored).")
+                    logLine("[VALVE] Re-attached hydrant '$distroId' (phase=${existing.phase}, midBoot=$midBootAlive).")
                 }
                 writeGlobalPhase(existing.phase)
                 writeAllStateFiles()
@@ -303,8 +326,8 @@ class EntropicSessionService : Service() {
                 nodes.remove(distroId)
             }
 
-            // RAM admission guard: evict LRU suspended hydrant if free RAM drops below 650 MB
-            enforceRamAdmissionGuardLocked(distroId)
+            // RAM + Android Phantom Process (32-child cap) admission guard
+            enforceResourceAdmissionGuardLocked(distroId)
 
             val node = DistroNode(
                 distroId = distroId,
@@ -314,7 +337,9 @@ class EntropicSessionService : Service() {
                 displayNum = EntropicContracts.nodeDisplayNum(distroId),
                 phase = PHASE_BOOTING,
                 launchMode = requestedMode,
-                lastActiveMs = System.currentTimeMillis()
+                lastActiveMs = nowMs,
+                lastAttachReqMs = nowMs,
+                suspendPending = false
             )
             nodes[distroId] = node
             attachedDistroId = distroId
@@ -326,9 +351,14 @@ class EntropicSessionService : Service() {
         }
     }
 
-    private fun closeValveAndSuspend(distroId: String, keepAttachedSlot: Boolean) {
+    private fun closeValveAndSuspend(distroId: String, keepAttachedSlot: Boolean, explicit: Boolean = false) {
         synchronized(valveLock) {
             val node = nodes[distroId] ?: return
+            // Ignore late/stale automatic onStop() suspend intents that race immediately behind an attach
+            if (!explicit && (System.currentTimeMillis() - node.lastAttachReqMs) < 550L) {
+                logLine("[VALVE] Ignored stale auto-suspend for '$distroId' within attach grace window.")
+                return
+            }
             closeValveAndSuspendLocked(node, keepAttachedSlot)
             writeAllStateFiles()
             val notifDistro = attachedDistroId ?: distroId
@@ -341,9 +371,24 @@ class EntropicSessionService : Service() {
         if (node.phase != PHASE_RUNNING && node.phase != PHASE_BOOTING) return
         val proc = node.process
         if (proc == null || !proc.isAlive) {
-            logLine("[VALVE:WARN] Suspend skipped for ${node.distroId} — no live process.")
+            // Process is still in pre-exec setup inside launchHydrantNode; defer SIGSTOP until spawn completes
+            if (node.sessionJob?.isActive == true) {
+                node.suspendPending = true
+                node.phase = PHASE_PAUSED
+                if (attachedDistroId == node.distroId) {
+                    unplugHosesLocked()
+                    if (!keepAttachedSlot) attachedDistroId = null
+                }
+                if (keepAttachedSlot || nodes.values.none { it.phase == PHASE_RUNNING || it.phase == PHASE_BOOTING }) {
+                    writeGlobalPhase(PHASE_PAUSED)
+                }
+                logLine("[VALVE] Marked booting hydrant '${node.distroId}' for deferred suspend on spawn.")
+            } else {
+                logLine("[VALVE:WARN] Suspend skipped for ${node.distroId} — no live process.")
+            }
             return
         }
+        node.suspendPending = false
         node.phase = PHASE_PAUSED
 
         // Sever Android hardware hoses first (Camera2, Audio, VA-API, Radio)
@@ -424,19 +469,22 @@ class EntropicSessionService : Service() {
         hosesAttachedDistroId = null
     }
 
-    private fun enforceRamAdmissionGuardLocked(incomingDistroId: String) {
-        val am = getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager ?: return
+    private fun enforceResourceAdmissionGuardLocked(incomingDistroId: String) {
+        val am = getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
         val memInfo = ActivityManager.MemoryInfo()
-        am.getMemoryInfo(memInfo)
-        val availMb = memInfo.availMem / (1024L * 1024L)
-        if (availMb >= MIN_AVAIL_RAM_MB) return
+        am?.getMemoryInfo(memInfo)
+        val availMb = if (am != null) memInfo.availMem / (1024L * 1024L) else 2048L
+        val childCount = collectDescendantPids(android.os.Process.myPid()).size
+
+        val needsEvict = (availMb < MIN_AVAIL_RAM_MB) || (childCount >= MAX_PHANTOM_SAFE_CHILDREN)
+        if (!needsEvict) return
 
         val lruSuspended = nodes.values
             .filter { it.distroId != incomingDistroId && it.phase == PHASE_PAUSED && !it.shutdownRequested.get() }
             .minByOrNull { it.lastActiveMs }
             ?: return
 
-        logLine("[VALVE:RAM] Low free RAM (${availMb}MB < ${MIN_AVAIL_RAM_MB}MB) — evicting oldest suspended hydrant '${lruSuspended.distroId}'.")
+        logLine("[VALVE:GUARD] FreeRAM=${availMb}MB ChildProcs=$childCount — evicting oldest suspended hydrant '${lruSuspended.distroId}' to prevent Android OOM/Phantom kill.")
         shutdownNode(lruSuspended.distroId)
     }
 
@@ -733,6 +781,15 @@ class EntropicSessionService : Service() {
                         safeGraphics = (effectivePipe == GpuPipe.SOFTWARE)
                     )
                     node.process = proc
+                    synchronized(valveLock) {
+                        if (node.suspendPending || attachedDistroId != def.id) {
+                            closeValveAndSuspendLocked(node, keepAttachedSlot = false)
+                            writeAllStateFiles()
+                            val notifDistro = attachedDistroId ?: def.id
+                            updateNotification(notifDistro, buildCurrentNotifText())
+                            broadcastState(computeGlobalPhase(), notifDistro)
+                        }
+                    }
 
                     BufferedReader(InputStreamReader(proc.inputStream)).use { reader ->
                         var line: String?
@@ -1146,6 +1203,7 @@ class EntropicSessionService : Service() {
 
     companion object {
         const val EXTRA_LAUNCH_MODE = "com.entropic.linux.LAUNCH_MODE"
+        const val EXTRA_EXPLICIT_SUSPEND = "com.entropic.linux.EXPLICIT_SUSPEND"
         const val ACTIVE_STATE_FILE = "active_session.json"
         const val PHASE_STOPPED = "STOPPED"
         const val PHASE_BOOTING = "BOOTING"
@@ -1155,5 +1213,6 @@ class EntropicSessionService : Service() {
         private const val SURVIVAL_WINDOW_MS = 15_000L
         private const val GRACEFUL_WAIT_MS = 2_000L
         private const val MIN_AVAIL_RAM_MB = 650L
+        private const val MAX_PHANTOM_SAFE_CHILDREN = 22
     }
 }

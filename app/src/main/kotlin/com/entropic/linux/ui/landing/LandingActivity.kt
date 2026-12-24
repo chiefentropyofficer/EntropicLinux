@@ -313,6 +313,7 @@ class LandingActivity : AppCompatActivity() {
                     startService(Intent(this, EntropicSessionService::class.java).apply {
                         action = EntropicContracts.ACTION_SUSPEND_NODE
                         putExtra(EntropicContracts.EXTRA_DISTRO_ID, node.distroId)
+                        putExtra(EntropicSessionService.EXTRA_EXPLICIT_SUSPEND, true)
                     })
                 })
             }

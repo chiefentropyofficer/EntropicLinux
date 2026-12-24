@@ -362,7 +362,7 @@ EMETAEOF
 }
 
 entropic_panel_geometry_mapped() {
-    if ! pgrep -x mate-panel >/dev/null 2>&1; then
+    if ! hydrant_pgrep mate-panel >/dev/null 2>&1; then
         return 1
     fi
     if ! command -v xwininfo >/dev/null 2>&1; then
@@ -377,8 +377,8 @@ entropic_distro_watchdog() {
     _w=0
     while [ "$_w" -lt 3 ]; do
         sleep 2
-        if entropic_panel_geometry_mapped && pgrep -x marco >/dev/null 2>&1; then
-            if ! pgrep -x caja >/dev/null 2>&1 && [ -x /usr/bin/caja ]; then
+        if entropic_panel_geometry_mapped && hydrant_pgrep marco >/dev/null 2>&1; then
+            if ! hydrant_pgrep caja >/dev/null 2>&1 && [ -x /usr/bin/caja ]; then
                 run_clean_gui_proc env DISPLAY="$DISPLAY" DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-}" \
                     HOME="$HOME" XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" XDG_SESSION_TYPE="x11" XDG_CURRENT_DESKTOP="MATE" \
                     GDK_BACKEND=x11 GDK_GL=disable GSK_RENDERER=cairo NO_AT_BRIDGE=1 GIO_USE_VFS=local \
@@ -406,7 +406,7 @@ entropic_distro_watchdog() {
         tail -n 20 /tmp/entropic/desktop.log 2>/dev/null || true
     } > /tmp/entropic/panel-rescue.log 2>&1
 
-    if ! pgrep -x marco >/dev/null 2>&1 && [ -x /usr/bin/marco ]; then
+    if ! hydrant_pgrep marco >/dev/null 2>&1 && [ -x /usr/bin/marco ]; then
         printf '[ENTROPIC:HOOK:ubuntu_rolling] Launching clean marco --no-composite\n'
         run_clean_gui_proc env DISPLAY="$DISPLAY" DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-}" \
             HOME="$HOME" XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" XDG_SESSION_TYPE="x11" XDG_CURRENT_DESKTOP="MATE" \
@@ -416,7 +416,7 @@ entropic_distro_watchdog() {
     fi
 
     if [ -x /usr/bin/mate-panel ]; then
-        pkill -x mate-panel 2>/dev/null || true
+        hydrant_pkill mate-panel
         sleep 0.2
         entropic_write_resolute_panel_dconf
         run_clean_gui_proc env DISPLAY="$DISPLAY" DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-}" \
@@ -430,7 +430,7 @@ entropic_distro_watchdog() {
             mate-terminal >>/tmp/entropic/panel-rescue.log 2>&1 &
     fi
 
-    if ! pgrep -x caja >/dev/null 2>&1 && [ -x /usr/bin/caja ]; then
+    if ! hydrant_pgrep caja >/dev/null 2>&1 && [ -x /usr/bin/caja ]; then
         run_clean_gui_proc env DISPLAY="$DISPLAY" DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-}" \
             HOME="$HOME" XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" XDG_SESSION_TYPE="x11" XDG_CURRENT_DESKTOP="MATE" \
             GDK_BACKEND=x11 GDK_GL=disable GSK_RENDERER=cairo LIBGL_DRI3_DISABLE=1 NO_AT_BRIDGE=1 GIO_USE_VFS=local \

@@ -1,16 +1,18 @@
 #!/bin/sh
-# Bespoke runtime hook: Devuan 6 Excalibur (SysVinit + XFCE)
-# Devuan already boots cleanly under PRoot; keep interventions strictly minimal.
+# Bespoke runtime hook: Devuan 6 Excalibur (SysVinit + XFCE4)
+# Proven baseline: uncomposited xfwm4 + DPMS off + hydrant-scoped watchdog.
 
 entropic_distro_prepare() {
+    export XDG_SESSION_TYPE="x11"
     export XDG_CURRENT_DESKTOP="XFCE"
     export DESKTOP_SESSION="xfce"
     export NO_AT_BRIDGE=1
+    export LIBGL_DRI3_DISABLE=1
 
-    # Guarantee uncomposited xfwm4 so HWC ASurfaceControl owns all pacing
+    # Guarantee uncomposited xfwm4 so HWC ASurfaceControl owns all VSync pacing
     _xfconf_dir="${HOME}/.config/xfce4/xfconf/xfce-perchannel-xml"
+    mkdir -p "$_xfconf_dir"
     if [ ! -f "${_xfconf_dir}/xfwm4.xml" ]; then
-        mkdir -p "$_xfconf_dir"
         cat << 'EOF' > "${_xfconf_dir}/xfwm4.xml"
 <?xml version="1.0" encoding="UTF-8"?>
 <channel name="xfwm4" version="1.0">
@@ -22,21 +24,47 @@ entropic_distro_prepare() {
 </channel>
 EOF
     fi
+    if [ ! -f "${_xfconf_dir}/xfce4-power-manager.xml" ]; then
+        cat << 'EOF' > "${_xfconf_dir}/xfce4-power-manager.xml"
+<?xml version="1.0" encoding="UTF-8"?>
+<channel name="xfce4-power-manager" version="1.0">
+  <property name="xfce4-power-manager" type="empty">
+    <property name="dpms-enabled" type="bool" value="false"/>
+    <property name="blank-on-ac" type="int" value="0"/>
+    <property name="blank-on-battery" type="int" value="0"/>
+    <property name="lock-screen-suspend-hibernate" type="bool" value="false"/>
+  </property>
+</channel>
+EOF
+    fi
+
+    if command -v xsetroot >/dev/null 2>&1; then
+        xsetroot -solid "#121822" 2>/dev/null || true
+    fi
     printf '[ENTROPIC:HOOK:devuan_excalibur] XFCE uncomposited profile ready\n'
 }
 
 entropic_distro_watchdog() {
     _w=0
-    while [ "$_w" -lt 5 ]; do
+    while [ "$_w" -lt 4 ]; do
         sleep 2
-        if pgrep -x xfwm4 >/dev/null 2>&1; then
+        if hydrant_pgrep xfwm4 >/dev/null 2>&1 && hydrant_pgrep xfce4-panel >/dev/null 2>&1; then
             return 0
         fi
         _w=$((_w + 1))
     done
-    if ! pgrep -x xfwm4 >/dev/null 2>&1 && command -v xfwm4 >/dev/null 2>&1; then
-        printf '[ENTROPIC:HOOK:devuan_excalibur] xfwm4 still absent after 10s; launching uncomposited xfwm4\n'
-        run_clean_display_proc env DISPLAY="$DISPLAY" DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-}" \
-            HOME="$HOME" xfwm4 --compositor=off --replace >/tmp/entropic/wm-rescue.log 2>&1 &
+    if ! hydrant_pgrep xfwm4 >/dev/null 2>&1 && command -v xfwm4 >/dev/null 2>&1; then
+        printf '[ENTROPIC:HOOK:devuan_excalibur] xfwm4 absent after 8s; launching clean xfwm4 --compositor=off\n'
+        run_clean_gui_proc env DISPLAY="$DISPLAY" DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-}" \
+            HOME="$HOME" XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" XDG_SESSION_TYPE="x11" XDG_CURRENT_DESKTOP="XFCE" \
+            GDK_BACKEND=x11 NO_AT_BRIDGE=1 \
+            xfwm4 --compositor=off --replace >/tmp/entropic/wm-rescue.log 2>&1 &
+    fi
+    if ! hydrant_pgrep xfce4-panel >/dev/null 2>&1 && command -v xfce4-panel >/dev/null 2>&1; then
+        printf '[ENTROPIC:HOOK:devuan_excalibur] xfce4-panel absent after 8s; launching clean xfce4-panel\n'
+        run_clean_gui_proc env DISPLAY="$DISPLAY" DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-}" \
+            HOME="$HOME" XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" XDG_SESSION_TYPE="x11" XDG_CURRENT_DESKTOP="XFCE" \
+            GDK_BACKEND=x11 NO_AT_BRIDGE=1 \
+            xfce4-panel >/tmp/entropic/panel-rescue.log 2>&1 &
     fi
 }

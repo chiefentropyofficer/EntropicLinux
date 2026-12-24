@@ -378,6 +378,34 @@ run_clean_gui_proc() {
     fi
 }
 
+# Hydrant-scoped process lookup/kill: matches ONLY processes belonging to THIS hydrant's
+# unique DISPLAY=:<N> so concurrent/suspended distros never see or signal each other in /proc.
+hydrant_pgrep() {
+    _target="$1"
+    _want_disp="DISPLAY=${DISPLAY:-${DISP_STR:-:0}}"
+    _found=1
+    for _p in /proc/[0-9]*; do
+        _pid="${_p#/proc/}"
+        [ -r "${_p}/comm" ] || continue
+        _comm="$(cat "${_p}/comm" 2>/dev/null || true)"
+        [ "$_comm" = "$_target" ] || continue
+        if [ -r "${_p}/environ" ]; then
+            if tr '\0' '\n' < "${_p}/environ" 2>/dev/null | grep -Fx "$_want_disp" >/dev/null 2>&1; then
+                printf '%s\n' "$_pid"
+                _found=0
+            fi
+        fi
+    done
+    return "$_found"
+}
+
+hydrant_pkill() {
+    _target="$1"
+    for _pid in $(hydrant_pgrep "$_target" 2>/dev/null || true); do
+        kill -TERM "$_pid" 2>/dev/null || true
+    done
+}
+
 # 2. Start headless Xvfb on per-hydrant display slot (isolated from GPU vault & other hydrants)
 DISP_NUM="${ENTROPIC_DISPLAY_NUM:-0}"
 DISP_STR=":${DISP_NUM}"
@@ -566,13 +594,21 @@ mkdir -p "${HOME}/.config" "${HOME}/.cache" "${HOME}/.local/share" /tmp/entropic
 chmod 0700 /tmp/entropic/runtime 2>/dev/null || true
 export XDG_RUNTIME_DIR="/tmp/entropic/runtime"
 export XDG_DATA_DIRS="${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
+# Suppress 5-6 dead Android-unsupported GVFS volume monitor daemons (UDisks2, AFC, MTP, GPhoto2, GOA)
+# per hydrant to stay well under Android's 32-phantom-process limit during multi-distro concurrency.
+export GVFS_DISABLE_FUSE=1
+export GIO_USE_VOLUME_MONITOR=unix
+export GIO_USE_VFS=local
+export NO_AT_BRIDGE="${NO_AT_BRIDGE:-1}"
 
 rm -f /tmp/entropic/dbus-session.sock /tmp/entropic/desktop.log \
-      /tmp/entropic/wm-rescue.log /tmp/entropic/panel-rescue.log /tmp/entropic/caja-rescue.log 2>/dev/null || true
+      /tmp/entropic/wm-rescue.log /tmp/entropic/panel-rescue.log \
+      /tmp/entropic/caja-rescue.log /tmp/entropic/desktop-rescue.log 2>/dev/null || true
 
 if [ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ]; then
     if command -v dbus-daemon >/dev/null 2>&1; then
         run_clean_display_proc env HOME="$HOME" XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" \
+            GVFS_DISABLE_FUSE=1 GIO_USE_VOLUME_MONITOR=unix GIO_USE_VFS=local \
             dbus-daemon --session --address="unix:path=/tmp/entropic/dbus-session.sock" --nofork --nopidfile \
             >/tmp/entropic/dbus.log 2>&1 &
         DBUS_PID=$!
@@ -623,9 +659,13 @@ if command -v dbus-update-activation-environment >/dev/null 2>&1 && [ -n "${DBUS
         XDG_CURRENT_DESKTOP="${XDG_CURRENT_DESKTOP:-}" \
         DESKTOP_SESSION="${DESKTOP_SESSION:-}" \
         XDG_DATA_DIRS="$XDG_DATA_DIRS" \
+        GDK_BACKEND=x11 QT_QPA_PLATFORM="${QT_QPA_PLATFORM:-xcb}" QT_X11_NO_MITSHM=0 \
+        GVFS_DISABLE_FUSE=1 GIO_USE_VOLUME_MONITOR=unix GIO_USE_VFS=local \
         HOME="$HOME" USER="$USER" LANG="${LANG:-C.UTF-8}" NO_AT_BRIDGE="${NO_AT_BRIDGE:-1}" \
         dbus-update-activation-environment \
-        DISPLAY XDG_RUNTIME_DIR XDG_SESSION_TYPE XDG_CURRENT_DESKTOP DESKTOP_SESSION XDG_DATA_DIRS HOME USER LANG NO_AT_BRIDGE \
+        DISPLAY XDG_RUNTIME_DIR XDG_SESSION_TYPE XDG_CURRENT_DESKTOP DESKTOP_SESSION XDG_DATA_DIRS \
+        GDK_BACKEND QT_QPA_PLATFORM QT_X11_NO_MITSHM GVFS_DISABLE_FUSE GIO_USE_VOLUME_MONITOR GIO_USE_VFS \
+        HOME USER LANG NO_AT_BRIDGE \
         2>/dev/null || true
 fi
 
@@ -685,7 +725,8 @@ if [ "$ENTROPIC_CLEAN_SESSION_SHELL" = "1" ]; then
         DESKTOP_SESSION="${DESKTOP_SESSION:-}" \
         XDG_DATA_DIRS="$XDG_DATA_DIRS" \
         GDK_BACKEND=x11 GDK_GL="${GDK_GL:-}" GSK_RENDERER="${GSK_RENDERER:-}" \
-        QT_QPA_PLATFORM="${QT_QPA_PLATFORM:-xcb}" QT_XCB_GL_INTEGRATION="${QT_XCB_GL_INTEGRATION:-}" \
+        QT_QPA_PLATFORM="${QT_QPA_PLATFORM:-xcb}" QT_X11_NO_MITSHM=0 QT_XCB_GL_INTEGRATION="${QT_XCB_GL_INTEGRATION:-}" \
+        GVFS_DISABLE_FUSE=1 GIO_USE_VOLUME_MONITOR=unix GIO_USE_VFS=local \
         NO_AT_BRIDGE="${NO_AT_BRIDGE:-1}" \
         "$SESSION_CMD" >/tmp/entropic/desktop.log 2>&1 &
 elif [ "${ENTROPIC_PIN_PERF_CORES:-1}" = "1" ] && [ -n "$PERF_CORES" ] && command -v taskset >/dev/null 2>&1; then

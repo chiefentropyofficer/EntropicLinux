@@ -41,6 +41,7 @@ import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
+import androidx.activity.OnBackPressedCallback
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
@@ -127,6 +128,8 @@ class DesktopActivity : AppCompatActivity() {
     private var userExplicitlyPaused: Boolean = false
     private var shuttingDownThisDistro: Boolean = false
     private var pendingAttachUntilMs: Long = 0L
+    private var lastStartDispatchMs: Long = 0L
+    private var lastStartDispatchDistro: String = ""
 
     private val uiHandler = Handler(Looper.getMainLooper())
     private val refreshTask = object : Runnable {
@@ -247,6 +250,7 @@ class DesktopActivity : AppCompatActivity() {
         mountDisplaySurface()
         mountImeSinkAndOverlays()
         setupHudControls()
+        registerBackHandler()
         registerSessionReceiverIfNeeded()
         ensureDesktopSessionRunning()
         serviceBound = bindService(
@@ -256,6 +260,41 @@ class DesktopActivity : AppCompatActivity() {
         )
         applyPhaseUi(EntropicContracts.readSessionPhase(this), fromBroadcast = false)
         refreshStatus()
+    }
+
+    private fun registerBackHandler() {
+        onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
+            override fun handleOnBackPressed() {
+                if (desktopHudBar.visibility == View.VISIBLE) {
+                    toggleHud(forceHide = true)
+                    return
+                }
+                if (imeCurrentlyVisible || imeSink.imeArmed) {
+                    hideSoftKeyboard()
+                    return
+                }
+                // Swiping Back out of a distro suspends its Stop Valve cleanly and returns to LandingActivity
+                // WITHOUT destroying DesktopActivity/libentropic_hwc.so so swapping to another distro is instant.
+                suspendAndReturnToLaunchpad()
+            }
+        })
+    }
+
+    private fun suspendAndReturnToLaunchpad() {
+        if (!shuttingDownThisDistro &&
+            currentPhase != EntropicSessionService.PHASE_STOPPING &&
+            currentPhase != EntropicSessionService.PHASE_STOPPED
+        ) {
+            glRenderer.setPaused(true)
+            startService(Intent(this, EntropicSessionService::class.java).apply {
+                action = EntropicContracts.ACTION_SUSPEND_NODE
+                putExtra(EntropicContracts.EXTRA_DISTRO_ID, distroId)
+                putExtra(EntropicSessionService.EXTRA_EXPLICIT_SUSPEND, true)
+            })
+        }
+        startActivity(Intent(this, com.entropic.linux.ui.landing.LandingActivity::class.java).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+        })
     }
 
     private fun registerSessionReceiverIfNeeded() {
@@ -318,8 +357,13 @@ class DesktopActivity : AppCompatActivity() {
         bmp
     }.getOrNull()
 
-    private fun ensureDesktopSessionRunning() {
+    private fun ensureDesktopSessionRunning(force: Boolean = false) {
         val now = android.os.SystemClock.elapsedRealtime()
+        if (!force && lastStartDispatchDistro == distroId && (now - lastStartDispatchMs) < 600L) {
+            return
+        }
+        lastStartDispatchMs = now
+        lastStartDispatchDistro = distroId
         launchRequestedAtMs = now
         pendingAttachUntilMs = now + 2200L
         shuttingDownThisDistro = false
@@ -386,7 +430,12 @@ class DesktopActivity : AppCompatActivity() {
                 desktopFallbackOverlay.visibility = View.GONE
             }
             EntropicSessionService.PHASE_STOPPED -> {
-                val elapsedMs = android.os.SystemClock.elapsedRealtime() - launchRequestedAtMs
+                val now = android.os.SystemClock.elapsedRealtime()
+                if (now < pendingAttachUntilMs) {
+                    currentPhase = EntropicSessionService.PHASE_BOOTING
+                    return
+                }
+                val elapsedMs = now - launchRequestedAtMs
                 val shouldClose = (fromBroadcast && (sawLivePhaseThisLaunch || elapsedMs > 5_000L)) ||
                     (!fromBroadcast && sawLivePhaseThisLaunch && elapsedMs > 5_000L && !EntropicContracts.isSessionLive(this))
                 if (shouldClose) {
@@ -446,7 +495,7 @@ class DesktopActivity : AppCompatActivity() {
             }
         }
         updateTaskDescription()
-        ensureDesktopSessionRunning()
+        ensureDesktopSessionRunning(force = true)
         scheduleValveRefreshPulses()
         refreshStatus()
     }

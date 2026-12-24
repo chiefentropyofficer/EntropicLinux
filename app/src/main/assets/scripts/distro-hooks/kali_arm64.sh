@@ -1,15 +1,55 @@
 #!/bin/sh
-# Bespoke runtime hook: Kali Linux ARM64 (Rolling XFCE)
+# Bespoke runtime hook: Kali Linux ARM64 (Rolling XFCE4 + Glycin/GTK3/4)
 # Fixes:
 #   1. Empty /etc/machine-id in Kali LXC image.
-#   2. Uncomposited xfwm4 + disabled xfce4-screensaver/light-locker under PRoot.
-#   3. Rolling Kali GTK/xfwm4 ABI guard against GPU vault LD_LIBRARY_PATH skew.
+#   2. Isolates rolling Kali GTK3/glibc shell chrome via ENTROPIC_CLEAN_SESSION_SHELL=1
+#      (using run_clean_gui_proc so libentropic_shm.so stays preloaded while user tools get Turnip+Zink).
+#   3. Scopes GDK_GL=disable / GSK_RENDERER=cairo strictly to xfwm4, xfce4-panel, and xfdesktop.
+#   4. Uncomposited xfwm4 + DPMS/screensaver suppression + solid #0D1520 backdrop.
+#   5. Relies on global POSIX bwrap-shim in entropic-session-entry.sh for Kali rolling Glycin loaders.
+#   6. Hydrant-scoped watchdog (hydrant_pgrep + run_clean_gui_proc) rescuing xfwm4, xfce4-panel, xfdesktop.
 
 entropic_distro_prepare() {
+    export XDG_SESSION_TYPE="x11"
     export XDG_CURRENT_DESKTOP="XFCE"
     export DESKTOP_SESSION="xfce"
     export NO_AT_BRIDGE=1
     export LIBGL_DRI3_DISABLE=1
+
+    # Isolate rolling Kali XFCE shell binaries from Turnip GPU vault LD_LIBRARY_PATH skew
+    export ENTROPIC_CLEAN_SESSION_SHELL=1
+
+    mkdir -p /usr/local/bin
+    if [ -x /usr/bin/xfwm4 ]; then
+        cat << 'EOF' > /usr/local/bin/xfwm4
+#!/bin/sh
+export XDG_SESSION_TYPE=x11
+export XDG_CURRENT_DESKTOP=XFCE
+export GDK_BACKEND=x11
+export GDK_GL=disable
+export GSK_RENDERER=cairo
+export LIBGL_DRI3_DISABLE=1
+export NO_AT_BRIDGE=1
+exec /usr/bin/xfwm4 --compositor=off "$@"
+EOF
+        chmod 0755 /usr/local/bin/xfwm4
+    fi
+    for _xfbin in xfce4-panel xfdesktop; do
+        if [ -x "/usr/bin/${_xfbin}" ]; then
+            cat << EOF > "/usr/local/bin/${_xfbin}"
+#!/bin/sh
+export XDG_SESSION_TYPE=x11
+export XDG_CURRENT_DESKTOP=XFCE
+export GDK_BACKEND=x11
+export GDK_GL=disable
+export GSK_RENDERER=cairo
+export LIBGL_DRI3_DISABLE=1
+export NO_AT_BRIDGE=1
+exec /usr/bin/${_xfbin} "\$@"
+EOF
+            chmod 0755 "/usr/local/bin/${_xfbin}"
+        fi
+    done
 
     if [ ! -s /etc/machine-id ]; then
         if command -v dbus-uuidgen >/dev/null 2>&1; then
@@ -37,6 +77,19 @@ entropic_distro_prepare() {
 </channel>
 EOF
     fi
+    if [ ! -f "${_xfconf_dir}/xfce4-power-manager.xml" ]; then
+        cat << 'EOF' > "${_xfconf_dir}/xfce4-power-manager.xml"
+<?xml version="1.0" encoding="UTF-8"?>
+<channel name="xfce4-power-manager" version="1.0">
+  <property name="xfce4-power-manager" type="empty">
+    <property name="dpms-enabled" type="bool" value="false"/>
+    <property name="blank-on-ac" type="int" value="0"/>
+    <property name="blank-on-battery" type="int" value="0"/>
+    <property name="lock-screen-suspend-hibernate" type="bool" value="false"/>
+  </property>
+</channel>
+EOF
+    fi
 
     if command -v xfconf-query >/dev/null 2>&1; then
         run_clean_display_proc env DISPLAY="$DISPLAY" DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-}" \
@@ -48,37 +101,41 @@ EOF
         xsetroot -solid "#0D1520" 2>/dev/null || true
     fi
 
-    for _bin in xfwm4 xfce4-panel; do
-        if command -v "$_bin" >/dev/null 2>&1; then
-            if ! "$_bin" --version >/dev/null 2>&1; then
-                export ENTROPIC_CLEAN_SESSION_SHELL=1
-                printf '[ENTROPIC:HOOK:kali_arm64] %s ABI probe failed under GPU vault; isolating shell\n' "$_bin"
-                break
-            fi
-        fi
-    done
-    printf '[ENTROPIC:HOOK:kali_arm64] Kali ARM64 XFCE profile ready (clean_shell=%s)\n' "${ENTROPIC_CLEAN_SESSION_SHELL:-0}"
+    printf '[ENTROPIC:HOOK:kali_arm64] Kali ARM64 XFCE profile ready (clean_shell=1, bins: xs=%s wm=%s pn=%s dk=%s)\n' \
+        "$(command -v startxfce4 || echo NONE)" \
+        "$(command -v /usr/bin/xfwm4 || echo NONE)" \
+        "$(command -v /usr/bin/xfce4-panel || echo NONE)" \
+        "$(command -v /usr/bin/xfdesktop || echo NONE)"
 }
 
 entropic_distro_watchdog() {
     _w=0
-    while [ "$_w" -lt 5 ]; do
+    while [ "$_w" -lt 4 ]; do
         sleep 2
-        if pgrep -x xfwm4 >/dev/null 2>&1 && pgrep -x xfce4-panel >/dev/null 2>&1; then
+        if hydrant_pgrep xfwm4 >/dev/null 2>&1 && hydrant_pgrep xfce4-panel >/dev/null 2>&1; then
             return 0
         fi
         _w=$((_w + 1))
     done
-    if ! pgrep -x xfwm4 >/dev/null 2>&1 && command -v xfwm4 >/dev/null 2>&1; then
-        printf '[ENTROPIC:HOOK:kali_arm64] xfwm4 still absent after 10s; launching clean xfwm4 --compositor=off\n'
-        run_clean_display_proc env DISPLAY="$DISPLAY" DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-}" \
-            HOME="$HOME" XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" XDG_CURRENT_DESKTOP="XFCE" NO_AT_BRIDGE=1 \
-            xfwm4 --compositor=off --replace >/tmp/entropic/wm-rescue.log 2>&1 &
+    if ! hydrant_pgrep xfwm4 >/dev/null 2>&1 && [ -x /usr/bin/xfwm4 ]; then
+        printf '[ENTROPIC:HOOK:kali_arm64] xfwm4 absent after 8s; launching clean xfwm4 --compositor=off\n'
+        run_clean_gui_proc env DISPLAY="$DISPLAY" DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-}" \
+            HOME="$HOME" XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" XDG_SESSION_TYPE="x11" XDG_CURRENT_DESKTOP="XFCE" \
+            GDK_BACKEND=x11 GDK_GL=disable GSK_RENDERER=cairo LIBGL_DRI3_DISABLE=1 NO_AT_BRIDGE=1 \
+            /usr/bin/xfwm4 --compositor=off --replace >/tmp/entropic/wm-rescue.log 2>&1 &
+        sleep 0.4
     fi
-    if ! pgrep -x xfce4-panel >/dev/null 2>&1 && command -v xfce4-panel >/dev/null 2>&1; then
-        printf '[ENTROPIC:HOOK:kali_arm64] xfce4-panel still absent after 10s; launching clean xfce4-panel\n'
-        run_clean_display_proc env DISPLAY="$DISPLAY" DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-}" \
-            HOME="$HOME" XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" XDG_CURRENT_DESKTOP="XFCE" NO_AT_BRIDGE=1 \
-            xfce4-panel >/tmp/entropic/panel-rescue.log 2>&1 &
+    if ! hydrant_pgrep xfce4-panel >/dev/null 2>&1 && [ -x /usr/bin/xfce4-panel ]; then
+        printf '[ENTROPIC:HOOK:kali_arm64] xfce4-panel absent after 8s; launching clean xfce4-panel\n'
+        run_clean_gui_proc env DISPLAY="$DISPLAY" DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-}" \
+            HOME="$HOME" XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" XDG_SESSION_TYPE="x11" XDG_CURRENT_DESKTOP="XFCE" \
+            GDK_BACKEND=x11 GDK_GL=disable GSK_RENDERER=cairo LIBGL_DRI3_DISABLE=1 NO_AT_BRIDGE=1 \
+            /usr/bin/xfce4-panel >/tmp/entropic/panel-rescue.log 2>&1 &
+    fi
+    if ! hydrant_pgrep xfdesktop >/dev/null 2>&1 && [ -x /usr/bin/xfdesktop ]; then
+        run_clean_gui_proc env DISPLAY="$DISPLAY" DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-}" \
+            HOME="$HOME" XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" XDG_SESSION_TYPE="x11" XDG_CURRENT_DESKTOP="XFCE" \
+            GDK_BACKEND=x11 GDK_GL=disable GSK_RENDERER=cairo LIBGL_DRI3_DISABLE=1 NO_AT_BRIDGE=1 \
+            /usr/bin/xfdesktop >/tmp/entropic/desktop-rescue.log 2>&1 &
     fi
 }
