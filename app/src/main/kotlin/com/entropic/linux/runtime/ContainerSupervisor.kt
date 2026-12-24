@@ -291,6 +291,13 @@ class ContainerSupervisor(private val context: Context) {
         context.assets.open("scripts/entropic-v4l2-shim.c").use { input ->
             v4l2Src.outputStream().use { output -> input.copyTo(output) }
         }
+        val shadowOut = File(nodeRuntime, "entropic-systemd-shadow.sh")
+        runCatching {
+            context.assets.open("scripts/entropic-systemd-shadow.sh").use { input ->
+                shadowOut.outputStream().use { output -> input.copyTo(output) }
+            }
+            Os.chmod(shadowOut.absolutePath, 0x1ED)
+        }
         val hookOut = File(nodeRuntime, "distro-hook.sh")
         runCatching { hookOut.delete() }
         runCatching {

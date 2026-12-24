@@ -126,55 +126,60 @@ class RootfsManager(
             var installedKgslTag = config.installedMesaTag
             var installedPanvkTag = config.installedPanvkTag
 
-            val kgslAlreadyReady = config.localMesaPath.isBlank() &&
-                !artifacts.mesaTag.isNullOrBlank() &&
-                supervisor.vaultManager.isVaultReady(distro.mesaAbiKey, "kgsl") &&
-                supervisor.vaultManager.getVaultTag(distro.mesaAbiKey, "kgsl") == artifacts.mesaTag
-            if (kgslAlreadyReady) {
-                installedKgslTag = artifacts.mesaTag.ifBlank { installedKgslTag }
-                onLog("[VAULT:kgsl] Already installed (${artifacts.mesaTag}); skipping re-download.")
-            } else if (!artifacts.mesaUrl.isNullOrBlank() && (caps.kgslExists || config.localMesaPath.isNotBlank())) {
-                val kgslArchive = if (artifacts.mesaIsLocalFile) {
-                    File(artifacts.mesaUrl)
-                } else {
-                    val dest = File(cacheDir, artifacts.mesaAssetName ?: "${distro.mesaAbiKey}-kgsl.tar.gz")
-                    runCatching { downloadResumable(artifacts.mesaUrl, dest, "kgsl", onLog); dest }.getOrNull()
-                }
-                val turnipArchive = if (!artifacts.turnipUrl.isNullOrBlank() && !artifacts.mesaIsLocalFile) {
-                    val dest = File(cacheDir, artifacts.turnipAssetName ?: "${distro.mesaAbiKey}-turnip.tar.gz")
-                    runCatching { downloadResumable(artifacts.turnipUrl, dest, "turnip", onLog); dest }.getOrNull()
-                } else null
+            val isMuslDistro = distro.libc.equals("musl", ignoreCase = true) || distro.mesaAbiKey == "musl_native"
+            if (isMuslDistro) {
+                onLog("[VAULT:musl] ${distro.displayName} uses musl libc — skipping glibc GPU vault (native musl Mesa/Turnip used instead).")
+            } else {
+                val kgslAlreadyReady = config.localMesaPath.isBlank() &&
+                    !artifacts.mesaTag.isNullOrBlank() &&
+                    supervisor.vaultManager.isVaultReady(distro.mesaAbiKey, "kgsl") &&
+                    supervisor.vaultManager.getVaultTag(distro.mesaAbiKey, "kgsl") == artifacts.mesaTag
+                if (kgslAlreadyReady) {
+                    installedKgslTag = artifacts.mesaTag.ifBlank { installedKgslTag }
+                    onLog("[VAULT:kgsl] Already installed (${artifacts.mesaTag}); skipping re-download.")
+                } else if (!artifacts.mesaUrl.isNullOrBlank() && (caps.kgslExists || config.localMesaPath.isNotBlank())) {
+                    val kgslArchive = if (artifacts.mesaIsLocalFile) {
+                        File(artifacts.mesaUrl)
+                    } else {
+                        val dest = File(cacheDir, artifacts.mesaAssetName ?: "${distro.mesaAbiKey}-kgsl.tar.gz")
+                        runCatching { downloadResumable(artifacts.mesaUrl, dest, "kgsl", onLog); dest }.getOrNull()
+                    }
+                    val turnipArchive = if (!artifacts.turnipUrl.isNullOrBlank() && !artifacts.mesaIsLocalFile) {
+                        val dest = File(cacheDir, artifacts.turnipAssetName ?: "${distro.mesaAbiKey}-turnip.tar.gz")
+                        runCatching { downloadResumable(artifacts.turnipUrl, dest, "turnip", onLog); dest }.getOrNull()
+                    } else null
 
-                if (kgslArchive != null && kgslArchive.isFile) {
-                    val res = supervisor.vaultManager.installVaultFromArchive(
-                        abiKey = distro.mesaAbiKey,
-                        vaultId = "kgsl",
-                        tag = artifacts.mesaTag ?: "unknown",
-                        baseArchive = kgslArchive,
-                        overlayArchive = turnipArchive,
-                        onLog = onLog
-                    )
-                    if (res.success) installedKgslTag = res.tag
+                    if (kgslArchive != null && kgslArchive.isFile) {
+                        val res = supervisor.vaultManager.installVaultFromArchive(
+                            abiKey = distro.mesaAbiKey,
+                            vaultId = "kgsl",
+                            tag = artifacts.mesaTag ?: "unknown",
+                            baseArchive = kgslArchive,
+                            overlayArchive = turnipArchive,
+                            onLog = onLog
+                        )
+                        if (res.success) installedKgslTag = res.tag
+                    }
                 }
-            }
 
-            if (!artifacts.panvkUrl.isNullOrBlank() && (caps.maliExists || config.localPanvkPath.isNotBlank())) {
-                val panvkArchive = if (artifacts.panvkIsLocalFile) {
-                    File(artifacts.panvkUrl)
-                } else {
-                    val dest = File(cacheDir, artifacts.panvkAssetName ?: "${distro.mesaAbiKey}-panvk.tar.gz")
-                    runCatching { downloadResumable(artifacts.panvkUrl, dest, "panvk", onLog); dest }.getOrNull()
-                }
-                if (panvkArchive != null && panvkArchive.isFile) {
-                    val res = supervisor.vaultManager.installVaultFromArchive(
-                        abiKey = distro.mesaAbiKey,
-                        vaultId = "panvk",
-                        tag = artifacts.panvkTag ?: "unknown",
-                        baseArchive = panvkArchive,
-                        overlayArchive = null,
-                        onLog = onLog
-                    )
-                    if (res.success) installedPanvkTag = res.tag
+                if (!artifacts.panvkUrl.isNullOrBlank() && (caps.maliExists || config.localPanvkPath.isNotBlank())) {
+                    val panvkArchive = if (artifacts.panvkIsLocalFile) {
+                        File(artifacts.panvkUrl)
+                    } else {
+                        val dest = File(cacheDir, artifacts.panvkAssetName ?: "${distro.mesaAbiKey}-panvk.tar.gz")
+                        runCatching { downloadResumable(artifacts.panvkUrl, dest, "panvk", onLog); dest }.getOrNull()
+                    }
+                    if (panvkArchive != null && panvkArchive.isFile) {
+                        val res = supervisor.vaultManager.installVaultFromArchive(
+                            abiKey = distro.mesaAbiKey,
+                            vaultId = "panvk",
+                            tag = artifacts.panvkTag ?: "unknown",
+                            baseArchive = panvkArchive,
+                            overlayArchive = null,
+                            onLog = onLog
+                        )
+                        if (res.success) installedPanvkTag = res.tag
+                    }
                 }
             }
 
@@ -195,7 +200,15 @@ class RootfsManager(
             onLog("[DEPLOY] Rootfs extracted cleanly into ${stagingDir.name}.")
 
             onStageProgress(5, 7, "Running entropic-floor-init.sh (stock /usr/lib preserved)")
-            val floorScript = File(EntropicContracts.entropicRuntimeDir(context), "entropic-floor-init.sh")
+            val runtimeDir = EntropicContracts.entropicRuntimeDir(context)
+            val shadowScript = File(runtimeDir, "entropic-systemd-shadow.sh")
+            runCatching {
+                context.assets.open("scripts/entropic-systemd-shadow.sh").use { input ->
+                    shadowScript.outputStream().use { output -> input.copyTo(output) }
+                }
+                Os.chmod(shadowScript.absolutePath, 0x1ED)
+            }
+            val floorScript = File(runtimeDir, "entropic-floor-init.sh")
             context.assets.open("scripts/entropic-floor-init.sh").use { input ->
                 floorScript.outputStream().use { output -> input.copyTo(output) }
             }

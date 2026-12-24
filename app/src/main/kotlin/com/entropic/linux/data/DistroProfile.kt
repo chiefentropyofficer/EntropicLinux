@@ -107,7 +107,10 @@ data class DistroDefinition(
     val directRootfsUrl: String? = null,
     val directRootfsSha256: String? = null,
     val directMesaUrl: String? = null,
-    val directPanvkUrl: String? = null
+    val directPanvkUrl: String? = null,
+    val pkgManager: String = "apt",
+    val libc: String = "glibc",
+    val stabilityTier: String = "guaranteed"
 )
 
 data class DistroRuntimeConfig(

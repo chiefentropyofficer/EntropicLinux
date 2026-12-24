@@ -717,24 +717,30 @@ class ConsoleActivity : AppCompatActivity() {
                 layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
             }
             metaCol.addView(TextView(this).apply {
-                text = cfg.customLabel.ifBlank { def.displayName }
+                val tierTag = if (def.stabilityTier == "guaranteed") "GUARANTEED" else "EXPERIMENTAL"
+                text = "${cfg.customLabel.ifBlank { def.displayName }}  [$tierTag]"
                 setTextColor(ContextCompat.getColor(context, R.color.entropic_text_primary))
-                textSize = 15f
+                textSize = 14.5f
                 setTypeface(null, Typeface.BOLD)
             })
             metaCol.addView(TextView(this).apply {
+                val stackTag = "${def.pkgManager} • ${def.libc}"
                 text = if (deployed) {
-                    "Ready • ${cfg.deFlavor.displayLabel} • ${activePipe.displayLabel}"
+                    "Ready • ${cfg.deFlavor.displayLabel} • ${activePipe.displayLabel} • $stackTag"
                 } else {
-                    "Not installed yet"
+                    "Not installed • ${def.defaultDe.displayLabel} • $stackTag"
                 }
                 setTextColor(
                     ContextCompat.getColor(
                         context,
-                        if (deployed) R.color.entropic_emerald else R.color.entropic_text_secondary
+                        when {
+                            deployed -> R.color.entropic_emerald
+                            def.stabilityTier != "guaranteed" -> R.color.entropic_amber
+                            else -> R.color.entropic_text_secondary
+                        }
                     )
                 )
-                textSize = 12f
+                textSize = 11.5f
             })
             metaCol.addView(TextView(this).apply {
                 text = def.summary

@@ -56,7 +56,34 @@ if [ "$LAUNCH_MODE" = "offload" ]; then
     while true; do sleep 3600; done
 fi
 
-# 1. Lazy idempotent bootstrap for Xvfb + entropic-presentd v2 (no rootfs reinstall required)
+# 0. Arm Plato's Cave systemd shadow & detect libc (musl vs glibc)
+if [ -f /tmp/entropic/entropic-systemd-shadow.sh ] && [ ! -x /usr/local/bin/systemctl ]; then
+    sh /tmp/entropic/entropic-systemd-shadow.sh || true
+fi
+mkdir -p /run/systemd/system /run/systemd/entropic-units /run/dbus 2>/dev/null || true
+
+IS_MUSL=0
+if [ -e /lib/ld-musl-aarch64.so.1 ] || (ldd --version 2>&1 | grep -qi musl); then
+    IS_MUSL=1
+    # Guard: musl binaries cannot dlopen glibc GPU vaults; prefer native musl Mesa ICDs.
+    case ":${LD_LIBRARY_PATH:-}:" in
+        *:/opt/entropic/gpu*) unset LD_LIBRARY_PATH ;;
+    esac
+    case "${VK_ICD_FILENAMES:-}" in
+        /opt/entropic/gpu*) unset VK_ICD_FILENAMES VK_DRIVER_FILES ;;
+    esac
+    if [ -z "${VK_ICD_FILENAMES:-}" ]; then
+        for micd in /usr/share/vulkan/icd.d/*freedreno*.json /usr/share/vulkan/icd.d/*turnip*.json; do
+            if [ -f "$micd" ]; then
+                export VK_ICD_FILENAMES="$micd"
+                export VK_DRIVER_FILES="$micd"
+                break
+            fi
+        done
+    fi
+fi
+
+# 1. Lazy idempotent bootstrap for Xvfb + entropic-presentd v2 (multi-distro: apt/apk/xbps/pacman/dnf/zypper)
 PRESENTD_BIN="/usr/local/bin/entropic-presentd"
 PRESENTD_SRC="/tmp/entropic/entropic-presentd.c"
 PRESENTD_VER="/usr/local/share/entropic-presentd.ver"
@@ -75,18 +102,43 @@ fi
 
 if [ "$NEED_BUILD" = "1" ]; then
     printf '[ENTROPIC:DISPLAY] Preparing headless Xvfb + entropic-presentd v2...\n'
-    NEED_APT=0
-    for pkg in xvfb gcc libx11-dev libxext-dev libxdamage-dev libxfixes-dev libxtst-dev libxrandr-dev; do
-        if ! dpkg -s "$pkg" >/dev/null 2>&1; then
-            NEED_APT=1
-            break
+    if command -v apt-get >/dev/null 2>&1; then
+        NEED_APT=0
+        for pkg in xvfb gcc libx11-dev libxext-dev libxdamage-dev libxfixes-dev libxtst-dev libxrandr-dev; do
+            if ! dpkg -s "$pkg" >/dev/null 2>&1; then
+                NEED_APT=1
+                break
+            fi
+        done
+        if [ "$NEED_APT" = "1" ]; then
+            export DEBIAN_FRONTEND=noninteractive
+            apt-get update -y || true
+            apt-get -o Dpkg::Options::=--force-unsafe-io install -y --no-install-recommends \
+                xvfb gcc libc6-dev libx11-dev libxext-dev libxdamage-dev libxfixes-dev libxtst-dev libxrandr-dev
         fi
-    done
-    if [ "$NEED_APT" = "1" ]; then
-        export DEBIAN_FRONTEND=noninteractive
-        apt-get update -y || true
-        apt-get -o Dpkg::Options::=--force-unsafe-io install -y --no-install-recommends \
-            xvfb gcc libc6-dev libx11-dev libxext-dev libxdamage-dev libxfixes-dev libxtst-dev libxrandr-dev
+    elif command -v apk >/dev/null 2>&1; then
+        if ! command -v Xvfb >/dev/null 2>&1 || ! command -v gcc >/dev/null 2>&1; then
+            apk add --no-cache xvfb gcc musl-dev libx11-dev libxext-dev libxdamage-dev libxfixes-dev libxtst-dev libxrandr-dev
+        fi
+    elif command -v xbps-install >/dev/null 2>&1; then
+        if ! command -v Xvfb >/dev/null 2>&1 || ! command -v gcc >/dev/null 2>&1; then
+            DEV_LIBC="glibc-devel"; [ "$IS_MUSL" = "1" ] && DEV_LIBC="musl-devel"
+            xbps-install -Sy xorg-server-xvfb gcc "$DEV_LIBC" libX11-devel libXext-devel libXdamage-devel libXfixes-devel libXtst-devel libXrandr-devel
+        fi
+    elif command -v pacman >/dev/null 2>&1; then
+        if ! command -v Xvfb >/dev/null 2>&1 || ! command -v gcc >/dev/null 2>&1; then
+            sed -i 's/^[[:space:]]*CheckSpace/#CheckSpace/' /etc/pacman.conf 2>/dev/null || true
+            grep -q '^DisableSandbox' /etc/pacman.conf 2>/dev/null || sed -i '/^\[options\]/a DisableSandbox' /etc/pacman.conf 2>/dev/null || true
+            pacman -Sy --noconfirm --needed xorg-server-xvfb gcc libx11 libxext libxdamage libxfixes libxtst libxrandr
+        fi
+    elif command -v dnf >/dev/null 2>&1; then
+        if ! command -v Xvfb >/dev/null 2>&1 || ! command -v gcc >/dev/null 2>&1; then
+            dnf -y --setopt=tsflags=nodocs --setopt=install_weak_deps=False install xorg-x11-server-Xvfb gcc glibc-devel libX11-devel libXext-devel libXdamage-devel libXfixes-devel libXtst-devel libXrandr-devel
+        fi
+    elif command -v zypper >/dev/null 2>&1; then
+        if ! command -v Xvfb >/dev/null 2>&1 || ! command -v gcc >/dev/null 2>&1; then
+            ZYPP_SINGLE_RPMTRANS=0 zypper --non-interactive install --no-recommends xorg-x11-server-extra gcc glibc-devel libX11-devel libXext-devel libXdamage-devel libXfixes-devel libXtst-devel libXrandr-devel
+        fi
     fi
     if [ -f "$PRESENTD_SRC" ]; then
         BUILD_LOCK="/tmp/entropic/.presentd-build.lock"

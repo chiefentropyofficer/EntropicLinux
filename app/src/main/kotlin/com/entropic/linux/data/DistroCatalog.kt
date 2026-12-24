@@ -67,7 +67,10 @@ class DistroCatalog(private val context: Context) {
                         iconResId = resolveIconRes(id),
                         directRootfsUrl = obj.optString("direct_rootfs_url").takeIf { it.isNotBlank() },
                         directRootfsSha256 = obj.optString("direct_rootfs_sha256").takeIf { it.isNotBlank() },
-                        directMesaUrl = obj.optString("direct_mesa_url").takeIf { it.isNotBlank() }
+                        directMesaUrl = obj.optString("direct_mesa_url").takeIf { it.isNotBlank() },
+                        pkgManager = obj.optString("pkg_manager", "apt").ifBlank { "apt" },
+                        libc = obj.optString("libc", "glibc").ifBlank { "glibc" },
+                        stabilityTier = obj.optString("stability_tier", if (DistroTier.fromWire(obj.optString("tier")) == DistroTier.CORE) "guaranteed" else "experimental").ifBlank { "guaranteed" }
                     )
                 }
             }
@@ -88,6 +91,11 @@ class DistroCatalog(private val context: Context) {
             "debian_testing" -> R.drawable.ic_distro_debian_testing
             "kali_arm64" -> R.drawable.ic_distro_kali
             "ubuntu_rolling" -> R.drawable.ic_distro_ubuntu_rolling
+            "void_glibc", "void_musl" -> R.drawable.ic_distro_devuan
+            "alpine_arm64" -> R.drawable.ic_distro_debian_testing
+            "arch_arm64" -> R.drawable.ic_distro_kali
+            "fedora_arm64", "rocky_arm64", "alma_arm64" -> R.drawable.ic_distro_debian
+            "opensuse_tumbleweed" -> R.drawable.ic_distro_ubuntu_rolling
             else -> R.drawable.ic_distro_debian
         }
     }

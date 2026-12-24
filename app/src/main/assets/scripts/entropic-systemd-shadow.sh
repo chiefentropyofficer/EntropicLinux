@@ -1,0 +1,303 @@
+#!/bin/sh
+# EntropicLinux "Plato's Cave" Systemd Shadow Suite (POSIX sh, zero dependencies)
+# Projects the exact filesystem & CLI contracts (sd_booted, systemctl, systemd-sysusers,
+# systemd-tmpfiles, loginctl, hostnamectl, timedatectl) expected by systemd-coupled
+# packages across Fedora, Arch, openSUSE, Rocky, Alma, Debian, and Ubuntu under PRoot.
+
+set -eu
+
+mkdir -p /run/systemd/system /run/systemd/entropic-units /run/dbus /usr/local/bin 2>/dev/null || true
+chmod 0755 /run/systemd /run/systemd/system /run/systemd/entropic-units 2>/dev/null || true
+
+# 1. Real unit-file parsing systemctl supervisor (/usr/local/bin/systemctl)
+cat << 'EOF' > /usr/local/bin/systemctl
+#!/bin/sh
+UNIT_DIR="/run/systemd/entropic-units"
+mkdir -p /run/systemd/system "$UNIT_DIR" 2>/dev/null || true
+
+# Strip leading flags (--no-pager, --now, --quiet, --system, --user, -q, etc.)
+NOW_FLAG=0
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --now) NOW_FLAG=1; shift ;;
+        --*=*|-q|-l|-a|--no-pager|--no-block|--no-reload|--quiet|--system|--user|--full|--plain|--no-legend|--force) shift ;;
+        *) break ;;
+    esac
+done
+
+CMD="${1:-status}"
+shift 2>/dev/null || true
+
+find_unit_file() {
+    u="$1"
+    case "$u" in *.service) ;; *) u="${u}.service" ;; esac
+    for dir in /etc/systemd/system /usr/lib/systemd/system /lib/systemd/system; do
+        if [ -f "${dir}/${u}" ]; then
+            printf '%s\n' "${dir}/${u}"
+            return 0
+        fi
+    done
+    return 1
+}
+
+unit_key() {
+    printf '%s' "$1" | sed 's/\.service$//' | tr '/:@ ' '____'
+}
+
+parse_unit_exec() {
+    uf="$1"
+    grep -E '^[[:space:]]*ExecStart=' "$uf" 2>/dev/null | head -n 1 | sed 's/^[[:space:]]*ExecStart=//; s/^[-@+!]*//'
+}
+
+parse_unit_user() {
+    uf="$1"
+    grep -E '^[[:space:]]*User=' "$uf" 2>/dev/null | head -n 1 | sed 's/^[[:space:]]*User=//'
+}
+
+is_unit_running() {
+    k="$(unit_key "$1")"
+    pf="${UNIT_DIR}/${k}.pid"
+    if [ -f "$pf" ]; then
+        p="$(cat "$pf" 2>/dev/null || true)"
+        if [ -n "$p" ] && kill -0 "$p" 2>/dev/null; then
+            return 0
+        fi
+    fi
+    return 1
+}
+
+start_unit() {
+    u="$1"
+    is_unit_running "$u" && return 0
+    uf="$(find_unit_file "$u" 2>/dev/null || true)"
+    [ -n "$uf" ] || return 0
+    cmd_line="$(parse_unit_exec "$uf")"
+    [ -n "$cmd_line" ] || return 0
+    run_user="$(parse_unit_user "$uf")"
+    k="$(unit_key "$u")"
+    logf="${UNIT_DIR}/${k}.log"
+    if [ -n "$run_user" ] && [ "$run_user" != "root" ] && id "$run_user" >/dev/null 2>&1; then
+        su -s /bin/sh "$run_user" -c "$cmd_line" >>"$logf" 2>&1 &
+    else
+        /bin/sh -c "$cmd_line" >>"$logf" 2>&1 &
+    fi
+    printf '%s\n' "$!" > "${UNIT_DIR}/${k}.pid"
+    return 0
+}
+
+stop_unit() {
+    u="$1"
+    k="$(unit_key "$u")"
+    pf="${UNIT_DIR}/${k}.pid"
+    if [ -f "$pf" ]; then
+        p="$(cat "$pf" 2>/dev/null || true)"
+        if [ -n "$p" ] && kill -0 "$p" 2>/dev/null; then
+            kill -TERM "$p" 2>/dev/null || true
+        fi
+        rm -f "$pf" 2>/dev/null || true
+    fi
+    return 0
+}
+
+case "$CMD" in
+    is-system-running)
+        printf 'running\n'
+        exit 0
+        ;;
+    daemon-reload|daemon-reexec|reset-failed|preset|preset-all|try-restart|try-reload-or-restart|condrestart|reload-or-restart)
+        exit 0
+        ;;
+    enable)
+        for u in "$@"; do
+            uf="$(find_unit_file "$u" 2>/dev/null || true)"
+            if [ -n "$uf" ]; then
+                mkdir -p /etc/systemd/system/multi-user.target.wants 2>/dev/null || true
+                ln -sf "$uf" "/etc/systemd/system/multi-user.target.wants/$(basename "$uf")" 2>/dev/null || true
+            fi
+            [ "$NOW_FLAG" = "1" ] && start_unit "$u" || true
+        done
+        exit 0
+        ;;
+    disable|mask|unmask)
+        for u in "$@"; do
+            [ "$NOW_FLAG" = "1" ] && stop_unit "$u" || true
+            case "$u" in *.service) bn="$u" ;; *) bn="${u}.service" ;; esac
+            rm -f "/etc/systemd/system/multi-user.target.wants/${bn}" 2>/dev/null || true
+        done
+        exit 0
+        ;;
+    start)
+        for u in "$@"; do start_unit "$u" || true; done
+        exit 0
+        ;;
+    stop)
+        for u in "$@"; do stop_unit "$u" || true; done
+        exit 0
+        ;;
+    restart|reload)
+        for u in "$@"; do stop_unit "$u" || true; start_unit "$u" || true; done
+        exit 0
+        ;;
+    is-active)
+        u="${1:-}"
+        if [ -n "$u" ] && is_unit_running "$u"; then
+            printf 'active\n'
+            exit 0
+        fi
+        printf 'inactive\n'
+        exit 3
+        ;;
+    is-enabled)
+        u="${1:-}"
+        case "$u" in *.service) bn="$u" ;; *) bn="${u}.service" ;; esac
+        if [ -L "/etc/systemd/system/multi-user.target.wants/${bn}" ]; then
+            printf 'enabled\n'
+            exit 0
+        fi
+        printf 'disabled\n'
+        exit 1
+        ;;
+    status)
+        u="${1:-entropic-shadow}"
+        if is_unit_running "$u"; then
+            printf '● %s - Entropic Systemd Shadow Unit\n   Active: active (running)\n' "$u"
+            exit 0
+        else
+            printf '○ %s - Entropic Systemd Shadow Unit\n   Active: inactive (dead)\n' "$u"
+            exit 3
+        fi
+        ;;
+    list-units|list-unit-files)
+        for pf in "${UNIT_DIR}"/*.pid; do
+            [ -f "$pf" ] || continue
+            p="$(cat "$pf" 2>/dev/null || true)"
+            if [ -n "$p" ] && kill -0 "$p" 2>/dev/null; then
+                printf '%s.service loaded active running (pid %s)\n' "$(basename "$pf" .pid)" "$p"
+            fi
+        done
+        exit 0
+        ;;
+    poweroff|halt|reboot)
+        printf '%s\n' "$CMD" > /tmp/entropic/host-power.req 2>/dev/null || true
+        exit 0
+        ;;
+    suspend|hibernate)
+        printf 'suspend\n' > /tmp/entropic/host-power.req 2>/dev/null || true
+        exit 0
+        ;;
+    *)
+        exit 0
+        ;;
+esac
+EOF
+chmod 0755 /usr/local/bin/systemctl
+
+# 2. Real sysusers.d processor (/usr/local/bin/systemd-sysusers)
+cat << 'EOF' > /usr/local/bin/systemd-sysusers
+#!/bin/sh
+# Process /etc/sysusers.d and /usr/lib/sysusers.d entries so RPM/pacman/deb service users exist.
+for dir in /etc/sysusers.d /usr/lib/sysusers.d /lib/sysusers.d; do
+    [ -d "$dir" ] || continue
+    for conf in "$dir"/*.conf; do
+        [ -f "$conf" ] || continue
+        while IFS= read -r line; do
+            case "$line" in ""|\#*) continue ;; esac
+            set -- $line
+            kind="${1:-}"
+            name="${2:-}"
+            [ -n "$name" ] || continue
+            case "$kind" in
+                g)
+                    if ! grep -q "^${name}:" /etc/group 2>/dev/null; then
+                        groupadd -r "$name" 2>/dev/null || addgroup -S "$name" 2>/dev/null || true
+                    fi
+                    ;;
+                u)
+                    if ! id "$name" >/dev/null 2>&1; then
+                        useradd -r -s /sbin/nologin "$name" 2>/dev/null || adduser -S -D -H -s /sbin/nologin "$name" 2>/dev/null || true
+                    fi
+                    ;;
+                m)
+                    grp="${3:-}"
+                    if [ -n "$grp" ] && id "$name" >/dev/null 2>&1; then
+                        usermod -aG "$grp" "$name" 2>/dev/null || addgroup "$name" "$grp" 2>/dev/null || true
+                    fi
+                    ;;
+            esac
+        done < "$conf"
+    done
+done
+exit 0
+EOF
+chmod 0755 /usr/local/bin/systemd-sysusers
+
+# 3. Real tmpfiles.d directory/file provisioner (/usr/local/bin/systemd-tmpfiles)
+cat << 'EOF' > /usr/local/bin/systemd-tmpfiles
+#!/bin/sh
+for dir in /etc/tmpfiles.d /usr/lib/tmpfiles.d /lib/tmpfiles.d; do
+    [ -d "$dir" ] || continue
+    for conf in "$dir"/*.conf; do
+        [ -f "$conf" ] || continue
+        while IFS= read -r line; do
+            case "$line" in ""|\#*) continue ;; esac
+            set -- $line
+            kind="${1:-}"
+            path="${2:-}"
+            mode="${3:-}"
+            case "$path" in /*) ;; *) continue ;; esac
+            case "$kind" in
+                d|D)
+                    mkdir -p "$path" 2>/dev/null || true
+                    case "$mode" in [0-7][0-7][0-7]*) chmod "$mode" "$path" 2>/dev/null || true ;; esac
+                    ;;
+                f|F)
+                    mkdir -p "$(dirname "$path")" 2>/dev/null || true
+                    [ -e "$path" ] || : > "$path" 2>/dev/null || true
+                    ;;
+            esac
+        done < "$conf"
+    done
+done
+exit 0
+EOF
+chmod 0755 /usr/local/bin/systemd-tmpfiles
+
+# 4. loginctl / hostnamectl / timedatectl facades
+cat << 'EOF' > /usr/local/bin/loginctl
+#!/bin/sh
+case "${1:-list-sessions}" in
+    list-sessions)
+        printf 'SESSION  UID USER     SEAT  TTY\n      1 1000 entropic seat0 tty1\n'
+        ;;
+    list-seats)
+        printf 'SEAT\nseat0\n'
+        ;;
+    show-session)
+        printf 'Id=1\nName=entropic\nSeat=seat0\nState=active\nActive=yes\nType=x11\nClass=user\n'
+        ;;
+    poweroff|reboot)
+        printf '%s\n' "$1" > /tmp/entropic/host-power.req 2>/dev/null || true
+        ;;
+    suspend|hibernate)
+        printf 'suspend\n' > /tmp/entropic/host-power.req 2>/dev/null || true
+        ;;
+esac
+exit 0
+EOF
+chmod 0755 /usr/local/bin/loginctl
+
+cat << 'EOF' > /usr/local/bin/hostnamectl
+#!/bin/sh
+HN="$(cat /etc/hostname 2>/dev/null || printf 'entropic')"
+printf '   Static hostname: %s\n         Icon name: computer-embedded\n           Chassis: handset\n  Operating System: EntropicLinux\n      Architecture: arm64\n' "$HN"
+exit 0
+EOF
+chmod 0755 /usr/local/bin/hostnamectl
+
+cat << 'EOF' > /usr/local/bin/timedatectl
+#!/bin/sh
+printf '               Local time: %s\n           Universal time: %s\n                Time zone: %s\n' \
+    "$(date 2>/dev/null || true)" "$(date -u 2>/dev/null || true)" "${TZ:-UTC}"
+exit 0
+EOF
+chmod 0755 /usr/local/bin/timedatectl
