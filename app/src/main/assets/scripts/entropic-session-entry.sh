@@ -128,6 +128,9 @@ if [ "${ENTROPIC_DISPLAY_DRIVER:-}" = "wayland_dmabuf" ] || [ "${ENTROPIC_DISPLA
         export QT_QPA_PLATFORM="wayland;xcb"
         export SDL_VIDEODRIVER="wayland,x11"
         unset LIBGL_DRI3_DISABLE
+        if [ "${ENTROPIC_DISPLAY_DRIVER:-}" = "wayland_dmabuf" ]; then
+            unset MESA_VK_WSI_DEBUG
+        fi
     else
         export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/tmp/entropic/runtime}"
         export GDK_BACKEND="x11"
@@ -268,6 +271,10 @@ if [ "${ENTROPIC_DISPLAY_DRIVER:-}" = "wayland_dmabuf" ] || [ "${ENTROPIC_DISPLA
     export MOZ_ENABLE_WAYLAND=1
     export ELECTRON_OZONE_PLATFORM_HINT="wayland"
     export SDL_VIDEODRIVER="wayland,x11"
+    unset LIBGL_DRI3_DISABLE
+    if [ "${ENTROPIC_DISPLAY_DRIVER:-}" = "wayland_dmabuf" ]; then
+        unset MESA_VK_WSI_DEBUG
+    fi
     export GVFS_DISABLE_FUSE=1
     export GIO_USE_VOLUME_MONITOR=unix
     export GIO_USE_VFS=local
@@ -333,10 +340,14 @@ if [ "${ENTROPIC_DISPLAY_DRIVER:-}" = "wayland_dmabuf" ] || [ "${ENTROPIC_DISPLA
             fi
         fi
 
-        # Optional rootless Xwayland bridge for X11 desktop panels/apps inside Wayland sessions
+        # Optional rootless Xwayland bridge for X11 desktop panels/apps inside Wayland sessions.
+        # Isolate Xwayland from vault Mesa 27 LD_LIBRARY_PATH so missing GBM Wayland interfaces cannot SIGSEGV it.
         XWL_PID=""
         if command -v Xwayland >/dev/null 2>&1; then
-            env -u LD_PRELOAD Xwayland ":${ENTROPIC_DISPLAY_NUM:-0}" -rootless -noreset -ac >/tmp/entropic/xwayland.log 2>&1 &
+            rm -f "/tmp/.X${ENTROPIC_DISPLAY_NUM:-0}-lock" "/tmp/.X11-unix/X${ENTROPIC_DISPLAY_NUM:-0}" 2>/dev/null || true
+            env -u LD_PRELOAD -u LD_LIBRARY_PATH -u MESA_LOADER_DRIVER_OVERRIDE -u GALLIUM_DRIVER \
+                -u VK_ICD_FILENAMES -u VK_DRIVER_FILES \
+                Xwayland ":${ENTROPIC_DISPLAY_NUM:-0}" -rootless -noreset -ac >/tmp/entropic/xwayland.log 2>&1 &
             XWL_PID=$!
             export DISPLAY=":${ENTROPIC_DISPLAY_NUM:-0}"
         fi

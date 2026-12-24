@@ -370,6 +370,9 @@ if [ "${ENTROPIC_DISPLAY_DRIVER:-}" = "wayland_dmabuf" ] || [ "${ENTROPIC_DISPLA
         export QT_QPA_PLATFORM="wayland;xcb"
         export SDL_VIDEODRIVER="wayland,x11"
         unset LIBGL_DRI3_DISABLE
+        if [ "${ENTROPIC_DISPLAY_DRIVER:-}" = "wayland_dmabuf" ]; then
+            unset MESA_VK_WSI_DEBUG
+        fi
     else
         export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/tmp/entropic/runtime}"
         export GDK_BACKEND="x11"

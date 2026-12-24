@@ -168,15 +168,22 @@ static int probe_host_vulkan_dmabuf_support(void) {
     PFN_vkGetInstanceProcAddr gipa = (PFN_vkGetInstanceProcAddr)dlsym(lib, "vkGetInstanceProcAddr");
     if (!gipa) { dlclose(lib); return 0; }
     PFN_vkCreateInstance createInst = (PFN_vkCreateInstance)gipa(NULL, "vkCreateInstance");
-    PFN_vkDestroyInstance destroyInst = (PFN_vkDestroyInstance)gipa(NULL, "vkDestroyInstance");
-    PFN_vkEnumeratePhysicalDevices enumDevs = (PFN_vkEnumeratePhysicalDevices)gipa(NULL, "vkEnumeratePhysicalDevices");
-    PFN_vkEnumerateDeviceExtensionProperties enumExts = (PFN_vkEnumerateDeviceExtensionProperties)gipa(NULL, "vkEnumerateDeviceExtensionProperties");
-    if (!createInst || !destroyInst || !enumDevs || !enumExts) { dlclose(lib); return 0; }
+    if (!createInst) { dlclose(lib); return 0; }
 
     WlVkAppInfo app = { 0, NULL, "EntropicWL", 1, "EntropicWL", 1, (1u << 22) | (1u << 12) };
     WlVkInstanceCreateInfo ici = { 1, NULL, 0, &app, 0, NULL, 0, NULL };
     VkInstance inst = NULL;
     if (createInst(&ici, NULL, &inst) != 0 || !inst) { dlclose(lib); return 0; }
+
+    /* Instance-level procs MUST be resolved with valid inst (Android Vulkan loader rejects VK_NULL_HANDLE) */
+    PFN_vkDestroyInstance destroyInst = (PFN_vkDestroyInstance)gipa(inst, "vkDestroyInstance");
+    PFN_vkEnumeratePhysicalDevices enumDevs = (PFN_vkEnumeratePhysicalDevices)gipa(inst, "vkEnumeratePhysicalDevices");
+    PFN_vkEnumerateDeviceExtensionProperties enumExts = (PFN_vkEnumerateDeviceExtensionProperties)gipa(inst, "vkEnumerateDeviceExtensionProperties");
+    if (!destroyInst || !enumDevs || !enumExts) {
+        if (destroyInst) destroyInst(inst, NULL);
+        dlclose(lib);
+        return 0;
+    }
 
     uint32_t dev_cnt = 0;
     int flags = 1; /* bit 0: Vulkan present */

@@ -257,7 +257,7 @@ class SynthProcGenerator(private val context: Context) {
             EntropicContracts.entropicRuntimeDir(context)
         }
         writeVramLedgerInit(File(runtimeDir, "vram_ledger.shm"), vramPlan.resolvedVramMb)
-        writeMesaDrirc(File(runtimeDir, "drirc"), vramPlan.resolvedVramMb)
+        writeMesaDrirc(File(runtimeDir, "driconf/00-entropic.conf"), vramPlan.resolvedVramMb)
 
         val shaderCacheMb = (vramPlan.resolvedVramMb / 4).coerceIn(64, 1024)
         val shmMaxMb = (vramPlan.resolvedVramMb / 2).coerceIn(64, 1024)
@@ -285,7 +285,7 @@ class SynthProcGenerator(private val context: Context) {
             appendLine("export ENTROPIC_VRAM_ENFORCEMENT=\"${config.vramEnforcement.wireValue}\"")
             appendLine("export ENTROPIC_COMPACT_PROCS=\"$compactProcs\"")
             appendLine("export MESA_SHADER_CACHE_MAX_SIZE=\"${shaderCacheMb}M\"")
-            appendLine("export DRIRC_CONFIGDIR=\"/tmp/entropic\"")
+            appendLine("export DRIRC_CONFIGDIR=\"/tmp/entropic/driconf\"")
             appendLine("export VK_ADD_LAYER_PATH=\"/tmp/entropic/vk_layers\"")
             if (enableVkLayer) {
                 appendLine("export ENABLE_ENTROPIC_VRAM=\"1\"")
@@ -314,6 +314,10 @@ class SynthProcGenerator(private val context: Context) {
             }
             pipeEnv.forEach { (k, v) ->
                 appendLine("export $k=\"$v\"")
+            }
+            if (effectivePipe != GpuPipe.SOFTWARE && resolvedDriver == com.entropic.linux.data.DisplayDriver.WAYLAND_DMABUF) {
+                // Never force software WSI on the native Wayland DMA-BUF lane
+                appendLine("unset MESA_VK_WSI_DEBUG")
             }
         }
     }

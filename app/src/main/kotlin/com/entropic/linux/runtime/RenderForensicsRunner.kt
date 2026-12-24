@@ -90,10 +90,12 @@ class RenderForensicsRunner(
         emit("\n--- [L1] RUNTIME FILES, VRAM LEDGER & BRIDGE LOGS ---")
         dumpFile(out, "display.env", File(rtDir, "display.env"), 80)
         dumpFile(out, "qt-gl.env", File(rtDir, "qt-gl.env"), 20)
-        dumpFile(out, "drirc", File(rtDir, "drirc"), 30)
+        dumpFile(out, "drirc", File(rtDir, "driconf/00-entropic.conf"), 30)
         dumpVramLedger(out, File(rtDir, "vram_ledger.shm"))
         dumpFile(out, "presentd.log (tail)", File(rtDir, "presentd.log"), 30, tail = true)
         dumpFile(out, "hwc-trace.log (tail)", File(rtDir, "hwc-trace.log"), 30, tail = true)
+        dumpFile(out, "wayland-session.log (tail)", File(rtDir, "wayland-session.log"), 25, tail = true)
+        dumpFile(out, "xwayland.log (tail)", File(rtDir, "xwayland.log"), 25, tail = true)
         dumpFile(out, "xvfb.log (tail)", File(rtDir, "xvfb.log"), 20, tail = true)
         dumpFile(out, "shm-build.log", File(rtDir, "shm-build.log"), 20)
         dumpFile(out, "v4l2-build.log", File(rtDir, "v4l2-build.log"), 20)
@@ -198,6 +200,7 @@ VK_LOADER_DEBUG=error vulkaninfo --summary 2>&1 | head -n 35
 
 OWN_XVFB_PID=""
 if [ ! -S "/tmp/.X11-unix/X$wantDispNum" ]; then
+    rm -f "/tmp/.X$wantDispNum-lock" "/tmp/.X11-unix/X$wantDispNum" 2>/dev/null || true
     echo "[FORENSICS] Starting temporary Xvfb $wantDisp for isolated pixel probe..."
     env -u LD_LIBRARY_PATH -u LD_PRELOAD LIBGL_ALWAYS_SOFTWARE=1 \
         Xvfb "$wantDisp" -screen 0 1280x720x24+32 -ac -nolisten tcp -noreset \
