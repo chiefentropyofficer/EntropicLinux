@@ -194,16 +194,20 @@ fi
 # 0a. Per-hydrant native-libc build of libVkLayer_entropic_vram.so (exact glibc/musl ABI parity)
 VK_LAYER_SO="/usr/local/lib/libVkLayer_entropic_vram.so"
 VK_LAYER_SRC="/tmp/entropic/entropic-vk-vram-layer.c"
+VK_LAYER_VER="/usr/local/share/entropic-vk-vram.ver"
 if [ -f "$VK_LAYER_SRC" ]; then
-    mkdir -p /usr/local/lib /tmp/entropic/vk_layers 2>/dev/null || true
-    if [ ! -f "$VK_LAYER_SO" ] || [ "$VK_LAYER_SRC" -nt "$VK_LAYER_SO" ]; then
+    mkdir -p /usr/local/lib /usr/local/share /tmp/entropic/vk_layers 2>/dev/null || true
+    VK_LAYER_HASH="$(cksum "$VK_LAYER_SRC" | awk '{print $1"-"$2}')"
+    if [ ! -f "$VK_LAYER_SO" ] || [ "$(cat "$VK_LAYER_VER" 2>/dev/null || true)" != "$VK_LAYER_HASH" ]; then
         _CC=""
         command -v gcc >/dev/null 2>&1 && _CC="gcc"
         [ -z "$_CC" ] && command -v clang >/dev/null 2>&1 && _CC="clang"
         [ -z "$_CC" ] && command -v cc >/dev/null 2>&1 && _CC="cc"
         if [ -n "$_CC" ]; then
-            "$_CC" -shared -fPIC -O2 "$VK_LAYER_SRC" -o "${VK_LAYER_SO}.tmp" -ldl -lpthread 2>/dev/null \
-                && mv -f "${VK_LAYER_SO}.tmp" "$VK_LAYER_SO" || rm -f "${VK_LAYER_SO}.tmp"
+            env -u LD_LIBRARY_PATH -u LD_PRELOAD "$_CC" -shared -fPIC -O2 "$VK_LAYER_SRC" -o "${VK_LAYER_SO}.tmp.$$" -ldl -lpthread 2>/dev/null \
+                && mv -f "${VK_LAYER_SO}.tmp.$$" "$VK_LAYER_SO" \
+                && printf '%s\n' "$VK_LAYER_HASH" > "$VK_LAYER_VER" \
+                || rm -f "${VK_LAYER_SO}.tmp.$$"
         fi
     fi
     if [ -f "$VK_LAYER_SO" ]; then
@@ -868,6 +872,7 @@ run_clean_gui_proc() {
 
 # Hydrant-scoped process lookup/kill: matches ONLY processes belonging to THIS hydrant's
 # unique DISPLAY=:<N> so concurrent/suspended distros never see or signal each other in /proc.
+# Supports both exact names ("xfwm4") and pipe-separated alternates ("openbox|xfwm4|marco").
 hydrant_pgrep() {
     _target="$1"
     _want_disp="DISPLAY=${DISPLAY:-${DISP_STR:-:0}}"
@@ -876,7 +881,11 @@ hydrant_pgrep() {
         _pid="${_p#/proc/}"
         [ -r "${_p}/comm" ] || continue
         _comm="$(cat "${_p}/comm" 2>/dev/null || true)"
-        [ "$_comm" = "$_target" ] || continue
+        [ -n "$_comm" ] || continue
+        case "|${_target}|" in
+            *"|${_comm}|"*) ;;
+            *) continue ;;
+        esac
         if [ -r "${_p}/environ" ]; then
             if tr '\0' '\n' < "${_p}/environ" 2>/dev/null | grep -Fx "$_want_disp" >/dev/null 2>&1; then
                 printf '%s\n' "$_pid"

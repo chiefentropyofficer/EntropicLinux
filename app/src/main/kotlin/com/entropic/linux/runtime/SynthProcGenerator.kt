@@ -322,7 +322,7 @@ class SynthProcGenerator(private val context: Context) {
         runCatching {
             ledgerFile.parentFile?.mkdirs()
             val capBytes = vramMb.toLong() * 1024L * 1024L
-            val bb = java.nio.ByteBuffer.allocate(64).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+            val bb = java.nio.ByteBuffer.allocate(2048).order(java.nio.ByteOrder.LITTLE_ENDIAN)
             bb.putInt(0x45565231) // "EVR1"
             bb.putInt(0)          // pressure_level
             bb.putLong(capBytes)  // hard_cap_bytes
@@ -330,7 +330,7 @@ class SynthProcGenerator(private val context: Context) {
             bb.putLong(0L)        // raw_gpu_bytes
             bb.putLong(0L)        // host_shadow_bytes
             bb.putLong(capBytes)  // host_dynamic_budget
-            bb.putLong(0L)        // reserved
+            bb.putLong(2L)        // reserved = ledger v2 (per-PID slot table at offset 64)
             ledgerFile.writeBytes(bb.array())
             android.system.Os.chmod(ledgerFile.absolutePath, 0x1B6) // 0666
         }

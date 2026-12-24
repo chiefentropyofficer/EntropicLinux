@@ -66,14 +66,14 @@ object VramBudgetPolicy {
                 else -> 512
             }
             cfg.guiTier == GuiTier.FAT -> when {
-                totalMb >= 10_500 -> 1024
-                totalMb >= 5_000 -> 512
+                totalMb >= 10_500 -> 2048
+                totalMb >= 4_800 -> 512
                 else -> 256
             }
             else -> when {
-                totalMb >= 10_500 -> 512
-                totalMb >= 5_500 -> 256
-                else -> 128
+                totalMb >= 10_500 -> 1024
+                totalMb >= 4_800 -> 512
+                else -> 256
             }
         }
 

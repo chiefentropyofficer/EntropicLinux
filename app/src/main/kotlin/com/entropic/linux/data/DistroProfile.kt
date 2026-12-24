@@ -178,7 +178,7 @@ data class DistroRuntimeConfig(
     val guiTier: GuiTier = GuiTier.THIN,
     val guiWmSafe: Boolean = false,
     val vramBudgetMb: Int = 0, // 0 = Algorithmic Auto
-    val vramEnforcement: VramEnforcement = VramEnforcement.STRICT,
+    val vramEnforcement: VramEnforcement = VramEnforcement.ADVISORY,
     val gpuPipe: GpuPipe = GpuPipe.TURNIP_ZINK,
     val gpuAutoSelect: Boolean = true,
     val latchedPipe: GpuPipe? = null,

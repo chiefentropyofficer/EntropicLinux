@@ -691,9 +691,17 @@ int sysinfo(struct sysinfo *info) {
     return rc;
 }
 
-/* ==================== RAW KGSL / DMA-HEAP ioctl() VRAM TRACKING (DEDUPED) ==================== */
+/* ==================== RAW KGSL / DMA-HEAP ioctl() VRAM TRACKING (DEDUPED, PER-PID) ==================== */
 #define EVR_LEDGER_PATH  "/tmp/entropic/vram_ledger.shm"
 #define EVR_LEDGER_MAGIC 0x45565231u
+#define EVR_MAX_PIDS     64
+
+typedef struct {
+    _Atomic int32_t  pid;
+    uint32_t         pad;
+    _Atomic uint64_t vk_bytes;
+    _Atomic uint64_t raw_bytes;
+} ShimPidVramSlot;
 
 typedef struct {
     uint32_t         magic;
@@ -704,7 +712,22 @@ typedef struct {
     _Atomic uint64_t host_shadow_bytes;
     _Atomic uint64_t host_dynamic_budget;
     uint64_t         reserved;
+    uint64_t         header_pad;
+    ShimPidVramSlot  pids[EVR_MAX_PIDS];
 } ShimVramLedger;
+
+/* Exported global TLS hooks called by RTLD_LOCAL libVkLayer_entropic_vram.so to prevent KGSL double-counting */
+static __thread int g_shim_in_vk_alloc = 0;
+
+__attribute__((visibility("default")))
+void entropic_shm_vk_alloc_enter(void) {
+    g_shim_in_vk_alloc++;
+}
+
+__attribute__((visibility("default")))
+void entropic_shm_vk_alloc_exit(void) {
+    if (g_shim_in_vk_alloc > 0) g_shim_in_vk_alloc--;
+}
 
 /* Qualcomm KGSL & Linux DMA-Heap ABI layouts (64-bit aarch64) */
 struct ent_kgsl_gpumem_alloc_id {
@@ -773,6 +796,7 @@ static void shim_reset_child_gpu_and_balloon(void) {
     memset(g_gpu_recs, 0, sizeof(g_gpu_recs));
     memset(g_dmabuf_fds, 0, sizeof(g_dmabuf_fds));
     atomic_store_explicit(&g_dmabuf_active, 0, memory_order_relaxed);
+    g_shim_in_vk_alloc = 0;
     if (g_balloon_pipe[0] >= 0) { shim_raw_close(g_balloon_pipe[0]); g_balloon_pipe[0] = -1; }
     if (g_balloon_pipe[1] >= 0) { shim_raw_close(g_balloon_pipe[1]); g_balloon_pipe[1] = -1; }
     pthread_once_t fresh = PTHREAD_ONCE_INIT;
@@ -785,8 +809,10 @@ static ShimVramLedger *shim_get_vram_ledger(void) {
     if (fd < 0) return NULL;
     struct stat st;
     if (fstat(fd, &st) != 0 || (size_t)st.st_size < sizeof(ShimVramLedger)) {
-        shim_raw_close(fd);
-        return NULL;
+        if (ftruncate(fd, (off_t)sizeof(ShimVramLedger)) != 0) {
+            shim_raw_close(fd);
+            return NULL;
+        }
     }
     void *m = mmap(NULL, sizeof(ShimVramLedger), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
     shim_raw_close(fd);
@@ -800,27 +826,79 @@ static ShimVramLedger *shim_get_vram_ledger(void) {
     return l;
 }
 
+static int shim_find_or_claim_pid_slot(ShimVramLedger *l) {
+    if (!l) return -1;
+    int32_t me = (int32_t)getpid();
+    for (int i = 0; i < EVR_MAX_PIDS; i++) {
+        if (atomic_load_explicit(&l->pids[i].pid, memory_order_relaxed) == me) return i;
+    }
+    for (int i = 0; i < EVR_MAX_PIDS; i++) {
+        int32_t expected = 0;
+        if (atomic_compare_exchange_strong_explicit(&l->pids[i].pid, &expected, me, memory_order_acq_rel, memory_order_relaxed)) {
+            atomic_store_explicit(&l->pids[i].vk_bytes, 0ull, memory_order_relaxed);
+            atomic_store_explicit(&l->pids[i].raw_bytes, 0ull, memory_order_relaxed);
+            return i;
+        }
+    }
+    for (int i = 0; i < EVR_MAX_PIDS; i++) {
+        int32_t owner = atomic_load_explicit(&l->pids[i].pid, memory_order_relaxed);
+        if (owner > 1 && !pid_alive(owner)) {
+            if (atomic_compare_exchange_strong_explicit(&l->pids[i].pid, &owner, me, memory_order_acq_rel, memory_order_relaxed)) {
+                atomic_store_explicit(&l->pids[i].vk_bytes, 0ull, memory_order_relaxed);
+                atomic_store_explicit(&l->pids[i].raw_bytes, 0ull, memory_order_relaxed);
+                return i;
+            }
+        }
+    }
+    return -1;
+}
+
+static uint64_t shim_live_vram_usage(ShimVramLedger *l) {
+    if (!l) return 0ull;
+    uint64_t total_vk = 0ull, total_raw = 0ull;
+    for (int i = 0; i < EVR_MAX_PIDS; i++) {
+        int32_t owner = atomic_load_explicit(&l->pids[i].pid, memory_order_relaxed);
+        if (owner <= 0) continue;
+        if (!pid_alive(owner)) {
+            if (atomic_compare_exchange_strong_explicit(&l->pids[i].pid, &owner, 0, memory_order_acq_rel, memory_order_relaxed)) {
+                atomic_store_explicit(&l->pids[i].vk_bytes, 0ull, memory_order_relaxed);
+                atomic_store_explicit(&l->pids[i].raw_bytes, 0ull, memory_order_relaxed);
+            }
+            continue;
+        }
+        total_vk  += atomic_load_explicit(&l->pids[i].vk_bytes, memory_order_relaxed);
+        total_raw += atomic_load_explicit(&l->pids[i].raw_bytes, memory_order_relaxed);
+    }
+    atomic_store_explicit(&l->vk_live_bytes, total_vk, memory_order_relaxed);
+    atomic_store_explicit(&l->raw_gpu_bytes, total_raw, memory_order_relaxed);
+    return total_vk + total_raw + atomic_load_explicit(&l->host_shadow_bytes, memory_order_relaxed);
+}
+
+static void shim_add_raw_gpu(uint64_t sz) {
+    if (sz == 0) return;
+    ShimVramLedger *l = shim_get_vram_ledger();
+    int slot = shim_find_or_claim_pid_slot(l);
+    if (slot >= 0) {
+        atomic_fetch_add_explicit(&l->pids[slot].raw_bytes, sz, memory_order_relaxed);
+    }
+}
+
 static void shim_sub_raw_gpu(uint64_t sz) {
     if (sz == 0) return;
     ShimVramLedger *l = shim_get_vram_ledger();
-    if (!l) return;
-    uint64_t cur = atomic_load_explicit(&l->raw_gpu_bytes, memory_order_relaxed);
+    int slot = shim_find_or_claim_pid_slot(l);
+    if (slot < 0) return;
+    uint64_t cur = atomic_load_explicit(&l->pids[slot].raw_bytes, memory_order_relaxed);
     while (cur > 0) {
         uint64_t nxt = (sz >= cur) ? 0ull : (cur - sz);
-        if (atomic_compare_exchange_weak_explicit(&l->raw_gpu_bytes, &cur, nxt, memory_order_relaxed, memory_order_relaxed)) {
+        if (atomic_compare_exchange_weak_explicit(&l->pids[slot].raw_bytes, &cur, nxt, memory_order_relaxed, memory_order_relaxed)) {
             break;
         }
     }
 }
 
 static int shim_is_inside_vk_alloc(void) {
-    static int checked = 0;
-    static int (*fn)(void) = NULL;
-    if (!checked) {
-        fn = (int (*)(void))dlsym(RTLD_DEFAULT, "entropic_vk_is_in_alloc");
-        checked = 1;
-    }
-    return fn ? fn() : 0;
+    return g_shim_in_vk_alloc > 0;
 }
 
 static void shim_gpu_record_alloc(unsigned int id, uint64_t sz) {
@@ -840,7 +918,7 @@ static void shim_gpu_record_alloc(unsigned int id, uint64_t sz) {
     }
     pthread_mutex_unlock(&g_gpu_mtx);
     if (stored) {
-        atomic_fetch_add_explicit(&l->raw_gpu_bytes, sz, memory_order_relaxed);
+        shim_add_raw_gpu(sz);
     }
 }
 
@@ -878,7 +956,7 @@ static void shim_dmabuf_record_alloc(int fd, uint64_t sz) {
     pthread_mutex_unlock(&g_gpu_mtx);
     if (stored) {
         atomic_fetch_add_explicit(&g_dmabuf_active, 1, memory_order_relaxed);
-        atomic_fetch_add_explicit(&l->raw_gpu_bytes, sz, memory_order_relaxed);
+        shim_add_raw_gpu(sz);
     }
 }
 
@@ -977,9 +1055,7 @@ int ioctl(int fd, int request, ...) {
         if (want > 0 && enf && strcmp(enf, "strict") == 0) {
             ShimVramLedger *l = shim_get_vram_ledger();
             if (l && l->hard_cap_bytes > 0) {
-                uint64_t used = atomic_load_explicit(&l->vk_live_bytes, memory_order_relaxed)
-                              + atomic_load_explicit(&l->raw_gpu_bytes, memory_order_relaxed)
-                              + atomic_load_explicit(&l->host_shadow_bytes, memory_order_relaxed);
+                uint64_t used = shim_live_vram_usage(l);
                 if (used + want > l->hard_cap_bytes) {
                     errno = ENOMEM;
                     return -1;

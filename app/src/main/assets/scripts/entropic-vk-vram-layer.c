@@ -12,8 +12,10 @@
  */
 #define _GNU_SOURCE
 #include <dlfcn.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -144,6 +146,15 @@ typedef struct {
     } u;
 } VkLayerDeviceCreateInfo;
 
+#define EVR_MAX_PIDS 64
+
+typedef struct {
+    _Atomic int32_t  pid;
+    uint32_t         pad;
+    _Atomic uint64_t vk_bytes;
+    _Atomic uint64_t raw_bytes;
+} PidVramSlot;
+
 typedef struct {
     uint32_t               magic;
     uint32_t               pressure_level;
@@ -153,14 +164,29 @@ typedef struct {
     _Atomic uint64_t       host_shadow_bytes;
     _Atomic uint64_t       host_dynamic_budget;
     uint64_t               reserved;
+    uint64_t               header_pad;
+    PidVramSlot            pids[EVR_MAX_PIDS];
 } EntropicVramLedger;
 
-/* Exported TLS guard + portable accessor read by entropic-shm-shim.so to prevent KGSL double-counting */
-__attribute__((visibility("default"))) __thread int entropic_in_vk_alloc = 0;
+/* Call into global LD_PRELOAD libentropic_shm.so so KGSL ioctl() dedup works even under RTLD_LOCAL Vulkan layers */
+static void vk_notify_shm_alloc_enter(void) {
+    static int resolved = 0;
+    static void (*fn)(void) = NULL;
+    if (!resolved) {
+        fn = (void (*)(void))dlsym(RTLD_DEFAULT, "entropic_shm_vk_alloc_enter");
+        resolved = 1;
+    }
+    if (fn) fn();
+}
 
-__attribute__((visibility("default")))
-int entropic_vk_is_in_alloc(void) {
-    return entropic_in_vk_alloc;
+static void vk_notify_shm_alloc_exit(void) {
+    static int resolved = 0;
+    static void (*fn)(void) = NULL;
+    if (!resolved) {
+        fn = (void (*)(void))dlsym(RTLD_DEFAULT, "entropic_shm_vk_alloc_exit");
+        resolved = 1;
+    }
+    if (fn) fn();
 }
 
 #define MAX_DISPATCH_SLOTS 32
@@ -210,7 +236,6 @@ static void vk_layer_on_child_fork(void) {
     memset(g_dev_tbl, 0, sizeof(g_dev_tbl));
     g_allocs = NULL;
     g_alloc_cap = 0;
-    entropic_in_vk_alloc = 0;
 }
 
 static void vk_layer_register_atfork(void) {
@@ -247,12 +272,55 @@ static DevDispatch *find_dev_dispatch_locked(VkDevice dev) {
     return NULL;
 }
 
+static int vk_pid_alive(int32_t pid) {
+    if (pid <= 1) return 0;
+    if (kill((pid_t)pid, 0) != 0) return errno != ESRCH;
+    return 1;
+}
+
+static int vk_find_or_claim_pid_slot(EntropicVramLedger *l) {
+    if (!l) return -1;
+    int32_t me = (int32_t)getpid();
+    for (int i = 0; i < EVR_MAX_PIDS; i++) {
+        if (atomic_load_explicit(&l->pids[i].pid, memory_order_relaxed) == me) return i;
+    }
+    for (int i = 0; i < EVR_MAX_PIDS; i++) {
+        int32_t expected = 0;
+        if (atomic_compare_exchange_strong_explicit(&l->pids[i].pid, &expected, me, memory_order_acq_rel, memory_order_relaxed)) {
+            atomic_store_explicit(&l->pids[i].vk_bytes, 0ull, memory_order_relaxed);
+            atomic_store_explicit(&l->pids[i].raw_bytes, 0ull, memory_order_relaxed);
+            return i;
+        }
+    }
+    for (int i = 0; i < EVR_MAX_PIDS; i++) {
+        int32_t owner = atomic_load_explicit(&l->pids[i].pid, memory_order_relaxed);
+        if (owner > 1 && !vk_pid_alive(owner)) {
+            if (atomic_compare_exchange_strong_explicit(&l->pids[i].pid, &owner, me, memory_order_acq_rel, memory_order_relaxed)) {
+                atomic_store_explicit(&l->pids[i].vk_bytes, 0ull, memory_order_relaxed);
+                atomic_store_explicit(&l->pids[i].raw_bytes, 0ull, memory_order_relaxed);
+                return i;
+            }
+        }
+    }
+    return -1;
+}
+
+static void add_vk_live_bytes(EntropicVramLedger *l, uint64_t added) {
+    if (!l || added == 0) return;
+    int slot = vk_find_or_claim_pid_slot(l);
+    if (slot >= 0) {
+        atomic_fetch_add_explicit(&l->pids[slot].vk_bytes, added, memory_order_relaxed);
+    }
+}
+
 static void sub_vk_live_bytes(EntropicVramLedger *l, uint64_t freed) {
     if (!l || freed == 0) return;
-    uint64_t cur = atomic_load_explicit(&l->vk_live_bytes, memory_order_relaxed);
+    int slot = vk_find_or_claim_pid_slot(l);
+    if (slot < 0) return;
+    uint64_t cur = atomic_load_explicit(&l->pids[slot].vk_bytes, memory_order_relaxed);
     while (cur > 0) {
         uint64_t nxt = (freed >= cur) ? 0ull : (cur - freed);
-        if (atomic_compare_exchange_weak_explicit(&l->vk_live_bytes, &cur, nxt, memory_order_relaxed, memory_order_relaxed)) {
+        if (atomic_compare_exchange_weak_explicit(&l->pids[slot].vk_bytes, &cur, nxt, memory_order_relaxed, memory_order_relaxed)) {
             break;
         }
     }
@@ -299,9 +367,23 @@ static uint64_t effective_budget(EntropicVramLedger *l) {
 
 static uint64_t current_usage(EntropicVramLedger *l) {
     if (!l) return 0;
-    return atomic_load_explicit(&l->vk_live_bytes, memory_order_relaxed)
-         + atomic_load_explicit(&l->raw_gpu_bytes, memory_order_relaxed)
-         + atomic_load_explicit(&l->host_shadow_bytes, memory_order_relaxed);
+    uint64_t total_vk = 0ull, total_raw = 0ull;
+    for (int i = 0; i < EVR_MAX_PIDS; i++) {
+        int32_t owner = atomic_load_explicit(&l->pids[i].pid, memory_order_relaxed);
+        if (owner <= 0) continue;
+        if (!vk_pid_alive(owner)) {
+            if (atomic_compare_exchange_strong_explicit(&l->pids[i].pid, &owner, 0, memory_order_acq_rel, memory_order_relaxed)) {
+                atomic_store_explicit(&l->pids[i].vk_bytes, 0ull, memory_order_relaxed);
+                atomic_store_explicit(&l->pids[i].raw_bytes, 0ull, memory_order_relaxed);
+            }
+            continue;
+        }
+        total_vk  += atomic_load_explicit(&l->pids[i].vk_bytes, memory_order_relaxed);
+        total_raw += atomic_load_explicit(&l->pids[i].raw_bytes, memory_order_relaxed);
+    }
+    atomic_store_explicit(&l->vk_live_bytes, total_vk, memory_order_relaxed);
+    atomic_store_explicit(&l->raw_gpu_bytes, total_raw, memory_order_relaxed);
+    return total_vk + total_raw + atomic_load_explicit(&l->host_shadow_bytes, memory_order_relaxed);
 }
 
 static void clamp_mem_props(VkPhysicalDeviceMemoryProperties *props) {
@@ -412,20 +494,27 @@ static VkResult hook_vkAllocateMemory(
         uint64_t hard = l->hard_cap_bytes ? l->hard_cap_bytes : g_fallback_cap_bytes;
         uint64_t used = current_usage(l);
         if (used + req > hard) {
+            static _Atomic int wall_logs = 0;
+            if (atomic_fetch_add_explicit(&wall_logs, 1, memory_order_relaxed) < 3) {
+                fprintf(stderr, "[ENTROPIC:VRAM] Strict wall blocked %lluB (used=%lluMB / cap=%lluMB)\n",
+                        (unsigned long long)req,
+                        (unsigned long long)(used / (1024ull * 1024ull)),
+                        (unsigned long long)(hard / (1024ull * 1024ull)));
+            }
             return VK_ERROR_OUT_OF_DEVICE_MEMORY;
         }
     }
 
-    entropic_in_vk_alloc++;
+    vk_notify_shm_alloc_enter();
     VkResult res = fn(dev, pInfo, pAlloc, pMem);
-    entropic_in_vk_alloc--;
+    vk_notify_shm_alloc_exit();
 
     if (res == VK_SUCCESS && pMem && *pMem && req > 0) {
         pthread_mutex_lock(&g_mtx);
         int tracked = track_alloc_locked(dev, *pMem, req);
         pthread_mutex_unlock(&g_mtx);
         if (tracked && l) {
-            atomic_fetch_add_explicit(&l->vk_live_bytes, req, memory_order_relaxed);
+            add_vk_live_bytes(l, req);
         }
     }
     return res;
@@ -453,9 +542,9 @@ static void hook_vkFreeMemory(VkDevice dev, VkDeviceMemory mem, const void *pAll
         sub_vk_live_bytes(get_ledger(), freed);
     }
     if (fn) {
-        entropic_in_vk_alloc++;
+        vk_notify_shm_alloc_enter();
         fn(dev, mem, pAlloc);
-        entropic_in_vk_alloc--;
+        vk_notify_shm_alloc_exit();
     }
 }
 
