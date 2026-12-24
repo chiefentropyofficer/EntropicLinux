@@ -193,6 +193,26 @@ class SynthProcGenerator(private val context: Context) {
             else -> "inline"
         }
 
+        val resolvedDriver = if (config.displayDriver != com.entropic.linux.data.DisplayDriver.AUTO) {
+            config.displayDriver
+        } else {
+            config.latchedDisplayDriver ?: com.entropic.linux.data.DisplayDriver.X11_ZINK_HWC
+        }
+        val distroDef = distroId?.let { runCatching { com.entropic.linux.data.DistroCatalog(context).findById(it) }.getOrNull() }
+        val vramPlan = VramBudgetPolicy.resolvePlan(caps, distroDef, config, effectivePipe, resolvedDriver)
+        val runtimeDir = if (!distroId.isNullOrBlank()) {
+            EntropicContracts.nodeRuntimeDir(context, distroId)
+        } else {
+            EntropicContracts.entropicRuntimeDir(context)
+        }
+        writeVramLedgerInit(File(runtimeDir, "vram_ledger.shm"), vramPlan.resolvedVramMb)
+        writeMesaDrirc(File(runtimeDir, "drirc"), vramPlan.resolvedVramMb)
+
+        val shaderCacheMb = (vramPlan.resolvedVramMb / 4).coerceIn(64, 1024)
+        val shmMaxMb = (vramPlan.resolvedVramMb / 2).coerceIn(64, 1024)
+        val enableVkLayer = config.vramEnforcement == com.entropic.linux.data.VramEnforcement.STRICT &&
+            effectivePipe != GpuPipe.SOFTWARE
+
         return buildString {
             appendLine("export DISPLAY=\"$dispStr\"")
             appendLine("export ENTROPIC_DISPLAY_NUM=\"$dispNum\"")
@@ -202,14 +222,21 @@ class SynthProcGenerator(private val context: Context) {
             appendLine("export ENTROPIC_TARGET_FPS=\"${caps.nativeRefreshHz}\"")
             appendLine("export QT_SCALE_FACTOR=\"$qtScale\"")
             appendLine("export GDK_SCALE=\"$gdkScale\"")
-            val resolvedDriver = if (config.displayDriver != com.entropic.linux.data.DisplayDriver.AUTO) {
-                config.displayDriver
-            } else {
-                config.latchedDisplayDriver ?: com.entropic.linux.data.DisplayDriver.X11_ZINK_HWC
-            }
             appendLine("export ENTROPIC_ACTIVE_PIPE=\"${effectivePipe.wireValue}\"")
             appendLine("export ENTROPIC_DISPLAY_DRIVER=\"${resolvedDriver.wireValue}\"")
             appendLine("export ENTROPIC_LAUNCH_MODE=\"${effectiveMode.wireValue}\"")
+            appendLine("export ENTROPIC_GUI_TIER=\"${config.guiTier.wireValue}\"")
+            appendLine("export ENTROPIC_GUI_WM_SAFE=\"${if (config.guiWmSafe) 1 else 0}\"")
+            appendLine("export ENTROPIC_VRAM_MB=\"${vramPlan.resolvedVramMb}\"")
+            appendLine("export ENTROPIC_SPLIT_RAM_MB=\"${vramPlan.splitSystemRamMb}\"")
+            appendLine("export ENTROPIC_SHM_MAX_MB=\"$shmMaxMb\"")
+            appendLine("export ENTROPIC_VRAM_ENFORCEMENT=\"${config.vramEnforcement.wireValue}\"")
+            appendLine("export MESA_SHADER_CACHE_MAX_SIZE=\"${shaderCacheMb}M\"")
+            appendLine("export DRIRC_CONFIGDIR=\"/tmp/entropic\"")
+            appendLine("export VK_ADD_LAYER_PATH=\"/tmp/entropic/vk_layers\"")
+            if (enableVkLayer) {
+                appendLine("export ENABLE_ENTROPIC_VRAM=\"1\"")
+            }
             appendLine("export ENTROPIC_SAFE_GRAPHICS=\"${if (effectivePipe == GpuPipe.SOFTWARE) 1 else 0}\"")
             appendLine("export ENTROPIC_LOW_SPEC_2D=\"${if (effectivePipe == GpuPipe.SOFTWARE && !config.forceNativeResOnSoftware) 1 else 0}\"")
             // Decoupled from SAFE_GRAPHICS: hardware MediaCodec DSP works even on Rung 6 2D
@@ -220,6 +247,44 @@ class SynthProcGenerator(private val context: Context) {
             pipeEnv.forEach { (k, v) ->
                 appendLine("export $k=\"$v\"")
             }
+        }
+    }
+
+    private fun writeVramLedgerInit(ledgerFile: File, vramMb: Int) {
+        runCatching {
+            ledgerFile.parentFile?.mkdirs()
+            val capBytes = vramMb.toLong() * 1024L * 1024L
+            val bb = java.nio.ByteBuffer.allocate(64).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+            bb.putInt(0x45565231) // "EVR1"
+            bb.putInt(0)          // pressure_level
+            bb.putLong(capBytes)  // hard_cap_bytes
+            bb.putLong(0L)        // vk_live_bytes
+            bb.putLong(0L)        // raw_gpu_bytes
+            bb.putLong(0L)        // host_shadow_bytes
+            bb.putLong(capBytes)  // host_dynamic_budget
+            bb.putLong(0L)        // reserved
+            ledgerFile.writeBytes(bb.array())
+            android.system.Os.chmod(ledgerFile.absolutePath, 0x1B6) // 0666
+        }
+    }
+
+    private fun writeMesaDrirc(drircFile: File, vramMb: Int) {
+        runCatching {
+            drircFile.parentFile?.mkdirs()
+            val glThread = if (vramMb >= 512) "true" else "false"
+            val minImg = if (vramMb >= 1024) "4" else "3"
+            drircFile.writeText(
+                """
+                <driconf>
+                  <device>
+                    <application name="Default">
+                      <option name="mesa_glthread" value="$glThread" />
+                      <option name="vk_x11_override_min_image_count" value="$minImg" />
+                    </application>
+                  </device>
+                </driconf>
+                """.trimIndent() + "\n"
+            )
         }
     }
 }

@@ -56,11 +56,71 @@ if [ "$LAUNCH_MODE" = "offload" ]; then
     while true; do sleep 3600; done
 fi
 
-# 0. Arm Plato's Cave systemd shadow & detect libc (musl vs glibc)
-if [ -f /tmp/entropic/entropic-systemd-shadow.sh ] && [ ! -x /usr/local/bin/systemctl ]; then
+# 0. Arm Plato's Cave multi-init shadow suite & detect libc (musl vs glibc)
+if [ -d /tmp/entropic/init-adapters ]; then
+    [ -f /tmp/entropic/init-adapters/init-adapter-common.sh ] && sh /tmp/entropic/init-adapters/init-adapter-common.sh || true
+    case "${ENTROPIC_DISTRO_ID:-}" in
+        alpine_arm64|gentoo_openrc)
+            [ -f /tmp/entropic/init-adapters/init-adapter-openrc.sh ] && sh /tmp/entropic/init-adapters/init-adapter-openrc.sh || true
+            ;;
+        void_glibc|void_musl)
+            [ -f /tmp/entropic/init-adapters/init-adapter-runit.sh ] && sh /tmp/entropic/init-adapters/init-adapter-runit.sh || true
+            ;;
+        devuan_excalibur)
+            [ -f /tmp/entropic/init-adapters/init-adapter-sysv.sh ] && sh /tmp/entropic/init-adapters/init-adapter-sysv.sh || true
+            ;;
+        chimera_arm64)
+            [ -f /tmp/entropic/init-adapters/init-adapter-dinit.sh ] && sh /tmp/entropic/init-adapters/init-adapter-dinit.sh || true
+            ;;
+        *)
+            [ -f /tmp/entropic/init-adapters/init-adapter-systemd.sh ] && sh /tmp/entropic/init-adapters/init-adapter-systemd.sh || true
+            ;;
+    esac
+elif [ -f /tmp/entropic/entropic-systemd-shadow.sh ] && [ ! -x /usr/local/bin/systemctl ]; then
     sh /tmp/entropic/entropic-systemd-shadow.sh || true
 fi
-mkdir -p /run/systemd/system /run/systemd/entropic-units /run/dbus 2>/dev/null || true
+mkdir -p /run/systemd/system /run/systemd/entropic-units /run/entropic-init/units /run/dbus 2>/dev/null || true
+
+# 0a. Per-hydrant native-libc build of libVkLayer_entropic_vram.so (exact glibc/musl ABI parity)
+VK_LAYER_SO="/usr/local/lib/libVkLayer_entropic_vram.so"
+VK_LAYER_SRC="/tmp/entropic/entropic-vk-vram-layer.c"
+if [ -f "$VK_LAYER_SRC" ]; then
+    mkdir -p /usr/local/lib /tmp/entropic/vk_layers 2>/dev/null || true
+    if [ ! -f "$VK_LAYER_SO" ] || [ "$VK_LAYER_SRC" -nt "$VK_LAYER_SO" ]; then
+        _CC=""
+        command -v gcc >/dev/null 2>&1 && _CC="gcc"
+        [ -z "$_CC" ] && command -v clang >/dev/null 2>&1 && _CC="clang"
+        [ -z "$_CC" ] && command -v cc >/dev/null 2>&1 && _CC="cc"
+        if [ -n "$_CC" ]; then
+            "$_CC" -shared -fPIC -O2 "$VK_LAYER_SRC" -o "${VK_LAYER_SO}.tmp" -ldl -lpthread 2>/dev/null \
+                && mv -f "${VK_LAYER_SO}.tmp" "$VK_LAYER_SO" || rm -f "${VK_LAYER_SO}.tmp"
+        fi
+    fi
+    if [ -f "$VK_LAYER_SO" ]; then
+        cat << 'VKLJSON' > /tmp/entropic/vk_layers/VkLayer_entropic_vram.json
+{
+  "file_format_version": "1.0.0",
+  "layer": {
+    "name": "VK_LAYER_ENTROPIC_vram",
+    "type": "GLOBAL",
+    "library_path": "/usr/local/lib/libVkLayer_entropic_vram.so",
+    "api_version": "1.3.268",
+    "implementation_version": "1",
+    "description": "EntropicLinux UMA VRAM Budget & Memory Pressure Layer",
+    "enable_environment": { "ENABLE_ENTROPIC_VRAM": "1" },
+    "disable_environment": { "DISABLE_ENTROPIC_VRAM": "1" }
+  }
+}
+VKLJSON
+        export VK_ADD_LAYER_PATH="/tmp/entropic/vk_layers"
+    fi
+fi
+
+# Preventive process compaction when Android Phantom Process monitoring is active
+if [ "${ENTROPIC_COMPACT_PROCS:-0}" = "1" ]; then
+    export NO_AT_BRIDGE=1
+    export GVFS_DISABLE_FUSE=1
+fi
 
 IS_MUSL=0
 if [ -e /lib/ld-musl-aarch64.so.1 ] || (ldd --version 2>&1 | grep -qi musl); then

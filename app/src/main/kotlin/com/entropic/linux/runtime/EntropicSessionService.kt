@@ -431,6 +431,9 @@ class EntropicSessionService : Service() {
             }
         }
 
+        // Signal GPU ledger quiesce (pressure=2, dynamic_budget=0) so Zink/Chromium shed pooled VRAM before freeze
+        updateNodeVramLedgerPressure(node.runtimeDir, pressureLevel = 2, dynamicBudgetBytes = 0L, shadowBytes = -1L)
+
         // Freeze guest leaf processes first, then PRoot tracer last (0% CPU, 0% GPU, RAM intact)
         val prootPid = extractProcessPid(proc)
         val children = collectDescendantPids(prootPid)
@@ -450,6 +453,17 @@ class EntropicSessionService : Service() {
             if (sendPosixSignal(prootPid, OsConstants.SIGSTOP)) frozen += prootPid
         }
         node.pausedPids = frozen
+
+        // ChromeOS-style zRAM cold-swap balloon (compresses suspended anonymous/SHM pages 3:1 into zRAM)
+        if (frozen.isNotEmpty() && EntropicHwcNative.ensureLoaded()) {
+            val pidArr = frozen.toIntArray()
+            serviceScope.launch {
+                val kb = runCatching { EntropicHwcNative.nativeBalloonPidsToZram(pidArr) }.getOrDefault(0)
+                if (kb > 0) {
+                    logLine("[VALVE:zRAM] Ballooned ${kb / 1024} MB of suspended '${node.distroId}' pages into kernel zRAM.")
+                }
+            }
+        }
 
         if (keepAttachedSlot || nodes.values.none { it.phase == PHASE_RUNNING || it.phase == PHASE_BOOTING }) {
             writeGlobalPhase(PHASE_PAUSED)
@@ -1199,12 +1213,57 @@ class EntropicSessionService : Service() {
             var tick = 0
             while (nodes.isNotEmpty()) {
                 pollGuestPowerRequests()
+                updateAllVramLedgersHostPressure()
                 if (tick % 2 == 0) {
                     refreshAllNodeResourcesOnce()
                     writeNodesStateJson()
                 }
                 tick++
                 delay(2_000L)
+            }
+        }
+    }
+
+    private fun updateAllVramLedgersHostPressure() {
+        val am = getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager ?: return
+        val memInfo = ActivityManager.MemoryInfo()
+        am.getMemoryInfo(memInfo)
+        val availBytes = memInfo.availMem.coerceAtLeast(0L)
+        val pressure = when {
+            memInfo.lowMemory || availBytes < 900L * 1024L * 1024L -> 2
+            availBytes < 1800L * 1024L * 1024L -> 1
+            else -> 0
+        }
+        val dynamicBudget = (availBytes - 1024L * 1024L * 1024L).coerceAtLeast(64L * 1024L * 1024L)
+        for (node in nodes.values.toList()) {
+            if (node.phase == PHASE_RUNNING) {
+                updateNodeVramLedgerPressure(node.runtimeDir, pressure, dynamicBudget, -1L)
+            }
+        }
+    }
+
+    private fun updateNodeVramLedgerPressure(
+        runtimeDir: File,
+        pressureLevel: Int,
+        dynamicBudgetBytes: Long,
+        shadowBytes: Long
+    ) {
+        val ledger = File(runtimeDir, "vram_ledger.shm")
+        if (!ledger.isFile || ledger.length() < 64L) return
+        runCatching {
+            java.io.RandomAccessFile(ledger, "rw").use { raf ->
+                val buf = ByteArray(64)
+                raf.seek(0)
+                if (raf.read(buf) == 64) {
+                    val bb = java.nio.ByteBuffer.wrap(buf).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+                    if (bb.getInt(0) == 0x45565231) {
+                        bb.putInt(4, pressureLevel)
+                        if (shadowBytes >= 0L) bb.putLong(32, shadowBytes)
+                        bb.putLong(40, dynamicBudgetBytes.coerceAtLeast(0L))
+                        raf.seek(0)
+                        raf.write(buf)
+                    }
+                }
             }
         }
     }

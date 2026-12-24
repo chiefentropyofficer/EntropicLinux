@@ -361,6 +361,7 @@ typedef struct {
     int32_t            ptr_y;
     uint32_t           kbd_mods;
     uint32_t           kbd_mods_locked;
+    size_t             vram_budget_bytes;
     bool               pending_resize_notify;
     bool               pending_pause_notify;
 
@@ -967,9 +968,12 @@ static void wl_dispatch_packet(EntropicWlCtx *ctx, WlClient *c, uint32_t obj_id,
                 int fd = wl_pop_fd(c);
                 uint32_t pid = args[0];
                 size_t sz = (size_t)args[1];
+                size_t max_pool = ctx->vram_budget_bytes / 2u;
+                if (max_pool < 64u * 1024u * 1024u) max_pool = 64u * 1024u * 1024u;
+                if (max_pool > 1024u * 1024u * 1024u) max_pool = 1024u * 1024u * 1024u;
                 int idx = -1;
                 for (int i = 0; i < WL_MAX_SHM_POOLS; i++) if (!c->pools[i].in_use) { idx = i; break; }
-                if (idx >= 0 && fd >= 0 && sz > 0 && sz <= 128u * 1024u * 1024u) {
+                if (idx >= 0 && fd >= 0 && sz > 0 && sz <= max_pool) {
                     void *m = mmap(NULL, sz, PROT_READ, MAP_SHARED, fd, 0);
                     if (m != MAP_FAILED) {
                         c->pools[idx].in_use = true;
@@ -1019,7 +1023,10 @@ static void wl_dispatch_packet(EntropicWlCtx *ctx, WlClient *c, uint32_t obj_id,
                 if (o->aux >= 0 && o->aux < WL_MAX_SHM_POOLS) {
                     WlShmPool *p = &c->pools[o->aux];
                     size_t nsz = (size_t)args[0];
-                    if (p->in_use && p->fd >= 0 && nsz > p->size && nsz <= 128u * 1024u * 1024u) {
+                    size_t max_pool = ctx->vram_budget_bytes / 2u;
+                    if (max_pool < 64u * 1024u * 1024u) max_pool = 64u * 1024u * 1024u;
+                    if (max_pool > 1024u * 1024u * 1024u) max_pool = 1024u * 1024u * 1024u;
+                    if (p->in_use && p->fd >= 0 && nsz > p->size && nsz <= max_pool) {
                         void *nm = mmap(NULL, nsz, PROT_READ, MAP_SHARED, p->fd, 0);
                         if (nm != MAP_FAILED) {
                             if (p->base) munmap(p->base, p->size);
@@ -1580,6 +1587,7 @@ static jlong jni_wlCreate(JNIEnv *env, jclass clazz, jstring jSockPath, jint ini
     ctx->wake_efd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
     for (int i = 0; i < WL_MAX_CLIENTS; i++) ctx->clients[i].fd = -1;
     ctx->vk_caps = probe_host_vulkan_dmabuf_support();
+    ctx->vram_budget_bytes = 512ull * 1024ull * 1024ull;
     atomic_store_explicit(&ctx->running, true, memory_order_release);
     atomic_store_explicit(&ctx->host_refresh_hz, (initialHz >= 30 && initialHz <= 240) ? (int)initialHz : 60, memory_order_relaxed);
 
@@ -1695,8 +1703,19 @@ static void jni_wlSetPaused(JNIEnv *env, jclass clazz, jlong handle, jboolean pa
     atomic_store_explicit(&ctx->paused, paused ? true : false, memory_order_release);
     pthread_mutex_lock(&ctx->mtx);
     ctx->pending_pause_notify = true;
+    if (paused) wl_free_ahb_locked(ctx);
     pthread_mutex_unlock(&ctx->mtx);
     wl_wake(ctx);
+}
+
+static void jni_wlSetVramBudget(JNIEnv *env, jclass clazz, jlong handle, jint vramMb) {
+    (void)env; (void)clazz;
+    EntropicWlCtx *ctx = (EntropicWlCtx *)(uintptr_t)handle;
+    if (!ctx) return;
+    int clamped = (vramMb < 64) ? 64 : (vramMb > 4096) ? 4096 : (int)vramMb;
+    pthread_mutex_lock(&ctx->mtx);
+    ctx->vram_budget_bytes = (size_t)clamped * 1024ull * 1024ull;
+    pthread_mutex_unlock(&ctx->mtx);
 }
 
 static void wl_enqueue_input(EntropicWlCtx *ctx, uint32_t type, int32_t a, int32_t b) {
@@ -1769,7 +1788,8 @@ static const JNINativeMethod k_wl_methods[] = {
     { "nativeSetPaused",         "(JZ)V",                                           (void *)jni_wlSetPaused },
     { "nativeMoveCursor",        "(JII)V",                                          (void *)jni_wlMoveCursor },
     { "nativeSendInput",         "(JIII)V",                                         (void *)jni_wlSendInput },
-    { "nativePackStats",         "(J[J)V",                                          (void *)jni_wlPackStats }
+    { "nativePackStats",         "(J[J)V",                                          (void *)jni_wlPackStats },
+    { "nativeSetVramBudget",     "(JI)V",                                           (void *)jni_wlSetVramBudget }
 };
 
 JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *vm, void *reserved) {

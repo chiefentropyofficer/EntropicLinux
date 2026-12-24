@@ -116,6 +116,26 @@ data class FolderMountRule(
     fun guestPath(): String = "${targetRoot.guestBase}/${safeMountName()}"
 }
 
+enum class GuiTier(val wireValue: String, val displayLabel: String) {
+    THIN("thin", "Thin GUI (Fast Lightweight)"),
+    FAT("fat", "Fat GUI (Beautified Full Desktop)");
+
+    companion object {
+        fun fromWire(value: String?): GuiTier =
+            entries.firstOrNull { it.wireValue.equals(value, ignoreCase = true) } ?: THIN
+    }
+}
+
+enum class VramEnforcement(val wireValue: String, val displayLabel: String) {
+    STRICT("strict", "Strict Hardware Wall (Vulkan + Host Gate)"),
+    ADVISORY("advisory", "Advisory Budget (Host Gate + UMA Split)");
+
+    companion object {
+        fun fromWire(value: String?): VramEnforcement =
+            entries.firstOrNull { it.wireValue.equals(value, ignoreCase = true) } ?: STRICT
+    }
+}
+
 data class DistroDefinition(
     val id: String,
     val displayName: String,
@@ -132,8 +152,20 @@ data class DistroDefinition(
     val directPanvkUrl: String? = null,
     val pkgManager: String = "apt",
     val libc: String = "glibc",
-    val stabilityTier: String = "guaranteed"
-)
+    val stabilityTier: String = "guaranteed",
+    val initSystem: String = "systemd",
+    val distroFamily: String = "debian",
+    val supportsFatGui: Boolean = true,
+    val fatGuiClass: String = "A",
+    val fatDeLabel: String = "",
+    val waylandReady: Boolean = true,
+    val estThinRamMb: Int = 220,
+    val estFatRamMb: Int = 460,
+    val estFatDiskGb: Float = 5.0f
+) {
+    val isSystemdFree: Boolean
+        get() = !initSystem.equals("systemd", ignoreCase = true)
+}
 
 data class DistroRuntimeConfig(
     val distroId: String,
@@ -143,6 +175,10 @@ data class DistroRuntimeConfig(
     val uprootVerified: Boolean = false,
     val useOverlayUpper: Boolean = true,
     val deFlavor: DesktopFlavor = DesktopFlavor.XFCE,
+    val guiTier: GuiTier = GuiTier.THIN,
+    val guiWmSafe: Boolean = false,
+    val vramBudgetMb: Int = 0, // 0 = Algorithmic Auto
+    val vramEnforcement: VramEnforcement = VramEnforcement.STRICT,
     val gpuPipe: GpuPipe = GpuPipe.TURNIP_ZINK,
     val gpuAutoSelect: Boolean = true,
     val latchedPipe: GpuPipe? = null,

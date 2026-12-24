@@ -514,3 +514,116 @@ int shmctl(int shmid, int cmd, struct shmid_ds *buf) {
     pthread_mutex_unlock(&g_local_mtx);
     return rc;
 }
+
+/* ==================== PLATO'S CAVE UMA sysinfo() SPLIT & zRAM SELF-BALLOON ==================== */
+#include <dlfcn.h>
+#include <sys/sysinfo.h>
+
+#ifndef MADV_PAGEOUT
+#define MADV_PAGEOUT 21
+#endif
+
+static int g_balloon_pipe[2] = { -1, -1 };
+static pthread_once_t g_balloon_once = PTHREAD_ONCE_INIT;
+
+static void entropic_balloon_self_vmas(void) {
+    int fd = open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return;
+    char buf[4096];
+    char line[512];
+    size_t lpos = 0;
+    ssize_t n;
+    while ((n = read(fd, buf, sizeof(buf))) > 0) {
+        for (ssize_t i = 0; i < n; i++) {
+            char ch = buf[i];
+            if (ch == '\n' || lpos >= sizeof(line) - 1) {
+                line[lpos] = '\0';
+                lpos = 0;
+                unsigned long start = 0, end = 0;
+                char perms[8] = {0};
+                if (sscanf(line, "%lx-%lx %4s", &start, &end, perms) == 3) {
+                    int rw = (perms[0] == 'r' && perms[1] == 'w');
+                    int is_anon = (strchr(line, '/') == NULL && strstr(line, "[vvar]") == NULL && strstr(line, "[vdso]") == NULL);
+                    int is_shm = (strstr(line, "/dev/shm") != NULL || strstr(line, "memfd:") != NULL);
+                    if (rw && (is_anon || is_shm) && end > start) {
+                        size_t len = (size_t)(end - start);
+                        if (len >= 65536u && len <= 256u * 1024u * 1024u) {
+                            madvise((void *)(uintptr_t)start, len, MADV_PAGEOUT);
+                        }
+                    }
+                }
+            } else {
+                line[lpos++] = ch;
+            }
+        }
+    }
+    close(fd);
+}
+
+static void *entropic_balloon_thread(void *arg) {
+    (void)arg;
+    char b;
+    while (g_balloon_pipe[0] >= 0 && read(g_balloon_pipe[0], &b, 1) > 0) {
+        entropic_balloon_self_vmas();
+    }
+    return NULL;
+}
+
+static void entropic_sigrt_handler(int sig) {
+    (void)sig;
+    if (g_balloon_pipe[1] >= 0) {
+        char b = 1;
+        ssize_t w = write(g_balloon_pipe[1], &b, 1);
+        (void)w;
+    }
+}
+
+static void entropic_init_balloon_worker(void) {
+    if (pipe2(g_balloon_pipe, O_CLOEXEC | O_NONBLOCK) != 0) return;
+    pthread_t th;
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    pthread_attr_setstacksize(&attr, 65536u);
+    if (pthread_create(&th, &attr, entropic_balloon_thread, NULL) == 0) {
+        struct sigaction sa;
+        memset(&sa, 0, sizeof(sa));
+        sa.sa_handler = entropic_sigrt_handler;
+        sa.sa_flags = SA_RESTART;
+        sigaction(SIGRTMIN + 2, &sa, NULL);
+    }
+    pthread_attr_destroy(&attr);
+}
+
+__attribute__((constructor))
+static void entropic_shim_ctor(void) {
+    if (getenv("ENTROPIC_DISPLAY_NUM")) {
+        pthread_once(&g_balloon_once, entropic_init_balloon_worker);
+    }
+}
+
+int sysinfo(struct sysinfo *info) {
+    typedef int (*real_sysinfo_fn)(struct sysinfo *);
+    static real_sysinfo_fn real_fn = NULL;
+    if (!real_fn) real_fn = (real_sysinfo_fn)dlsym(RTLD_NEXT, "sysinfo");
+    if (!real_fn || !info) {
+        errno = ENOSYS;
+        return -1;
+    }
+    int rc = real_fn(info);
+    if (rc == 0) {
+        const char *split = getenv("ENTROPIC_SPLIT_RAM_MB");
+        if (split && split[0]) {
+            unsigned long mb = strtoul(split, NULL, 10);
+            if (mb >= 512 && mb <= 65536) {
+                unsigned long unit = info->mem_unit ? info->mem_unit : 1ul;
+                unsigned long target_units = (mb * 1024ul * 1024ul) / unit;
+                if (target_units > 0 && target_units < info->totalram) {
+                    info->totalram = target_units;
+                    if (info->freeram > target_units) info->freeram = target_units / 2ul;
+                }
+            }
+        }
+    }
+    return rc;
+}

@@ -199,7 +199,7 @@ class RootfsManager(
             }
             onLog("[DEPLOY] Rootfs extracted cleanly into ${stagingDir.name}.")
 
-            onStageProgress(5, 7, "Running entropic-floor-init.sh (stock /usr/lib preserved)")
+            onStageProgress(5, 7, "Running entropic-floor-init.sh (${distro.initSystem} shadow, ${config.guiTier.wireValue.uppercase()} GUI)")
             val runtimeDir = EntropicContracts.entropicRuntimeDir(context)
             val shadowScript = File(runtimeDir, "entropic-systemd-shadow.sh")
             runCatching {
@@ -208,11 +208,44 @@ class RootfsManager(
                 }
                 Os.chmod(shadowScript.absolutePath, 0x1ED)
             }
+            val initAdaptersDir = File(runtimeDir, "init-adapters").apply { mkdirs() }
+            listOf(
+                "init-adapter-common.sh",
+                "init-adapter-systemd.sh",
+                "init-adapter-openrc.sh",
+                "init-adapter-runit.sh",
+                "init-adapter-sysv.sh",
+                "init-adapter-dinit.sh",
+                "init-adapter-s6.sh"
+            ).forEach { name ->
+                runCatching {
+                    val out = File(initAdaptersDir, name)
+                    context.assets.open("scripts/init-adapters/$name").use { input ->
+                        out.outputStream().use { output -> input.copyTo(output) }
+                    }
+                    Os.chmod(out.absolutePath, 0x1ED)
+                }
+            }
+            val hookOut = File(runtimeDir, "distro-hook.sh")
+            runCatching { hookOut.delete() }
+            runCatching {
+                context.assets.open("scripts/distro-hooks/${distro.id}.sh").use { input ->
+                    hookOut.outputStream().use { output -> input.copyTo(output) }
+                }
+                Os.chmod(hookOut.absolutePath, 0x1ED)
+            }
             val floorScript = File(runtimeDir, "entropic-floor-init.sh")
             context.assets.open("scripts/entropic-floor-init.sh").use { input ->
                 floorScript.outputStream().use { output -> input.copyTo(output) }
             }
             runCatching { Os.chmod(floorScript.absolutePath, 0x1ED) }
+
+            val guiEligibility = com.entropic.linux.runtime.GuiTierSelector.evaluate(caps, distro)
+            val effectiveFatClass = if (config.guiTier == com.entropic.linux.data.GuiTier.FAT) {
+                if (config.guiWmSafe) "A" else guiEligibility.effectiveFatClass.ifBlank { "A" }
+            } else {
+                "none"
+            }
 
             val synth = synthGenerator.generateAll(
                 config = config.copy(deFlavor = effectiveDe),
@@ -224,7 +257,11 @@ class RootfsManager(
             val initEnv = mapOf(
                 "ENTROPIC_DISTRO_ID" to distro.id,
                 "ENTROPIC_DE" to effectiveDe.wireValue,
-                "ENTROPIC_USER" to "entropic"
+                "ENTROPIC_USER" to "entropic",
+                "ENTROPIC_INIT_SYSTEM" to distro.initSystem,
+                "ENTROPIC_GUI_TIER" to config.guiTier.wireValue,
+                "ENTROPIC_FAT_CLASS" to effectiveFatClass,
+                "ENTROPIC_GUI_WM_SAFE" to if (config.guiWmSafe || effectiveFatClass != "B") "1" else "0"
             )
 
             val initResult = supervisor.runHeadlessCommand(

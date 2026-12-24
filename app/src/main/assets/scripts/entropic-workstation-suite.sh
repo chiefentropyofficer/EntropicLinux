@@ -69,7 +69,7 @@ write_browser_profile_env() {
     mkdir -p /etc/profile.d
     cat << 'EOF' > /etc/profile.d/entropic-browser.sh
 export QTWEBENGINE_DISABLE_SANDBOX=1
-export QTWEBENGINE_CHROMIUM_FLAGS="--no-sandbox --disable-dev-shm-usage --disable-gpu-sandbox"
+export QTWEBENGINE_CHROMIUM_FLAGS="--no-sandbox --disable-dev-shm-usage --disable-gpu-sandbox --force-gpu-mem-available-mb=${ENTROPIC_VRAM_MB:-256}"
 EOF
     chmod 0644 /etc/profile.d/entropic-browser.sh
 }
@@ -77,13 +77,13 @@ EOF
 install_chromium_proot_wrapper() {
     mkdir -p /etc/chromium.d /usr/local/bin /usr/local/share/applications
     cat << 'EOF' > /etc/chromium.d/entropic-proot
-export CHROMIUM_FLAGS="$CHROMIUM_FLAGS --no-sandbox --disable-dev-shm-usage --disable-gpu-sandbox --ozone-platform=x11 --test-type"
+export CHROMIUM_FLAGS="$CHROMIUM_FLAGS --no-sandbox --disable-dev-shm-usage --disable-gpu-sandbox --ozone-platform=x11 --test-type --force-gpu-mem-available-mb=${ENTROPIC_VRAM_MB:-256}"
 EOF
     chmod 0644 /etc/chromium.d/entropic-proot
 
     cat << 'EOF' > /usr/local/bin/chromium
 #!/bin/sh
-exec /usr/bin/chromium --no-sandbox --disable-dev-shm-usage --disable-gpu-sandbox --ozone-platform=x11 --test-type "$@"
+exec /usr/bin/chromium --no-sandbox --disable-dev-shm-usage --disable-gpu-sandbox --ozone-platform=x11 --test-type --force-gpu-mem-available-mb="${ENTROPIC_VRAM_MB:-256}" "$@"
 EOF
     chmod 0755 /usr/local/bin/chromium
 

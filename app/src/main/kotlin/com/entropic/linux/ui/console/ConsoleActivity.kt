@@ -692,10 +692,39 @@ class ConsoleActivity : AppCompatActivity() {
             .onFailure { Toast.makeText(this, "Could not open phone settings: ${it.message}", Toast.LENGTH_LONG).show() }
     }
 
+    private var catalogFilter = com.entropic.linux.data.DistroCatalogFilterState()
+
+    private fun makeFilterChip(label: String, active: Boolean, onClick: () -> Unit): TextView {
+        return TextView(this).apply {
+            text = label
+            textSize = 11.5f
+            setTypeface(null, if (active) Typeface.BOLD else Typeface.NORMAL)
+            setTextColor(
+                ContextCompat.getColor(
+                    context,
+                    if (active) R.color.entropic_cyan else R.color.entropic_text_secondary
+                )
+            )
+            val bg = android.graphics.drawable.GradientDrawable().apply {
+                setColor(android.graphics.Color.parseColor(if (active) "#142430" else "#151A22"))
+                setStroke(dp(1), android.graphics.Color.parseColor(if (active) "#00E5FF" else "#2A3240"))
+                cornerRadius = dp(6).toFloat()
+            }
+            background = bg
+            setPadding(dp(10), dp(5), dp(10), dp(5))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { marginEnd = dp(6) }
+            setOnClickListener { onClick() }
+        }
+    }
+
     private fun renderDistrosPane(gateReady: Boolean, caps: DeviceCaps) {
         val container = containerDistros
         container.removeAllViews()
 
+        // Running & suspended hydrants stay pinned above filter bar
         addLiveSessionBar(container)
         if (!caps.canDeploy) {
             container.addView(bannerText("Cannot install: ${caps.hardBlockReason}", R.color.entropic_crimson))
@@ -706,7 +735,129 @@ class ConsoleActivity : AppCompatActivity() {
         }
 
         val global = prefs.getGlobalSettings()
-        val distros = catalog.visibleDistros(includeExpandable = global.showExpandableDistros)
+        val sourcePool = if (!catalogFilter.isDefault || global.showExpandableDistros) {
+            catalog.allDistros()
+        } else {
+            catalog.visibleDistros(includeExpandable = false)
+        }
+        val fatHwReady = (caps.totalRamBytes / (1024L * 1024L)) >= 3800L && caps.canRunGui
+        val distros = catalogFilter.apply(sourcePool, fatHardwareReady = fatHwReady)
+
+        // Row 1: Single-line horizontal multi-facet quick filter strip
+        val filterStrip = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(0, dp(2), 0, dp(8))
+        }
+        val chipRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        chipRow.addView(makeFilterChip("All", catalogFilter.isDefault) {
+            catalogFilter = com.entropic.linux.data.DistroCatalogFilterState()
+            refreshAllUi()
+        })
+        chipRow.addView(makeFilterChip("No-systemd", catalogFilter.initFilter == com.entropic.linux.data.InitFilter.NO_SYSTEMD) {
+            val nxt = if (catalogFilter.initFilter == com.entropic.linux.data.InitFilter.NO_SYSTEMD) com.entropic.linux.data.InitFilter.ALL else com.entropic.linux.data.InitFilter.NO_SYSTEMD
+            catalogFilter = catalogFilter.copy(initFilter = nxt)
+            refreshAllUi()
+        })
+        chipRow.addView(makeFilterChip("systemd", catalogFilter.initFilter == com.entropic.linux.data.InitFilter.SYSTEMD) {
+            val nxt = if (catalogFilter.initFilter == com.entropic.linux.data.InitFilter.SYSTEMD) com.entropic.linux.data.InitFilter.ALL else com.entropic.linux.data.InitFilter.SYSTEMD
+            catalogFilter = catalogFilter.copy(initFilter = nxt)
+            refreshAllUi()
+        })
+        chipRow.addView(makeFilterChip("OpenRC", catalogFilter.initFilter == com.entropic.linux.data.InitFilter.OPENRC) {
+            val nxt = if (catalogFilter.initFilter == com.entropic.linux.data.InitFilter.OPENRC) com.entropic.linux.data.InitFilter.ALL else com.entropic.linux.data.InitFilter.OPENRC
+            catalogFilter = catalogFilter.copy(initFilter = nxt)
+            refreshAllUi()
+        })
+        chipRow.addView(makeFilterChip("runit", catalogFilter.initFilter == com.entropic.linux.data.InitFilter.RUNIT) {
+            val nxt = if (catalogFilter.initFilter == com.entropic.linux.data.InitFilter.RUNIT) com.entropic.linux.data.InitFilter.ALL else com.entropic.linux.data.InitFilter.RUNIT
+            catalogFilter = catalogFilter.copy(initFilter = nxt)
+            refreshAllUi()
+        })
+        chipRow.addView(makeFilterChip("dinit", catalogFilter.initFilter == com.entropic.linux.data.InitFilter.DINIT) {
+            val nxt = if (catalogFilter.initFilter == com.entropic.linux.data.InitFilter.DINIT) com.entropic.linux.data.InitFilter.ALL else com.entropic.linux.data.InitFilter.DINIT
+            catalogFilter = catalogFilter.copy(initFilter = nxt)
+            refreshAllUi()
+        })
+        chipRow.addView(makeFilterChip("Fat + Thin", catalogFilter.guiFilter == com.entropic.linux.data.GuiFilter.FAT_READY) {
+            val nxt = if (catalogFilter.guiFilter == com.entropic.linux.data.GuiFilter.FAT_READY) com.entropic.linux.data.GuiFilter.ALL else com.entropic.linux.data.GuiFilter.FAT_READY
+            catalogFilter = catalogFilter.copy(guiFilter = nxt)
+            refreshAllUi()
+        })
+        chipRow.addView(makeFilterChip("Thin Only", catalogFilter.guiFilter == com.entropic.linux.data.GuiFilter.THIN_ONLY) {
+            val nxt = if (catalogFilter.guiFilter == com.entropic.linux.data.GuiFilter.THIN_ONLY) com.entropic.linux.data.GuiFilter.ALL else com.entropic.linux.data.GuiFilter.THIN_ONLY
+            catalogFilter = catalogFilter.copy(guiFilter = nxt)
+            refreshAllUi()
+        })
+        chipRow.addView(makeFilterChip("Debian/APT", catalogFilter.familyFilter == com.entropic.linux.data.FamilyFilter.DEBIAN_APT) {
+            val nxt = if (catalogFilter.familyFilter == com.entropic.linux.data.FamilyFilter.DEBIAN_APT) com.entropic.linux.data.FamilyFilter.ALL else com.entropic.linux.data.FamilyFilter.DEBIAN_APT
+            catalogFilter = catalogFilter.copy(familyFilter = nxt)
+            refreshAllUi()
+        })
+        chipRow.addView(makeFilterChip("Arch", catalogFilter.familyFilter == com.entropic.linux.data.FamilyFilter.ARCH_PACMAN) {
+            val nxt = if (catalogFilter.familyFilter == com.entropic.linux.data.FamilyFilter.ARCH_PACMAN) com.entropic.linux.data.FamilyFilter.ALL else com.entropic.linux.data.FamilyFilter.ARCH_PACMAN
+            catalogFilter = catalogFilter.copy(familyFilter = nxt)
+            refreshAllUi()
+        })
+        chipRow.addView(makeFilterChip("APK", catalogFilter.familyFilter == com.entropic.linux.data.FamilyFilter.ALPINE_CHIMERA_APK) {
+            val nxt = if (catalogFilter.familyFilter == com.entropic.linux.data.FamilyFilter.ALPINE_CHIMERA_APK) com.entropic.linux.data.FamilyFilter.ALL else com.entropic.linux.data.FamilyFilter.ALPINE_CHIMERA_APK
+            catalogFilter = catalogFilter.copy(familyFilter = nxt)
+            refreshAllUi()
+        })
+        chipRow.addView(makeFilterChip("RPM/DNF", catalogFilter.familyFilter == com.entropic.linux.data.FamilyFilter.RPM_DNF) {
+            val nxt = if (catalogFilter.familyFilter == com.entropic.linux.data.FamilyFilter.RPM_DNF) com.entropic.linux.data.FamilyFilter.ALL else com.entropic.linux.data.FamilyFilter.RPM_DNF
+            catalogFilter = catalogFilter.copy(familyFilter = nxt)
+            refreshAllUi()
+        })
+        chipRow.addView(makeFilterChip("Guaranteed", catalogFilter.stabilityFilter == com.entropic.linux.data.StabilityFilter.GUARANTEED) {
+            val nxt = if (catalogFilter.stabilityFilter == com.entropic.linux.data.StabilityFilter.GUARANTEED) com.entropic.linux.data.StabilityFilter.ALL else com.entropic.linux.data.StabilityFilter.GUARANTEED
+            catalogFilter = catalogFilter.copy(stabilityFilter = nxt)
+            refreshAllUi()
+        })
+        chipRow.addView(makeFilterChip("Experimental", catalogFilter.stabilityFilter == com.entropic.linux.data.StabilityFilter.EXPERIMENTAL) {
+            val nxt = if (catalogFilter.stabilityFilter == com.entropic.linux.data.StabilityFilter.EXPERIMENTAL) com.entropic.linux.data.StabilityFilter.ALL else com.entropic.linux.data.StabilityFilter.EXPERIMENTAL
+            catalogFilter = catalogFilter.copy(stabilityFilter = nxt)
+            refreshAllUi()
+        })
+        filterStrip.addView(android.widget.HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            addView(chipRow)
+        })
+
+        // Row 2: 1-tap Sort selector + live count + Reset pill
+        val sortRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = android.view.Gravity.CENTER_VERTICAL
+            setPadding(0, dp(6), 0, 0)
+        }
+        sortRow.addView(makeFilterChip("Sort: ${catalogFilter.sortMode.label} ▾", catalogFilter.sortMode != com.entropic.linux.data.CatalogSortMode.RECOMMENDED) {
+            val modes = com.entropic.linux.data.CatalogSortMode.entries.toTypedArray()
+            AlertDialog.Builder(this)
+                .setTitle("Sort Linux Systems")
+                .setSingleChoiceItems(modes.map { it.label }.toTypedArray(), modes.indexOf(catalogFilter.sortMode)) { dlg, idx ->
+                    catalogFilter = catalogFilter.copy(sortMode = modes[idx])
+                    dlg.dismiss()
+                    refreshAllUi()
+                }
+                .setNegativeButton("Close", null)
+                .show()
+        })
+        sortRow.addView(TextView(this).apply {
+            text = "Showing ${distros.size} of ${catalog.allDistros().size}"
+            textSize = 11.5f
+            setTextColor(ContextCompat.getColor(context, R.color.entropic_text_muted))
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginStart = dp(6)
+            }
+        })
+        if (!catalogFilter.isDefault) {
+            sortRow.addView(makeFilterChip("Reset", false) {
+                catalogFilter = com.entropic.linux.data.DistroCatalogFilterState()
+                refreshAllUi()
+            })
+        }
+        filterStrip.addView(sortRow)
+        container.addView(filterStrip)
+
         val distroCards = mutableListOf<View>()
 
         for (def in distros) {
@@ -738,11 +889,12 @@ class ConsoleActivity : AppCompatActivity() {
                 setTypeface(null, Typeface.BOLD)
             })
             metaCol.addView(TextView(this).apply {
-                val stackTag = "${def.pkgManager} • ${def.libc}"
+                val guiTag = if (deployed) cfg.guiTier.wireValue.uppercase() else if (def.supportsFatGui) "FAT+THIN" else "THIN"
+                val stackTag = "${def.initSystem} • ${def.pkgManager} • ${def.libc} • $guiTag"
                 text = if (deployed) {
                     "Ready • ${cfg.deFlavor.displayLabel} • ${activePipe.displayLabel} • $stackTag"
                 } else {
-                    "Not installed • ${def.defaultDe.displayLabel} • $stackTag"
+                    "Not installed • ~${def.estThinRamMb}MB RAM • $stackTag"
                 }
                 setTextColor(
                     ContextCompat.getColor(
@@ -814,7 +966,7 @@ class ConsoleActivity : AppCompatActivity() {
                     if (deployInProgress) "Installing..." else "Install System",
                     BtnTone.PRIMARY,
                     enabled = gateReady && caps.canDeploy && !deployInProgress
-                ) { startDeployment(def) }
+                ) { beginGuidedDeploy(def, caps) }
                 if (rootfsManager.snapshotFileFor(def.id).isFile) {
                     buttons += makeActionButton("Restore Backup", BtnTone.TONAL, enabled = gateReady && !deployInProgress) {
                         confirmRestoreSnapshot(def)
@@ -825,6 +977,101 @@ class ConsoleActivity : AppCompatActivity() {
             distroCards += card
         }
         addResponsiveCards(container, distroCards)
+    }
+
+    private fun beginGuidedDeploy(def: DistroDefinition, caps: DeviceCaps) {
+        if (deployInProgress) return
+        val elig = com.entropic.linux.runtime.GuiTierSelector.evaluate(caps, def)
+        if (!elig.shouldPromptUser) {
+            prefs.updateDistroConfig(def.id, def.defaultDe) {
+                it.copy(
+                    guiTier = com.entropic.linux.data.GuiTier.THIN,
+                    guiWmSafe = true,
+                    vramBudgetMb = 0
+                )
+            }
+            appendShellLine("[GUI:GATE] ${elig.autoThinReason}")
+            checkStorageAndDeploy(def, caps, com.entropic.linux.data.GuiTier.THIN)
+            return
+        }
+
+        val fatLabel = def.fatDeLabel.ifBlank { "Beautified Full Desktop" }
+        val classNote = if (elig.fatClassBEligible) {
+            "Hardware supports full accelerated Class B compositor + auto-safe failover."
+        } else {
+            "Hardware pins Fat GUI to compositor-safe Class A (full wallpapers/themes/dock, zero KMS crashes)."
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Choose Desktop Experience — ${def.displayName}")
+            .setMessage(
+                "${elig.hardwareBadge}\n\n" +
+                    "• Fat GUI: $fatLabel (~${def.estFatRamMb} MB RAM, ~${def.estFatDiskGb} GB disk, Auto ${elig.defaultFatVramMb} MB VRAM)\n" +
+                    "  $classNote\n\n" +
+                    "• Thin GUI: Fast Lightweight ${def.defaultDe.displayLabel} (~${def.estThinRamMb} MB RAM, ~2.0 GB disk, Auto ${elig.defaultThinVramMb} MB VRAM)"
+            )
+            .setPositiveButton("Fat GUI (Beautified)") { dlg, _ ->
+                dlg.dismiss()
+                prefs.updateDistroConfig(def.id, def.defaultDe) {
+                    it.copy(
+                        guiTier = com.entropic.linux.data.GuiTier.FAT,
+                        guiWmSafe = !elig.fatClassBEligible,
+                        vramBudgetMb = 0
+                    )
+                }
+                checkStorageAndDeploy(def, caps, com.entropic.linux.data.GuiTier.FAT)
+            }
+            .setNeutralButton("Thin GUI (Fast)") { dlg, _ ->
+                dlg.dismiss()
+                prefs.updateDistroConfig(def.id, def.defaultDe) {
+                    it.copy(
+                        guiTier = com.entropic.linux.data.GuiTier.THIN,
+                        guiWmSafe = true,
+                        vramBudgetMb = 0
+                    )
+                }
+                checkStorageAndDeploy(def, caps, com.entropic.linux.data.GuiTier.THIN)
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun checkStorageAndDeploy(def: DistroDefinition, caps: DeviceCaps, tier: com.entropic.linux.data.GuiTier) {
+        val audit = com.entropic.linux.runtime.StorageGate.audit(this, caps, def, tier)
+        if (audit.isSufficientNow) {
+            startDeployment(def)
+            return
+        }
+        val b = AlertDialog.Builder(this)
+            .setTitle("Free Up Storage Space")
+            .setMessage(
+                "${def.displayName} (${tier.wireValue.uppercase()} GUI) requires ${audit.formatGb(audit.requiredBytes)}, " +
+                    "but only ${audit.formatGb(audit.freeBytes)} is free (short by ${audit.formatGb(audit.deficitBytes)}).\n\n" +
+                    "Reclaimable EntropicLinux package/download caches: ${audit.formatGb(audit.reclaimableBytes)}."
+            )
+        if (audit.reclaimableBytes > 32L * 1024L * 1024L) {
+            b.setPositiveButton("Reclaim ${audit.formatGb(audit.reclaimableBytes)} & Retry") { dlg, _ ->
+                dlg.dismiss()
+                val freed = com.entropic.linux.runtime.StorageGate.reclaimInternalCaches(this)
+                Toast.makeText(this, "Reclaimed ${audit.formatGb(freed)} of internal caches.", Toast.LENGTH_SHORT).show()
+                val freshCaps = hardwareProbe.probe()
+                val after = com.entropic.linux.runtime.StorageGate.audit(this, freshCaps, def, tier)
+                if (after.isSufficientNow) startDeployment(def) else checkStorageAndDeploy(def, freshCaps, tier)
+            }
+        } else if (tier == com.entropic.linux.data.GuiTier.FAT) {
+            b.setPositiveButton("Use Thin GUI Instead") { dlg, _ ->
+                dlg.dismiss()
+                prefs.updateDistroConfig(def.id, def.defaultDe) {
+                    it.copy(guiTier = com.entropic.linux.data.GuiTier.THIN, guiWmSafe = true)
+                }
+                checkStorageAndDeploy(def, caps, com.entropic.linux.data.GuiTier.THIN)
+            }
+        }
+        b.setNeutralButton("Open Android Storage") { _, _ ->
+            runCatching { startActivity(Intent(android.provider.Settings.ACTION_INTERNAL_STORAGE_SETTINGS)) }
+                .onFailure { runCatching { startActivity(Intent(android.provider.Settings.ACTION_SETTINGS)) } }
+        }
+        b.setNegativeButton("Cancel", null)
+        b.show()
     }
 
     private fun startDeployment(def: DistroDefinition) {
@@ -1652,6 +1899,109 @@ class ConsoleActivity : AppCompatActivity() {
         }
         driverCard.addView(makeScrollableButtonRow(drvBtns))
         container.addView(driverCard)
+
+        val vramCard = makeCardLayout()
+        vramCard.addView(sectionHeader("Graphics Memory (VRAM) & GUI Skin"))
+        val activeDrvForVram = if (activeCfg.displayDriver != com.entropic.linux.data.DisplayDriver.AUTO) {
+            activeCfg.displayDriver
+        } else {
+            activeCfg.latchedDisplayDriver ?: com.entropic.linux.data.DisplayDriver.X11_ZINK_HWC
+        }
+        val vramPlan = com.entropic.linux.runtime.VramBudgetPolicy.resolvePlan(
+            caps = caps,
+            distro = activeDef,
+            cfg = activeCfg,
+            activePipe = activeCfg.latchedPipe ?: activeCfg.gpuPipe,
+            activeDriver = activeDrvForVram
+        )
+        vramCard.addView(TextView(this).apply {
+            val skinTag = if (activeCfg.guiTier == com.entropic.linux.data.GuiTier.FAT) {
+                "Fat GUI (${if (activeCfg.guiWmSafe) "Class A Safe" else "Class B Accelerated"})"
+            } else {
+                "Thin GUI (Fast Floor)"
+            }
+            text = "${vramPlan.summary}\nEnforcement: ${activeCfg.vramEnforcement.displayLabel}\nGUI Skin: $skinTag"
+            setTextColor(ContextCompat.getColor(context, R.color.entropic_text_secondary))
+            textSize = 12f
+            setPadding(0, dp(2), 0, dp(8))
+        })
+        val vramBtns = mutableListOf<View>()
+        vramBtns += makeActionButton("Pick VRAM (${vramPlan.resolvedVramMb} MB)", BtnTone.PRIMARY) {
+            val choices = mutableListOf<Pair<String, Int>>()
+            choices += "Auto (Recommended: ${vramPlan.algorithmicDefaultMb} MB)" to 0
+            for (rung in com.entropic.linux.runtime.VramBudgetPolicy.RUNGS_MB) {
+                val tag = when {
+                    rung > vramPlan.maxSafeVramMb -> "$rung MB  [Locked — exceeds safe RAM cap]"
+                    rung < vramPlan.guiFloorMb -> "$rung MB  [Below ${activeCfg.guiTier.wireValue.uppercase()} GUI floor]"
+                    else -> "$rung MB"
+                }
+                choices += tag to rung
+            }
+            val currentIdx = choices.indexOfFirst { it.second == activeCfg.vramBudgetMb }.coerceAtLeast(0)
+            AlertDialog.Builder(this)
+                .setTitle("VRAM Allocation (${activeDef.displayName})")
+                .setSingleChoiceItems(choices.map { it.first }.toTypedArray(), currentIdx) { dlg, idx ->
+                    val chosenMb = choices[idx].second
+                    if (chosenMb > vramPlan.maxSafeVramMb) {
+                        Toast.makeText(this, "Locked above ${vramPlan.maxSafeVramMb} MB to prevent Android LMKD kills.", Toast.LENGTH_LONG).show()
+                        return@setSingleChoiceItems
+                    }
+                    if (chosenMb > 0 && chosenMb < vramPlan.guiFloorMb) {
+                        Toast.makeText(this, "Minimum for ${activeCfg.guiTier.wireValue.uppercase()} GUI is ${vramPlan.guiFloorMb} MB.", Toast.LENGTH_LONG).show()
+                        return@setSingleChoiceItems
+                    }
+                    prefs.updateDistroConfig(activeDef.id, activeDef.defaultDe) { it.copy(vramBudgetMb = chosenMb) }
+                    dlg.dismiss()
+                    Toast.makeText(
+                        this,
+                        if (chosenMb == 0) "VRAM set to Auto (${vramPlan.algorithmicDefaultMb} MB)." else "VRAM set to $chosenMb MB (applies on next launch).",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                    refreshAllUi()
+                }
+                .setNegativeButton("Close", null)
+                .show()
+        }
+        vramBtns += makeActionButton(
+            if (activeCfg.vramEnforcement == com.entropic.linux.data.VramEnforcement.STRICT) "Wall: Strict" else "Wall: Advisory",
+            BtnTone.TONAL
+        ) {
+            val next = if (activeCfg.vramEnforcement == com.entropic.linux.data.VramEnforcement.STRICT) {
+                com.entropic.linux.data.VramEnforcement.ADVISORY
+            } else {
+                com.entropic.linux.data.VramEnforcement.STRICT
+            }
+            prefs.updateDistroConfig(activeDef.id, activeDef.defaultDe) { it.copy(vramEnforcement = next) }
+            Toast.makeText(this, "VRAM Enforcement: ${next.displayLabel}", Toast.LENGTH_SHORT).show()
+            refreshAllUi()
+        }
+        if (activeDef.supportsFatGui) {
+            vramBtns += makeActionButton(
+                if (activeCfg.guiTier == com.entropic.linux.data.GuiTier.FAT) "Switch to Thin GUI" else "Switch to Fat GUI",
+                BtnTone.OUTLINED
+            ) {
+                val elig = com.entropic.linux.runtime.GuiTierSelector.evaluate(caps, activeDef)
+                val nextTier = if (activeCfg.guiTier == com.entropic.linux.data.GuiTier.FAT) {
+                    com.entropic.linux.data.GuiTier.THIN
+                } else {
+                    com.entropic.linux.data.GuiTier.FAT
+                }
+                if (nextTier == com.entropic.linux.data.GuiTier.FAT && !elig.fatClassAEligible) {
+                    Toast.makeText(this, elig.autoThinReason, Toast.LENGTH_LONG).show()
+                    return@makeActionButton
+                }
+                prefs.updateDistroConfig(activeDef.id, activeDef.defaultDe) {
+                    it.copy(
+                        guiTier = nextTier,
+                        guiWmSafe = (nextTier == com.entropic.linux.data.GuiTier.THIN) || !elig.fatClassBEligible
+                    )
+                }
+                Toast.makeText(this, "GUI Skin switched to ${nextTier.displayLabel} (/home/entropic preserved).", Toast.LENGTH_LONG).show()
+                refreshAllUi()
+            }
+        }
+        vramCard.addView(makeScrollableButtonRow(vramBtns))
+        container.addView(vramCard)
 
         val catalogCard = makeCardLayout()
         catalogCard.addView(sectionHeader("More Systems & Offline Files"))

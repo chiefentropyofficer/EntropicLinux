@@ -2564,17 +2564,89 @@ static void jni_nativeSwitchSocket(JNIEnv *env, jclass clazz, jlong handle, jstr
     }
 }
 
+#ifndef SYS_pidfd_open
+#define SYS_pidfd_open 434
+#endif
+#ifndef SYS_process_madvise
+#define SYS_process_madvise 440
+#endif
+#ifndef MADV_PAGEOUT
+#define MADV_PAGEOUT 21
+#endif
+
+static jint jni_nativeBalloonPidsToZram(JNIEnv *env, jclass clazz, jintArray jPids) {
+    (void)clazz;
+    if (!jPids) return 0;
+    jsize n = (*env)->GetArrayLength(env, jPids);
+    if (n <= 0) return 0;
+    jint *pids = (*env)->GetIntArrayElements(env, jPids, NULL);
+    if (!pids) return 0;
+
+    int total_kb = 0;
+    bool seccomp_blocked = false;
+    for (jsize i = 0; i < n && !seccomp_blocked; i++) {
+        int pid = (int)pids[i];
+        if (pid <= 1) continue;
+        int pidfd = (int)syscall(SYS_pidfd_open, pid, 0u);
+        if (pidfd < 0) {
+            if (errno == ENOSYS || errno == EPERM) seccomp_blocked = true;
+            continue;
+        }
+        char mpath[64];
+        snprintf(mpath, sizeof(mpath), "/proc/%d/maps", pid);
+        FILE *fp = fopen(mpath, "r");
+        if (fp) {
+            struct iovec iovs[64];
+            size_t cnt = 0;
+            char line[512];
+            while (fgets(line, sizeof(line), fp)) {
+                unsigned long start = 0, end = 0;
+                char perms[8] = {0};
+                if (sscanf(line, "%lx-%lx %4s", &start, &end, perms) == 3) {
+                    bool rw = (perms[0] == 'r' && perms[1] == 'w');
+                    bool is_anon = (strchr(line, '/') == NULL && strstr(line, "[vvar]") == NULL && strstr(line, "[vdso]") == NULL);
+                    bool is_shm = (strstr(line, "/dev/shm") != NULL || strstr(line, "memfd:") != NULL);
+                    if (rw && (is_anon || is_shm) && end > start) {
+                        size_t len = (size_t)(end - start);
+                        if (len >= 65536u && len <= 256u * 1024u * 1024u) {
+                            iovs[cnt].iov_base = (void *)(uintptr_t)start;
+                            iovs[cnt].iov_len = len;
+                            cnt++;
+                            if (cnt == 64u) {
+                                ssize_t r = syscall(SYS_process_madvise, pidfd, iovs, cnt, MADV_PAGEOUT, 0u);
+                                if (r > 0) total_kb += (int)(r / 1024);
+                                else if (r < 0 && (errno == ENOSYS || errno == EPERM)) { seccomp_blocked = true; break; }
+                                cnt = 0;
+                            }
+                        }
+                    }
+                }
+            }
+            if (cnt > 0 && !seccomp_blocked) {
+                ssize_t r = syscall(SYS_process_madvise, pidfd, iovs, cnt, MADV_PAGEOUT, 0u);
+                if (r > 0) total_kb += (int)(r / 1024);
+                else if (r < 0 && (errno == ENOSYS || errno == EPERM)) seccomp_blocked = true;
+            }
+            fclose(fp);
+        }
+        close(pidfd);
+    }
+    (*env)->ReleaseIntArrayElements(env, jPids, pids, JNI_ABORT);
+    return seccomp_blocked ? -1 : (jint)total_kb;
+}
+
 static const JNINativeMethod k_methods[] = {
-    { "nativeCreate",        "(Ljava/lang/String;I)J",                          (void *)jni_nativeCreate },
-    { "nativeDestroy",       "(J)V",                                            (void *)jni_nativeDestroy },
-    { "nativeSwitchSocket",  "(JLjava/lang/String;)V",                          (void *)jni_nativeSwitchSocket },
-    { "nativeAttachSurface", "(JLandroid/view/Surface;Ljava/lang/Object;III)I", (void *)jni_nativeAttachSurface },
-    { "nativeResizeSurface", "(JIII)V",                                         (void *)jni_nativeResizeSurface },
-    { "nativeDetachSurface", "(J)V",                                            (void *)jni_nativeDetachSurface },
-    { "nativeSetPaused",     "(JZ)V",                                           (void *)jni_nativeSetPaused },
-    { "nativeMoveCursor",    "(JII)V",                                          (void *)jni_nativeMoveCursor },
-    { "nativeSendInput",     "(JIII)V",                                         (void *)jni_nativeSendInput },
-    { "nativePackStats",     "(J[J)V",                                          (void *)jni_nativePackStats },
+    { "nativeCreate",            "(Ljava/lang/String;I)J",                          (void *)jni_nativeCreate },
+    { "nativeDestroy",           "(J)V",                                            (void *)jni_nativeDestroy },
+    { "nativeSwitchSocket",      "(JLjava/lang/String;)V",                          (void *)jni_nativeSwitchSocket },
+    { "nativeAttachSurface",     "(JLandroid/view/Surface;Ljava/lang/Object;III)I", (void *)jni_nativeAttachSurface },
+    { "nativeResizeSurface",     "(JIII)V",                                         (void *)jni_nativeResizeSurface },
+    { "nativeDetachSurface",     "(J)V",                                            (void *)jni_nativeDetachSurface },
+    { "nativeSetPaused",         "(JZ)V",                                           (void *)jni_nativeSetPaused },
+    { "nativeMoveCursor",        "(JII)V",                                          (void *)jni_nativeMoveCursor },
+    { "nativeSendInput",         "(JIII)V",                                         (void *)jni_nativeSendInput },
+    { "nativePackStats",         "(J[J)V",                                          (void *)jni_nativePackStats },
+    { "nativeBalloonPidsToZram", "([I)I",                                           (void *)jni_nativeBalloonPidsToZram },
 };
 
 JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *vm, void *reserved) {

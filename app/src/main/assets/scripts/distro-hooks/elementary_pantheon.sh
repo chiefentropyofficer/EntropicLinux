@@ -1,0 +1,63 @@
+#!/bin/sh
+# Bespoke Hook: elementary OS 8.1 Pantheon (Ubuntu 24.04 ARM64 base + HTTPS PPA + Wingpanel/Plank)
+# Zero add-apt-repository / gpg dirmngr hangs; automatic Fat Class B (gala) -> Class A (xfwm4) WM failover.
+
+distro_post_deploy_beautify() {
+    [ "${ENTROPIC_GUI_TIER:-thin}" = "fat" ] || return 0
+    printf '[HOOK:elementary_pantheon] Applying Pantheon 8.1 Fat GUI (class=%s)...\n' "${ENTROPIC_FAT_CLASS:-A}"
+    export DEBIAN_FRONTEND=noninteractive
+    mkdir -p /etc/apt/keyrings /etc/apt/sources.list.d /etc/apt/preferences.d 2>/dev/null || true
+
+    # Fetch Elementary Launchpad PPA signing key over HTTPS (no dirmngr needed in PRoot)
+    apt-get -o Dpkg::Options::=--force-unsafe-io install -y --no-install-recommends \
+        curl ca-certificates fonts-inter plank elementary-icon-theme xfce4-whiskermenu-plugin 2>/dev/null || true
+
+    if curl -fsSL "https://keyserver.ubuntu.com/pks/lookup?op=get&search=0x4E1F8A594F647B6A" \
+        -o /etc/apt/keyrings/elementary.asc 2>/dev/null && [ -s /etc/apt/keyrings/elementary.asc ]; then
+        cat << 'EOFR' > /etc/apt/sources.list.d/elementary.list
+deb [arch=arm64 signed-by=/etc/apt/keyrings/elementary.asc] https://ppa.launchpadcontent.net/elementary-os/stable/ubuntu noble main
+deb [arch=arm64 signed-by=/etc/apt/keyrings/elementary.asc] https://ppa.launchpadcontent.net/elementary-os/os-patches/ubuntu noble main
+EOFR
+        cat << 'EOFP' > /etc/apt/preferences.d/elementary
+Package: wingpanel* elementary-* io.elementary.* pantheon-* gala* switchboard*
+Pin: release o=LP-PPA-elementary-os-stable
+Pin-Priority: 900
+EOFP
+        apt-get update -y 2>/dev/null || true
+        apt-get -o Dpkg::Options::=--force-unsafe-io install -y --no-install-recommends \
+            elementary-stylesheet elementary-icon-theme elementary-wallpapers wingpanel plank \
+            io.elementary.terminal io.elementary.files 2>/dev/null || true
+        if [ "${ENTROPIC_FAT_CLASS:-A}" = "B" ] && [ "${ENTROPIC_GUI_WM_SAFE:-1}" = "0" ]; then
+            apt-get -o Dpkg::Options::=--force-unsafe-io install -y --no-install-recommends gala 2>/dev/null || true
+        fi
+    fi
+
+    # Pre-seed Pantheon-styled top bar + bottom Plank dock + Inter typography (works on Class A & B)
+    _UHOME="/home/${ENTROPIC_USER:-entropic}"
+    mkdir -p "${_UHOME}/.config/autostart" "${_UHOME}/.config/gtk-3.0" 2>/dev/null || true
+    cat << 'EOFGTK' > "${_UHOME}/.config/gtk-3.0/settings.ini"
+[Settings]
+gtk-theme-name=io.elementary.stylesheet.blueberry
+gtk-icon-theme-name=elementary
+gtk-font-name=Inter 10
+gtk-application-prefer-dark-theme=1
+EOFGTK
+    cat << 'EOFDOCK' > "${_UHOME}/.config/autostart/entropic-plank.desktop"
+[Desktop Entry]
+Type=Application
+Name=Pantheon Dock
+Exec=sh -c 'sleep 1; command -v plank >/dev/null 2>&1 && exec plank'
+X-GNOME-Autostart-enabled=true
+EOFDOCK
+    chown -R "${ENTROPIC_USER:-entropic}:${ENTROPIC_USER:-entropic}" "${_UHOME}/.config" 2>/dev/null || true
+    apt-get clean 2>/dev/null || true
+}
+
+distro_pre_start() {
+    export ENTROPIC_DISTRO_HOOK="elementary_pantheon"
+    export CLUTTER_PAINT="disable-clipped-redraws"
+    export NO_AT_BRIDGE=1
+    if [ "${ENTROPIC_GUI_TIER:-thin}" = "fat" ] && command -v plank >/dev/null 2>&1; then
+        export ENTROPIC_FAT_DOCK="plank"
+    fi
+}

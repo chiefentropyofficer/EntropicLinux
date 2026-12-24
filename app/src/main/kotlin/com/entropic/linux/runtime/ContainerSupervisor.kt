@@ -298,6 +298,30 @@ class ContainerSupervisor(private val context: Context) {
             }
             Os.chmod(shadowOut.absolutePath, 0x1ED)
         }
+        val vkLayerSrc = File(nodeRuntime, "entropic-vk-vram-layer.c")
+        runCatching {
+            context.assets.open("scripts/entropic-vk-vram-layer.c").use { input ->
+                vkLayerSrc.outputStream().use { output -> input.copyTo(output) }
+            }
+        }
+        val initAdaptersDir = File(nodeRuntime, "init-adapters").apply { mkdirs() }
+        listOf(
+            "init-adapter-common.sh",
+            "init-adapter-systemd.sh",
+            "init-adapter-openrc.sh",
+            "init-adapter-runit.sh",
+            "init-adapter-sysv.sh",
+            "init-adapter-dinit.sh",
+            "init-adapter-s6.sh"
+        ).forEach { name ->
+            runCatching {
+                val out = File(initAdaptersDir, name)
+                context.assets.open("scripts/init-adapters/$name").use { input ->
+                    out.outputStream().use { output -> input.copyTo(output) }
+                }
+                Os.chmod(out.absolutePath, 0x1ED)
+            }
+        }
         val hookOut = File(nodeRuntime, "distro-hook.sh")
         runCatching { hookOut.delete() }
         runCatching {
@@ -312,6 +336,9 @@ class ContainerSupervisor(private val context: Context) {
         val env = mapOf(
             "ENTROPIC_DISTRO_ID" to distroId,
             "ENTROPIC_DE" to config.deFlavor.wireValue,
+            "ENTROPIC_GUI_TIER" to config.guiTier.wireValue,
+            "ENTROPIC_GUI_WM_SAFE" to if (config.guiWmSafe) "1" else "0",
+            "ENTROPIC_VRAM_ENFORCEMENT" to config.vramEnforcement.wireValue,
             "ENTROPIC_USER" to "entropic",
             "ENTROPIC_LAUNCH_MODE" to launchMode.wireValue,
             "ENTROPIC_ACTIVE_PIPE" to effectivePipe.wireValue,

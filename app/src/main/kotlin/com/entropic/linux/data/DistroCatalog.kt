@@ -70,7 +70,16 @@ class DistroCatalog(private val context: Context) {
                         directMesaUrl = obj.optString("direct_mesa_url").takeIf { it.isNotBlank() },
                         pkgManager = obj.optString("pkg_manager", "apt").ifBlank { "apt" },
                         libc = obj.optString("libc", "glibc").ifBlank { "glibc" },
-                        stabilityTier = obj.optString("stability_tier", if (DistroTier.fromWire(obj.optString("tier")) == DistroTier.CORE) "guaranteed" else "experimental").ifBlank { "guaranteed" }
+                        stabilityTier = obj.optString("stability_tier", if (DistroTier.fromWire(obj.optString("tier")) == DistroTier.CORE) "guaranteed" else "experimental").ifBlank { "guaranteed" },
+                        initSystem = obj.optString("init_system", "systemd").ifBlank { "systemd" },
+                        distroFamily = obj.optString("distro_family", "debian").ifBlank { "debian" },
+                        supportsFatGui = obj.optBoolean("supports_fat_gui", true),
+                        fatGuiClass = obj.optString("fat_gui_class", "A").ifBlank { "A" },
+                        fatDeLabel = obj.optString("fat_de_label", ""),
+                        waylandReady = obj.optBoolean("wayland_ready", true),
+                        estThinRamMb = obj.optInt("est_thin_ram_mb", 220),
+                        estFatRamMb = obj.optInt("est_fat_ram_mb", 460),
+                        estFatDiskGb = obj.optDouble("est_fat_disk_gb", 5.0).toFloat()
                     )
                 }
             }
@@ -86,15 +95,15 @@ class DistroCatalog(private val context: Context) {
 
         fun resolveIconRes(distroId: String): Int = when (distroId) {
             "devuan_excalibur" -> R.drawable.ic_distro_devuan
-            "debian_trixie" -> R.drawable.ic_distro_debian
-            "ubuntu_lts" -> R.drawable.ic_distro_ubuntu_lts
-            "debian_testing" -> R.drawable.ic_distro_debian_testing
+            "debian_trixie", "mint_cinnamon" -> R.drawable.ic_distro_debian
+            "ubuntu_lts", "elementary_pantheon", "pop_cosmic" -> R.drawable.ic_distro_ubuntu_lts
+            "debian_testing", "parrot_arm64" -> R.drawable.ic_distro_debian_testing
             "kali_arm64" -> R.drawable.ic_distro_kali
             "ubuntu_rolling" -> R.drawable.ic_distro_ubuntu_rolling
-            "void_glibc", "void_musl" -> R.drawable.ic_distro_devuan
-            "alpine_arm64" -> R.drawable.ic_distro_debian_testing
-            "arch_arm64" -> R.drawable.ic_distro_kali
-            "fedora_arm64", "rocky_arm64", "alma_arm64" -> R.drawable.ic_distro_debian
+            "void_glibc", "void_musl", "gentoo_openrc" -> R.drawable.ic_distro_devuan
+            "alpine_arm64", "chimera_arm64" -> R.drawable.ic_distro_debian_testing
+            "arch_arm64", "nixos_arm64" -> R.drawable.ic_distro_kali
+            "fedora_arm64", "rocky_arm64", "alma_arm64", "oracle_arm64" -> R.drawable.ic_distro_debian
             "opensuse_tumbleweed" -> R.drawable.ic_distro_ubuntu_rolling
             else -> R.drawable.ic_distro_debian
         }

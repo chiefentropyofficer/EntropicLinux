@@ -251,6 +251,21 @@ class DesktopActivity : AppCompatActivity() {
         updateTaskDescription()
 
         displayBridge = EntropicDisplayBridge(this)
+        val initDef = catalog.findById(distroId)
+        val initCfg = prefs.getDistroConfig(distroId, initDef?.defaultDe ?: DesktopFlavor.XFCE)
+        val initDrv = if (initCfg.displayDriver != com.entropic.linux.data.DisplayDriver.AUTO) {
+            initCfg.displayDriver
+        } else {
+            initCfg.latchedDisplayDriver ?: com.entropic.linux.data.DisplayDriver.X11_ZINK_HWC
+        }
+        val initVram = com.entropic.linux.runtime.VramBudgetPolicy.resolvePlan(
+            caps = HardwareProbe(this).probe(),
+            distro = initDef,
+            cfg = initCfg,
+            activePipe = initCfg.latchedPipe ?: initCfg.gpuPipe,
+            activeDriver = initDrv
+        ).resolvedVramMb
+        displayBridge.setVramBudgetMb(initVram)
         displayBridge.setTargetDistro(distroId, isWaylandSelected(distroId))
         glRenderer = EntropicGlRenderer(
             bridge = displayBridge,

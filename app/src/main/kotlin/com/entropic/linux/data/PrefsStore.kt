@@ -158,6 +158,10 @@ class PrefsStore(private val context: Context) {
             uprootVerified = d.optBoolean("uproot_verified", false),
             useOverlayUpper = d.optBoolean("use_overlay_upper", true),
             deFlavor = DesktopFlavor.fromWire(d.optString("de_flavor", defaultDe.wireValue)),
+            guiTier = GuiTier.fromWire(d.optString("gui_tier", GuiTier.THIN.wireValue)),
+            guiWmSafe = d.optBoolean("gui_wm_safe", false),
+            vramBudgetMb = d.optInt("vram_budget_mb", 0).coerceIn(0, 4096),
+            vramEnforcement = VramEnforcement.fromWire(d.optString("vram_enforcement", VramEnforcement.STRICT.wireValue)),
             gpuPipe = GpuPipe.fromWire(pipeWire),
             gpuAutoSelect = d.optBoolean("gpu_auto_select", true),
             latchedPipe = latchedWire.takeIf { it.isNotBlank() }?.let { GpuPipe.fromWire(it) },
@@ -224,6 +228,10 @@ class PrefsStore(private val context: Context) {
             put("uproot_verified", updated.uprootVerified)
             put("use_overlay_upper", updated.useOverlayUpper)
             put("de_flavor", updated.deFlavor.wireValue)
+            put("gui_tier", updated.guiTier.wireValue)
+            put("gui_wm_safe", updated.guiWmSafe)
+            put("vram_budget_mb", updated.vramBudgetMb)
+            put("vram_enforcement", updated.vramEnforcement.wireValue)
             put("gpu_pipe", updated.gpuPipe.wireValue)
             put("gpu_backend", updated.gpuPipe.wireValue)
             put("gpu_auto_select", updated.gpuAutoSelect)

@@ -195,8 +195,31 @@ class RegistryResolver(
         }
 
         if (!distro.directRootfsUrl.isNullOrBlank()) {
-            onLog("[RESOLVER] Tier 2 direct registry URL active for ${distro.id}")
-            return RootfsHit(distro.directRootfsUrl, distro.directRootfsSha256, false, "registry-direct")
+            if (distro.directRootfsUrl == "chimera://latest") {
+                val chimeraBase = "https://repo.chimera-linux.org/live/latest/"
+                onLog("[RESOLVER] Querying official Chimera Linux ARM64 rootfs index: $chimeraBase")
+                val resolved = runCatching {
+                    val cReq = Request.Builder().url(chimeraBase).header("User-Agent", USER_AGENT).build()
+                    http.newCall(cReq).execute().use { resp ->
+                        if (!resp.isSuccessful) error("HTTP ${resp.code}")
+                        val html = resp.body?.string().orEmpty()
+                        val m = Regex("""href="(chimera-linux-aarch64-ROOTFS-[^"]+-bootstrap\.tar\.gz)"""").find(html)
+                            ?: Regex("""href="(chimera-linux-aarch64-ROOTFS-[^"]+\.tar\.gz)"""").find(html)
+                            ?: error("No aarch64 ROOTFS tarball found in Chimera index")
+                        val fileName = m.groupValues[1]
+                        val sha = fetchSha256FromSums("${chimeraBase}sha256sums.txt", fileName)
+                        RootfsHit("$chimeraBase$fileName", sha, false, "chimera-live:$fileName")
+                    }
+                }.getOrNull()
+                if (resolved != null) {
+                    onLog("[RESOLVER] Locked Chimera ARM64 rootfs -> ${resolved.urlOrPath}")
+                    return resolved
+                }
+                onLog("[RESOLVER:WARN] Chimera index unreachable; falling back to LXC product '${distro.lxcProductKey}'.")
+            } else {
+                onLog("[RESOLVER] Tier 2 direct registry URL active for ${distro.id}")
+                return RootfsHit(distro.directRootfsUrl, distro.directRootfsSha256, false, "registry-direct")
+            }
         }
 
         val indexUrl = "${registry.lxcBaseUrl}/streams/v1/images.json"

@@ -56,4 +56,5 @@ object EntropicWlNative {
     @JvmStatic external fun nativeMoveCursor(handle: Long, fx: Int, fy: Int)
     @JvmStatic external fun nativeSendInput(handle: Long, type: Int, a: Int, b: Int)
     @JvmStatic external fun nativePackStats(handle: Long, outStats: LongArray)
+    @JvmStatic external fun nativeSetVramBudget(handle: Long, vramMb: Int)
 }

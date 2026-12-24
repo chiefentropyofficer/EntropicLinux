@@ -95,7 +95,9 @@ class EntropicDisplayBridge(private val context: Context) {
                 }
                 useWayland = wantWl
                 val newH = if (wantWl) {
-                    EntropicWlNative.nativeCreate(socketFile.absolutePath, currentHz)
+                    EntropicWlNative.nativeCreate(socketFile.absolutePath, currentHz).also { h ->
+                        if (h != 0L) EntropicWlNative.nativeSetVramBudget(h, cachedVramMb)
+                    }
                 } else if (EntropicHwcNative.ensureLoaded()) {
                     EntropicHwcNative.nativeCreate(socketFile.absolutePath, currentHz)
                 } else 0L
@@ -118,9 +120,24 @@ class EntropicDisplayBridge(private val context: Context) {
             if (h != 0L && prevId != distroId) {
                 if (useWayland) {
                     EntropicWlNative.nativeSwitchSocket(h, socketFile.absolutePath)
+                    EntropicWlNative.nativeSetVramBudget(h, cachedVramMb)
                 } else {
                     EntropicHwcNative.nativeSwitchSocket(h, socketFile.absolutePath)
                 }
+            }
+        }
+    }
+
+    @Volatile
+    private var cachedVramMb: Int = 512
+
+    fun setVramBudgetMb(vramMb: Int) {
+        val clamped = vramMb.coerceIn(64, 4096)
+        cachedVramMb = clamped
+        handleLock.read {
+            val h = nativeHandle
+            if (h != 0L && useWayland) {
+                EntropicWlNative.nativeSetVramBudget(h, clamped)
             }
         }
     }
@@ -131,7 +148,9 @@ class EntropicDisplayBridge(private val context: Context) {
             if (nativeHandle != 0L) return
             nativeHandle = if (useWayland) {
                 if (!EntropicWlNative.ensureLoaded()) return
-                EntropicWlNative.nativeCreate(socketFile.absolutePath, currentHz)
+                EntropicWlNative.nativeCreate(socketFile.absolutePath, currentHz).also { h ->
+                    if (h != 0L) EntropicWlNative.nativeSetVramBudget(h, cachedVramMb)
+                }
             } else {
                 if (!EntropicHwcNative.ensureLoaded()) return
                 EntropicHwcNative.nativeCreate(socketFile.absolutePath, currentHz)

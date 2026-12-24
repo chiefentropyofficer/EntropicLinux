@@ -328,10 +328,62 @@ EOF
 fi
 
 mkdir -p /etc/entropic
-printf 'ENTROPIC_DE=%s\nENTROPIC_USER=%s\nENTROPIC_DISTRO_ID=%s\nENTROPIC_PKG_MGR=%s\nENTROPIC_MUSL=%s\n' \
-    "$DE_FLAVOR" "$USERNAME" "$DISTRO_ID" "$PKG_MGR" "$IS_MUSL" > /etc/entropic/profile.conf
+printf 'ENTROPIC_DE=%s\nENTROPIC_USER=%s\nENTROPIC_DISTRO_ID=%s\nENTROPIC_PKG_MGR=%s\nENTROPIC_MUSL=%s\nENTROPIC_GUI_TIER=%s\nENTROPIC_INIT_SYSTEM=%s\n' \
+    "$DE_FLAVOR" "$USERNAME" "$DISTRO_ID" "$PKG_MGR" "$IS_MUSL" "${ENTROPIC_GUI_TIER:-thin}" "${ENTROPIC_INIT_SYSTEM:-systemd}" > /etc/entropic/profile.conf
 
-log_stage "5/5" "Wiring AAudio ALSA floor, /sdcard symlinks, and font cache"
+# Arm modular Plato's Cave init adapter for this distro's native init family
+if [ -d /tmp/entropic/init-adapters ]; then
+    [ -f /tmp/entropic/init-adapters/init-adapter-common.sh ] && sh /tmp/entropic/init-adapters/init-adapter-common.sh || true
+    case "${ENTROPIC_INIT_SYSTEM:-systemd}" in
+        openrc)   [ -f /tmp/entropic/init-adapters/init-adapter-openrc.sh ]  && sh /tmp/entropic/init-adapters/init-adapter-openrc.sh || true ;;
+        runit)    [ -f /tmp/entropic/init-adapters/init-adapter-runit.sh ]   && sh /tmp/entropic/init-adapters/init-adapter-runit.sh || true ;;
+        sysvinit) [ -f /tmp/entropic/init-adapters/init-adapter-sysv.sh ]    && sh /tmp/entropic/init-adapters/init-adapter-sysv.sh || true ;;
+        dinit)    [ -f /tmp/entropic/init-adapters/init-adapter-dinit.sh ]   && sh /tmp/entropic/init-adapters/init-adapter-dinit.sh || true ;;
+        s6)       [ -f /tmp/entropic/init-adapters/init-adapter-s6.sh ]      && sh /tmp/entropic/init-adapters/init-adapter-s6.sh || true ;;
+        *)        [ -f /tmp/entropic/init-adapters/init-adapter-systemd.sh ] && sh /tmp/entropic/init-adapters/init-adapter-systemd.sh || true ;;
+    esac
+fi
+
+# Apply optional Fat GUI beautification (non-fatal; preserves clean boot floor on any upstream mirror lag)
+if [ "${ENTROPIC_GUI_TIER:-thin}" = "fat" ]; then
+    log_stage "5/5" "Applying Fat GUI Beautification (${DISTRO_ID}, class=${ENTROPIC_FAT_CLASS:-A})"
+    if [ -f /tmp/entropic/distro-hook.sh ]; then
+        . /tmp/entropic/distro-hook.sh || true
+        if command -v distro_post_deploy_beautify >/dev/null 2>&1; then
+            distro_post_deploy_beautify || printf '[FLOOR:WARN] Distro Fat beautification partial; Thin floor preserved.\n'
+        fi
+    fi
+    # Universal Fat Class A polish for distros without a bespoke beautify function
+    if ! command -v distro_post_deploy_beautify >/dev/null 2>&1; then
+        case "$PKG_MGR" in
+            apt)
+                case "$DISTRO_ID" in
+                    ubuntu_lts|ubuntu_rolling)
+                        apt-get -o Dpkg::Options::=--force-unsafe-io install -y --no-install-recommends \
+                            yaru-theme-gtk yaru-theme-icon ubuntu-wallpapers fonts-ubuntu plank 2>/dev/null || true
+                        ;;
+                    kali_arm64)
+                        apt-get -o Dpkg::Options::=--force-unsafe-io install -y --no-install-recommends \
+                            kali-themes kali-wallpapers-2025 xfce4-whiskermenu-plugin plank 2>/dev/null || \
+                        apt-get -o Dpkg::Options::=--force-unsafe-io install -y --no-install-recommends \
+                            kali-themes xfce4-whiskermenu-plugin plank 2>/dev/null || true
+                        ;;
+                    *)
+                        apt-get -o Dpkg::Options::=--force-unsafe-io install -y --no-install-recommends \
+                            arc-theme papirus-icon-theme xfce4-whiskermenu-plugin plank 2>/dev/null || true
+                        ;;
+                esac
+                ;;
+            apk)    apk add --no-cache adwaita-icon-theme papirus-icon-theme plank 2>/dev/null || true ;;
+            xbps)   xbps-install -y void-artwork arc-theme papirus-icon-theme plank 2>/dev/null || true ;;
+            pacman) pacman -S --noconfirm --needed archlinux-wallpaper arc-gtk-theme papirus-icon-theme plank 2>/dev/null || true ;;
+            dnf)    dnf install -y --setopt=install_weak_deps=False fedora-workstation-backgrounds adwaita-icon-theme plank 2>/dev/null || true ;;
+            zypper) zypper --non-interactive install --no-recommends branding-openSUSE papirus-icon-theme plank 2>/dev/null || true ;;
+        esac
+    fi
+else
+    log_stage "5/5" "Wiring AAudio ALSA floor, /sdcard symlinks, and font cache (Thin GUI)"
+fi
 
 cat << 'EOF' > /etc/asound.conf
 pcm.!default {
@@ -361,12 +413,15 @@ chown -R "${USERNAME}:${USERNAME}" "${USER_HOME}" 2>/dev/null || true
 fc-cache -f >/dev/null 2>&1 || true
 
 case "$PKG_MGR" in
-    apt)    apt-get clean; rm -rf /var/lib/apt/lists/* ;;
-    apk)    rm -rf /var/cache/apk/* ;;
-    xbps)   xbps-remove -O -y 2>/dev/null || true ;;
-    pacman) pacman -Sc --noconfirm 2>/dev/null || true ;;
-    dnf)    dnf clean all 2>/dev/null || true ;;
-    zypper) zypper clean --all 2>/dev/null || true ;;
+    apt)     apt-get clean; rm -rf /var/lib/apt/lists/* ;;
+    apk)     rm -rf /var/cache/apk/* ;;
+    xbps)    xbps-remove -O -y 2>/dev/null || true ;;
+    pacman)  pacman -Sc --noconfirm 2>/dev/null || true ;;
+    dnf)     dnf clean all 2>/dev/null || true ;;
+    zypper)  zypper clean --all 2>/dev/null || true ;;
+    portage) rm -rf /var/cache/binpkgs/* 2>/dev/null || true ;;
+    nix)     nix-collect-garbage 2>/dev/null || true ;;
 esac
 
-printf '\n[ENTROPIC:COMPLETE] Floor initialization finished cleanly for %s (%s via %s)\n' "$DISTRO_ID" "$DE_FLAVOR" "$PKG_MGR"
+printf '\n[ENTROPIC:COMPLETE] Floor initialization finished cleanly for %s (%s/%s via %s)\n' \
+    "$DISTRO_ID" "$DE_FLAVOR" "${ENTROPIC_GUI_TIER:-thin}" "$PKG_MGR"
