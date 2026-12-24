@@ -889,6 +889,7 @@ class SystemDiagnosticsRunner(
             "-b", "${synth.procStat.absolutePath}:/proc/stat",
             "-b", "${synth.procLoadAvg.absolutePath}:/proc/loadavg",
             "-b", "${synth.procUptime.absolutePath}:/proc/uptime",
+            "-b", "${synth.procMemInfo.absolutePath}:/proc/meminfo",
             "-b", "${synth.resolvConf.absolutePath}:/etc/resolv.conf",
             "-b", "${sharedTmp.absolutePath}:/tmp",
             "-b", "${scratchDir.absolutePath}:/var/tmp/entropic-cache"

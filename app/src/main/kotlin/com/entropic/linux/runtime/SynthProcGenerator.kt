@@ -15,6 +15,7 @@ data class SynthMountFiles(
     val procStat: File,
     val procLoadAvg: File,
     val procUptime: File,
+    val procMemInfo: File,
     val resolvConf: File,
     val displayEnv: File
 )
@@ -54,6 +55,17 @@ class SynthProcGenerator(private val context: Context) {
         val resolvFile = File(runtimeDir, "resolv.conf").apply {
             writeText(buildLiveResolvConf())
         }
+        val effectivePipe = if (safeGraphicsOverride) GpuPipe.SOFTWARE else activePipe
+        val resolvedDriver = if (config.displayDriver != com.entropic.linux.data.DisplayDriver.AUTO) {
+            config.displayDriver
+        } else {
+            config.latchedDisplayDriver ?: com.entropic.linux.data.DisplayDriver.X11_ZINK_HWC
+        }
+        val distroDef = distroId?.let { runCatching { com.entropic.linux.data.DistroCatalog(context).findById(it) }.getOrNull() }
+        val vramPlan = VramBudgetPolicy.resolvePlan(effectiveCaps, distroDef, config, effectivePipe, resolvedDriver)
+        val memInfoFile = File(synthDir, "meminfo").apply {
+            writeText(buildSyntheticProcMemInfo(vramPlan.splitSystemRamMb, effectiveCaps))
+        }
         val displayEnvFile = File(runtimeDir, EntropicContracts.FILE_DISPLAY_ENV).apply {
             writeText(buildDisplayEnv(config, safeGraphicsOverride, activePipe, abiKey, effectiveCaps, ladderResolver, launchModeOverride, distroId))
         }
@@ -62,6 +74,7 @@ class SynthProcGenerator(private val context: Context) {
             procStat = statFile,
             procLoadAvg = loadAvgFile,
             procUptime = uptimeFile,
+            procMemInfo = memInfoFile,
             resolvConf = resolvFile,
             displayEnv = displayEnvFile
         )
@@ -119,6 +132,44 @@ class SynthProcGenerator(private val context: Context) {
         appendLine("procs_running 1")
         appendLine("procs_blocked 0")
     }
+
+    private fun buildSyntheticProcMemInfo(splitSystemRamMb: Int, caps: DeviceCaps): String {
+        val totalKb = splitSystemRamMb.toLong().coerceAtLeast(512L) * 1024L
+        val hostAvailKb = (caps.availRamBytes / 1024L).coerceAtLeast(256L * 1024L)
+        val availKb = hostAvailKb.coerceAtMost(totalKb)
+        val freeKb = (availKb / 2L).coerceAtLeast(64L * 1024L).coerceAtMost(totalKb)
+        val cachedKb = (availKb - freeKb).coerceAtLeast(0L)
+        val hostLines = runCatching { File("/proc/meminfo").readLines() }.getOrNull()
+        if (!hostLines.isNullOrEmpty()) {
+            return buildString {
+                for (line in hostLines) {
+                    when {
+                        line.startsWith("MemTotal:") -> appendLine(String.format(java.util.Locale.US, "MemTotal:       %8d kB", totalKb))
+                        line.startsWith("MemFree:") -> appendLine(String.format(java.util.Locale.US, "MemFree:        %8d kB", freeKb))
+                        line.startsWith("MemAvailable:") -> appendLine(String.format(java.util.Locale.US, "MemAvailable:   %8d kB", availKb))
+                        else -> appendLine(line)
+                    }
+                }
+            }
+        }
+        return buildString {
+            appendLine(String.format(java.util.Locale.US, "MemTotal:       %8d kB", totalKb))
+            appendLine(String.format(java.util.Locale.US, "MemFree:        %8d kB", freeKb))
+            appendLine(String.format(java.util.Locale.US, "MemAvailable:   %8d kB", availKb))
+            appendLine("Buffers:           32768 kB")
+            appendLine(String.format(java.util.Locale.US, "Cached:         %8d kB", cachedKb))
+            appendLine("SwapTotal:             0 kB")
+            appendLine("SwapFree:              0 kB")
+        }
+    }
+
+    private fun isPhantomMonitorDisabled(): Boolean = runCatching {
+        val v = android.provider.Settings.Global.getString(
+            context.contentResolver,
+            "settings_enable_monitor_phantom_procs"
+        )
+        v != null && (v.equals("false", ignoreCase = true) || v == "0")
+    }.getOrDefault(false)
 
     private fun buildLiveResolvConf(): String {
         val dnsServers = linkedSetOf<String>()
@@ -212,6 +263,7 @@ class SynthProcGenerator(private val context: Context) {
         val shmMaxMb = (vramPlan.resolvedVramMb / 2).coerceIn(64, 1024)
         val enableVkLayer = config.vramEnforcement == com.entropic.linux.data.VramEnforcement.STRICT &&
             effectivePipe != GpuPipe.SOFTWARE
+        val compactProcs = if (!isPhantomMonitorDisabled()) 1 else 0
 
         return buildString {
             appendLine("export DISPLAY=\"$dispStr\"")
@@ -231,6 +283,7 @@ class SynthProcGenerator(private val context: Context) {
             appendLine("export ENTROPIC_SPLIT_RAM_MB=\"${vramPlan.splitSystemRamMb}\"")
             appendLine("export ENTROPIC_SHM_MAX_MB=\"$shmMaxMb\"")
             appendLine("export ENTROPIC_VRAM_ENFORCEMENT=\"${config.vramEnforcement.wireValue}\"")
+            appendLine("export ENTROPIC_COMPACT_PROCS=\"$compactProcs\"")
             appendLine("export MESA_SHADER_CACHE_MAX_SIZE=\"${shaderCacheMb}M\"")
             appendLine("export DRIRC_CONFIGDIR=\"/tmp/entropic\"")
             appendLine("export VK_ADD_LAYER_PATH=\"/tmp/entropic/vk_layers\"")

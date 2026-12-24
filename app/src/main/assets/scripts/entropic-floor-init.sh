@@ -29,16 +29,23 @@ detect_pkg_mgr() {
     if command -v pacman >/dev/null 2>&1; then printf 'pacman'; return; fi
     if command -v dnf >/dev/null 2>&1; then printf 'dnf'; return; fi
     if command -v zypper >/dev/null 2>&1; then printf 'zypper'; return; fi
+    if command -v emerge >/dev/null 2>&1; then printf 'portage'; return; fi
+    if command -v nix-env >/dev/null 2>&1; then printf 'nix'; return; fi
     printf 'unknown'
 }
 
 PKG_MGR="$(detect_pkg_mgr)"
+INIT_SYS="${ENTROPIC_INIT_SYSTEM:-systemd}"
 IS_MUSL=0
 if [ -e /lib/ld-musl-aarch64.so.1 ] || (ldd --version 2>&1 | grep -qi musl); then
     IS_MUSL=1
 fi
+IS_CHIMERA=0
+if [ "$DISTRO_ID" = "chimera_arm64" ] || grep -qi 'chimera' /etc/os-release 2>/dev/null; then
+    IS_CHIMERA=1
+fi
 
-log_stage "1/5" "Normalizing ${PKG_MGR} floor (musl=${IS_MUSL}) and neutralizing PID-1 traps (${DISTRO_ID})"
+log_stage "1/5" "Normalizing ${PKG_MGR} floor (musl=${IS_MUSL}, init=${INIT_SYS}) and neutralizing PID-1 traps (${DISTRO_ID})"
 
 chmod 1777 /tmp 2>/dev/null || true
 mkdir -p /run/dbus /tmp/entropic /opt/entropic/gpu /etc/profile.d /etc/sudoers.d /usr/local/bin 2>/dev/null || true
@@ -46,8 +53,24 @@ chmod 1777 /tmp/entropic 2>/dev/null || true
 mkdir -p /dev/shm 2>/dev/null || true
 chmod 1777 /dev/shm 2>/dev/null || true
 
-# Install Plato's Cave systemd shadow suite BEFORE package scriptlets run
-if [ -f /tmp/entropic/entropic-systemd-shadow.sh ]; then
+# Arm modular Plato's Cave init adapter BEFORE package scriptlets run (no false systemd shadow on non-systemd distros)
+if [ -d /tmp/entropic/init-adapters ]; then
+    [ -f /tmp/entropic/init-adapters/init-adapter-common.sh ] && sh /tmp/entropic/init-adapters/init-adapter-common.sh || true
+    case "$INIT_SYS" in
+        openrc)   [ -f /tmp/entropic/init-adapters/init-adapter-openrc.sh ]  && sh /tmp/entropic/init-adapters/init-adapter-openrc.sh || true ;;
+        runit)    [ -f /tmp/entropic/init-adapters/init-adapter-runit.sh ]   && sh /tmp/entropic/init-adapters/init-adapter-runit.sh || true ;;
+        sysvinit) [ -f /tmp/entropic/init-adapters/init-adapter-sysv.sh ]    && sh /tmp/entropic/init-adapters/init-adapter-sysv.sh || true ;;
+        dinit)    [ -f /tmp/entropic/init-adapters/init-adapter-dinit.sh ]   && sh /tmp/entropic/init-adapters/init-adapter-dinit.sh || true ;;
+        s6)       [ -f /tmp/entropic/init-adapters/init-adapter-s6.sh ]      && sh /tmp/entropic/init-adapters/init-adapter-s6.sh || true ;;
+        *)
+            [ -f /tmp/entropic/init-adapters/init-adapter-systemd.sh ] && sh /tmp/entropic/init-adapters/init-adapter-systemd.sh || true
+            if [ -f /tmp/entropic/entropic-systemd-shadow.sh ]; then
+                sh /tmp/entropic/entropic-systemd-shadow.sh || true
+            fi
+            ;;
+    esac
+    log_info "Plato's Cave init adapter armed (family=${INIT_SYS})"
+elif [ "$INIT_SYS" = "systemd" ] && [ -f /tmp/entropic/entropic-systemd-shadow.sh ]; then
     sh /tmp/entropic/entropic-systemd-shadow.sh || true
     log_info "Plato's Cave systemd shadow suite armed (/usr/local/bin/systemctl, sysusers, tmpfiles, loginctl)"
 fi
@@ -99,15 +122,27 @@ EOF
         ;;
     apk)
         apk update
-        apk add --no-cache \
-            ca-certificates sudo bash dbus dbus-x11 xrandr xdpyinfo mesa-demos vulkan-tools alsa-utils \
-            fontconfig font-dejavu curl procps util-linux openssh-client \
-            mesa-dri-gallium mesa-vulkan-freedreno mesa-egl mesa-gl \
-            xvfb gcc musl-dev libx11-dev libxext-dev libxdamage-dev libxfixes-dev libxtst-dev libxrandr-dev \
-            shadow || apk add --no-cache \
-            ca-certificates sudo bash dbus dbus-x11 fontconfig font-dejavu curl procps \
-            mesa-dri-gallium mesa-egl mesa-gl xvfb gcc musl-dev \
-            libx11-dev libxext-dev libxdamage-dev libxfixes-dev libxtst-dev libxrandr-dev
+        if [ "$IS_CHIMERA" = "1" ]; then
+            apk add --no-cache \
+                ca-certificates opendoas bash dbus dbus-x11 xrandr xdpyinfo mesa-demos vulkan-tools alsa-utils \
+                fontconfig font-dejavu-ttf curl procps util-linux openssh \
+                mesa-dri mesa-vulkan-freedreno mesa-egl-libs mesa-gl-libs \
+                xserver-xorg-xvfb clang musl-devel libx11-devel libxext-devel libxdamage-devel libxfixes-devel libxtst-devel libxrandr-devel || \
+            apk add --no-cache \
+                ca-certificates bash dbus dbus-x11 fontconfig curl procps \
+                mesa-dri xserver-xorg-xvfb clang musl-devel \
+                libx11-devel libxext-devel libxdamage-devel libxfixes-devel libxtst-devel libxrandr-devel
+        else
+            apk add --no-cache \
+                ca-certificates sudo bash dbus dbus-x11 xrandr xdpyinfo mesa-demos vulkan-tools alsa-utils \
+                fontconfig font-dejavu curl procps util-linux openssh-client \
+                mesa-dri-gallium mesa-vulkan-freedreno mesa-egl mesa-gl \
+                xvfb gcc musl-dev libx11-dev libxext-dev libxdamage-dev libxfixes-dev libxtst-dev libxrandr-dev \
+                shadow || apk add --no-cache \
+                ca-certificates sudo bash dbus dbus-x11 fontconfig font-dejavu curl procps \
+                mesa-dri-gallium mesa-egl mesa-gl xvfb gcc musl-dev \
+                libx11-dev libxext-dev libxdamage-dev libxfixes-dev libxtst-dev libxrandr-dev
+        fi
         apk add --no-cache ttyd 2>/dev/null || true
         ;;
     xbps)
@@ -144,10 +179,11 @@ EOF
             mesa xorg-server-xvfb gcc libx11 libxext libxdamage libxfixes libxtst libxrandr
         ;;
     dnf)
-        if grep -qiE 'rocky|almalinux|centos|rhel' /etc/os-release 2>/dev/null; then
+        if grep -qiE 'rocky|almalinux|centos|rhel|oracle' /etc/os-release 2>/dev/null; then
             dnf -y install epel-release || true
             dnf -y install dnf-plugins-core 2>/dev/null || true
-            dnf config-manager --set-enabled crb 2>/dev/null || dnf config-manager --set-enabled powertools 2>/dev/null || true
+            dnf config-manager --set-enabled crb 2>/dev/null || dnf config-manager --set-enabled powertools 2>/dev/null || \
+                dnf config-manager --set-enabled ol9_codeready_builder 2>/dev/null || true
         fi
         dnf -y --setopt=tsflags=nodocs --setopt=install_weak_deps=False install \
             ca-certificates sudo bash dbus-x11 xdpyinfo xrandr mesa-demos alsa-utils \
@@ -175,6 +211,37 @@ EOF
             libX11-devel libXext-devel libXdamage-devel libXfixes-devel libXtst-devel libXrandr-devel
         systemd-sysusers 2>/dev/null || true
         systemd-tmpfiles 2>/dev/null || true
+        ;;
+    portage)
+        mkdir -p /etc/portage/binrepos.conf /etc/portage/make.conf.d 2>/dev/null || true
+        cat << 'EOFBIN' > /etc/portage/binrepos.conf/gentoobinhost.conf
+[gentoobinhost]
+priority = 1
+sync-uri = https://distfiles.gentoo.org/releases/arm64/binpackages/23.0/arm64/
+EOFBIN
+        if [ -f /etc/portage/make.conf ] && ! grep -q "getbinpkgonly" /etc/portage/make.conf 2>/dev/null; then
+            printf '\nFEATURES="${FEATURES} getbinpkg -sandbox -usersandbox -pid-sandbox -network-sandbox"\nEMERGE_DEFAULT_OPTS="--getbinpkgonly --quiet-build=y"\n' >> /etc/portage/make.conf
+        fi
+        emerge --sync --quiet 2>/dev/null || emerge-webrsync 2>/dev/null || true
+        emerge --getbinpkgonly --noreplace \
+            app-admin/sudo sys-apps/dbus media-libs/mesa x11-base/xorg-server media-fonts/dejavu \
+            x11-libs/libX11 x11-libs/libXext x11-libs/libXdamage x11-libs/libXfixes x11-libs/libXtst x11-libs/libXrandr \
+            x11-apps/xrandr x11-apps/xdpyinfo || \
+        emerge --getbinpkgonly --noreplace sys-apps/dbus media-libs/mesa x11-base/xorg-server || true
+        ;;
+    nix)
+        mkdir -p /etc/nix 2>/dev/null || true
+        cat << 'EOFNIX' > /etc/nix/nix.conf
+sandbox = false
+filter-syscalls = false
+build-users-group =
+experimental-features = nix-command flakes
+EOFNIX
+        export NIX_REMOTE="local"
+        nix-channel --update 2>/dev/null || true
+        nix-env -iA nixpkgs.xorg.xorgserver nixpkgs.dbus nixpkgs.mesa nixpkgs.gcc \
+            nixpkgs.xorg.libX11 nixpkgs.xorg.libXext nixpkgs.xorg.libXdamage nixpkgs.xorg.libXfixes \
+            nixpkgs.xorg.libXtst nixpkgs.xorg.libXrandr nixpkgs.dejavu_fonts nixpkgs.curl nixpkgs.procps || true
         ;;
     *)
         log_warn "Unsupported package manager; continuing with preinstalled tools"
@@ -213,11 +280,19 @@ case "$PKG_MGR" in
         esac
         ;;
     apk)
-        case "$DE_FLAVOR" in
-            lxqt) apk add --no-cache lxqt-desktop openbox qterminal pcmanfm-qt adwaita-icon-theme xdg-user-dirs ;;
-            mate) apk add --no-cache mate-desktop-environment mate-terminal caja adwaita-icon-theme xdg-user-dirs ;;
-            *)    apk add --no-cache xfce4 xfce4-terminal thunar mousepad adwaita-icon-theme xdg-user-dirs xdg-utils ;;
-        esac
+        if [ "$IS_CHIMERA" = "1" ]; then
+            case "$DE_FLAVOR" in
+                lxqt) apk add --no-cache lxqt-session openbox qterminal pcmanfm-qt adwaita-icon-theme xdg-user-dirs xdg-utils || apk add --no-cache xfce4 xfce4-terminal thunar ;;
+                mate) apk add --no-cache mate-session-manager marco mate-panel mate-terminal caja adwaita-icon-theme xdg-user-dirs xdg-utils || apk add --no-cache xfce4 xfce4-terminal thunar ;;
+                *)    apk add --no-cache xfce4 xfce4-terminal thunar mousepad adwaita-icon-theme xdg-user-dirs xdg-utils ;;
+            esac
+        else
+            case "$DE_FLAVOR" in
+                lxqt) apk add --no-cache lxqt-desktop openbox qterminal pcmanfm-qt adwaita-icon-theme xdg-user-dirs ;;
+                mate) apk add --no-cache mate-desktop-environment mate-terminal caja adwaita-icon-theme xdg-user-dirs ;;
+                *)    apk add --no-cache xfce4 xfce4-terminal thunar mousepad adwaita-icon-theme xdg-user-dirs xdg-utils ;;
+            esac
+        fi
         ;;
     xbps)
         case "$DE_FLAVOR" in
@@ -246,6 +321,21 @@ case "$PKG_MGR" in
             lxqt) zypper --non-interactive install --no-recommends lxqt-session openbox qterminal pcmanfm-qt adwaita-icon-theme xdg-user-dirs xdg-utils ;;
             mate) zypper --non-interactive install --no-recommends mate-session-manager marco mate-panel mate-terminal caja adwaita-icon-theme xdg-user-dirs xdg-utils ;;
             *)    zypper --non-interactive install --no-recommends xfce4-session xfwm4 xfce4-panel xfdesktop xfce4-terminal thunar xfce4-settings adwaita-icon-theme xdg-user-dirs xdg-utils ;;
+        esac
+        ;;
+    portage)
+        case "$DE_FLAVOR" in
+            lxqt) emerge --getbinpkgonly --noreplace lxqt-base/lxqt-meta x11-wm/openbox x11-terms/qterminal || emerge --getbinpkgonly --noreplace xfce-base/xfce4-meta x11-terms/xfce4-terminal || true ;;
+            mate) emerge --getbinpkgonly --noreplace mate-base/mate x11-terms/mate-terminal || emerge --getbinpkgonly --noreplace xfce-base/xfce4-meta x11-terms/xfce4-terminal || true ;;
+            *)    emerge --getbinpkgonly --noreplace xfce-base/xfce4-meta x11-terms/xfce4-terminal xfce-base/thunar x11-themes/adwaita-icon-theme || true ;;
+        esac
+        ;;
+    nix)
+        export NIX_REMOTE="local"
+        case "$DE_FLAVOR" in
+            lxqt) nix-env -iA nixpkgs.lxqt.lxqt-session nixpkgs.openbox nixpkgs.lxqt.qterminal nixpkgs.lxqt.pcmanfm-qt || nix-env -iA nixpkgs.xfce.xfce4-session nixpkgs.xfce.xfwm4 nixpkgs.xfce.xfce4-panel nixpkgs.xfce.xfce4-terminal || true ;;
+            mate) nix-env -iA nixpkgs.mate.mate-session-manager nixpkgs.mate.marco nixpkgs.mate.mate-panel nixpkgs.mate.mate-terminal || nix-env -iA nixpkgs.xfce.xfce4-session nixpkgs.xfce.xfwm4 nixpkgs.xfce.xfce4-panel nixpkgs.xfce.xfce4-terminal || true ;;
+            *)    nix-env -iA nixpkgs.xfce.xfce4-session nixpkgs.xfce.xfwm4 nixpkgs.xfce.xfce4-panel nixpkgs.xfce.xfdesktop nixpkgs.xfce.xfce4-terminal nixpkgs.xfce.thunar nixpkgs.adwaita-icon-theme || true ;;
         esac
         ;;
 esac
@@ -329,20 +419,7 @@ fi
 
 mkdir -p /etc/entropic
 printf 'ENTROPIC_DE=%s\nENTROPIC_USER=%s\nENTROPIC_DISTRO_ID=%s\nENTROPIC_PKG_MGR=%s\nENTROPIC_MUSL=%s\nENTROPIC_GUI_TIER=%s\nENTROPIC_INIT_SYSTEM=%s\n' \
-    "$DE_FLAVOR" "$USERNAME" "$DISTRO_ID" "$PKG_MGR" "$IS_MUSL" "${ENTROPIC_GUI_TIER:-thin}" "${ENTROPIC_INIT_SYSTEM:-systemd}" > /etc/entropic/profile.conf
-
-# Arm modular Plato's Cave init adapter for this distro's native init family
-if [ -d /tmp/entropic/init-adapters ]; then
-    [ -f /tmp/entropic/init-adapters/init-adapter-common.sh ] && sh /tmp/entropic/init-adapters/init-adapter-common.sh || true
-    case "${ENTROPIC_INIT_SYSTEM:-systemd}" in
-        openrc)   [ -f /tmp/entropic/init-adapters/init-adapter-openrc.sh ]  && sh /tmp/entropic/init-adapters/init-adapter-openrc.sh || true ;;
-        runit)    [ -f /tmp/entropic/init-adapters/init-adapter-runit.sh ]   && sh /tmp/entropic/init-adapters/init-adapter-runit.sh || true ;;
-        sysvinit) [ -f /tmp/entropic/init-adapters/init-adapter-sysv.sh ]    && sh /tmp/entropic/init-adapters/init-adapter-sysv.sh || true ;;
-        dinit)    [ -f /tmp/entropic/init-adapters/init-adapter-dinit.sh ]   && sh /tmp/entropic/init-adapters/init-adapter-dinit.sh || true ;;
-        s6)       [ -f /tmp/entropic/init-adapters/init-adapter-s6.sh ]      && sh /tmp/entropic/init-adapters/init-adapter-s6.sh || true ;;
-        *)        [ -f /tmp/entropic/init-adapters/init-adapter-systemd.sh ] && sh /tmp/entropic/init-adapters/init-adapter-systemd.sh || true ;;
-    esac
-fi
+    "$DE_FLAVOR" "$USERNAME" "$DISTRO_ID" "$PKG_MGR" "$IS_MUSL" "${ENTROPIC_GUI_TIER:-thin}" "$INIT_SYS" > /etc/entropic/profile.conf
 
 # Apply optional Fat GUI beautification (non-fatal; preserves clean boot floor on any upstream mirror lag)
 if [ "${ENTROPIC_GUI_TIER:-thin}" = "fat" ]; then
@@ -374,11 +451,13 @@ if [ "${ENTROPIC_GUI_TIER:-thin}" = "fat" ]; then
                         ;;
                 esac
                 ;;
-            apk)    apk add --no-cache adwaita-icon-theme papirus-icon-theme plank 2>/dev/null || true ;;
-            xbps)   xbps-install -y void-artwork arc-theme papirus-icon-theme plank 2>/dev/null || true ;;
-            pacman) pacman -S --noconfirm --needed archlinux-wallpaper arc-gtk-theme papirus-icon-theme plank 2>/dev/null || true ;;
-            dnf)    dnf install -y --setopt=install_weak_deps=False fedora-workstation-backgrounds adwaita-icon-theme plank 2>/dev/null || true ;;
-            zypper) zypper --non-interactive install --no-recommends branding-openSUSE papirus-icon-theme plank 2>/dev/null || true ;;
+            apk)     apk add --no-cache adwaita-icon-theme papirus-icon-theme plank 2>/dev/null || apk add --no-cache adwaita-icon-theme 2>/dev/null || true ;;
+            xbps)    xbps-install -y void-artwork arc-theme papirus-icon-theme plank 2>/dev/null || true ;;
+            pacman)  pacman -S --noconfirm --needed archlinux-wallpaper arc-gtk-theme papirus-icon-theme plank 2>/dev/null || true ;;
+            dnf)     dnf install -y --setopt=install_weak_deps=False fedora-workstation-backgrounds adwaita-icon-theme plank 2>/dev/null || true ;;
+            zypper)  zypper --non-interactive install --no-recommends branding-openSUSE papirus-icon-theme plank 2>/dev/null || true ;;
+            portage) emerge --getbinpkgonly --noreplace x11-themes/arc-theme x11-themes/papirus-icon-theme 2>/dev/null || true ;;
+            nix)     NIX_REMOTE=local nix-env -iA nixpkgs.arc-theme nixpkgs.papirus-icon-theme 2>/dev/null || true ;;
         esac
     fi
 else

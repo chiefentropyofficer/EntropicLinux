@@ -251,21 +251,7 @@ class DesktopActivity : AppCompatActivity() {
         updateTaskDescription()
 
         displayBridge = EntropicDisplayBridge(this)
-        val initDef = catalog.findById(distroId)
-        val initCfg = prefs.getDistroConfig(distroId, initDef?.defaultDe ?: DesktopFlavor.XFCE)
-        val initDrv = if (initCfg.displayDriver != com.entropic.linux.data.DisplayDriver.AUTO) {
-            initCfg.displayDriver
-        } else {
-            initCfg.latchedDisplayDriver ?: com.entropic.linux.data.DisplayDriver.X11_ZINK_HWC
-        }
-        val initVram = com.entropic.linux.runtime.VramBudgetPolicy.resolvePlan(
-            caps = HardwareProbe(this).probe(),
-            distro = initDef,
-            cfg = initCfg,
-            activePipe = initCfg.latchedPipe ?: initCfg.gpuPipe,
-            activeDriver = initDrv
-        ).resolvedVramMb
-        displayBridge.setVramBudgetMb(initVram)
+        syncDisplayBridgeVram(distroId)
         displayBridge.setTargetDistro(distroId, isWaylandSelected(distroId))
         glRenderer = EntropicGlRenderer(
             bridge = displayBridge,
@@ -641,6 +627,7 @@ class DesktopActivity : AppCompatActivity() {
             currentPhase == EntropicSessionService.PHASE_STOPPED ||
             currentPhase == EntropicSessionService.PHASE_STOPPING
         if (distroId != prevDistro) {
+            syncDisplayBridgeVram(distroId)
             displayBridge.setTargetDistro(distroId, isWaylandSelected(distroId))
         }
         if (switchingOrRestarting) {
@@ -680,6 +667,7 @@ class DesktopActivity : AppCompatActivity() {
             hardwareWebView?.onResume()
             probeLocalWebEndpoints()
         } else {
+            syncDisplayBridgeVram(distroId)
             displayBridge.setTargetDistro(distroId, isWaylandSelected(distroId))
             displayBridge.start(queryPanelRefreshHz())
             glRenderer.setRefreshHz(queryPanelRefreshHz())
@@ -1507,6 +1495,7 @@ class DesktopActivity : AppCompatActivity() {
         glRenderer.setPaused(false)
         pausedOverlay?.visibility = View.GONE
         desktopFallbackOverlay.visibility = View.VISIBLE
+        syncDisplayBridgeVram(targetDistroId)
         displayBridge.setTargetDistro(targetDistroId, isWaylandSelected(targetDistroId))
         if (modeChanged || (newMode == LaunchMode.DESKTOP && surfaceView == null) || (newMode == LaunchMode.HEADLESS_WEB && hardwareWebView == null)) {
             mountDisplaySurface()
@@ -1516,6 +1505,24 @@ class DesktopActivity : AppCompatActivity() {
         scheduleValveRefreshPulses()
         refreshStatus()
         Toast.makeText(this, "Switching to ${displayDistroName()}...", Toast.LENGTH_SHORT).show()
+    }
+
+    private fun syncDisplayBridgeVram(targetId: String) {
+        val def = catalog.findById(targetId)
+        val cfg = prefs.getDistroConfig(targetId, def?.defaultDe ?: DesktopFlavor.XFCE)
+        val drv = if (cfg.displayDriver != com.entropic.linux.data.DisplayDriver.AUTO) {
+            cfg.displayDriver
+        } else {
+            cfg.latchedDisplayDriver ?: com.entropic.linux.data.DisplayDriver.X11_ZINK_HWC
+        }
+        val vramMb = com.entropic.linux.runtime.VramBudgetPolicy.resolvePlan(
+            caps = HardwareProbe(this).probe(),
+            distro = def,
+            cfg = cfg,
+            activePipe = cfg.latchedPipe ?: cfg.gpuPipe,
+            activeDriver = drv
+        ).resolvedVramMb
+        displayBridge.setVramBudgetMb(vramMb)
     }
 
     private fun flatHudDrawable(fillHex: String, strokeHex: String = "#233042", radiusDp: Int = 6): GradientDrawable {

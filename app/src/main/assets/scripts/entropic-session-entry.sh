@@ -6,6 +6,9 @@ export HOME="/home/${ENTROPIC_USER:-entropic}"
 export USER="${ENTROPIC_USER:-entropic}"
 export SHELL="/bin/bash"
 
+_ENV_GUI_TIER="${ENTROPIC_GUI_TIER:-}"
+_ENV_GUI_WM_SAFE="${ENTROPIC_GUI_WM_SAFE:-}"
+
 if [ -f /etc/entropic/profile.conf ]; then
     . /etc/entropic/profile.conf
 fi
@@ -17,6 +20,9 @@ fi
 if [ -f /etc/profile.d/entropic-browser.sh ]; then
     . /etc/profile.d/entropic-browser.sh
 fi
+
+[ -n "$_ENV_GUI_TIER" ] && export ENTROPIC_GUI_TIER="$_ENV_GUI_TIER"
+[ -n "$_ENV_GUI_WM_SAFE" ] && export ENTROPIC_GUI_WM_SAFE="$_ENV_GUI_WM_SAFE"
 
 DE_FLAVOR="${ENTROPIC_DE:-xfce}"
 LAUNCH_MODE="${ENTROPIC_LAUNCH_MODE:-desktop}"
@@ -226,6 +232,15 @@ elif [ "$("$PRESENTD_BIN" --version 2>/dev/null || true)" != "entropic-presentd-
     NEED_BUILD=1
 fi
 
+GUEST_CC=""
+if command -v gcc >/dev/null 2>&1; then
+    GUEST_CC="gcc"
+elif command -v clang >/dev/null 2>&1; then
+    GUEST_CC="clang"
+elif command -v cc >/dev/null 2>&1; then
+    GUEST_CC="cc"
+fi
+
 if [ "$NEED_BUILD" = "1" ]; then
     printf '[ENTROPIC:DISPLAY] Preparing headless Xvfb + entropic-presentd v2...\n'
     if command -v apt-get >/dev/null 2>&1; then
@@ -243,30 +258,48 @@ if [ "$NEED_BUILD" = "1" ]; then
                 xvfb gcc libc6-dev libx11-dev libxext-dev libxdamage-dev libxfixes-dev libxtst-dev libxrandr-dev
         fi
     elif command -v apk >/dev/null 2>&1; then
-        if ! command -v Xvfb >/dev/null 2>&1 || ! command -v gcc >/dev/null 2>&1; then
-            apk add --no-cache xvfb gcc musl-dev libx11-dev libxext-dev libxdamage-dev libxfixes-dev libxtst-dev libxrandr-dev
+        if ! command -v Xvfb >/dev/null 2>&1 || [ -z "$GUEST_CC" ]; then
+            if [ "${ENTROPIC_DISTRO_ID:-}" = "chimera_arm64" ] || grep -qi 'chimera' /etc/os-release 2>/dev/null; then
+                apk add --no-cache xserver-xorg-xvfb clang musl-devel libx11-devel libxext-devel libxdamage-devel libxfixes-devel libxtst-devel libxrandr-devel
+            else
+                apk add --no-cache xvfb gcc musl-dev libx11-dev libxext-dev libxdamage-dev libxfixes-dev libxtst-dev libxrandr-dev
+            fi
         fi
     elif command -v xbps-install >/dev/null 2>&1; then
-        if ! command -v Xvfb >/dev/null 2>&1 || ! command -v gcc >/dev/null 2>&1; then
+        if ! command -v Xvfb >/dev/null 2>&1 || [ -z "$GUEST_CC" ]; then
             DEV_LIBC="glibc-devel"; [ "$IS_MUSL" = "1" ] && DEV_LIBC="musl-devel"
             xbps-install -Sy xorg-server-xvfb gcc "$DEV_LIBC" libX11-devel libXext-devel libXdamage-devel libXfixes-devel libXtst-devel libXrandr-devel
         fi
     elif command -v pacman >/dev/null 2>&1; then
-        if ! command -v Xvfb >/dev/null 2>&1 || ! command -v gcc >/dev/null 2>&1; then
+        if ! command -v Xvfb >/dev/null 2>&1 || [ -z "$GUEST_CC" ]; then
             sed -i 's/^[[:space:]]*CheckSpace/#CheckSpace/' /etc/pacman.conf 2>/dev/null || true
             grep -q '^DisableSandbox' /etc/pacman.conf 2>/dev/null || sed -i '/^\[options\]/a DisableSandbox' /etc/pacman.conf 2>/dev/null || true
             pacman -Sy --noconfirm --needed xorg-server-xvfb gcc libx11 libxext libxdamage libxfixes libxtst libxrandr
         fi
     elif command -v dnf >/dev/null 2>&1; then
-        if ! command -v Xvfb >/dev/null 2>&1 || ! command -v gcc >/dev/null 2>&1; then
+        if ! command -v Xvfb >/dev/null 2>&1 || [ -z "$GUEST_CC" ]; then
             dnf -y --setopt=tsflags=nodocs --setopt=install_weak_deps=False install xorg-x11-server-Xvfb gcc glibc-devel libX11-devel libXext-devel libXdamage-devel libXfixes-devel libXtst-devel libXrandr-devel
         fi
     elif command -v zypper >/dev/null 2>&1; then
-        if ! command -v Xvfb >/dev/null 2>&1 || ! command -v gcc >/dev/null 2>&1; then
+        if ! command -v Xvfb >/dev/null 2>&1 || [ -z "$GUEST_CC" ]; then
             ZYPP_SINGLE_RPMTRANS=0 zypper --non-interactive install --no-recommends xorg-x11-server-extra gcc glibc-devel libX11-devel libXext-devel libXdamage-devel libXfixes-devel libXtst-devel libXrandr-devel
         fi
+    elif command -v emerge >/dev/null 2>&1; then
+        if ! command -v Xvfb >/dev/null 2>&1 || [ -z "$GUEST_CC" ]; then
+            emerge --getbinpkgonly --noreplace x11-base/xorg-server x11-libs/libX11 x11-libs/libXext x11-libs/libXdamage x11-libs/libXfixes x11-libs/libXtst x11-libs/libXrandr || true
+        fi
+    elif command -v nix-env >/dev/null 2>&1; then
+        if ! command -v Xvfb >/dev/null 2>&1 || [ -z "$GUEST_CC" ]; then
+            NIX_REMOTE=local nix-env -iA nixpkgs.xorg.xorgserver nixpkgs.gcc nixpkgs.xorg.libX11 nixpkgs.xorg.libXext nixpkgs.xorg.libXdamage nixpkgs.xorg.libXfixes nixpkgs.xorg.libXtst nixpkgs.xorg.libXrandr || true
+        fi
     fi
-    if [ -f "$PRESENTD_SRC" ]; then
+    if [ -z "$GUEST_CC" ]; then
+        if command -v gcc >/dev/null 2>&1; then GUEST_CC="gcc"
+        elif command -v clang >/dev/null 2>&1; then GUEST_CC="clang"
+        elif command -v cc >/dev/null 2>&1; then GUEST_CC="cc"
+        fi
+    fi
+    if [ -f "$PRESENTD_SRC" ] && [ -n "$GUEST_CC" ]; then
         BUILD_LOCK="/tmp/entropic/.presentd-build.lock"
         LOCK_WAIT=0
         while ! mkdir "$BUILD_LOCK" 2>/dev/null; do
@@ -279,17 +312,17 @@ if [ "$NEED_BUILD" = "1" ]; then
         done
         if [ ! -x "$PRESENTD_BIN" ] || [ "$(cat "$PRESENTD_VER" 2>/dev/null || true)" != "$SRC_HASH" ] || [ "$("$PRESENTD_BIN" --version 2>/dev/null || true)" != "entropic-presentd-v2" ]; then
             TMP_OUT="${PRESENTD_BIN}.tmp.$$"
-            env -u LD_LIBRARY_PATH -u LD_PRELOAD gcc -O2 -Wall -Wextra "$PRESENTD_SRC" -o "$TMP_OUT" \
+            env -u LD_LIBRARY_PATH -u LD_PRELOAD "$GUEST_CC" -O2 -Wall -Wextra "$PRESENTD_SRC" -o "$TMP_OUT" \
                 -lX11 -lXext -lXdamage -lXfixes -lXtst -lXrandr
             mv -f "$TMP_OUT" "$PRESENTD_BIN"
             chmod 0755 "$PRESENTD_BIN"
             mkdir -p /usr/local/share
             printf '%s\n' "$SRC_HASH" > "$PRESENTD_VER"
-            printf '[ENTROPIC:DISPLAY] Compiled %s cleanly (hash=%s)\n' "$PRESENTD_BIN" "$SRC_HASH"
+            printf '[ENTROPIC:DISPLAY] Compiled %s cleanly via %s (hash=%s)\n' "$PRESENTD_BIN" "$GUEST_CC" "$SRC_HASH"
         fi
         rmdir "$BUILD_LOCK" 2>/dev/null || true
     else
-        printf '[ENTROPIC:DISPLAY:ERR] Missing %s\n' "$PRESENTD_SRC"
+        printf '[ENTROPIC:DISPLAY:ERR] Missing %s or C compiler\n' "$PRESENTD_SRC"
         exit 1
     fi
 fi
@@ -298,7 +331,7 @@ fi
 SHM_SO="/usr/local/lib/libentropic_shm.so"
 SHM_SRC="/tmp/entropic/entropic-shm-shim.c"
 SHM_VER="/usr/local/share/entropic-shm.ver"
-if [ -f "$SHM_SRC" ] && command -v gcc >/dev/null 2>&1; then
+if [ -f "$SHM_SRC" ] && [ -n "$GUEST_CC" ]; then
     SHM_HASH="$(cksum "$SHM_SRC" | awk '{print $1"-"$2}')"
     if [ ! -f "$SHM_SO" ] || [ "$(cat "$SHM_VER" 2>/dev/null || true)" != "$SHM_HASH" ]; then
         SLOCK="/tmp/entropic/.shm-build.lock"
@@ -309,7 +342,7 @@ if [ -f "$SHM_SRC" ] && command -v gcc >/dev/null 2>&1; then
         done
         if [ ! -f "$SHM_SO" ] || [ "$(cat "$SHM_VER" 2>/dev/null || true)" != "$SHM_HASH" ]; then
             mkdir -p /usr/local/lib /usr/local/share
-            if env -u LD_LIBRARY_PATH -u LD_PRELOAD gcc -O2 -shared -fPIC -Wall -Wextra "$SHM_SRC" -o "${SHM_SO}.tmp.$$" -lpthread 2>/tmp/entropic/shm-build.log; then
+            if env -u LD_LIBRARY_PATH -u LD_PRELOAD "$GUEST_CC" -O2 -shared -fPIC -Wall -Wextra "$SHM_SRC" -o "${SHM_SO}.tmp.$$" -ldl -lpthread 2>/tmp/entropic/shm-build.log; then
                 mv -f "${SHM_SO}.tmp.$$" "$SHM_SO"
                 chmod 0755 "$SHM_SO"
                 printf '%s\n' "$SHM_HASH" > "$SHM_VER"
@@ -328,7 +361,7 @@ fi
 V4L2_SO="/usr/local/lib/libentropic_v4l2.so"
 V4L2_SRC="/tmp/entropic/entropic-v4l2-shim.c"
 V4L2_VER="/usr/local/share/entropic-v4l2.ver"
-if [ -f "$V4L2_SRC" ] && command -v gcc >/dev/null 2>&1; then
+if [ -f "$V4L2_SRC" ] && [ -n "$GUEST_CC" ]; then
     V4L2_HASH="$(cksum "$V4L2_SRC" | awk '{print $1"-"$2}')"
     if [ ! -f "$V4L2_SO" ] || [ "$(cat "$V4L2_VER" 2>/dev/null || true)" != "$V4L2_HASH" ]; then
         VLOCK="/tmp/entropic/.v4l2-build.lock"
@@ -339,7 +372,7 @@ if [ -f "$V4L2_SRC" ] && command -v gcc >/dev/null 2>&1; then
         done
         if [ ! -f "$V4L2_SO" ] || [ "$(cat "$V4L2_VER" 2>/dev/null || true)" != "$V4L2_HASH" ]; then
             mkdir -p /usr/local/lib /usr/local/share
-            if env -u LD_LIBRARY_PATH -u LD_PRELOAD gcc -O2 -shared -fPIC -Wall -Wextra "$V4L2_SRC" -o "${V4L2_SO}.tmp.$$" -ldl -lpthread 2>/tmp/entropic/v4l2-build.log; then
+            if env -u LD_LIBRARY_PATH -u LD_PRELOAD "$GUEST_CC" -O2 -shared -fPIC -Wall -Wextra "$V4L2_SRC" -o "${V4L2_SO}.tmp.$$" -ldl -lpthread 2>/tmp/entropic/v4l2-build.log; then
                 mv -f "${V4L2_SO}.tmp.$$" "$V4L2_SO"
                 chmod 0755 "$V4L2_SO"
                 printf '%s\n' "$V4L2_HASH" > "$V4L2_VER"
@@ -891,6 +924,8 @@ if [ -f /tmp/entropic/distro-hook.sh ]; then
     . /tmp/entropic/distro-hook.sh
     if type entropic_distro_prepare >/dev/null 2>&1; then
         entropic_distro_prepare || true
+    elif type distro_pre_start >/dev/null 2>&1; then
+        distro_pre_start || true
     fi
 fi
 
@@ -920,6 +955,20 @@ case "$DE_FLAVOR" in
     mate) SESSION_CMD="mate-session" ;;
     *)    SESSION_CMD="startxfce4" ;;
 esac
+if [ "${ENTROPIC_GUI_TIER:-thin}" = "fat" ] && [ "${ENTROPIC_GUI_WM_SAFE:-1}" = "0" ] && [ -n "${ENTROPIC_PREFERRED_WM:-}" ]; then
+    case "$ENTROPIC_PREFERRED_WM" in
+        cinnamon2d)
+            if command -v cinnamon-session-cinnamon2d >/dev/null 2>&1; then
+                SESSION_CMD="cinnamon-session-cinnamon2d"
+            fi
+            ;;
+        *)
+            if command -v "$ENTROPIC_PREFERRED_WM" >/dev/null 2>&1; then
+                SESSION_CMD="$ENTROPIC_PREFERRED_WM"
+            fi
+            ;;
+    esac
+fi
 if ! command -v "$SESSION_CMD" >/dev/null 2>&1; then
     for cand in startxfce4 startlxqt mate-session; do
         if command -v "$cand" >/dev/null 2>&1; then
@@ -950,10 +999,10 @@ if [ -n "$PRELOAD_CHAIN" ]; then
     fi
 fi
 
-# Universal post-boot WM + Panel safety verifier (runs once after bespoke watchdog and exits = 0 steady-state PIDs)
+# Universal post-boot WM + Panel + Fat Dock safety verifier (runs once after bespoke watchdog and exits = 0 steady-state PIDs)
 entropic_universal_shell_guard() {
     [ -f /tmp/entropic/shutdown.flag ] && return 0
-    if ! hydrant_pgrep 'openbox|xfwm4|marco|metacity|fluxbox'; then
+    if ! hydrant_pgrep 'openbox|xfwm4|marco|metacity|fluxbox|gala|cinnamon'; then
         for _wm in openbox xfwm4 marco metacity fluxbox; do
             if command -v "$_wm" >/dev/null 2>&1; then
                 printf '[ENTROPIC:GUARD] No WM live on %s — launching fallback %s\n' "$DISP_STR" "$_wm"
@@ -978,7 +1027,7 @@ entropic_universal_shell_guard() {
             fi
         done
     fi
-    if ! hydrant_pgrep 'lxqt-panel|xfce4-panel|mate-panel|tint2|fbpanel'; then
+    if ! hydrant_pgrep 'lxqt-panel|xfce4-panel|mate-panel|wingpanel|cinnamon|tint2|fbpanel'; then
         for _pnl in lxqt-panel xfce4-panel mate-panel tint2 fbpanel; do
             if command -v "$_pnl" >/dev/null 2>&1; then
                 printf '[ENTROPIC:GUARD] No panel live on %s — launching fallback %s\n' "$DISP_STR" "$_pnl"
@@ -989,6 +1038,14 @@ entropic_universal_shell_guard() {
                 break
             fi
         done
+    fi
+    if [ "${ENTROPIC_GUI_TIER:-thin}" = "fat" ] && [ -n "${ENTROPIC_FAT_DOCK:-}" ]; then
+        if command -v "$ENTROPIC_FAT_DOCK" >/dev/null 2>&1 && ! hydrant_pgrep "$ENTROPIC_FAT_DOCK"; then
+            printf '[ENTROPIC:GUARD] Launching Fat GUI dock %s\n' "$ENTROPIC_FAT_DOCK"
+            run_clean_gui_proc env DISPLAY="$DISPLAY" DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-}" \
+                GDK_BACKEND=x11 GDK_GL=disable GSK_RENDERER=cairo \
+                "$ENTROPIC_FAT_DOCK" >/tmp/entropic/dock-rescue.log 2>&1 &
+        fi
     fi
 }
 

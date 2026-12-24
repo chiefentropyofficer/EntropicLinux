@@ -11,7 +11,7 @@ experimental-features = nix-command flakes
 EOFNIX
 }
 
-distro_pre_start() {
+entropic_distro_prepare() {
     export ENTROPIC_DISTRO_HOOK="nixos_arm64"
     export NIX_REMOTE="local"
     export NO_AT_BRIDGE=1

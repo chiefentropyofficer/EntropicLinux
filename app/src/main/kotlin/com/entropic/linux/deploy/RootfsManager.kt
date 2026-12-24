@@ -613,6 +613,142 @@ class RootfsManager(
         }
     }
 
+    suspend fun applyGuiTierInPlace(
+        distro: DistroDefinition,
+        targetTier: com.entropic.linux.data.GuiTier,
+        onLog: (String) -> Unit,
+        onStageProgress: (Int, Int, String) -> Unit
+    ): DeployOutcome = withContext(Dispatchers.IO) {
+        if (EntropicContracts.isSessionLive(context)) {
+            val msg = "Stop active/suspended desktop sessions before switching GUI skin in-place."
+            onLog("[GUI:WARN] $msg")
+            return@withContext DeployOutcome(false, distro.id, msg)
+        }
+        val baseDir = EntropicContracts.distroBaseDir(context, distro.id)
+        if (!EntropicContracts.isDistroFilesystemReady(context, distro.id)) {
+            val msg = "${distro.displayName} is not deployed yet."
+            onLog("[GUI:ERR] $msg")
+            return@withContext DeployOutcome(false, distro.id, msg)
+        }
+        val caps = supervisor.hardwareProbe.probe()
+        val elig = com.entropic.linux.runtime.GuiTierSelector.evaluate(caps, distro)
+        if (targetTier == com.entropic.linux.data.GuiTier.FAT && !elig.fatClassAEligible) {
+            return@withContext DeployOutcome(false, distro.id, elig.autoThinReason)
+        }
+        val wmSafe = (targetTier == com.entropic.linux.data.GuiTier.THIN) || !elig.fatClassBEligible
+        val effectiveFatClass = if (targetTier == com.entropic.linux.data.GuiTier.FAT && !wmSafe) distro.fatGuiClass else "A"
+        val cfg = prefs.getDistroConfig(distro.id, distro.defaultDe)
+
+        val rtDir = EntropicContracts.entropicRuntimeDir(context)
+        val hookOut = File(rtDir, "distro-hook.sh")
+        runCatching { hookOut.delete() }
+        runCatching {
+            context.assets.open("scripts/distro-hooks/${distro.id}.sh").use { input ->
+                hookOut.outputStream().use { output -> input.copyTo(output) }
+            }
+            Os.chmod(hookOut.absolutePath, 0x1ED)
+        }
+
+        val switcherScript = File(rtDir, "entropic-gui-switch.sh")
+        switcherScript.writeText(
+            """
+            #!/bin/sh
+            set -eu
+            UHOME="/home/${'$'}{ENTROPIC_USER:-entropic}"
+            TIER="${'$'}{ENTROPIC_GUI_TIER:-thin}"
+            if [ -f /etc/entropic/profile.conf ]; then
+                if grep -q '^ENTROPIC_GUI_TIER=' /etc/entropic/profile.conf 2>/dev/null; then
+                    sed -i "s|^ENTROPIC_GUI_TIER=.*|ENTROPIC_GUI_TIER=${'$'}{TIER}|" /etc/entropic/profile.conf || true
+                else
+                    printf 'ENTROPIC_GUI_TIER=%s\n' "${'$'}TIER" >> /etc/entropic/profile.conf
+                fi
+            fi
+            if [ "${'$'}TIER" = "fat" ]; then
+                printf '\n[ENTROPIC:STAGE 1/2] Applying Fat GUI beautification (%s, class=%s)\n' "${'$'}{ENTROPIC_DISTRO_ID:-unknown}" "${'$'}{ENTROPIC_FAT_CLASS:-A}"
+                if [ -f /tmp/entropic/distro-hook.sh ]; then
+                    . /tmp/entropic/distro-hook.sh || true
+                    if command -v distro_post_deploy_beautify >/dev/null 2>&1; then
+                        distro_post_deploy_beautify || true
+                    fi
+                fi
+                if ! command -v distro_post_deploy_beautify >/dev/null 2>&1; then
+                    if command -v apt-get >/dev/null 2>&1; then
+                        export DEBIAN_FRONTEND=noninteractive
+                        apt-get update -y 2>/dev/null || true
+                        apt-get -o Dpkg::Options::=--force-unsafe-io install -y --no-install-recommends arc-theme papirus-icon-theme plank 2>/dev/null || true
+                        apt-get clean 2>/dev/null || true
+                    elif command -v apk >/dev/null 2>&1; then
+                        apk add --no-cache adwaita-icon-theme papirus-icon-theme plank 2>/dev/null || true
+                    elif command -v xbps-install >/dev/null 2>&1; then
+                        xbps-install -Sy void-artwork arc-theme papirus-icon-theme plank 2>/dev/null || true
+                    elif command -v pacman >/dev/null 2>&1; then
+                        pacman -Sy --noconfirm --needed arc-gtk-theme papirus-icon-theme plank 2>/dev/null || true
+                    elif command -v dnf >/dev/null 2>&1; then
+                        dnf install -y --setopt=install_weak_deps=False adwaita-icon-theme plank 2>/dev/null || true
+                    elif command -v zypper >/dev/null 2>&1; then
+                        zypper --non-interactive install --no-recommends papirus-icon-theme plank 2>/dev/null || true
+                    fi
+                fi
+                printf '\n[ENTROPIC:STAGE 2/2] Refreshing icon & font caches (/home/entropic preserved)\n'
+                fc-cache -f >/dev/null 2>&1 || true
+            else
+                printf '\n[ENTROPIC:STAGE 1/2] Reverting to Lightweight Thin GUI (/home/entropic preserved)\n'
+                rm -f "${'$'}{UHOME}/.config/autostart/entropic-plank.desktop" 2>/dev/null || true
+                if [ -f "${'$'}{UHOME}/.config/gtk-3.0/settings.ini" ]; then
+                    cat << 'EOFTHIN' > "${'$'}{UHOME}/.config/gtk-3.0/settings.ini"
+[Settings]
+gtk-theme-name=Adwaita-dark
+gtk-icon-theme-name=Adwaita
+gtk-application-prefer-dark-theme=1
+EOFTHIN
+                    chown "${'$'}{ENTROPIC_USER:-entropic}:${'$'}{ENTROPIC_USER:-entropic}" "${'$'}{UHOME}/.config/gtk-3.0/settings.ini" 2>/dev/null || true
+                fi
+                printf '\n[ENTROPIC:STAGE 2/2] Lightweight Thin GUI floor active\n'
+            fi
+            """.trimIndent() + "\n"
+        )
+        runCatching { Os.chmod(switcherScript.absolutePath, 0x1ED) }
+
+        onStageProgress(1, 2, "Switching ${distro.displayName} to ${targetTier.displayLabel}")
+        val synth = synthGenerator.generateAll(
+            config = cfg.copy(guiTier = targetTier, guiWmSafe = wmSafe),
+            safeGraphicsOverride = true,
+            abiKey = distro.mesaAbiKey,
+            caps = caps,
+            ladderResolver = supervisor.ladderResolver
+        )
+        val env = mapOf(
+            "ENTROPIC_DISTRO_ID" to distro.id,
+            "ENTROPIC_DE" to cfg.deFlavor.wireValue,
+            "ENTROPIC_USER" to "entropic",
+            "ENTROPIC_GUI_TIER" to targetTier.wireValue,
+            "ENTROPIC_FAT_CLASS" to effectiveFatClass,
+            "ENTROPIC_GUI_WM_SAFE" to if (wmSafe) "1" else "0"
+        )
+        val result = supervisor.runHeadlessCommand(
+            distroId = distro.id,
+            rootfsDir = baseDir,
+            engine = RuntimeEngine.PROOT,
+            synth = synth,
+            extraEnv = env,
+            command = listOf("/bin/sh", "/tmp/entropic/entropic-gui-switch.sh"),
+            workDir = "/root"
+        ) { line ->
+            onLog(line)
+            parseStageMarker(line)?.let { (st, tot, label) ->
+                onStageProgress(st, tot, label)
+            }
+        }
+        if (result.exitCode == 0) {
+            prefs.updateDistroConfig(distro.id, distro.defaultDe) {
+                it.copy(guiTier = targetTier, guiWmSafe = wmSafe)
+            }
+            DeployOutcome(true, distro.id, "Switched ${distro.displayName} to ${targetTier.displayLabel} (/home/entropic preserved).")
+        } else {
+            DeployOutcome(false, distro.id, "In-place GUI switch exited with code ${result.exitCode}.")
+        }
+    }
+
     private fun downloadResumable(url: String, dest: File, label: String, onLog: (String) -> Unit) {
         val partFile = File(dest.parentFile, "${dest.name}.part")
         var existingBytes = if (partFile.isFile) partFile.length() else 0L

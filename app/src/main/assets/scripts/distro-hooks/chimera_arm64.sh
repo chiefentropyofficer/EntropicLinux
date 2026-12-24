@@ -19,7 +19,7 @@ EOFGTK
     chown -R "${ENTROPIC_USER:-entropic}:${ENTROPIC_USER:-entropic}" "${_UHOME}/.config" 2>/dev/null || true
 }
 
-distro_pre_start() {
+entropic_distro_prepare() {
     export ENTROPIC_DISTRO_HOOK="chimera_arm64"
     # musl libc: guarantee glibc GPU vault isolation
     case ":${LD_LIBRARY_PATH:-}:" in *:/opt/entropic/gpu*) unset LD_LIBRARY_PATH ;; esac

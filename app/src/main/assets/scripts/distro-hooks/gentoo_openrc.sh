@@ -19,7 +19,7 @@ EOFBIN
     rm -rf /var/cache/binpkgs/* 2>/dev/null || true
 }
 
-distro_pre_start() {
+entropic_distro_prepare() {
     export ENTROPIC_DISTRO_HOOK="gentoo_openrc"
     export NO_AT_BRIDGE=1
 }

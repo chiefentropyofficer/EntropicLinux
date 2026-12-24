@@ -253,14 +253,33 @@ int shmget(key_t key, size_t size, int shmflg) {
     if (size == 0) size = 4096u;
     size_t alloc_sz = align_page(size);
 
+    /* Enforce per-hydrant ENTROPIC_SHM_MAX_MB aggregate SysV SHM quota (bounded UMA memory) */
+    uint64_t shm_max_bytes = 0;
+    const char *shm_cap_env = getenv("ENTROPIC_SHM_MAX_MB");
+    if (shm_cap_env && shm_cap_env[0]) {
+        unsigned long mb = strtoul(shm_cap_env, NULL, 10);
+        if (mb >= 32 && mb <= 4096) shm_max_bytes = (uint64_t)mb * 1024ull * 1024ull;
+    }
+
     int free_idx = -1;
-    for (int pass = 0; pass < 2 && free_idx < 0; pass++) {
+    for (int pass = 0; pass < 2; pass++) {
         if (pass == 1) gc_dead_slots(reg);
+        free_idx = -1;
+        uint64_t total_live_bytes = 0;
         for (int i = 0; i < MAX_SEGS; i++) {
-            if (!reg->slots[i].in_use) {
+            if (reg->slots[i].in_use) {
+                total_live_bytes += reg->slots[i].size;
+            } else if (free_idx < 0) {
                 free_idx = i;
-                break;
             }
+        }
+        int over_quota = (shm_max_bytes > 0 && total_live_bytes + (uint64_t)alloc_sz > shm_max_bytes);
+        if (free_idx >= 0 && !over_quota) break;
+        if (pass == 1 && (free_idx < 0 || over_quota)) {
+            flock(g_reg_fd, LOCK_UN);
+            pthread_mutex_unlock(&g_local_mtx);
+            errno = ENOSPC;
+            return -1;
         }
     }
     if (free_idx < 0) {
@@ -623,6 +642,214 @@ int sysinfo(struct sysinfo *info) {
                     if (info->freeram > target_units) info->freeram = target_units / 2ul;
                 }
             }
+        }
+    }
+    return rc;
+}
+
+/* ==================== RAW KGSL / DMA-HEAP ioctl() VRAM TRACKING (DEDUPED) ==================== */
+#include <stdarg.h>
+#include <stdatomic.h>
+#include <sys/ioctl.h>
+
+#define EVR_LEDGER_PATH  "/tmp/entropic/vram_ledger.shm"
+#define EVR_LEDGER_MAGIC 0x45565231u
+
+typedef struct {
+    uint32_t         magic;
+    uint32_t         pressure_level;
+    uint64_t         hard_cap_bytes;
+    _Atomic uint64_t vk_live_bytes;
+    _Atomic uint64_t raw_gpu_bytes;
+    _Atomic uint64_t host_shadow_bytes;
+    _Atomic uint64_t host_dynamic_budget;
+    uint64_t         reserved;
+} ShimVramLedger;
+
+/* Qualcomm KGSL & Linux DMA-Heap ABI layouts (64-bit aarch64) */
+struct ent_kgsl_gpumem_alloc_id {
+    unsigned int id;
+    unsigned int flags;
+    size_t       size;
+    size_t       mmapsize;
+    unsigned long gpuaddr;
+    unsigned long __pad[2];
+};
+struct ent_kgsl_gpuobj_alloc {
+    uint64_t size;
+    uint64_t flags;
+    uint64_t va_len;
+    uint64_t mmapsize;
+    unsigned int id;
+    unsigned int metadata_len;
+    uint64_t metadata;
+};
+struct ent_kgsl_gpumem_free_id {
+    unsigned int id;
+    unsigned int __pad;
+};
+struct ent_kgsl_gpuobj_free {
+    uint64_t flags;
+    uint64_t priv;
+    unsigned int id;
+    unsigned int type;
+    unsigned int len;
+    unsigned int __pad;
+};
+struct ent_dma_heap_alloc {
+    uint64_t len;
+    uint32_t fd;
+    uint32_t fd_flags;
+    uint64_t heap_flags;
+};
+
+#define ENT_KGSL_IOC_TYPE 0x09
+#define ENT_IOCTL_KGSL_GPUMEM_ALLOC_ID _IOWR(ENT_KGSL_IOC_TYPE, 0x34, struct ent_kgsl_gpumem_alloc_id)
+#define ENT_IOCTL_KGSL_GPUMEM_FREE_ID  _IOWR(ENT_KGSL_IOC_TYPE, 0x35, struct ent_kgsl_gpumem_free_id)
+#define ENT_IOCTL_KGSL_GPUOBJ_ALLOC    _IOWR(ENT_KGSL_IOC_TYPE, 0x45, struct ent_kgsl_gpuobj_alloc)
+#define ENT_IOCTL_KGSL_GPUOBJ_FREE     _IOW(ENT_KGSL_IOC_TYPE, 0x46, struct ent_kgsl_gpuobj_free)
+#define ENT_DMA_HEAP_IOCTL_ALLOC       _IOWR('H', 0x0, struct ent_dma_heap_alloc)
+
+#define MAX_RAW_GPU_TRACK 512
+typedef struct {
+    unsigned int id;
+    uint64_t     size;
+} RawGpuRec;
+
+static pthread_mutex_t g_gpu_mtx = PTHREAD_MUTEX_INITIALIZER;
+static RawGpuRec       g_gpu_recs[MAX_RAW_GPU_TRACK];
+static ShimVramLedger *g_evr_ledger = NULL;
+
+static ShimVramLedger *shim_get_vram_ledger(void) {
+    if (g_evr_ledger) return g_evr_ledger;
+    int fd = open(EVR_LEDGER_PATH, O_RDWR | O_CLOEXEC);
+    if (fd < 0) return NULL;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || (size_t)st.st_size < sizeof(ShimVramLedger)) {
+        close(fd);
+        return NULL;
+    }
+    void *m = mmap(NULL, sizeof(ShimVramLedger), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    close(fd);
+    if (m == MAP_FAILED) return NULL;
+    ShimVramLedger *l = (ShimVramLedger *)m;
+    if (l->magic != EVR_LEDGER_MAGIC) {
+        munmap(m, sizeof(ShimVramLedger));
+        return NULL;
+    }
+    g_evr_ledger = l;
+    return l;
+}
+
+static int shim_is_inside_vk_alloc(void) {
+    static int checked = 0;
+    static int (*fn)(void) = NULL;
+    if (!checked) {
+        fn = (int (*)(void))dlsym(RTLD_DEFAULT, "entropic_vk_is_in_alloc");
+        checked = 1;
+    }
+    return fn ? fn() : 0;
+}
+
+static void shim_gpu_record_alloc(unsigned int id, uint64_t sz) {
+    if (sz == 0) return;
+    ShimVramLedger *l = shim_get_vram_ledger();
+    if (!l) return;
+    atomic_fetch_add_explicit(&l->raw_gpu_bytes, sz, memory_order_relaxed);
+    if (id != 0) {
+        pthread_mutex_lock(&g_gpu_mtx);
+        for (int i = 0; i < MAX_RAW_GPU_TRACK; i++) {
+            if (g_gpu_recs[i].id == 0) {
+                g_gpu_recs[i].id = id;
+                g_gpu_recs[i].size = sz;
+                break;
+            }
+        }
+        pthread_mutex_unlock(&g_gpu_mtx);
+    }
+}
+
+static void shim_gpu_record_free(unsigned int id) {
+    if (id == 0) return;
+    uint64_t sz = 0;
+    pthread_mutex_lock(&g_gpu_mtx);
+    for (int i = 0; i < MAX_RAW_GPU_TRACK; i++) {
+        if (g_gpu_recs[i].id == id) {
+            sz = g_gpu_recs[i].size;
+            g_gpu_recs[i].id = 0;
+            g_gpu_recs[i].size = 0;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_gpu_mtx);
+    if (sz > 0) {
+        ShimVramLedger *l = shim_get_vram_ledger();
+        if (l) {
+            uint64_t cur = atomic_load_explicit(&l->raw_gpu_bytes, memory_order_relaxed);
+            atomic_fetch_sub_explicit(&l->raw_gpu_bytes, (sz > cur) ? cur : sz, memory_order_relaxed);
+        }
+    }
+}
+
+#ifdef __GLIBC__
+int ioctl(int fd, unsigned long request, ...) {
+#else
+int ioctl(int fd, int request, ...) {
+#endif
+    static int (*real_ioctl)(int, unsigned long, void *) = NULL;
+    if (!real_ioctl) {
+        real_ioctl = (int (*)(int, unsigned long, void *))dlsym(RTLD_NEXT, "ioctl");
+    }
+    va_list ap;
+    va_start(ap, request);
+    void *arg = va_arg(ap, void *);
+    va_end(ap);
+    if (!real_ioctl) {
+        errno = ENOSYS;
+        return -1;
+    }
+
+    unsigned long req = (unsigned long)request;
+    int dedup = shim_is_inside_vk_alloc();
+    if (!dedup && arg != NULL &&
+        (req == ENT_IOCTL_KGSL_GPUMEM_ALLOC_ID || req == ENT_IOCTL_KGSL_GPUOBJ_ALLOC || req == ENT_DMA_HEAP_IOCTL_ALLOC)) {
+        uint64_t want = 0;
+        if (req == ENT_IOCTL_KGSL_GPUMEM_ALLOC_ID) want = ((struct ent_kgsl_gpumem_alloc_id *)arg)->size;
+        else if (req == ENT_IOCTL_KGSL_GPUOBJ_ALLOC) want = ((struct ent_kgsl_gpuobj_alloc *)arg)->size;
+        else if (req == ENT_DMA_HEAP_IOCTL_ALLOC) want = ((struct ent_dma_heap_alloc *)arg)->len;
+
+        const char *enf = getenv("ENTROPIC_VRAM_ENFORCEMENT");
+        if (want > 0 && (!enf || strcmp(enf, "advisory") != 0)) {
+            ShimVramLedger *l = shim_get_vram_ledger();
+            if (l && l->hard_cap_bytes > 0) {
+                uint64_t used = atomic_load_explicit(&l->vk_live_bytes, memory_order_relaxed)
+                              + atomic_load_explicit(&l->raw_gpu_bytes, memory_order_relaxed)
+                              + atomic_load_explicit(&l->host_shadow_bytes, memory_order_relaxed);
+                if (used + want > l->hard_cap_bytes) {
+                    errno = ENOMEM;
+                    return -1;
+                }
+            }
+        }
+    }
+
+    int rc = real_ioctl(fd, req, arg);
+    if (rc == 0 && !dedup && arg != NULL) {
+        if (req == ENT_IOCTL_KGSL_GPUMEM_ALLOC_ID) {
+            struct ent_kgsl_gpumem_alloc_id *a = (struct ent_kgsl_gpumem_alloc_id *)arg;
+            shim_gpu_record_alloc(a->id, (uint64_t)a->size);
+        } else if (req == ENT_IOCTL_KGSL_GPUOBJ_ALLOC) {
+            struct ent_kgsl_gpuobj_alloc *a = (struct ent_kgsl_gpuobj_alloc *)arg;
+            shim_gpu_record_alloc(a->id, a->size);
+        } else if (req == ENT_IOCTL_KGSL_GPUMEM_FREE_ID) {
+            struct ent_kgsl_gpumem_free_id *f = (struct ent_kgsl_gpumem_free_id *)arg;
+            shim_gpu_record_free(f->id);
+        } else if (req == ENT_IOCTL_KGSL_GPUOBJ_FREE) {
+            struct ent_kgsl_gpuobj_free *f = (struct ent_kgsl_gpuobj_free *)arg;
+            shim_gpu_record_free(f->id);
+        } else if (req == ENT_DMA_HEAP_IOCTL_ALLOC) {
+            struct ent_dma_heap_alloc *d = (struct ent_dma_heap_alloc *)arg;
+            shim_gpu_record_alloc(0, d->len);
         }
     }
     return rc;

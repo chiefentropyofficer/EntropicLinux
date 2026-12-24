@@ -1980,6 +1980,10 @@ class ConsoleActivity : AppCompatActivity() {
                 if (activeCfg.guiTier == com.entropic.linux.data.GuiTier.FAT) "Switch to Thin GUI" else "Switch to Fat GUI",
                 BtnTone.OUTLINED
             ) {
+                if (deployInProgress) {
+                    Toast.makeText(this, "Wait for the current operation to finish first.", Toast.LENGTH_SHORT).show()
+                    return@makeActionButton
+                }
                 val elig = com.entropic.linux.runtime.GuiTierSelector.evaluate(caps, activeDef)
                 val nextTier = if (activeCfg.guiTier == com.entropic.linux.data.GuiTier.FAT) {
                     com.entropic.linux.data.GuiTier.THIN
@@ -1990,14 +1994,54 @@ class ConsoleActivity : AppCompatActivity() {
                     Toast.makeText(this, elig.autoThinReason, Toast.LENGTH_LONG).show()
                     return@makeActionButton
                 }
-                prefs.updateDistroConfig(activeDef.id, activeDef.defaultDe) {
-                    it.copy(
-                        guiTier = nextTier,
-                        guiWmSafe = (nextTier == com.entropic.linux.data.GuiTier.THIN) || !elig.fatClassBEligible
-                    )
+                if (activeCfg.isDeployed && EntropicContracts.isDistroFilesystemReady(this, activeDef.id)) {
+                    if (EntropicContracts.isSessionLive(this)) {
+                        showVerboseSystemPopup(
+                            title = "Stop Active Session First",
+                            message = "Stop running or suspended Linux desktops before applying ${nextTier.displayLabel} in-place.",
+                            actionTaken = "All files in /home/entropic remain untouched during the in-place GUI switch."
+                        )
+                        return@makeActionButton
+                    }
+                    deployInProgress = true
+                    switchTab(NavTab.SHELL)
+                    shellAdapter.clear()
+                    appendShellLine("[GUI] Switching ${activeDef.displayName} in-place to ${nextTier.displayLabel}...")
+                    lifecycleScope.launch {
+                        val outcome = rootfsManager.applyGuiTierInPlace(
+                            distro = activeDef,
+                            targetTier = nextTier,
+                            onLog = { line -> runOnUiThread { appendShellLine(line) } },
+                            onStageProgress = { cur, total, label ->
+                                runOnUiThread {
+                                    pbDeployStage.max = total
+                                    pbDeployStage.progress = cur
+                                    tvShellStage.text = "GUI Switch $cur/$total — $label"
+                                }
+                            }
+                        )
+                        deployInProgress = false
+                        tvShellStage.text = outcome.summary
+                        Toast.makeText(this@ConsoleActivity, outcome.summary, Toast.LENGTH_LONG).show()
+                        if (!outcome.success) {
+                            showVerboseSystemPopup(
+                                title = "GUI Skin Switch Warning",
+                                message = outcome.summary,
+                                actionTaken = "Your existing rootfs and /home/entropic were preserved cleanly."
+                            )
+                        }
+                        refreshAllUi()
+                    }
+                } else {
+                    prefs.updateDistroConfig(activeDef.id, activeDef.defaultDe) {
+                        it.copy(
+                            guiTier = nextTier,
+                            guiWmSafe = (nextTier == com.entropic.linux.data.GuiTier.THIN) || !elig.fatClassBEligible
+                        )
+                    }
+                    Toast.makeText(this, "GUI Skin set to ${nextTier.displayLabel} (will apply on deploy).", Toast.LENGTH_LONG).show()
+                    refreshAllUi()
                 }
-                Toast.makeText(this, "GUI Skin switched to ${nextTier.displayLabel} (/home/entropic preserved).", Toast.LENGTH_LONG).show()
-                refreshAllUi()
             }
         }
         vramCard.addView(makeScrollableButtonRow(vramBtns))

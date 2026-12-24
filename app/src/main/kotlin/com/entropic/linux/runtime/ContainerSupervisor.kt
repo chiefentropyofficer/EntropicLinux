@@ -427,6 +427,7 @@ class ContainerSupervisor(private val context: Context) {
         binds += "${synth.procStat.absolutePath}:/proc/stat"
         binds += "${synth.procLoadAvg.absolutePath}:/proc/loadavg"
         binds += "${synth.procUptime.absolutePath}:/proc/uptime"
+        binds += "${synth.procMemInfo.absolutePath}:/proc/meminfo"
         binds += "${synth.resolvConf.absolutePath}:/etc/resolv.conf"
         binds += "${sharedTmp.absolutePath}:/tmp"
         binds += "${scratchDir.absolutePath}:/var/tmp/entropic-cache"

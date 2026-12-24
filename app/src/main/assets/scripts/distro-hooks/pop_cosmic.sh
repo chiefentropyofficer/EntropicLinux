@@ -27,7 +27,7 @@ EOFDOCK
     apt-get clean 2>/dev/null || true
 }
 
-distro_pre_start() {
+entropic_distro_prepare() {
     export ENTROPIC_DISTRO_HOOK="pop_cosmic"
     export NO_AT_BRIDGE=1
 }

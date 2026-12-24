@@ -25,6 +25,10 @@ detect_pkg_mgr() {
         printf 'dnf'
     elif command -v zypper >/dev/null 2>&1; then
         printf 'zypper'
+    elif command -v emerge >/dev/null 2>&1; then
+        printf 'portage'
+    elif command -v nix-env >/dev/null 2>&1; then
+        printf 'nix'
     else
         printf 'unknown'
     fi
@@ -52,6 +56,12 @@ cleanup_pkg_cache() {
             ;;
         zypper)
             zypper clean --all 2>/dev/null || true
+            ;;
+        portage)
+            rm -rf /var/cache/binpkgs/* 2>/dev/null || true
+            ;;
+        nix)
+            nix-collect-garbage 2>/dev/null || true
             ;;
     esac
 }
@@ -210,16 +220,25 @@ if [ "$PKG_MGR" = "apt" ]; then
     apt-get clean 2>/dev/null || true
 
 elif [ "$PKG_MGR" = "apk" ]; then
-    log_stage "1/5" "Refreshing Alpine APK repositories (${DISTRO_ID})"
+    IS_CHIMERA=0
+    if [ "$DISTRO_ID" = "chimera_arm64" ] || grep -qi 'chimera' /etc/os-release 2>/dev/null; then
+        IS_CHIMERA=1
+    fi
+    log_stage "1/5" "Refreshing APK repositories (${DISTRO_ID}, chimera=${IS_CHIMERA})"
     apk update
 
-    log_stage "2/5" "Installing Terminal & Dev CLI (tmux, htop, neovim, geany, git, build-base)"
-    apk add --no-cache tmux htop ripgrep git neovim geany unzip p7zip build-base || \
-        apk add --no-cache tmux htop git neovim geany unzip || true
+    log_stage "2/5" "Installing Terminal & Dev CLI (tmux, htop, neovim, geany, git)"
+    if [ "$IS_CHIMERA" = "1" ]; then
+        apk add --no-cache tmux htop ripgrep git neovim geany unzip 7zip base-devel || \
+            apk add --no-cache tmux htop git neovim unzip clang || true
+    else
+        apk add --no-cache tmux htop ripgrep git neovim geany unzip p7zip build-base || \
+            apk add --no-cache tmux htop git neovim geany unzip || true
+    fi
 
     log_stage "3/5" "Installing Web Browser with PRoot wrappers (Firefox / Chromium)"
     if apk add --no-cache firefox; then
-        printf '[WORKSUITE] Installed Alpine native Firefox\n'
+        printf '[WORKSUITE] Installed APK native Firefox\n'
     elif apk add --no-cache chromium; then
         install_chromium_proot_wrapper
     fi
@@ -322,6 +341,49 @@ elif [ "$PKG_MGR" = "zypper" ]; then
     log_stage "5/5" "Installing PDF, Graphics & Media tools (Evince, GIMP, VLC)"
     zypper --non-interactive install --no-recommends evince gimp vlc || \
         zypper --non-interactive install --no-recommends gimp || true
+
+elif [ "$PKG_MGR" = "portage" ]; then
+    log_stage "1/5" "Synchronizing Gentoo ARM64 binhost (${DISTRO_ID})"
+    emerge --sync --quiet 2>/dev/null || true
+
+    log_stage "2/5" "Installing Terminal & Dev CLI via Gentoo binhost (tmux, htop, neovim, git)"
+    emerge --getbinpkgonly --noreplace app-misc/tmux sys-process/htop app-editors/neovim dev-vcs/git app-arch/unzip || true
+
+    log_stage "3/5" "Installing Web Browser via Gentoo binhost (firefox-bin / falkon)"
+    if emerge --getbinpkgonly --noreplace www-client/firefox-bin; then
+        printf '[WORKSUITE] Installed Gentoo binary Firefox\n'
+    elif emerge --getbinpkgonly --noreplace www-client/falkon; then
+        install_falkon_proot_wrapper
+    fi
+    write_browser_profile_env
+
+    log_stage "4/5" "Installing LibreOffice binary suite"
+    emerge --getbinpkgonly --noreplace app-office/libreoffice-bin || true
+
+    log_stage "5/5" "Installing PDF & Graphics tools (Evince, GIMP)"
+    emerge --getbinpkgonly --noreplace app-text/evince media-gfx/gimp || true
+
+elif [ "$PKG_MGR" = "nix" ]; then
+    export NIX_REMOTE="local"
+    log_stage "1/5" "Updating NixOS channel (${DISTRO_ID})"
+    nix-channel --update 2>/dev/null || true
+
+    log_stage "2/5" "Installing Terminal & Dev CLI via Nix (tmux, htop, neovim, git)"
+    nix-env -iA nixpkgs.tmux nixpkgs.htop nixpkgs.ripgrep nixpkgs.git nixpkgs.neovim nixpkgs.unzip || true
+
+    log_stage "3/5" "Installing Web Browser via Nix (Firefox / Chromium)"
+    if nix-env -iA nixpkgs.firefox; then
+        printf '[WORKSUITE] Installed NixOS native Firefox\n'
+    elif nix-env -iA nixpkgs.chromium; then
+        install_chromium_proot_wrapper
+    fi
+    write_browser_profile_env
+
+    log_stage "4/5" "Installing LibreOffice via Nix"
+    nix-env -iA nixpkgs.libreoffice || true
+
+    log_stage "5/5" "Installing PDF & Graphics tools via Nix (Evince, GIMP)"
+    nix-env -iA nixpkgs.evince nixpkgs.gimp || true
 
 else
     printf '[WORKSUITE:ERR] Unsupported package manager inside %s\n' "$DISTRO_ID"

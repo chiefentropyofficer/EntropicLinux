@@ -146,8 +146,13 @@ typedef struct {
     uint64_t               reserved;
 } EntropicVramLedger;
 
-/* Exported TLS guard read by entropic-shm-shim.so to prevent KGSL double-counting */
+/* Exported TLS guard + portable accessor read by entropic-shm-shim.so to prevent KGSL double-counting */
 __attribute__((visibility("default"))) __thread int entropic_in_vk_alloc = 0;
+
+__attribute__((visibility("default")))
+int entropic_vk_is_in_alloc(void) {
+    return entropic_in_vk_alloc;
+}
 
 static pthread_mutex_t g_mtx = PTHREAD_MUTEX_INITIALIZER;
 static EntropicVramLedger *g_ledger = NULL;

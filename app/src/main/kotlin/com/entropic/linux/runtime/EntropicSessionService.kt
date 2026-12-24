@@ -457,10 +457,28 @@ class EntropicSessionService : Service() {
         // ChromeOS-style zRAM cold-swap balloon (compresses suspended anonymous/SHM pages 3:1 into zRAM)
         if (frozen.isNotEmpty() && EntropicHwcNative.ensureLoaded()) {
             val pidArr = frozen.toIntArray()
+            val guestTargets = allTargets.toList()
             serviceScope.launch {
-                val kb = runCatching { EntropicHwcNative.nativeBalloonPidsToZram(pidArr) }.getOrDefault(0)
+                val kb = runCatching { EntropicHwcNative.nativeBalloonPidsToZram(pidArr) }.getOrDefault(-1)
                 if (kb > 0) {
                     logLine("[VALVE:zRAM] Ballooned ${kb / 1024} MB of suspended '${node.distroId}' pages into kernel zRAM.")
+                } else if (kb < 0 && guestTargets.isNotEmpty() && node.phase == PHASE_PAUSED) {
+                    // Kernel seccomp blocked SYS_process_madvise: wake briefly, fire SIGRTMIN+2 (36) so guest
+                    // entropic-shm-shim.c runs in-process madvise(MADV_PAGEOUT), then re-freeze if still paused.
+                    synchronized(valveLock) {
+                        if (node.phase != PHASE_PAUSED) return@launch
+                        if (prootPid != null && prootPid > 1 && prootPid != myPid) sendPosixSignal(prootPid, OsConstants.SIGCONT)
+                        for (p in guestTargets) sendPosixSignal(p, OsConstants.SIGCONT)
+                        for (p in guestTargets) sendPosixSignal(p, SIGRTMIN_BALLOON)
+                    }
+                    delay(140L)
+                    synchronized(valveLock) {
+                        if (node.phase == PHASE_PAUSED) {
+                            for (p in guestTargets) sendPosixSignal(p, OsConstants.SIGSTOP)
+                            if (prootPid != null && prootPid > 1 && prootPid != myPid) sendPosixSignal(prootPid, OsConstants.SIGSTOP)
+                        }
+                    }
+                    logLine("[VALVE:zRAM] Triggered guest SIGRTMIN+2 self-balloon fallback for '${node.distroId}' (${guestTargets.size} procs).")
                 }
             }
         }
@@ -916,6 +934,32 @@ class EntropicSessionService : Service() {
 
                 if (exitCode == 137) {
                     val kills = prefs.recordRecentSigkill(def.id, 60_000L)
+                    val curDrv = if (cfg.displayDriver != com.entropic.linux.data.DisplayDriver.AUTO) {
+                        cfg.displayDriver
+                    } else {
+                        cfg.latchedDisplayDriver ?: com.entropic.linux.data.DisplayDriver.X11_ZINK_HWC
+                    }
+                    val curPlan = VramBudgetPolicy.resolvePlan(caps, def, cfg, effectivePipe, curDrv)
+                    val steppedMb = VramBudgetPolicy.stepDownOneRung(curPlan.resolvedVramMb)
+                    if (kills == 1 && attempt < 5 && steppedMb < curPlan.resolvedVramMb) {
+                        val action = "Automatically stepping VRAM down from ${curPlan.resolvedVramMb} MB -> $steppedMb MB and retrying cleanly..."
+                        logLine("[VRAM:HEAL] SIGKILL 137 on '${def.id}' — $action")
+                        cfg = prefs.updateDistroConfig(def.id, def.defaultDe) {
+                            it.copy(vramBudgetMb = steppedMb, lastError = "Code 137: $action")
+                        }
+                        prefs.recordCrashTombstone(def.id, effectiveEngine, exitCode, tail.joinToString("\n"))
+                        broadcastSelfHealEvent(
+                            distroId = def.id,
+                            severity = "healing",
+                            title = "VRAM Auto-Step-Down (Code 137)",
+                            message = "Android terminated ${node.displayLabel} due to memory pressure at ${curPlan.resolvedVramMb} MB VRAM.",
+                            actionTaken = action,
+                            logTail = tailSnippet,
+                            exitCode = exitCode
+                        )
+                        scrubHydrantLocks(def.id)
+                        continue
+                    }
                     val msg = if (kills >= 2) {
                         "Android terminated ${node.displayLabel} $kills times (SIGKILL 137 — Phantom Process / LMKD limit). Disable 'Child process restrictions' in Android Developer Options."
                     } else {
@@ -939,6 +983,28 @@ class EntropicSessionService : Service() {
                     cfg.displayDriver
                 } else {
                     cfg.latchedDisplayDriver ?: com.entropic.linux.data.DisplayDriver.X11_ZINK_HWC
+                }
+
+                // 0. Fat Class B compositor rapid-exit -> auto-demote to Class A Safe Shell (xfwm4/openbox) and preserve Fat theme/dock
+                if (survivedMs <= SURVIVAL_WINDOW_MS && cfg.guiTier == com.entropic.linux.data.GuiTier.FAT && !cfg.guiWmSafe) {
+                    val reason = "Fat Class B compositor exited rapidly (code $exitCode after ${survivedMs}ms)."
+                    val action = "Falling back to Class A Safe Shell (preserving your Fat theme, icons & dock) and restarting..."
+                    logLine("[GUI:FAILOVER] $reason $action")
+                    cfg = prefs.updateDistroConfig(def.id, def.defaultDe) {
+                        it.copy(guiWmSafe = true, lastError = "$reason $action")
+                    }
+                    prefs.recordCrashTombstone(def.id, effectiveEngine, exitCode, tail.joinToString("\n"))
+                    broadcastSelfHealEvent(
+                        distroId = def.id,
+                        severity = "healing",
+                        title = "Fat Compositor Self-Healing",
+                        message = reason,
+                        actionTaken = action,
+                        logTail = tailSnippet,
+                        exitCode = exitCode
+                    )
+                    scrubHydrantLocks(def.id)
+                    continue
                 }
 
                 // 1. Wayland rapid-exit -> auto-demote one rung and continue automatically
@@ -972,9 +1038,27 @@ class EntropicSessionService : Service() {
                     continue
                 }
 
-                // 2. GPU / accelerated pipe rapid-exit -> first retry fence-off, then step down to next GpuPipe and continue!
+                // 2. GPU / accelerated pipe rapid-exit -> first relax Strict VRAM wall or fence, then step down GpuPipe and continue!
                 val isGpuFaultExit = exitCode == 134 || exitCode == 139 || exitCode == 159
                 if (survivedMs <= SURVIVAL_WINDOW_MS && effectivePipe != GpuPipe.SOFTWARE) {
+                    if (isGpuFaultExit && cfg.vramEnforcement == com.entropic.linux.data.VramEnforcement.STRICT) {
+                        val action = "Relaxing Vulkan VRAM Wall from Strict -> Advisory on ${effectivePipe.displayLabel} and retrying..."
+                        logLine("[VRAM:RELAX] $action")
+                        cfg = prefs.updateDistroConfig(def.id, def.defaultDe) {
+                            it.copy(vramEnforcement = com.entropic.linux.data.VramEnforcement.ADVISORY, lastError = action)
+                        }
+                        broadcastSelfHealEvent(
+                            distroId = def.id,
+                            severity = "healing",
+                            title = "VRAM Wall Auto-Relaxed",
+                            message = "${effectivePipe.displayLabel} hit a strict Vulkan memory fault (code $exitCode after ${survivedMs}ms).",
+                            actionTaken = action,
+                            logTail = tailSnippet,
+                            exitCode = exitCode
+                        )
+                        scrubHydrantLocks(def.id)
+                        continue
+                    }
                     val canFenceRetry = isGpuFaultExit &&
                         !cfg.dri3DisablePresentWaitFence &&
                         (effectivePipe == GpuPipe.FREEDRENO || effectivePipe == GpuPipe.TURNIP_ZINK || effectivePipe == GpuPipe.PANVK_ZINK)
@@ -1224,6 +1308,42 @@ class EntropicSessionService : Service() {
         }
     }
 
+    private fun readProcessShadowPssBytes(pid: Int): Long {
+        if (pid <= 1) return 0L
+        return runCatching {
+            val rollup = File("/proc/$pid/smaps_rollup")
+            if (!rollup.isFile) return@runCatching 0L
+            var pssKb = 0L
+            var dirtyKb = 0L
+            rollup.forEachLine { line ->
+                when {
+                    line.startsWith("Pss:") -> {
+                        pssKb = line.substringAfter(':').trim().substringBefore(' ').toLongOrNull() ?: 0L
+                    }
+                    line.startsWith("Private_Dirty:") -> {
+                        dirtyKb = line.substringAfter(':').trim().substringBefore(' ').toLongOrNull() ?: 0L
+                    }
+                }
+            }
+            (if (pssKb > 0L) pssKb else dirtyKb) * 1024L
+        }.getOrDefault(0L)
+    }
+
+    private fun readHostVirglShadowBytes(): Long {
+        var total = 0L
+        val myPid = android.os.Process.myPid()
+        runCatching {
+            val kids = collectDescendantPids(myPid, excludeDefunct = true)
+            for (pid in kids) {
+                val cmdline = runCatching { File("/proc/$pid/cmdline").readText() }.getOrNull().orEmpty()
+                if (cmdline.contains("virgl_test_server") || cmdline.contains("libvirgl_test_server")) {
+                    total += readProcessShadowPssBytes(pid)
+                }
+            }
+        }
+        return total
+    }
+
     private fun updateAllVramLedgersHostPressure() {
         val am = getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager ?: return
         val memInfo = ActivityManager.MemoryInfo()
@@ -1235,9 +1355,11 @@ class EntropicSessionService : Service() {
             else -> 0
         }
         val dynamicBudget = (availBytes - 1024L * 1024L * 1024L).coerceAtLeast(64L * 1024L * 1024L)
+        val virglShadowBytes = readHostVirglShadowBytes()
         for (node in nodes.values.toList()) {
             if (node.phase == PHASE_RUNNING) {
-                updateNodeVramLedgerPressure(node.runtimeDir, pressure, dynamicBudget, -1L)
+                val shadowForNode = if (node.pipe.requiresVirglDaemon) virglShadowBytes else 0L
+                updateNodeVramLedgerPressure(node.runtimeDir, pressure, dynamicBudget, shadowForNode)
             }
         }
     }
@@ -1417,6 +1539,9 @@ class EntropicSessionService : Service() {
         runCatching { File(rt, XlorieBridge.DMABUF_SOCKET_FILE_NAME).delete() }
         runCatching { File(rt, "wayland-0").delete() }
         runCatching { File(rt, "host-power.req").delete() }
+        runCatching { File(rt, "vram_ledger.shm").delete() }
+        runCatching { File(rt, "drirc").delete() }
+        runCatching { File(rt, "vk_layers").deleteRecursively() }
         runCatching { File(rt, ".presentd-build.lock").deleteRecursively() }
         runCatching { File(rt, ".shm-build.lock").deleteRecursively() }
         runCatching { File(rt, ".v4l2-build.lock").deleteRecursively() }
@@ -1632,5 +1757,6 @@ class EntropicSessionService : Service() {
         private const val MIN_AVAIL_RAM_MB = 650L
         private const val MAX_PHANTOM_SAFE_CHILDREN = 24
         private const val MAX_UNRESTRICTED_CHILDREN = 96
+        private const val SIGRTMIN_BALLOON = 36
     }
 }
