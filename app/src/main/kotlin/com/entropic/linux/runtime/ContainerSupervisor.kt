@@ -430,6 +430,9 @@ class ContainerSupervisor(private val context: Context) {
         binds += "${synth.procMemInfo.absolutePath}:/proc/meminfo"
         binds += "${synth.resolvConf.absolutePath}:/etc/resolv.conf"
         binds += "${sharedTmp.absolutePath}:/tmp"
+        if (isolatedHydrant && activePipe.requiresVirglDaemon && ladderResolver.virglSocketFile.exists()) {
+            binds += "${ladderResolver.virglSocketFile.absolutePath}:/tmp/entropic/.virgl_test"
+        }
         binds += "${scratchDir.absolutePath}:/var/tmp/entropic-cache"
         if (File("/sdcard").exists()) {
             binds += "/sdcard:/sdcard"

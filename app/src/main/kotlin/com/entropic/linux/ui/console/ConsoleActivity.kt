@@ -1355,6 +1355,10 @@ class ConsoleActivity : AppCompatActivity() {
 
     private fun confirmInstallWorkstationSuite(def: DistroDefinition) {
         if (deployInProgress) return
+        if (EntropicContracts.isDistroLive(this, def.id)) {
+            Toast.makeText(this, "Stop ${def.displayName} before installing Workstation Apps.", Toast.LENGTH_LONG).show()
+            return
+        }
         val browserNote = if (def.id.startsWith("ubuntu_")) {
             "Falkon (Chromium engine) + non-Snap Firefox (.deb)"
         } else {
@@ -1459,6 +1463,11 @@ class ConsoleActivity : AppCompatActivity() {
     }
 
     private fun confirmWipe(def: DistroDefinition) {
+        if (deployInProgress) return
+        if (EntropicContracts.isDistroLive(this, def.id)) {
+            Toast.makeText(this, "Stop ${def.displayName} before uninstalling it.", Toast.LENGTH_LONG).show()
+            return
+        }
         AlertDialog.Builder(this)
             .setTitle("Uninstall ${def.displayName}?")
             .setMessage("This removes ${def.displayName} from the app. Your photos, videos, and Downloads on the phone are not touched.")

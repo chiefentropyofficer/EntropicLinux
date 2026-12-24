@@ -71,6 +71,15 @@ class EntropicGlRenderer(
         bridge.setPaused(shouldPause)
     }
 
+    fun resetFrameGate() {
+        firstFrameReported = false
+        lastObservedSeq = 0L
+        if (attached) {
+            uiHandler.removeCallbacks(statsPoll)
+            uiHandler.postDelayed(statsPoll, 60L)
+        }
+    }
+
     fun resize(width: Int, height: Int, panelRefreshHz: Int = refreshHz) {
         refreshHz = panelRefreshHz.coerceIn(30, 240)
         bridge.resizeSurface(width, height, refreshHz)

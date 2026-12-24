@@ -6,6 +6,7 @@ distro_post_deploy_beautify() {
     [ "${ENTROPIC_GUI_TIER:-thin}" = "fat" ] || return 0
     printf '[HOOK:elementary_pantheon] Applying Pantheon 8.1 Fat GUI (class=%s)...\n' "${ENTROPIC_FAT_CLASS:-A}"
     export DEBIAN_FRONTEND=noninteractive
+    [ -z "$(ls -A /var/lib/apt/lists 2>/dev/null || true)" ] && apt-get update -y 2>/dev/null || true
     mkdir -p /etc/apt/keyrings /etc/apt/sources.list.d /etc/apt/preferences.d 2>/dev/null || true
 
     # Fetch Elementary Launchpad PPA signing key over HTTPS (no dirmngr needed in PRoot)

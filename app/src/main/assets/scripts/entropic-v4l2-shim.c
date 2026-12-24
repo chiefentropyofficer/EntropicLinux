@@ -78,13 +78,15 @@ static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 static VirtualVideoFd g_vfds[MAX_VFDS];
 
 static int (*real_open)(const char *, int, ...) = NULL;
+#ifdef __GLIBC__
 static int (*real_open64)(const char *, int, ...) = NULL;
-static int (*real_openat)(int, const char *, int, ...) = NULL;
 static int (*real_openat64)(int, const char *, int, ...) = NULL;
+static void *(*real_mmap64)(void *, size_t, int, int, int, off64_t) = NULL;
+#endif
+static int (*real_openat)(int, const char *, int, ...) = NULL;
 static int (*real_close)(int) = NULL;
 static int (*real_ioctl)(int, unsigned long, ...) = NULL;
 static void *(*real_mmap)(void *, size_t, int, int, int, off_t) = NULL;
-static void *(*real_mmap64)(void *, size_t, int, int, int, off64_t) = NULL;
 static int (*real_munmap)(void *, size_t) = NULL;
 static ssize_t (*real_read)(int, void *, size_t) = NULL;
 static int (*real_poll)(struct pollfd *, nfds_t, int) = NULL;
@@ -95,24 +97,32 @@ static int (*real_fstatat)(int, const char *, struct stat *, int) = NULL;
 static int (*real_dup)(int) = NULL;
 static int (*real_dup2)(int, int) = NULL;
 
+static pthread_once_t g_syms_once = PTHREAD_ONCE_INIT;
+
+static void resolve_syms_once(void) {
+    real_open     = dlsym(RTLD_NEXT, "open");
+#ifdef __GLIBC__
+    real_open64   = dlsym(RTLD_NEXT, "open64");
+    real_openat64 = dlsym(RTLD_NEXT, "openat64");
+    real_mmap64   = dlsym(RTLD_NEXT, "mmap64");
+#endif
+    real_openat   = dlsym(RTLD_NEXT, "openat");
+    real_close    = dlsym(RTLD_NEXT, "close");
+    real_ioctl    = dlsym(RTLD_NEXT, "ioctl");
+    real_mmap     = dlsym(RTLD_NEXT, "mmap");
+    real_munmap   = dlsym(RTLD_NEXT, "munmap");
+    real_read     = dlsym(RTLD_NEXT, "read");
+    real_poll     = dlsym(RTLD_NEXT, "poll");
+    real_stat     = dlsym(RTLD_NEXT, "stat");
+    real_lstat    = dlsym(RTLD_NEXT, "lstat");
+    real_fstat    = dlsym(RTLD_NEXT, "fstat");
+    real_fstatat  = dlsym(RTLD_NEXT, "fstatat");
+    real_dup      = dlsym(RTLD_NEXT, "dup");
+    real_dup2     = dlsym(RTLD_NEXT, "dup2");
+}
+
 static void resolve_syms(void) {
-    if (!real_open)     real_open     = dlsym(RTLD_NEXT, "open");
-    if (!real_open64)   real_open64   = dlsym(RTLD_NEXT, "open64");
-    if (!real_openat)   real_openat   = dlsym(RTLD_NEXT, "openat");
-    if (!real_openat64) real_openat64 = dlsym(RTLD_NEXT, "openat64");
-    if (!real_close)    real_close    = dlsym(RTLD_NEXT, "close");
-    if (!real_ioctl)    real_ioctl    = dlsym(RTLD_NEXT, "ioctl");
-    if (!real_mmap)     real_mmap     = dlsym(RTLD_NEXT, "mmap");
-    if (!real_mmap64)   real_mmap64   = dlsym(RTLD_NEXT, "mmap64");
-    if (!real_munmap)   real_munmap   = dlsym(RTLD_NEXT, "munmap");
-    if (!real_read)     real_read     = dlsym(RTLD_NEXT, "read");
-    if (!real_poll)     real_poll     = dlsym(RTLD_NEXT, "poll");
-    if (!real_stat)     real_stat     = dlsym(RTLD_NEXT, "stat");
-    if (!real_lstat)    real_lstat    = dlsym(RTLD_NEXT, "lstat");
-    if (!real_fstat)    real_fstat    = dlsym(RTLD_NEXT, "fstat");
-    if (!real_fstatat)  real_fstatat  = dlsym(RTLD_NEXT, "fstatat");
-    if (!real_dup)      real_dup      = dlsym(RTLD_NEXT, "dup");
-    if (!real_dup2)     real_dup2     = dlsym(RTLD_NEXT, "dup2");
+    pthread_once(&g_syms_once, resolve_syms_once);
 }
 
 static inline int is_video0_path(const char *p) {
@@ -214,6 +224,7 @@ int open(const char *pathname, int flags, ...) {
     return fd;
 }
 
+#ifdef __GLIBC__
 int open64(const char *pathname, int flags, ...) {
     resolve_syms();
     mode_t mode = 0;
@@ -229,6 +240,7 @@ int open64(const char *pathname, int flags, ...) {
     }
     return fd;
 }
+#endif
 
 int openat(int dirfd, const char *pathname, int flags, ...) {
     resolve_syms();
@@ -245,6 +257,7 @@ int openat(int dirfd, const char *pathname, int flags, ...) {
     return fd;
 }
 
+#ifdef __GLIBC__
 int openat64(int dirfd, const char *pathname, int flags, ...) {
     resolve_syms();
     mode_t mode = 0;
@@ -260,6 +273,7 @@ int openat64(int dirfd, const char *pathname, int flags, ...) {
     }
     return fd;
 }
+#endif
 
 int stat(const char *p, struct stat *st) {
     resolve_syms();
@@ -328,11 +342,11 @@ int dup2(int oldfd, int newfd) {
     return nfd;
 }
 
-static void *vfd_mmap(void *addr, size_t length, int prot, int flags, int fd, off64_t offset) {
+static void *vfd_mmap(void *addr, size_t length, int prot, int flags, int fd, int64_t offset) {
     (void)prot; (void)flags;
     pthread_mutex_lock(&g_lock);
     VirtualVideoFd *v = &g_vfds[fd];
-    uint32_t idx = (v->slot_stride > 0u) ? (uint32_t)(offset / (off64_t)v->slot_stride) : 0u;
+    uint32_t idx = (v->slot_stride > 0u) ? (uint32_t)(offset / (int64_t)v->slot_stride) : 0u;
     void *mem = real_mmap(addr, length, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (mem != MAP_FAILED && idx < MAX_BUFS) {
         v->buf_ptrs[idx] = mem;
@@ -344,16 +358,18 @@ static void *vfd_mmap(void *addr, size_t length, int prot, int flags, int fd, of
 
 void *mmap(void *addr, size_t length, int prot, int flags, int fd, off_t offset) {
     resolve_syms();
-    if (is_vfd(fd)) return vfd_mmap(addr, length, prot, flags, fd, (off64_t)offset);
+    if (is_vfd(fd)) return vfd_mmap(addr, length, prot, flags, fd, (int64_t)offset);
     return real_mmap(addr, length, prot, flags, fd, offset);
 }
 
+#ifdef __GLIBC__
 void *mmap64(void *addr, size_t length, int prot, int flags, int fd, off64_t offset) {
     resolve_syms();
-    if (is_vfd(fd)) return vfd_mmap(addr, length, prot, flags, fd, offset);
+    if (is_vfd(fd)) return vfd_mmap(addr, length, prot, flags, fd, (int64_t)offset);
     void *(*fn)(void *, size_t, int, int, int, off64_t) = real_mmap64 ? real_mmap64 : (void *(*)(void *, size_t, int, int, int, off64_t))real_mmap;
     return fn(addr, length, prot, flags, fd, offset);
 }
+#endif
 
 int munmap(void *addr, size_t length) {
     resolve_syms();
@@ -455,13 +471,18 @@ static void fill_v4l2_fmt(VirtualVideoFd *v, struct v4l2_format *fmt) {
     fmt->fmt.pix.priv = 0;
 }
 
+#ifdef __GLIBC__
 int ioctl(int fd, unsigned long request, ...) {
+#else
+int ioctl(int fd, int request, ...) {
+#endif
     resolve_syms();
     va_list ap; va_start(ap, request); void *arg = va_arg(ap, void *); va_end(ap);
-    if (!is_vfd(fd)) return real_ioctl(fd, request, arg);
+    unsigned long req = (unsigned long)request;
+    if (!is_vfd(fd)) return real_ioctl(fd, req, arg);
 
     VirtualVideoFd *v = &g_vfds[fd];
-    switch (request) {
+    switch (req) {
         case VIDIOC_QUERYCAP: {
             struct v4l2_capability *cap = (struct v4l2_capability *)arg;
             memset(cap, 0, sizeof(*cap));

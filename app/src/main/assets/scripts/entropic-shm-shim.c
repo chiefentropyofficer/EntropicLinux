@@ -62,14 +62,42 @@ typedef struct {
     int      shmid;
 } LocalAttach;
 
+#include <dlfcn.h>
+#include <stdarg.h>
+#include <stdatomic.h>
+#include <sys/ioctl.h>
+#include <sys/sysinfo.h>
+
 static pthread_mutex_t g_local_mtx = PTHREAD_MUTEX_INITIALIZER;
 static int             g_reg_fd    = -1;
 static ShmRegistry    *g_reg       = NULL;
 static LocalAttach     g_maps[MAX_LOCAL_MAPS];
 static pthread_once_t  g_fork_once = PTHREAD_ONCE_INIT;
 
+static pthread_once_t  g_syms_once = PTHREAD_ONCE_INIT;
+static int (*g_real_close)(int) = NULL;
+static int (*g_real_ioctl)(int, unsigned long, void *) = NULL;
+static int (*g_real_sysinfo)(struct sysinfo *) = NULL;
+
+static void resolve_shim_syms(void) {
+    g_real_close   = (int (*)(int))dlsym(RTLD_NEXT, "close");
+    g_real_ioctl   = (int (*)(int, unsigned long, void *))dlsym(RTLD_NEXT, "ioctl");
+    g_real_sysinfo = (int (*)(struct sysinfo *))dlsym(RTLD_NEXT, "sysinfo");
+}
+
+static int shim_raw_close(int fd) {
+    pthread_once(&g_syms_once, resolve_shim_syms);
+    if (g_real_close) return g_real_close(fd);
+    errno = ENOSYS;
+    return -1;
+}
+
+static void shim_reset_child_gpu_and_balloon(void);
+static void shim_ensure_balloon_worker(void);
+
 static void on_child_fork(void) {
     pthread_mutex_init(&g_local_mtx, NULL);
+    shim_reset_child_gpu_and_balloon();
 }
 
 static size_t align_page(size_t sz) {
@@ -97,14 +125,14 @@ static ShmRegistry *open_registry(void) {
     if (fstat(fd, &st) != 0 || (size_t)st.st_size < sizeof(ShmRegistry)) {
         if (ftruncate(fd, (off_t)sizeof(ShmRegistry)) != 0) {
             flock(fd, LOCK_UN);
-            close(fd);
+            shim_raw_close(fd);
             return NULL;
         }
     }
     void *m = mmap(NULL, sizeof(ShmRegistry), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
     if (m == MAP_FAILED) {
         flock(fd, LOCK_UN);
-        close(fd);
+        shim_raw_close(fd);
         return NULL;
     }
     ShmRegistry *reg = (ShmRegistry *)m;
@@ -133,7 +161,7 @@ static int pid_alive(int pid) {
     if (fd >= 0) {
         char buf[256];
         ssize_t n = read(fd, buf, sizeof(buf) - 1);
-        close(fd);
+        shim_raw_close(fd);
         if (n > 0) {
             buf[n] = '\0';
             char *rp = strrchr(buf, ')');
@@ -300,7 +328,7 @@ int shmget(key_t key, size_t size, int shmflg) {
     int sfd = open(path, O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0666);
     if (sfd < 0 || ftruncate(sfd, (off_t)alloc_sz) != 0) {
         int saved = errno ? errno : ENOMEM;
-        if (sfd >= 0) close(sfd);
+        if (sfd >= 0) shim_raw_close(sfd);
         unlink(path);
         flock(g_reg_fd, LOCK_UN);
         pthread_mutex_unlock(&g_local_mtx);
@@ -308,7 +336,7 @@ int shmget(key_t key, size_t size, int shmflg) {
         return -1;
     }
     chmod(path, 0666);
-    close(sfd);
+    shim_raw_close(sfd);
 
     time_t now = time(NULL);
     ShmSlot *slot = &reg->slots[free_idx];
@@ -328,6 +356,7 @@ int shmget(key_t key, size_t size, int shmflg) {
 
     flock(g_reg_fd, LOCK_UN);
     pthread_mutex_unlock(&g_local_mtx);
+    shim_ensure_balloon_worker();
     return shmid;
 }
 
@@ -382,7 +411,7 @@ void *shmat(int shmid, const void *shmaddr, int shmflg) {
         mflags |= MAP_FIXED;
     }
     void *addr = mmap(target, map_len, prot, mflags, sfd, 0);
-    close(sfd);
+    shim_raw_close(sfd);
     if (addr == MAP_FAILED) {
         int saved = errno ? errno : ENOMEM;
         flock(g_reg_fd, LOCK_UN);
@@ -534,10 +563,7 @@ int shmctl(int shmid, int cmd, struct shmid_ds *buf) {
     return rc;
 }
 
-/* ==================== PLATO'S CAVE UMA sysinfo() SPLIT & zRAM SELF-BALLOON ==================== */
-#include <dlfcn.h>
-#include <sys/sysinfo.h>
-
+/* ==================== PLATO'S CAVE UMA sysinfo() SPLIT & LAZY zRAM SELF-BALLOON ==================== */
 #ifndef MADV_PAGEOUT
 #define MADV_PAGEOUT 21
 #endif
@@ -576,7 +602,7 @@ static void entropic_balloon_self_vmas(void) {
             }
         }
     }
-    close(fd);
+    shim_raw_close(fd);
 }
 
 static void *entropic_balloon_thread(void *arg) {
@@ -598,6 +624,7 @@ static void entropic_sigrt_handler(int sig) {
 }
 
 static void entropic_init_balloon_worker(void) {
+    if (!getenv("ENTROPIC_DISPLAY_NUM")) return;
     if (pipe2(g_balloon_pipe, O_CLOEXEC | O_NONBLOCK) != 0) return;
     pthread_t th;
     pthread_attr_t attr;
@@ -610,26 +637,33 @@ static void entropic_init_balloon_worker(void) {
         sa.sa_handler = entropic_sigrt_handler;
         sa.sa_flags = SA_RESTART;
         sigaction(SIGURG, &sa, NULL);
+    } else {
+        shim_raw_close(g_balloon_pipe[0]);
+        shim_raw_close(g_balloon_pipe[1]);
+        g_balloon_pipe[0] = -1;
+        g_balloon_pipe[1] = -1;
     }
     pthread_attr_destroy(&attr);
 }
 
+static void shim_ensure_balloon_worker(void) {
+    pthread_once(&g_fork_once, register_atfork);
+    pthread_once(&g_balloon_once, entropic_init_balloon_worker);
+}
+
 __attribute__((constructor))
 static void entropic_shim_ctor(void) {
-    if (getenv("ENTROPIC_DISPLAY_NUM")) {
-        pthread_once(&g_balloon_once, entropic_init_balloon_worker);
-    }
+    /* Only register fork hook + resolve symbols; never spawn threads in short-lived shell utilities */
+    pthread_once(&g_fork_once, register_atfork);
 }
 
 int sysinfo(struct sysinfo *info) {
-    typedef int (*real_sysinfo_fn)(struct sysinfo *);
-    static real_sysinfo_fn real_fn = NULL;
-    if (!real_fn) real_fn = (real_sysinfo_fn)dlsym(RTLD_NEXT, "sysinfo");
-    if (!real_fn || !info) {
+    pthread_once(&g_syms_once, resolve_shim_syms);
+    if (!g_real_sysinfo || !info) {
         errno = ENOSYS;
         return -1;
     }
-    int rc = real_fn(info);
+    int rc = g_real_sysinfo(info);
     if (rc == 0) {
         const char *split = getenv("ENTROPIC_SPLIT_RAM_MB");
         if (split && split[0]) {
@@ -648,10 +682,6 @@ int sysinfo(struct sysinfo *info) {
 }
 
 /* ==================== RAW KGSL / DMA-HEAP ioctl() VRAM TRACKING (DEDUPED) ==================== */
-#include <stdarg.h>
-#include <stdatomic.h>
-#include <sys/ioctl.h>
-
 #define EVR_LEDGER_PATH  "/tmp/entropic/vram_ledger.shm"
 #define EVR_LEDGER_MAGIC 0x45565231u
 
@@ -726,17 +756,28 @@ static RawGpuRec       g_gpu_recs[MAX_RAW_GPU_TRACK];
 static DmaHeapFdRec    g_dmabuf_fds[MAX_RAW_GPU_TRACK];
 static ShimVramLedger *g_evr_ledger = NULL;
 
+static void shim_reset_child_gpu_and_balloon(void) {
+    /* Child after fork() must NOT inherit parent GPU allocations or parent balloon pipe FDs */
+    pthread_mutex_init(&g_gpu_mtx, NULL);
+    memset(g_gpu_recs, 0, sizeof(g_gpu_recs));
+    memset(g_dmabuf_fds, 0, sizeof(g_dmabuf_fds));
+    if (g_balloon_pipe[0] >= 0) { shim_raw_close(g_balloon_pipe[0]); g_balloon_pipe[0] = -1; }
+    if (g_balloon_pipe[1] >= 0) { shim_raw_close(g_balloon_pipe[1]); g_balloon_pipe[1] = -1; }
+    pthread_once_t fresh = PTHREAD_ONCE_INIT;
+    g_balloon_once = fresh;
+}
+
 static ShimVramLedger *shim_get_vram_ledger(void) {
     if (g_evr_ledger) return g_evr_ledger;
     int fd = open(EVR_LEDGER_PATH, O_RDWR | O_CLOEXEC);
     if (fd < 0) return NULL;
     struct stat st;
     if (fstat(fd, &st) != 0 || (size_t)st.st_size < sizeof(ShimVramLedger)) {
-        close(fd);
+        shim_raw_close(fd);
         return NULL;
     }
     void *m = mmap(NULL, sizeof(ShimVramLedger), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-    close(fd);
+    shim_raw_close(fd);
     if (m == MAP_FAILED) return NULL;
     ShimVramLedger *l = (ShimVramLedger *)m;
     if (l->magic != EVR_LEDGER_MAGIC) {
@@ -772,6 +813,7 @@ static int shim_is_inside_vk_alloc(void) {
 
 static void shim_gpu_record_alloc(unsigned int id, uint64_t sz) {
     if (sz == 0 || id == 0) return;
+    shim_ensure_balloon_worker();
     ShimVramLedger *l = shim_get_vram_ledger();
     if (!l) return;
     int stored = 0;
@@ -808,6 +850,7 @@ static void shim_gpu_record_free(unsigned int id) {
 
 static void shim_dmabuf_record_alloc(int fd, uint64_t sz) {
     if (fd < 0 || sz == 0) return;
+    shim_ensure_balloon_worker();
     ShimVramLedger *l = shim_get_vram_ledger();
     if (!l) return;
     int stored = 0;
@@ -862,18 +905,15 @@ static void entropic_shim_dtor(void) {
 }
 
 int close(int fd) {
-    static int (*real_close)(int) = NULL;
-    if (!real_close) {
-        real_close = (int (*)(int))dlsym(RTLD_NEXT, "close");
-    }
+    pthread_once(&g_syms_once, resolve_shim_syms);
     if (fd >= 0 && g_evr_ledger != NULL) {
         shim_dmabuf_record_close(fd);
     }
-    if (!real_close) {
+    if (!g_real_close) {
         errno = ENOSYS;
         return -1;
     }
-    return real_close(fd);
+    return g_real_close(fd);
 }
 
 #ifdef __GLIBC__
@@ -881,15 +921,12 @@ int ioctl(int fd, unsigned long request, ...) {
 #else
 int ioctl(int fd, int request, ...) {
 #endif
-    static int (*real_ioctl)(int, unsigned long, void *) = NULL;
-    if (!real_ioctl) {
-        real_ioctl = (int (*)(int, unsigned long, void *))dlsym(RTLD_NEXT, "ioctl");
-    }
+    pthread_once(&g_syms_once, resolve_shim_syms);
     va_list ap;
     va_start(ap, request);
     void *arg = va_arg(ap, void *);
     va_end(ap);
-    if (!real_ioctl) {
+    if (!g_real_ioctl) {
         errno = ENOSYS;
         return -1;
     }
@@ -918,7 +955,7 @@ int ioctl(int fd, int request, ...) {
         }
     }
 
-    int rc = real_ioctl(fd, req, arg);
+    int rc = g_real_ioctl(fd, req, arg);
     if (rc == 0 && !dedup && arg != NULL) {
         if (req == ENT_IOCTL_KGSL_GPUMEM_ALLOC_ID) {
             struct ent_kgsl_gpumem_alloc_id *a = (struct ent_kgsl_gpumem_alloc_id *)arg;

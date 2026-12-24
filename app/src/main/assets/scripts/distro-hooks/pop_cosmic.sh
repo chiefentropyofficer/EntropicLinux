@@ -5,6 +5,7 @@ distro_post_deploy_beautify() {
     [ "${ENTROPIC_GUI_TIER:-thin}" = "fat" ] || return 0
     printf '[HOOK:pop_cosmic] Applying Pop!_OS / COSMIC Fat GUI (class=%s)...\n' "${ENTROPIC_FAT_CLASS:-A}"
     export DEBIAN_FRONTEND=noninteractive
+    [ -z "$(ls -A /var/lib/apt/lists 2>/dev/null || true)" ] && apt-get update -y 2>/dev/null || true
     apt-get -o Dpkg::Options::=--force-unsafe-io install -y --no-install-recommends \
         yaru-theme-gtk yaru-theme-icon papirus-icon-theme plank xfce4-whiskermenu-plugin fonts-firacode 2>/dev/null || true
     _UHOME="/home/${ENTROPIC_USER:-entropic}"

@@ -5,6 +5,7 @@ distro_post_deploy_beautify() {
     [ "${ENTROPIC_GUI_TIER:-thin}" = "fat" ] || return 0
     printf '[HOOK:parrot_arm64] Applying Parrot Dark/Cyan MATE Fat GUI...\n'
     export DEBIAN_FRONTEND=noninteractive
+    [ -z "$(ls -A /var/lib/apt/lists 2>/dev/null || true)" ] && apt-get update -y 2>/dev/null || true
     apt-get -o Dpkg::Options::=--force-unsafe-io install -y --no-install-recommends \
         arc-theme papirus-icon-theme plank mate-themes fonts-jetbrains-mono 2>/dev/null || true
     _UHOME="/home/${ENTROPIC_USER:-entropic}"

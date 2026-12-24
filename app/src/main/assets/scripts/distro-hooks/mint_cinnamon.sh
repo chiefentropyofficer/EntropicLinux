@@ -5,6 +5,7 @@ distro_post_deploy_beautify() {
     [ "${ENTROPIC_GUI_TIER:-thin}" = "fat" ] || return 0
     printf '[HOOK:mint_cinnamon] Applying Mint / LMDE Fat GUI (class=%s)...\n' "${ENTROPIC_FAT_CLASS:-A}"
     export DEBIAN_FRONTEND=noninteractive
+    [ -z "$(ls -A /var/lib/apt/lists 2>/dev/null || true)" ] && apt-get update -y 2>/dev/null || true
     apt-get -o Dpkg::Options::=--force-unsafe-io install -y --no-install-recommends \
         arc-theme papirus-icon-theme xfce4-whiskermenu-plugin plank fonts-ubuntu 2>/dev/null || true
     if [ "${ENTROPIC_FAT_CLASS:-A}" = "B" ] && [ "${ENTROPIC_GUI_WM_SAFE:-1}" = "0" ]; then

@@ -191,6 +191,21 @@ static InstDispatch g_inst_tbl[MAX_DISPATCH_SLOTS];
 static DevDispatch  g_dev_tbl[MAX_DISPATCH_SLOTS];
 static TrackedAlloc *g_allocs = NULL;
 static size_t        g_alloc_cap = 0;
+static pthread_once_t g_vk_fork_once = PTHREAD_ONCE_INIT;
+
+static void vk_layer_on_child_fork(void) {
+    /* Child process does NOT own parent Vulkan allocations; clear tables without touching ledger */
+    pthread_mutex_init(&g_mtx, NULL);
+    memset(g_inst_tbl, 0, sizeof(g_inst_tbl));
+    memset(g_dev_tbl, 0, sizeof(g_dev_tbl));
+    g_allocs = NULL;
+    g_alloc_cap = 0;
+    entropic_in_vk_alloc = 0;
+}
+
+static void vk_layer_register_atfork(void) {
+    pthread_atfork(NULL, NULL, vk_layer_on_child_fork);
+}
 
 static void *vk_dispatch_key(void *obj) {
     return obj ? *(void **)obj : NULL;
@@ -234,6 +249,7 @@ static void sub_vk_live_bytes(EntropicVramLedger *l, uint64_t freed) {
 }
 
 static EntropicVramLedger *get_ledger(void) {
+    pthread_once(&g_vk_fork_once, vk_layer_register_atfork);
     if (g_ledger) return g_ledger;
     const char *env_mb = getenv("ENTROPIC_VRAM_MB");
     if (env_mb && env_mb[0]) {

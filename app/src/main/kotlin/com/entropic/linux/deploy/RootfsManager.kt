@@ -665,6 +665,10 @@ class RootfsManager(
             fi
             if [ "${'$'}TIER" = "fat" ]; then
                 printf '\n[ENTROPIC:STAGE 1/2] Applying Fat GUI beautification (%s, class=%s)\n' "${'$'}{ENTROPIC_DISTRO_ID:-unknown}" "${'$'}{ENTROPIC_FAT_CLASS:-A}"
+                if command -v apt-get >/dev/null 2>&1; then
+                    export DEBIAN_FRONTEND=noninteractive
+                    apt-get update -y 2>/dev/null || true
+                fi
                 if [ -f /tmp/entropic/distro-hook.sh ]; then
                     . /tmp/entropic/distro-hook.sh || true
                     if command -v distro_post_deploy_beautify >/dev/null 2>&1; then

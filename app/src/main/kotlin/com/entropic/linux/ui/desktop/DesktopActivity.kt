@@ -434,6 +434,7 @@ class DesktopActivity : AppCompatActivity() {
                 dlg.dismiss()
                 holdingFatalRecoveryPopup = false
                 liveFramesReceived = false
+                glRenderer.resetFrameGate()
                 currentPhase = EntropicSessionService.PHASE_BOOTING
                 launchRequestedAtMs = android.os.SystemClock.elapsedRealtime()
                 displayBridge.setTargetDistro(distroId)
@@ -646,6 +647,7 @@ class DesktopActivity : AppCompatActivity() {
             activeLaunchMode = newMode
             liveFramesReceived = false
             lastFrameSeq = 0L
+            glRenderer.resetFrameGate()
             currentPhase = EntropicSessionService.PHASE_BOOTING
             glRenderer.setPaused(false)
             pausedOverlay?.visibility = View.GONE
@@ -1503,6 +1505,7 @@ class DesktopActivity : AppCompatActivity() {
         shuttingDownThisDistro = false
         liveFramesReceived = false
         lastFrameSeq = 0L
+        glRenderer.resetFrameGate()
         currentPhase = EntropicSessionService.PHASE_BOOTING
         glRenderer.setPaused(false)
         pausedOverlay?.visibility = View.GONE
