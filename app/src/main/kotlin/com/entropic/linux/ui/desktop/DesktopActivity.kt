@@ -18,6 +18,7 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.PixelFormat
 import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
 import android.hardware.display.DisplayManager
 import android.os.Build
 import android.os.Bundle
@@ -65,6 +66,7 @@ import com.entropic.linux.runtime.HardwareProbe
 import com.entropic.linux.runtime.HostRadioBridge
 import com.entropic.linux.runtime.InteractionSettings
 import com.entropic.linux.runtime.InteractionStore
+import com.entropic.linux.runtime.setAdaptiveMenuTrigger
 import com.entropic.linux.runtime.TouchControlMode
 import com.entropic.linux.runtime.X11KeyTranslator
 import com.entropic.linux.ui.console.ConsoleActivity
@@ -81,11 +83,16 @@ class DesktopActivity : AppCompatActivity() {
     private lateinit var tvFallbackDetail: TextView
     private lateinit var hudTriggerZone: View
     private lateinit var desktopHudBar: LinearLayout
+    private lateinit var desktopHudPrimaryRow: LinearLayout
+    private lateinit var desktopHudSecondaryScroll: View
+    private lateinit var desktopHudSecondaryRow: LinearLayout
     private lateinit var tvHudDistro: TextView
     private lateinit var btnHudDpiCycle: Button
     private lateinit var btnHudSafeReboot: Button
     private lateinit var btnHudConsole: Button
     private lateinit var btnHudShutdown: Button
+    private var hudNodesStrip: LinearLayout? = null
+    private var lastClipOutSeenMs: Long = 0L
 
     private lateinit var prefs: PrefsStore
     private lateinit var catalog: DistroCatalog
@@ -204,6 +211,9 @@ class DesktopActivity : AppCompatActivity() {
         tvFallbackDetail = findViewById(R.id.tvFallbackDetail)
         hudTriggerZone = findViewById(R.id.hudTriggerZone)
         desktopHudBar = findViewById(R.id.desktopHudBar)
+        desktopHudPrimaryRow = findViewById(R.id.desktopHudPrimaryRow)
+        desktopHudSecondaryScroll = findViewById(R.id.desktopHudSecondaryScroll)
+        desktopHudSecondaryRow = findViewById(R.id.desktopHudSecondaryRow)
         tvHudDistro = findViewById(R.id.tvHudDistro)
         btnHudDpiCycle = findViewById(R.id.btnHudDpiCycle)
         btnHudSafeReboot = findViewById(R.id.btnHudSafeReboot)
@@ -522,7 +532,7 @@ class DesktopActivity : AppCompatActivity() {
         super.onResume()
         interaction = InteractionStore.load(this)
         pointerEngine.settings = interaction
-        btnHudInput?.text = "Input: ${interaction.touchMode.label}"
+        btnHudInput?.text = if (interaction.touchMode == TouchControlMode.TRACKPAD) "Pad" else "Touch"
         btnHudCam?.text = formatCamLabel(interaction.cameraLens)
         updateTaskDescription()
         registerSessionReceiverIfNeeded()
@@ -744,6 +754,7 @@ class DesktopActivity : AppCompatActivity() {
                 pointerEngine.handleTouchEvent(ev)
             }
             setOnGenericMotionListener { _, ev -> pointerEngine.handleGenericMotion(ev) }
+            setOnContextClickListener { true }
         }
         surfaceView = sv
         desktopSurfaceHost.addView(
@@ -1145,7 +1156,7 @@ class DesktopActivity : AppCompatActivity() {
         interaction = next
         pointerEngine.settings = next
         InteractionStore.save(this, next)
-        btnHudInput?.text = "Input: ${next.touchMode.label}"
+        btnHudInput?.text = if (next.touchMode == TouchControlMode.TRACKPAD) "Pad" else "Touch"
         btnHudCam?.text = formatCamLabel(next.cameraLens)
     }
 
@@ -1196,8 +1207,7 @@ class DesktopActivity : AppCompatActivity() {
         }
         val name = displayDistroName()
         btnHudDpiCycle.text = "DPI: ${cfg.displayDpi}"
-        val liveCount = readAllLiveNodes().size
-        btnHudNodes?.text = if (liveCount > 1) "Nodes ($liveCount)" else "Nodes"
+        refreshHudNodeChips()
 
         if (activeLaunchMode == LaunchMode.HEADLESS_WEB) {
             probeLocalWebEndpoints()
@@ -1207,7 +1217,7 @@ class DesktopActivity : AppCompatActivity() {
                 tvFallbackDetail.text = buildString {
                     appendLine("Zero-X11 Browser Floor (Chromium Skia/Vulkan WebView)")
                     appendLine("Probing http://127.0.0.1:8080 (code-server) and :7681 (ttyd)...")
-                    appendLine("Double-tap top center for toolbar.")
+                    appendLine("Tap the top-right bezel notch for toolbar.")
                 }.trimEnd()
             }
             return
@@ -1334,51 +1344,166 @@ class DesktopActivity : AppCompatActivity() {
         Toast.makeText(this, "Switching to ${displayDistroName()}...", Toast.LENGTH_SHORT).show()
     }
 
+    private fun flatHudDrawable(fillHex: String, strokeHex: String = "#233042", radiusDp: Int = 6): GradientDrawable {
+        val d = resources.displayMetrics.density
+        return GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = radiusDp * d
+            setColor(Color.parseColor(fillHex))
+            setStroke((1 * d).toInt().coerceAtLeast(1), Color.parseColor(strokeHex))
+        }
+    }
+
+    private fun smartSyncClipboard() {
+        val outFile = displayBridge.clipboardOutFile
+        val outMod = if (outFile.isFile) outFile.lastModified() else 0L
+        if (outMod > lastClipOutSeenMs && outFile.length() > 0L) {
+            lastClipOutSeenMs = outMod
+            pullLinuxClipboardToAndroid()
+        } else {
+            pushAndroidClipboardToLinux(showToast = true)
+        }
+    }
+
+    private fun togglePrimaryTouchMode() {
+        val nextMode = if (interaction.touchMode == TouchControlMode.TRACKPAD) {
+            TouchControlMode.DIRECT_TOUCH
+        } else {
+            TouchControlMode.TRACKPAD
+        }
+        interaction = interaction.copy(touchMode = nextMode)
+        InteractionStore.save(this, interaction)
+        pointerEngine.settings = interaction
+        btnHudInput?.text = if (nextMode == TouchControlMode.TRACKPAD) "Pad" else "Touch"
+        Toast.makeText(this, "Input: ${nextMode.label} (Right-click / Hold for all modes)", Toast.LENGTH_SHORT).show()
+    }
+
+    private fun refreshHudNodeChips() {
+        val strip = hudNodesStrip ?: return
+        strip.removeAllViews()
+        val d = resources.displayMetrics.density
+        val liveMap = readAllLiveNodes()
+        val ordered = liveMap.values.sortedByDescending { it.optString("distro_id") == distroId }
+        val shown = ordered.take(2)
+        shown.forEach { node ->
+            val id = node.optString("distro_id")
+            val def = catalog.findById(id)
+            val fullName = def?.let { prefs.getDistroConfig(it.id, it.defaultDe).customLabel.ifBlank { it.displayName } }
+                ?: node.optString("distro_name", id)
+            val shortName = fullName.substringBefore(" ").take(9)
+            val isActive = (id == distroId && node.optString("phase") != EntropicSessionService.PHASE_PAUSED)
+            val fill = if (isActive) "#132934" else "#18212E"
+            val stroke = if (isActive) "#00E5FF" else "#F59E0B"
+            val txt = if (isActive) "#00E5FF" else "#F59E0B"
+            strip.addView(Button(this).apply {
+                text = "${if (isActive) "●" else "◐"} $shortName"
+                textSize = 11f
+                isAllCaps = false
+                minWidth = 0
+                minimumWidth = 0
+                setTextColor(Color.parseColor(txt))
+                background = flatHudDrawable(fill, stroke, 6)
+                setPadding((9 * d).toInt(), 0, (9 * d).toInt(), 0)
+                setOnClickListener {
+                    toggleHud(forceHide = true)
+                    if (id == distroId) {
+                        if (currentPhase == EntropicSessionService.PHASE_PAUSED) sendResume()
+                    } else {
+                        switchToHydrantInPlace(id)
+                    }
+                }
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, (32 * d).toInt()).apply {
+                    marginEnd = (5 * d).toInt()
+                }
+            })
+        }
+        val extraCount = (liveMap.size - shown.size).coerceAtLeast(0)
+        val plusBtn = Button(this).apply {
+            text = if (extraCount > 0) "+$extraCount" else "+"
+            textSize = 11f
+            isAllCaps = false
+            minWidth = 0
+            minimumWidth = 0
+            setTextColor(Color.parseColor("#8B9BB0"))
+            background = flatHudDrawable("#111720", "#233042", 6)
+            setPadding((9 * d).toInt(), 0, (9 * d).toInt(), 0)
+            setOnClickListener { openNodeSwitcherDialog() }
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, (32 * d).toInt()).apply {
+                marginEnd = (6 * d).toInt()
+            }
+        }
+        strip.addView(plusBtn)
+        btnHudNodes = plusBtn
+    }
+
     private fun setupHudControls() {
         val d = resources.displayMetrics.density
-        fun makeHudBtn(label: String, colorHex: String, onClick: () -> Unit): Button = Button(this).apply {
+        desktopHudBar.background = flatHudDrawable("#090D12", "#233042", 8)
+        btnHudDpiCycle.background = flatHudDrawable("#111720", "#233042", 6)
+        btnHudSafeReboot.background = flatHudDrawable("#111720", "#F59E0B", 6)
+        btnHudConsole.background = flatHudDrawable("#111720", "#233042", 6)
+        btnHudShutdown.background = flatHudDrawable("#2A1218", "#EF4444", 6)
+
+        fun makeHudBtn(label: String, colorHex: String, strokeHex: String = "#233042", onClick: () -> Unit): Button = Button(this).apply {
             text = label
             textSize = 11f
             isAllCaps = false
             minWidth = 0
             minimumWidth = 0
             setTextColor(Color.parseColor(colorHex))
-            setBackgroundColor(Color.parseColor("#1B2430"))
-            setPadding((10 * d).toInt(), (2 * d).toInt(), (10 * d).toInt(), (2 * d).toInt())
+            background = flatHudDrawable("#111720", strokeHex, 6)
+            setPadding((10 * d).toInt(), 0, (10 * d).toInt(), 0)
             setOnClickListener { onClick() }
         }
-        val hudLp = { LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, (34 * d).toInt()).apply { marginEnd = (6 * d).toInt() } }
+        val hudLp = { LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, (32 * d).toInt()).apply { marginEnd = (5 * d).toInt() } }
 
-        val nodesBtn = makeHudBtn("Nodes", "#00E5FF") { openNodeSwitcherDialog() }
-        desktopHudBar.addView(nodesBtn, 1, hudLp())
-        btnHudNodes = nodesBtn
+        // Tier 1: Direct inline live hydrant chips + 1-tap hotkeys (KB, Pad/Touch, Smart Clip, Suspend, More)
+        desktopHudPrimaryRow.removeAllViews()
+        val nodesStrip = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        hudNodesStrip = nodesStrip
+        desktopHudPrimaryRow.addView(nodesStrip)
+        refreshHudNodeChips()
 
-        val inBtn = makeHudBtn("Input: ${interaction.touchMode.label}", "#8CEBFF") { openInteractionDialog() }
-        desktopHudBar.addView(inBtn, 2, hudLp())
-        btnHudInput = inBtn
-
-        val kbBtn = makeHudBtn("KB", "#DCE8F5") { toggleHud(forceHide = true); toggleSoftKeyboard() }
-        desktopHudBar.addView(kbBtn, 3, hudLp())
+        val kbBtn = makeHudBtn("KB", "#F1F5F9") { toggleHud(forceHide = true); toggleSoftKeyboard() }
+        desktopHudPrimaryRow.addView(kbBtn, hudLp())
         btnHudKb = kbBtn
 
-        val clipBtn = makeHudBtn("Clip", "#A7F3D0") { openClipboardDialog() }
-        desktopHudBar.addView(clipBtn, 4, hudLp())
+        val inLabel = if (interaction.touchMode == TouchControlMode.TRACKPAD) "Pad" else "Touch"
+        val inBtn = makeHudBtn(inLabel, "#00E5FF") { togglePrimaryTouchMode() }.apply {
+            setAdaptiveMenuTrigger { openInteractionDialog() }
+        }
+        desktopHudPrimaryRow.addView(inBtn, hudLp())
+        btnHudInput = inBtn
 
-        val camBtn = makeHudBtn(formatCamLabel(interaction.cameraLens), "#7CE8FF") { cycleCameraLens() }
-        desktopHudBar.addView(camBtn, 5, hudLp())
-        btnHudCam = camBtn
+        val clipBtn = makeHudBtn("Clip ⇄", "#10B981") { toggleHud(forceHide = true); smartSyncClipboard() }.apply {
+            setAdaptiveMenuTrigger { openClipboardDialog() }
+        }
+        desktopHudPrimaryRow.addView(clipBtn, hudLp())
 
-        val pauseBtn = makeHudBtn("Suspend", "#FBBF24") {
+        val pauseBtn = makeHudBtn("Suspend", "#F59E0B", "#F59E0B") {
             if (currentPhase == EntropicSessionService.PHASE_PAUSED) sendResume() else sendPause()
         }
-        val shutdownIdx = desktopHudBar.indexOfChild(btnHudShutdown).coerceAtLeast(0)
-        desktopHudBar.addView(pauseBtn, shutdownIdx, hudLp())
+        desktopHudPrimaryRow.addView(pauseBtn, hudLp())
         btnHudPause = pauseBtn
 
+        val moreBtn = makeHudBtn("⋯", "#8B9BB0") {
+            desktopHudSecondaryScroll.visibility =
+                if (desktopHudSecondaryScroll.visibility == View.VISIBLE) View.GONE else View.VISIBLE
+        }
+        desktopHudPrimaryRow.addView(moreBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, (32 * d).toInt()))
+
+        // Tier 2: Secondary controls (Cam inserted before DPI; Shutdown isolated on the right)
+        val camBtn = makeHudBtn(formatCamLabel(interaction.cameraLens), "#8B9BB0") { cycleCameraLens() }
+        val dpiIdx = desktopHudSecondaryRow.indexOfChild(btnHudDpiCycle).coerceAtLeast(1)
+        desktopHudSecondaryRow.addView(camBtn, dpiIdx, hudLp())
+        btnHudCam = camBtn
+
+        // 1-tap bezel notch toggles HUD immediately (zero secret double-tap)
         hudTriggerZone.setOnClickListener {
-            val now = System.currentTimeMillis()
-            if (now - lastTriggerTapMs < 450L) toggleHud()
-            lastTriggerTapMs = now
+            toggleHud()
         }
         tvHudDistro.setOnClickListener {
             if (activeLaunchMode == LaunchMode.HEADLESS_WEB) {
@@ -1436,7 +1561,13 @@ class DesktopActivity : AppCompatActivity() {
     }
 
     private fun toggleHud(forceHide: Boolean = false) {
-        desktopHudBar.visibility = if (forceHide || desktopHudBar.visibility == View.VISIBLE) View.GONE else View.VISIBLE
+        val show = !forceHide && desktopHudBar.visibility != View.VISIBLE
+        desktopHudBar.visibility = if (show) View.VISIBLE else View.GONE
+        if (show) {
+            refreshHudNodeChips()
+        } else {
+            desktopHudSecondaryScroll.visibility = View.GONE
+        }
     }
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {

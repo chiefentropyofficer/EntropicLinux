@@ -75,8 +75,10 @@ class EntropicPointerEngine(
 
     fun handleTouchEvent(ev: MotionEvent): Boolean {
         val isMouse = (ev.source and InputDevice.SOURCE_MOUSE) == InputDevice.SOURCE_MOUSE ||
-            ev.getToolType(0) == MotionEvent.TOOL_TYPE_MOUSE
+            (ev.pointerCount > 0 && ev.getToolType(0) == MotionEvent.TOOL_TYPE_MOUSE)
         if (isMouse) {
+            // Hardware mouse: never allow Android touch long-press menu emulation; right-click is native Button 3.
+            cancelLongPress()
             val (fx, fy) = callbacks.mapViewToFb(ev.x, ev.y)
             callbacks.onCursorMove(fx, fy)
             syncHardwareMouseButtons(ev.buttonState)
@@ -123,6 +125,13 @@ class EntropicPointerEngine(
         callbacks.onCursorMove(fx, fy)
         when (ev.actionMasked) {
             MotionEvent.ACTION_HOVER_MOVE -> return true
+            MotionEvent.ACTION_BUTTON_PRESS, MotionEvent.ACTION_BUTTON_RELEASE -> {
+                // Consume hardware mouse button presses/releases here (idempotent via buttonState XOR)
+                // so Android/One UI NEVER converts an unconsumed BUTTON_SECONDARY right-click into System Back.
+                cancelLongPress()
+                syncHardwareMouseButtons(ev.buttonState)
+                return true
+            }
             MotionEvent.ACTION_SCROLL -> {
                 val v = ev.getAxisValue(MotionEvent.AXIS_VSCROLL)
                 if (v > 0f) pulseButton(4) else if (v < 0f) pulseButton(5)

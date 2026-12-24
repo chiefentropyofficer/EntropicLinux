@@ -40,6 +40,7 @@ import com.entropic.linux.deploy.AliasManager
 import com.entropic.linux.runtime.EntropicSessionService
 import com.entropic.linux.runtime.HardwareProbe
 import com.entropic.linux.runtime.InteractionStore
+import com.entropic.linux.runtime.setAdaptiveMenuTrigger
 import com.entropic.linux.ui.console.ConsoleActivity
 import com.entropic.linux.ui.console.DistroIconCustomizer
 import com.entropic.linux.ui.desktop.DesktopActivity
@@ -393,114 +394,72 @@ class LandingActivity : AppCompatActivity() {
         renderLiveSessionBar(liveHydrants)
 
         bodyHost.removeAllViews()
-        val isLandscape = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
         val distrosSection = buildInstalledDistrosSection(liveHydrants)
-        val padsSection = buildControlPadsSection()
-
-        if (isLandscape) {
-            val split = LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        bodyHost.addView(
+            distrosSection,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = dp(16)
             }
-            split.addView(distrosSection, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.05f).apply { marginEnd = dp(16) })
-            split.addView(padsSection, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-            bodyHost.addView(split)
-        } else {
-            bodyHost.addView(distrosSection, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(18) })
-            bodyHost.addView(padsSection, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
-        }
+        )
+        bodyHost.addView(
+            buildFlatUtilityBar(),
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        )
     }
 
     private fun renderLiveSessionBar(liveHydrants: List<LiveHydrantInfo>) {
         sessionBarHost.removeAllViews()
-        if (liveHydrants.isEmpty()) return
+        if (liveHydrants.size < 2) return
 
-        liveHydrants.forEachIndexed { idx, node ->
-            val def = catalog.findById(node.distroId)
-            val label = def?.let { prefs.getDistroConfig(it.id, it.defaultDe).customLabel.ifBlank { it.displayName } }
-                ?: node.distroName
-            val isPaused = (node.phase == EntropicSessionService.PHASE_PAUSED)
-            val isAttachedRunning = node.attached && !isPaused
-
-            val pill = LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-                background = cardDrawable(
-                    if (isAttachedRunning) "#0D2229" else "#1F1910",
-                    if (isAttachedRunning) "#00E5FF" else "#F59E0B",
-                    16
-                )
-                setPadding(dp(14), dp(9), dp(12), dp(9))
-                layoutParams = LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT,
-                    ViewGroup.LayoutParams.WRAP_CONTENT
-                ).apply { if (idx > 0) topMargin = dp(6) }
-            }
-            val resTag = if (node.pidCount > 0) " • ${node.pidCount}p/${node.rssMb}MB" else ""
-            val badgeText = when {
-                node.phase == EntropicSessionService.PHASE_STOPPING -> "Stopping"
-                isAttachedRunning -> "Active ${node.display}$resTag"
-                else -> "Suspended ${node.display}$resTag"
-            }
-            pill.addView(TextView(this).apply {
-                text = "${if (isAttachedRunning) "●" else "◐"} $label • $badgeText"
-                textSize = 12.5f
-                setTypeface(null, Typeface.BOLD)
-                setTextColor(Color.parseColor(if (isAttachedRunning) "#7CE8FF" else "#FBBF24"))
-                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-            })
-            pill.addView(miniBtn(if (isAttachedRunning) "Open" else "Continue", "#00E5FF", "#080C12") {
-                if (def != null) launchDistroDirect(def) else openDesktopWindow(node.distroId)
-            })
-            if (isAttachedRunning) {
-                pill.addView(miniBtn("Suspend", "#1E293B", "#FBBF24") {
-                    startService(Intent(this, EntropicSessionService::class.java).apply {
-                        action = EntropicContracts.ACTION_SUSPEND_NODE
-                        putExtra(EntropicContracts.EXTRA_DISTRO_ID, node.distroId)
-                        putExtra(EntropicSessionService.EXTRA_EXPLICIT_SUSPEND, true)
-                    })
-                })
-            }
-            pill.addView(miniBtn("Stop", "#3B151E", "#FB7185") {
-                startService(Intent(this, EntropicSessionService::class.java).apply {
-                    action = EntropicContracts.ACTION_GRACEFUL_SHUTDOWN
-                    putExtra(EntropicContracts.EXTRA_DISTRO_ID, node.distroId)
-                })
-                Toast.makeText(this, "Stopping $label safely...", Toast.LENGTH_SHORT).show()
-            })
-            sessionBarHost.addView(pill)
+        val bar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = cardDrawable("#111720", "#233042", 8)
+            setPadding(dp(12), dp(7), dp(10), dp(7))
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
         }
-
-        if (liveHydrants.size > 1) {
-            val footer = LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.END
-                setPadding(0, dp(6), 0, 0)
-            }
-            footer.addView(miniBtn("Stop All ${liveHydrants.size} Nodes", "#3B151E", "#FB7185") {
-                startService(Intent(this, EntropicSessionService::class.java).apply {
-                    action = EntropicContracts.ACTION_SHUTDOWN_ALL
-                })
-                Toast.makeText(this, "Stopping all Linux nodes safely...", Toast.LENGTH_SHORT).show()
+        val totalPids = liveHydrants.sumOf { it.pidCount }
+        val totalMb = liveHydrants.sumOf { it.rssMb }
+        val statsText = if (totalPids > 0) " • ${totalPids}p / ${totalMb}MB" else ""
+        bar.addView(TextView(this).apply {
+            text = "${liveHydrants.size} LIVE NODES$statsText"
+            textSize = 11f
+            setTypeface(Typeface.MONOSPACE, Typeface.BOLD)
+            setTextColor(Color.parseColor("#8B9BB0"))
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        })
+        bar.addView(miniBtn("Stop All", "#2A1218", "#EF4444") {
+            startService(Intent(this, EntropicSessionService::class.java).apply {
+                action = EntropicContracts.ACTION_SHUTDOWN_ALL
             })
-            sessionBarHost.addView(footer)
-        }
+            Toast.makeText(this, "Stopping all Linux nodes safely...", Toast.LENGTH_SHORT).show()
+        })
+        sessionBarHost.addView(bar)
     }
 
     private fun buildInstalledDistrosSection(liveHydrants: List<LiveHydrantInfo>): LinearLayout {
         val section = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER_HORIZONTAL
         }
-        section.addView(TextView(this).apply {
-            text = "INSTALLED SYSTEMS"
-            textSize = 11.5f
-            setTypeface(null, Typeface.BOLD)
-            setTextColor(Color.parseColor("#64748B"))
-            gravity = Gravity.CENTER
-            setPadding(0, 0, 0, dp(10))
+        val headerRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, 0, 0, dp(8))
+        }
+        headerRow.addView(TextView(this).apply {
+            text = "SYSTEMS"
+            textSize = 11f
+            setTypeface(Typeface.MONOSPACE, Typeface.BOLD)
+            setTextColor(Color.parseColor("#55657A"))
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         })
+        headerRow.addView(TextView(this).apply {
+            text = "Tap: Open  •  Right-Click / Hold: Menu"
+            textSize = 10.5f
+            typeface = Typeface.MONOSPACE
+            setTextColor(Color.parseColor("#55657A"))
+        })
+        section.addView(headerRow)
 
         val installed = catalog.allDistros().filter { def ->
             val cfg = prefs.getDistroConfig(def.id, def.defaultDe)
@@ -511,43 +470,110 @@ class LandingActivity : AppCompatActivity() {
             val emptyCard = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
                 gravity = Gravity.CENTER
-                background = cardDrawable("#111824", "#1E2D42", 18)
+                background = cardDrawable("#111720", "#233042", 8)
                 setPadding(dp(20), dp(22), dp(20), dp(22))
                 layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
                 setOnClickListener { openConsole("DISTROS") }
             }
             emptyCard.addView(TextView(this).apply {
-                text = "No Linux System Installed Yet"
-                textSize = 15f; setTypeface(null, Typeface.BOLD); setTextColor(Color.parseColor("#F8FAFC")); gravity = Gravity.CENTER
+                text = "No Linux System Installed"
+                textSize = 14.5f; setTypeface(null, Typeface.BOLD); setTextColor(Color.parseColor("#F1F5F9")); gravity = Gravity.CENTER
             })
             emptyCard.addView(TextView(this).apply {
-                text = "Tap here or open Distros below to install Devuan 6 or Debian 13."
-                textSize = 12.5f; setTextColor(Color.parseColor("#94A3B8")); gravity = Gravity.CENTER; setPadding(0, dp(4), 0, 0)
+                text = "Tap to open Systems and deploy Devuan, Debian, Ubuntu, or Kali."
+                textSize = 12f; setTextColor(Color.parseColor("#8B9BB0")); gravity = Gravity.CENTER; setPadding(0, dp(4), 0, 0)
             })
             section.addView(emptyCard)
             return section
         }
 
         val hydrantMap = liveHydrants.associateBy { it.distroId }
+        val cols = if (resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE) 3 else 2
         var i = 0
         while (i < installed.size) {
             val row = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_HORIZONTAL
-                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(10) }
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    bottomMargin = dp(8)
+                }
             }
-            val first = installed[i]
-            row.addView(buildDistroTile(first, hydrantMap[first.id]),
-                LinearLayout.LayoutParams(dp(152), ViewGroup.LayoutParams.WRAP_CONTENT).apply { if (i + 1 < installed.size) marginEnd = dp(12) })
-            if (i + 1 < installed.size) {
-                val second = installed[i + 1]
-                row.addView(buildDistroTile(second, hydrantMap[second.id]),
-                    LinearLayout.LayoutParams(dp(152), ViewGroup.LayoutParams.WRAP_CONTENT))
+            for (c in 0 until cols) {
+                val lp = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    if (c < cols - 1) marginEnd = dp(8)
+                }
+                if (i + c < installed.size) {
+                    val def = installed[i + c]
+                    row.addView(buildDistroTile(def, hydrantMap[def.id]), lp)
+                } else {
+                    row.addView(View(this), lp)
+                }
             }
             section.addView(row)
-            i += 2
+            i += cols
         }
         return section
+    }
+
+    private fun openDistroContextMenu(def: DistroDefinition, hydrant: LiveHydrantInfo?) {
+        val cfg = prefs.getDistroConfig(def.id, def.defaultDe)
+        val label = cfg.customLabel.ifBlank { def.displayName }
+        val items = mutableListOf<Pair<String, () -> Unit>>()
+        if (hydrant != null) {
+            items += (if (hydrant.phase == EntropicSessionService.PHASE_PAUSED) "Continue Session" else "Open Display") to {
+                launchDistroDirect(def)
+            }
+            if (hydrant.phase != EntropicSessionService.PHASE_PAUSED) {
+                items += "Suspend (0% CPU)" to {
+                    startService(Intent(this, EntropicSessionService::class.java).apply {
+                        action = EntropicContracts.ACTION_SUSPEND_NODE
+                        putExtra(EntropicContracts.EXTRA_DISTRO_ID, def.id)
+                        putExtra(EntropicSessionService.EXTRA_EXPLICIT_SUSPEND, true)
+                    })
+                }
+            }
+            items += "Stop Safely" to {
+                startService(Intent(this, EntropicSessionService::class.java).apply {
+                    action = EntropicContracts.ACTION_GRACEFUL_SHUTDOWN
+                    putExtra(EntropicContracts.EXTRA_DISTRO_ID, def.id)
+                })
+                Toast.makeText(this, "Stopping $label safely...", Toast.LENGTH_SHORT).show()
+            }
+        } else {
+            items += "Launch Desktop" to { launchDistroDirect(def) }
+        }
+        items += "Safe 2D Mode" to {
+            prefs.updateGlobalSettings { it.copy(activeDistroId = def.id) }
+            val svc = Intent(this, EntropicSessionService::class.java).apply {
+                action = EntropicContracts.ACTION_START_SESSION
+                putExtra(EntropicContracts.EXTRA_DISTRO_ID, def.id)
+                putExtra(EntropicContracts.EXTRA_SAFE_GRAPHICS, true)
+                putExtra(EntropicContracts.EXTRA_FORCE_PROOT, true)
+                putExtra(EntropicSessionService.EXTRA_LAUNCH_MODE, LaunchMode.DESKTOP.wireValue)
+            }
+            ContextCompat.startForegroundService(this, svc)
+            startActivity(Intent(this, DesktopActivity::class.java).apply {
+                putExtra(EntropicContracts.EXTRA_DISTRO_ID, def.id)
+                putExtra(EntropicContracts.EXTRA_SAFE_GRAPHICS, true)
+                putExtra(EntropicSessionService.EXTRA_LAUNCH_MODE, LaunchMode.DESKTOP.wireValue)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+            })
+        }
+        items += "Open in Shell" to {
+            prefs.updateGlobalSettings { it.copy(activeDistroId = def.id) }
+            openConsole("SHELL")
+        }
+        items += "Icon & Name" to {
+            DistroIconCustomizer.show(this, lifecycleScope, def, prefs, aliasManager) { renderLaunchpad() }
+        }
+        items += "Work Apps / Backup / Manage" to {
+            prefs.updateGlobalSettings { it.copy(activeDistroId = def.id) }
+            openConsole("DISTROS")
+        }
+        AlertDialog.Builder(this)
+            .setTitle(label)
+            .setItems(items.map { it.first }.toTypedArray()) { _, which -> items[which].second() }
+            .setNegativeButton("Close", null)
+            .show()
     }
 
     private fun buildDistroTile(def: DistroDefinition, hydrant: LiveHydrantInfo?): LinearLayout {
@@ -555,108 +581,131 @@ class LandingActivity : AppCompatActivity() {
         val label = cfg.customLabel.ifBlank { def.displayName }
         val isPaused = hydrant?.phase == EntropicSessionService.PHASE_PAUSED
         val isRunning = hydrant != null && !isPaused
-        val stroke = when {
+        val railColor = when {
             isRunning -> "#00E5FF"
             isPaused -> "#F59E0B"
-            else -> "#1E2D42"
+            else -> "#233042"
         }
-        return LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER
-            background = cardDrawable("#111824", stroke, 20)
-            setPadding(dp(14), dp(16), dp(14), dp(14))
-            setOnClickListener { handleDistroTileTap(def) }
-            setOnLongClickListener {
-                DistroIconCustomizer.show(this@LandingActivity, lifecycleScope, def, prefs, aliasManager) { renderLaunchpad() }
-                true
-            }
-            addView(ImageView(context).apply {
-                val customIcon = AliasManager.customIconFile(context, def.id)
-                val bmp = if (customIcon.isFile) runCatching { BitmapFactory.decodeFile(customIcon.absolutePath) }.getOrNull() else null
-                if (bmp != null) setImageBitmap(bmp) else setImageResource(def.iconResId)
-                scaleType = ImageView.ScaleType.FIT_CENTER
-                layoutParams = LinearLayout.LayoutParams(dp(50), dp(50)).apply { bottomMargin = dp(8) }
-            })
-            addView(TextView(context).apply {
-                text = label
-                textSize = 13.5f
-                setTypeface(null, Typeface.BOLD)
-                setTextColor(Color.parseColor("#F8FAFC"))
-                gravity = Gravity.CENTER
-                maxLines = 1
-            })
-            addView(TextView(context).apply {
-                text = when {
-                    isRunning -> "Active • Tap to open"
-                    isPaused -> "Suspended • Tap to continue"
-                    else -> "Tap to launch"
-                }
-                textSize = 11f
-                setTextColor(Color.parseColor(when {
-                    isRunning -> "#00E5FF"
-                    isPaused -> "#FBBF24"
-                    else -> "#64748B"
-                }))
-                gravity = Gravity.CENTER
-            })
-        }
-    }
 
-    private fun buildControlPadsSection(): LinearLayout {
-        val section = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER_HORIZONTAL
+        val outer = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            background = cardDrawable("#111720", railColor, 8)
+            setOnClickListener { handleDistroTileTap(def) }
+            setAdaptiveMenuTrigger { openDistroContextMenu(def, hydrant) }
         }
-        section.addView(TextView(this).apply {
-            text = "CONTROL PADS"
-            textSize = 11.5f
-            setTypeface(null, Typeface.BOLD)
-            setTextColor(Color.parseColor("#64748B"))
-            gravity = Gravity.CENTER
-            setPadding(0, 0, 0, dp(10))
+
+        // 3dp solid matte status edge rail
+        outer.addView(View(this).apply {
+            setBackgroundColor(Color.parseColor(railColor))
+            layoutParams = LinearLayout.LayoutParams(dp(3), ViewGroup.LayoutParams.MATCH_PARENT)
         })
 
-        val s = InteractionStore.load(this)
-        val row1 = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(10) }
+        val content = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(10), dp(10), dp(10), dp(10))
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
-        row1.addView(controlPad("⬡", "Distros", "Install, Icons & Drawer", "#00E5FF") { openConsole("DISTROS") },
-            LinearLayout.LayoutParams(0, dp(96), 1f).apply { marginEnd = dp(10) })
-        row1.addView(controlPad("◎", "Interaction", "${s.touchMode.label} • Cam • Net", "#38BDF8") { openConsole("SETTINGS") },
-            LinearLayout.LayoutParams(0, dp(96), 1f))
-        section.addView(row1)
 
-        val row2 = LinearLayout(this).apply {
+        val topRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+            gravity = Gravity.CENTER_VERTICAL
         }
-        row2.addView(controlPad("⚡", "Health & Logs", "Optimizer & Shell", "#10B981") { openConsole("HARDWARE") },
-            LinearLayout.LayoutParams(0, dp(96), 1f).apply { marginEnd = dp(10) })
-        row2.addView(controlPad("⚙", "Settings", "GPU, Display & Mounts", "#A78BFA") { openConsole("SETTINGS") },
-            LinearLayout.LayoutParams(0, dp(96), 1f))
-        section.addView(row2)
-        return section
+        topRow.addView(ImageView(this).apply {
+            val customIcon = AliasManager.customIconFile(context, def.id)
+            val bmp = if (customIcon.isFile) runCatching { BitmapFactory.decodeFile(customIcon.absolutePath) }.getOrNull() else null
+            if (bmp != null) setImageBitmap(bmp) else setImageResource(def.iconResId)
+            scaleType = ImageView.ScaleType.FIT_CENTER
+            layoutParams = LinearLayout.LayoutParams(dp(30), dp(30)).apply { marginEnd = dp(8) }
+        })
+        val titleCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        titleCol.addView(TextView(this).apply {
+            text = label
+            textSize = 13f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Color.parseColor("#F1F5F9"))
+            maxLines = 1
+        })
+        val metaText = when {
+            hydrant != null && hydrant.pidCount > 0 ->
+                "${if (isRunning) "ACT" else "SUS"} ${hydrant.display} • ${hydrant.pidCount}p/${hydrant.rssMb}M"
+            isRunning -> "ACTIVE ${hydrant?.display.orEmpty()}"
+            isPaused -> "SUSPENDED ${hydrant?.display.orEmpty()}"
+            else -> "${cfg.deFlavor.wireValue.uppercase()} • ${(cfg.latchedPipe ?: cfg.gpuPipe).wireValue.uppercase()}"
+        }
+        titleCol.addView(TextView(this).apply {
+            text = metaText
+            textSize = 10f
+            typeface = Typeface.MONOSPACE
+            setTextColor(Color.parseColor(when {
+                isRunning -> "#00E5FF"
+                isPaused -> "#F59E0B"
+                else -> "#8B9BB0"
+            }))
+            maxLines = 1
+        })
+        topRow.addView(titleCol)
+        content.addView(topRow)
+
+        if (hydrant != null) {
+            val actions = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.END
+                setPadding(0, dp(8), 0, 0)
+            }
+            if (isRunning) {
+                actions.addView(miniBtn("Suspend", "#18212E", "#F59E0B") {
+                    startService(Intent(this, EntropicSessionService::class.java).apply {
+                        action = EntropicContracts.ACTION_SUSPEND_NODE
+                        putExtra(EntropicContracts.EXTRA_DISTRO_ID, def.id)
+                        putExtra(EntropicSessionService.EXTRA_EXPLICIT_SUSPEND, true)
+                    })
+                })
+            }
+            actions.addView(miniBtn("Stop", "#2A1218", "#EF4444") {
+                startService(Intent(this, EntropicSessionService::class.java).apply {
+                    action = EntropicContracts.ACTION_GRACEFUL_SHUTDOWN
+                    putExtra(EntropicContracts.EXTRA_DISTRO_ID, def.id)
+                })
+                Toast.makeText(this, "Stopping $label safely...", Toast.LENGTH_SHORT).show()
+            })
+            content.addView(actions)
+        }
+
+        outer.addView(content)
+        return outer
     }
 
-    private fun controlPad(glyph: String, title: String, sub: String, accentHex: String, onClick: () -> Unit): LinearLayout {
-        return LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER_VERTICAL
-            background = cardDrawable("#111824", "#1E2D42", 18)
-            setPadding(dp(16), dp(14), dp(14), dp(14))
-            setOnClickListener { onClick() }
-            addView(TextView(context).apply {
-                text = glyph; textSize = 18f; setTextColor(Color.parseColor(accentHex))
-            })
-            addView(TextView(context).apply {
-                text = title; textSize = 14.5f; setTypeface(null, Typeface.BOLD); setTextColor(Color.parseColor("#F8FAFC"))
-                setPadding(0, dp(4), 0, dp(2))
-            })
-            addView(TextView(context).apply {
-                text = sub; textSize = 11f; setTextColor(Color.parseColor("#94A3B8")); maxLines = 1
+    private fun buildFlatUtilityBar(): LinearLayout {
+        val bar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            background = cardDrawable("#111720", "#233042", 8)
+            setPadding(dp(4), dp(4), dp(4), dp(4))
+        }
+        val tabs = listOf(
+            "Systems" to "DISTROS",
+            "Shell" to "SHELL",
+            "Health" to "HARDWARE",
+            "Settings" to "SETTINGS"
+        )
+        tabs.forEachIndexed { idx, (title, target) ->
+            bar.addView(TextView(this).apply {
+                text = title
+                textSize = 12.5f
+                setTypeface(null, Typeface.BOLD)
+                setTextColor(Color.parseColor("#F1F5F9"))
+                gravity = Gravity.CENTER
+                background = cardDrawable("#18212E", "#233042", 6)
+                setPadding(dp(6), dp(10), dp(6), dp(10))
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    if (idx < tabs.lastIndex) marginEnd = dp(4)
+                }
+                setOnClickListener { openConsole(target) }
             })
         }
+        return bar
     }
 
     private fun handleDistroTileTap(def: DistroDefinition) {

@@ -40,81 +40,132 @@
             android:textSize="12sp" />
     </LinearLayout>
 
-    <View
+    <FrameLayout
         android:id="@+id/hudTriggerZone"
-        android:layout_width="220dp"
-        android:layout_height="22dp"
-        android:layout_gravity="top|center_horizontal"
-        android:background="@android:color/transparent" />
+        android:layout_width="64dp"
+        android:layout_height="28dp"
+        android:layout_gravity="top|end"
+        android:layout_marginEnd="14dp"
+        android:clickable="true"
+        android:focusable="false">
+
+        <View
+            android:layout_width="36dp"
+            android:layout_height="4dp"
+            android:layout_gravity="top|center_horizontal"
+            android:layout_marginTop="5dp"
+            android:background="#475569" />
+    </FrameLayout>
 
     <LinearLayout
         android:id="@+id/desktopHudBar"
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
         android:layout_gravity="top|center_horizontal"
-        android:layout_marginTop="10dp"
-        android:background="@color/entropic_surface"
-        android:gravity="center_vertical"
-        android:orientation="horizontal"
-        android:paddingHorizontal="12dp"
-        android:paddingVertical="6dp"
+        android:layout_marginTop="8dp"
+        android:layout_marginHorizontal="8dp"
+        android:background="@color/entropic_bg"
+        android:orientation="vertical"
+        android:padding="6dp"
         android:visibility="gone">
 
-        <TextView
-            android:id="@+id/tvHudDistro"
+        <HorizontalScrollView
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
-            android:layout_marginEnd="12dp"
-            android:fontFamily="monospace"
-            android:text="DEVUAN 6"
-            android:textColor="@color/entropic_cyan"
-            android:textSize="12sp"
-            android:textStyle="bold" />
+            android:scrollbars="none">
 
-        <Button
-            android:id="@+id/btnHudDpiCycle"
-            style="@style/Widget.Material3.Button.OutlinedButton"
-            android:layout_width="wrap_content"
-            android:layout_height="34dp"
-            android:layout_marginEnd="6dp"
-            android:insetTop="0dp"
-            android:insetBottom="0dp"
-            android:text="DPI: 120"
-            android:textSize="11sp" />
+            <LinearLayout
+                android:id="@+id/desktopHudPrimaryRow"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:gravity="center_vertical"
+                android:orientation="horizontal" />
+        </HorizontalScrollView>
 
-        <Button
-            android:id="@+id/btnHudSafeReboot"
-            style="@style/Widget.Material3.Button.OutlinedButton"
+        <HorizontalScrollView
+            android:id="@+id/desktopHudSecondaryScroll"
             android:layout_width="wrap_content"
-            android:layout_height="34dp"
-            android:layout_marginEnd="6dp"
-            android:insetTop="0dp"
-            android:insetBottom="0dp"
-            android:text="Safe GL Reboot"
-            android:textColor="@color/entropic_amber"
-            android:textSize="11sp" />
+            android:layout_height="wrap_content"
+            android:layout_marginTop="6dp"
+            android:scrollbars="none"
+            android:visibility="gone">
 
-        <Button
-            android:id="@+id/btnHudConsole"
-            style="@style/Widget.Material3.Button.OutlinedButton"
-            android:layout_width="wrap_content"
-            android:layout_height="34dp"
-            android:layout_marginEnd="6dp"
-            android:insetTop="0dp"
-            android:insetBottom="0dp"
-            android:text="Console"
-            android:textSize="11sp" />
+            <LinearLayout
+                android:id="@+id/desktopHudSecondaryRow"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:gravity="center_vertical"
+                android:orientation="horizontal">
 
-        <Button
-            android:id="@+id/btnHudShutdown"
-            style="@style/Widget.Material3.Button.TonalButton"
-            android:layout_width="wrap_content"
-            android:layout_height="34dp"
-            android:insetTop="0dp"
-            android:insetBottom="0dp"
-            android:text="Shutdown"
-            android:textColor="@color/entropic_crimson"
-            android:textSize="11sp" />
+                <TextView
+                    android:id="@+id/tvHudDistro"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginEnd="10dp"
+                    android:fontFamily="monospace"
+                    android:text="DEVUAN 6"
+                    android:textColor="@color/entropic_cyan"
+                    android:textSize="11.5sp"
+                    android:textStyle="bold" />
+
+                <Button
+                    android:id="@+id/btnHudDpiCycle"
+                    android:layout_width="wrap_content"
+                    android:layout_height="32dp"
+                    android:layout_marginEnd="6dp"
+                    android:background="@color/entropic_surface"
+                    android:minWidth="0dp"
+                    android:paddingHorizontal="10dp"
+                    android:text="DPI: 120"
+                    android:textAllCaps="false"
+                    android:textColor="@color/entropic_text_primary"
+                    android:textSize="11sp" />
+
+                <Button
+                    android:id="@+id/btnHudSafeReboot"
+                    android:layout_width="wrap_content"
+                    android:layout_height="32dp"
+                    android:layout_marginEnd="6dp"
+                    android:background="@color/entropic_surface"
+                    android:minWidth="0dp"
+                    android:paddingHorizontal="10dp"
+                    android:text="Safe 2D"
+                    android:textAllCaps="false"
+                    android:textColor="@color/entropic_amber"
+                    android:textSize="11sp" />
+
+                <Button
+                    android:id="@+id/btnHudConsole"
+                    android:layout_width="wrap_content"
+                    android:layout_height="32dp"
+                    android:layout_marginEnd="10dp"
+                    android:background="@color/entropic_surface"
+                    android:minWidth="0dp"
+                    android:paddingHorizontal="10dp"
+                    android:text="Console"
+                    android:textAllCaps="false"
+                    android:textColor="@color/entropic_text_primary"
+                    android:textSize="11sp" />
+
+                <View
+                    android:layout_width="1dp"
+                    android:layout_height="20dp"
+                    android:layout_marginEnd="10dp"
+                    android:background="@color/entropic_border" />
+
+                <Button
+                    android:id="@+id/btnHudShutdown"
+                    android:layout_width="wrap_content"
+                    android:layout_height="32dp"
+                    android:background="#2A1218"
+                    android:minWidth="0dp"
+                    android:paddingHorizontal="10dp"
+                    android:text="Shutdown"
+                    android:textAllCaps="false"
+                    android:textColor="@color/entropic_crimson"
+                    android:textSize="11sp" />
+            </LinearLayout>
+        </HorizontalScrollView>
     </LinearLayout>
 
 </FrameLayout>

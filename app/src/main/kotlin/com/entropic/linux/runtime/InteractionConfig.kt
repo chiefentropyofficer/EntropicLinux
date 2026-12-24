@@ -1,9 +1,80 @@
 package com.entropic.linux.runtime
 
 import android.content.Context
+import android.view.InputDevice
+import android.view.MotionEvent
+import android.view.View
 import com.entropic.linux.EntropicContracts
 import org.json.JSONObject
 import java.io.File
+
+object AdaptiveInput {
+    fun isMouseEvent(ev: MotionEvent?): Boolean {
+        if (ev == null) return false
+        if ((ev.source and InputDevice.SOURCE_MOUSE) == InputDevice.SOURCE_MOUSE) return true
+        if ((ev.source and InputDevice.SOURCE_MOUSE_RELATIVE) == InputDevice.SOURCE_MOUSE_RELATIVE) return true
+        return ev.pointerCount > 0 && ev.getToolType(0) == MotionEvent.TOOL_TYPE_MOUSE
+    }
+}
+
+/**
+ * Adaptive menu trigger for Touch vs Bluetooth/USB Mouse:
+ *  - Touch finger: long-press opens [onMenu].
+ *  - Hardware mouse: right-click (BUTTON_SECONDARY / context-click) opens [onMenu] immediately,
+ *    and holding left-click does NOT trigger Android's touch long-press menu.
+ */
+fun View.setAdaptiveMenuTrigger(onMenu: () -> Unit) {
+    var lastPointerWasMouse = false
+    var lastMenuAtMs = 0L
+    fun fireMenuOnce() {
+        val now = android.os.SystemClock.uptimeMillis()
+        if (now - lastMenuAtMs < 260L) return
+        lastMenuAtMs = now
+        onMenu()
+    }
+    setOnHoverListener { _, ev ->
+        if (AdaptiveInput.isMouseEvent(ev)) lastPointerWasMouse = true
+        false
+    }
+    setOnTouchListener { _, ev ->
+        val isMouse = AdaptiveInput.isMouseEvent(ev)
+        lastPointerWasMouse = isMouse
+        if (isMouse && (ev.buttonState and MotionEvent.BUTTON_SECONDARY) != 0) {
+            if (ev.actionMasked == MotionEvent.ACTION_DOWN || ev.actionMasked == MotionEvent.ACTION_BUTTON_PRESS) {
+                fireMenuOnce()
+            }
+            return@setOnTouchListener true
+        }
+        false
+    }
+    setOnGenericMotionListener { _, ev ->
+        if (AdaptiveInput.isMouseEvent(ev)) {
+            lastPointerWasMouse = true
+            if (ev.actionMasked == MotionEvent.ACTION_BUTTON_PRESS && ev.actionButton == MotionEvent.BUTTON_SECONDARY) {
+                fireMenuOnce()
+                return@setOnGenericMotionListener true
+            }
+            if (ev.actionMasked == MotionEvent.ACTION_BUTTON_RELEASE && ev.actionButton == MotionEvent.BUTTON_SECONDARY) {
+                return@setOnGenericMotionListener true
+            }
+        }
+        false
+    }
+    setOnContextClickListener {
+        lastPointerWasMouse = true
+        fireMenuOnce()
+        true
+    }
+    setOnLongClickListener {
+        if (lastPointerWasMouse) {
+            // Hardware mouse: suppress Android long-press menu; user right-clicks for menus.
+            true
+        } else {
+            fireMenuOnce()
+            true
+        }
+    }
+}
 
 enum class TouchControlMode(val wire: String, val label: String, val summary: String) {
     TRACKPAD(

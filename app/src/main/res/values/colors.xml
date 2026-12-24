@@ -1,19 +1,19 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <color name="entropic_bg">#0D1219</color>
-    <color name="entropic_surface">#161E28</color>
-    <color name="entropic_surface_elevated">#1E2836</color>
-    <color name="entropic_border">#263242</color>
+    <color name="entropic_bg">#090D12</color>
+    <color name="entropic_surface">#111720</color>
+    <color name="entropic_surface_elevated">#18212E</color>
+    <color name="entropic_border">#233042</color>
 
     <color name="entropic_cyan">#00E5FF</color>
     <color name="entropic_cyan_dim">#3300E5FF</color>
-    <color name="entropic_amber">#FF9E00</color>
-    <color name="entropic_amber_dim">#33FF9E00</color>
+    <color name="entropic_amber">#F59E0B</color>
+    <color name="entropic_amber_dim">#33F59E0B</color>
 
     <color name="entropic_emerald">#10B981</color>
     <color name="entropic_crimson">#EF4444</color>
     <color name="entropic_text_primary">#F1F5F9</color>
-    <color name="entropic_text_secondary">#94A3B8</color>
-    <color name="entropic_text_muted">#64748B</color>
-    <color name="entropic_shell_bg">#080B10</color>
+    <color name="entropic_text_secondary">#8B9BB0</color>
+    <color name="entropic_text_muted">#55657A</color>
+    <color name="entropic_shell_bg">#070A0E</color>
 </resources>

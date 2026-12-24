@@ -1,5 +1,7 @@
 package com.entropic.linux.ui.console
 
+import com.entropic.linux.runtime.setAdaptiveMenuTrigger
+
 import android.Manifest
 import android.content.BroadcastReceiver
 import android.content.Context
@@ -344,6 +346,8 @@ class ConsoleActivity : AppCompatActivity() {
         drawerScrim.setOnClickListener { setDrawerOpen(false) }
 
         btnRailPermissions.setOnClickListener { switchTab(NavTab.PERMISSIONS) }
+        viewGateLed.setOnClickListener { switchTab(NavTab.PERMISSIONS) }
+        tvGateMini.setOnClickListener { switchTab(NavTab.PERMISSIONS) }
         btnRailDistros.setOnClickListener { switchTab(NavTab.DISTROS) }
         btnRailShell.setOnClickListener { switchTab(NavTab.SHELL) }
         btnRailHardware.setOnClickListener { switchTab(NavTab.HARDWARE) }
@@ -496,6 +500,8 @@ class ConsoleActivity : AppCompatActivity() {
             else -> "${readiness.missingRequiredCount}M"
         }
         tvGateMini.setTextColor(gateColor)
+        btnRailPermissions.visibility = if (readiness.allRequiredGranted && activeTab != NavTab.PERMISSIONS) View.GONE else View.VISIBLE
+        btnDrawerPermissions.visibility = if (readiness.allRequiredGranted && activeTab != NavTab.PERMISSIONS) View.GONE else View.VISIBLE
 
         val gpuBrief = when {
             caps.kgslRw -> "Adreno GPU"
@@ -704,32 +710,31 @@ class ConsoleActivity : AppCompatActivity() {
                     else -> "Open Desktop"
                 }
                 val targetMode = if (!caps.canRunGui) LaunchMode.HEADLESS_WEB else cfg.launchMode
+                val openManage: () -> Unit = {
+                    val hasSnap = rootfsManager.snapshotFileFor(def.id).isFile
+                    val actions = mutableListOf<Pair<String, () -> Unit>>()
+                    actions += "Check & Fix" to { if (!diagInProgress) runGuidedSystemCheck(def, DiagScope.FULL_ALL) }
+                    actions += "Install Work Apps" to { if (!deployInProgress) confirmInstallWorkstationSuite(def) }
+                    if (caps.canRunGui) {
+                        actions += "Safe 2D Mode" to { if (gateReady) launchDistro(def, safeGraphics = true, forceProot = true, mode = LaunchMode.DESKTOP) }
+                    }
+                    actions += "Icon & Name" to { openDistroCustomizer(def) }
+                    actions += "Backup Snapshot" to { if (!deployInProgress) confirmBackupSnapshot(def) }
+                    if (hasSnap) {
+                        actions += "Restore Snapshot" to { if (!deployInProgress) confirmRestoreSnapshot(def) }
+                    }
+                    actions += "Uninstall ${def.displayName}" to { confirmWipe(def) }
+                    AlertDialog.Builder(this)
+                        .setTitle(cfg.customLabel.ifBlank { def.displayName })
+                        .setItems(actions.map { it.first }.toTypedArray()) { _, idx -> actions[idx].second() }
+                        .setNegativeButton("Close", null)
+                        .show()
+                }
                 buttons += makeActionButton(primaryLabel, BtnTone.PRIMARY, enabled = gateReady && caps.canDeploy) {
                     launchDistro(def, safeGraphics = false, forceProot = false, mode = targetMode)
                 }
-                buttons += makeActionButton("Check & Fix", BtnTone.TONAL, enabled = !diagInProgress) {
-                    runGuidedSystemCheck(def, DiagScope.FULL_ALL)
-                }
-                buttons += makeActionButton("Work Apps", BtnTone.TONAL, enabled = !deployInProgress) {
-                    confirmInstallWorkstationSuite(def)
-                }
-                if (caps.canRunGui) {
-                    buttons += makeActionButton("Safe Mode", BtnTone.OUTLINED, enabled = gateReady) {
-                        launchDistro(def, safeGraphics = true, forceProot = true, mode = LaunchMode.DESKTOP)
-                    }
-                }
-                buttons += makeActionButton("Icon & Name", BtnTone.OUTLINED) {
-                    openDistroCustomizer(def)
-                }
-                buttons += makeActionButton("Backup", BtnTone.OUTLINED, enabled = !deployInProgress) {
-                    confirmBackupSnapshot(def)
-                }
-                if (rootfsManager.snapshotFileFor(def.id).isFile) {
-                    buttons += makeActionButton("Restore", BtnTone.OUTLINED, enabled = !deployInProgress) {
-                        confirmRestoreSnapshot(def)
-                    }
-                }
-                buttons += makeActionButton("Uninstall", BtnTone.DANGER) { confirmWipe(def) }
+                buttons += makeActionButton("Manage ▾", BtnTone.TONAL, enabled = !deployInProgress) { openManage() }
+                card.setAdaptiveMenuTrigger(openManage)
             } else {
                 buttons += makeActionButton(
                     if (deployInProgress) "Installing..." else "Install System",
