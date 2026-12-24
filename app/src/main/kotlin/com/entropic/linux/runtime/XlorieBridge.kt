@@ -60,6 +60,8 @@ class XlorieBridge(private val context: Context) {
         File(runtimeDir, SOCKET_FILE_NAME).delete()
         File(runtimeDir, DMABUF_SOCKET_FILE_NAME).delete()
         File(runtimeDir, STATE_HDR_FILE_NAME).delete()
+        File(runtimeDir, "wayland-0").delete()
+        File(runtimeDir, "wayland-0.lock").delete()
         File(runtimeDir, RING_FILE_NAME).delete()
         File(runtimeDir, "Xvfb_screen0").delete()
         File(devShmDir, "Xvfb_screen0").delete()
@@ -83,6 +85,8 @@ class XlorieBridge(private val context: Context) {
         runCatching { File(runtimeDir, SOCKET_FILE_NAME).delete() }
         runCatching { File(runtimeDir, DMABUF_SOCKET_FILE_NAME).delete() }
         runCatching { File(runtimeDir, STATE_HDR_FILE_NAME).delete() }
+        runCatching { File(runtimeDir, "wayland-0").delete() }
+        runCatching { File(runtimeDir, "wayland-0.lock").delete() }
         onLog("[DISPLAY] Hydrant '$distroId' display endpoints detached.")
     }
 

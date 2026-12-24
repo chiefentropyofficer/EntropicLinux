@@ -1114,12 +1114,12 @@ class ConsoleActivity : AppCompatActivity() {
     }
 
     private fun showVerboseSystemPopup(
-        severity: String,
+        severity: String = "WARNING",
         title: String,
         message: String,
         actionTaken: String,
-        logTail: String,
-        exitCode: Int,
+        logTail: String = "",
+        exitCode: Int = 0,
         retryDef: DistroDefinition? = null
     ) {
         if (isFinishing || isDestroyed) return

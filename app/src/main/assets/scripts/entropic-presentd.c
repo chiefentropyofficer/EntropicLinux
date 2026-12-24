@@ -543,6 +543,16 @@ static void clip_handle_notify(Display *dpy, ClipboardState *cs, const XSelectio
     }
 }
 
+/* Transient protocol errors (BadWindow/BadDrawable from vanished popups etc.) must never kill the presenter. */
+static int x_nonfatal_error_handler(Display *d, XErrorEvent *ev) {
+    char msg[96];
+    msg[0] = '\0';
+    XGetErrorText(d, ev->error_code, msg, (int)sizeof(msg));
+    tlog("WARN X11 error ignored: %s req=%u minor=%u res=0x%lx", msg,
+         (unsigned)ev->request_code, (unsigned)ev->minor_code, (unsigned long)ev->resourceid);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if (argc >= 2 && (strcmp(argv[1], "--version") == 0 || strcmp(argv[1], "-V") == 0)) {
         printf("entropic-presentd-v2\n");
@@ -580,6 +590,7 @@ int main(int argc, char **argv) {
         return 2;
     }
 
+    XSetErrorHandler(x_nonfatal_error_handler);
     tlog("STEP1 XOpenDisplay(%s)...", disp_name);
     Display *dpy = NULL;
     for (int i = 0; i < 80 && g_running; i++) {
@@ -918,7 +929,12 @@ int main(int argc, char **argv) {
                     dpkt.rects[0].y1 = 0u;
                     dpkt.rects[0].x2 = (uint16_t)dmsg.width;
                     dpkt.rects[0].y2 = (uint16_t)dmsg.height;
-                    send_packet_with_fds(client_fd, &dpkt, dfds, dfd_cnt);
+                    if (send_packet_with_fds(client_fd, &dpkt, dfds, dfd_cnt) != 0 &&
+                        errno != EAGAIN && errno != EWOULDBLOCK) {
+                        tlog("CLIENT_DROP on dmabuf commit errno=%d(%s)", errno, strerror(errno));
+                        close(client_fd);
+                        client_fd = -1;
+                    }
                     last_emit_ns = now_ns();
                 }
                 for (int k = 0; k < dfd_cnt; k++) {
@@ -977,10 +993,10 @@ int main(int argc, char **argv) {
                         for (int i = 0; i < nrects; i++) {
                             tiles_add(&pending, xr[i].x, xr[i].y, xr[i].width, xr[i].height, fb_w, fb_h);
                         }
-                        XFree(xr);
                     } else {
                         tiles_mark_full(&pending, fb_w, fb_h);
                     }
+                    if (xr != NULL) XFree(xr);
                 } else {
                     XDamageSubtract(dpy, damage, None, None);
                     tiles_mark_full(&pending, fb_w, fb_h);

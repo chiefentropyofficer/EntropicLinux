@@ -49,7 +49,7 @@ object DisplayDriverSelector {
         val hasHostDmabuf = (vkCaps and EntropicWlNative.VK_CAP_DMABUF_AHB) != 0
         val hasAsurface = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
 
-        val rootfs = EntropicContracts.distroRootfsDir(context, distro.id)
+        val rootfs = EntropicContracts.distroBaseDir(context, distro.id)
         val hasGuestWayland = hasGuestLibOrBin(rootfs, "libwayland-client.so") ||
             hasGuestLibOrBin(rootfs, "foot") ||
             hasGuestLibOrBin(rootfs, "weston")

@@ -7,6 +7,7 @@ import com.entropic.linux.EntropicContracts
 import com.entropic.linux.data.DesktopFlavor
 import com.entropic.linux.data.DistroCatalog
 import com.entropic.linux.data.DistroDefinition
+import com.entropic.linux.data.GpuPipe
 import com.entropic.linux.data.PrefsStore
 import com.entropic.linux.data.RegistryResolver
 import com.entropic.linux.data.RuntimeEngine

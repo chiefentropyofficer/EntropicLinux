@@ -30,9 +30,12 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.MappedByteBuffer
 import java.nio.channels.FileChannel
+import java.util.Collections
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executor
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * On-demand rootless Camera2 -> YUYV shared-memory ring producer.
@@ -42,6 +45,9 @@ class CameraBridgeServer(private val context: Context) {
 
     private val running = AtomicBoolean(false)
     private val activeClients = AtomicInteger(0)
+    private val generation = AtomicLong(0L)
+    private val activeClientSockets: MutableSet<LocalSocket> =
+        Collections.newSetFromMap(ConcurrentHashMap<LocalSocket, Boolean>())
 
     @Volatile private var preferredLens: String = "front"
     @Volatile private var reqWidth: Int = 640
@@ -89,6 +95,7 @@ class CameraBridgeServer(private val context: Context) {
         if (running.get()) stop()
         activeRuntimeDir = targetRuntimeDir.apply { mkdirs() }
         if (!running.compareAndSet(false, true)) return
+        val myGen = generation.incrementAndGet()
         preferredLens = readLensConfig()
         ensureRingMapped(640, 480)
         writeStatus(STATUS_IDLE)
@@ -97,7 +104,7 @@ class CameraBridgeServer(private val context: Context) {
         camThread = thread
         camHandler = Handler(thread.looper)
 
-        acceptThread = Thread({ acceptLoop() }, "entropic-cam-sock").apply {
+        acceptThread = Thread({ acceptLoop(myGen) }, "entropic-cam-sock").apply {
             isDaemon = true
             start()
         }
@@ -105,8 +112,11 @@ class CameraBridgeServer(private val context: Context) {
     }
 
     fun stop() {
+        generation.incrementAndGet()
         running.set(false)
         activeClients.set(0)
+        activeClientSockets.forEach { sock -> runCatching { sock.close() } }
+        activeClientSockets.clear()
         closeCameraHardware()
         runCatching { serverSocket?.close() }
         runCatching { bindSocket?.close() }
@@ -155,7 +165,7 @@ class CameraBridgeServer(private val context: Context) {
         }
     }
 
-    private fun acceptLoop() {
+    private fun acceptLoop(myGen: Long) {
         try {
             val sockFile = socketFile
             sockFile.parentFile?.mkdirs()
@@ -168,27 +178,33 @@ class CameraBridgeServer(private val context: Context) {
             val srv = LocalServerSocket(ls.fileDescriptor)
             serverSocket = srv
 
-            while (running.get()) {
+            while (running.get() && generation.get() == myGen) {
                 val client = srv.accept() ?: break
-                Thread({ handleClient(client) }, "entropic-cam-client").apply {
+                if (!running.get() || generation.get() != myGen) {
+                    runCatching { client.close() }
+                    break
+                }
+                activeClientSockets.add(client)
+                Thread({ handleClient(client, myGen) }, "entropic-cam-client").apply {
                     isDaemon = true
                     start()
                 }
             }
         } catch (t: Throwable) {
-            if (running.get()) {
+            if (running.get() && generation.get() == myGen) {
                 logger?.invoke("[CAM:WARN] Control socket ended: ${t.message}")
             }
         }
     }
 
-    private fun handleClient(client: LocalSocket) {
+    private fun handleClient(client: LocalSocket, myGen: Long) {
         var counted = false
         try {
             val din = DataInputStream(client.inputStream)
             val raw = ByteArray(16)
-            while (running.get()) {
+            while (running.get() && generation.get() == myGen) {
                 din.readFully(raw)
+                if (generation.get() != myGen) break
                 val bb = ByteBuffer.wrap(raw).order(ByteOrder.LITTLE_ENDIAN)
                 val cmd = bb.getInt(0)
                 val w = bb.getInt(4).coerceIn(320, 1280)
@@ -203,13 +219,15 @@ class CameraBridgeServer(private val context: Context) {
                             activeClients.incrementAndGet()
                         }
                         synchronized(camLock) {
-                            openCameraHardwareLocked(w, h)
+                            if (generation.get() == myGen) {
+                                openCameraHardwareLocked(w, h)
+                            }
                         }
                     }
                     CMD_STOP -> {
                         if (counted) {
                             counted = false
-                            if (activeClients.decrementAndGet() <= 0) {
+                            if (generation.get() == myGen && activeClients.decrementAndGet() <= 0) {
                                 activeClients.set(0)
                                 closeCameraHardware()
                             }
@@ -220,8 +238,9 @@ class CameraBridgeServer(private val context: Context) {
         } catch (_: Throwable) {
             // Client disconnected
         } finally {
+            activeClientSockets.remove(client)
             runCatching { client.close() }
-            if (counted && activeClients.decrementAndGet() <= 0) {
+            if (counted && generation.get() == myGen && activeClients.decrementAndGet() <= 0) {
                 activeClients.set(0)
                 closeCameraHardware()
             }

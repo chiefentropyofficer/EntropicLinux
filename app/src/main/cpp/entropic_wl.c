@@ -315,6 +315,7 @@ typedef struct WlClient {
     uint32_t       touch_id;
     uint32_t       output_id;
     uint32_t       focused_surf_id;
+    uint32_t       ptr_surf_id;
     bool           pointer_entered;
     bool           kbd_entered;
 } WlClient;
@@ -361,6 +362,8 @@ typedef struct {
     int32_t            ptr_y;
     uint32_t           kbd_mods;
     uint32_t           kbd_mods_locked;
+    int                ptr_client;   /* clients[] index + 1; 0 = none */
+    int                kbd_client;   /* clients[] index + 1; 0 = none */
     _Atomic size_t     vram_budget_bytes;
     bool               pending_resize_notify;
     bool               pending_pause_notify;
@@ -981,7 +984,12 @@ static void wl_dispatch_packet(EntropicWlCtx *ctx, WlClient *c, uint32_t obj_id,
                         c->pools[idx].fd = fd;
                         c->pools[idx].base = m;
                         c->pools[idx].size = sz;
-                        wl_add_obj(c, pid, OBJ_SHM_POOL, idx);
+                        if (!wl_add_obj(c, pid, OBJ_SHM_POOL, idx)) {
+                            munmap(m, sz);
+                            close(fd);
+                            memset(&c->pools[idx], 0, sizeof(c->pools[idx]));
+                            c->pools[idx].fd = -1;
+                        }
                     } else {
                         close(fd);
                     }
@@ -1008,7 +1016,9 @@ static void wl_dispatch_packet(EntropicWlCtx *ctx, WlClient *c, uint32_t obj_id,
                     b->height = (int32_t)args[3];
                     b->stride = (int32_t)args[4];
                     b->format = args[5];
-                    wl_add_obj(c, args[0], OBJ_BUFFER, bidx);
+                    if (!wl_add_obj(c, args[0], OBJ_BUFFER, bidx)) {
+                        b->in_use = false;
+                    }
                 }
             } else if (op == 1) { /* destroy */
                 if (o->aux >= 0 && o->aux < WL_MAX_SHM_POOLS) {
@@ -1099,7 +1109,7 @@ static void wl_dispatch_packet(EntropicWlCtx *ctx, WlClient *c, uint32_t obj_id,
             } else if (op == 3 && nwords >= 5) { /* create_immed(buf_id, w, h, fmt, flags) */
                 int bidx = -1;
                 for (int i = 0; i < WL_MAX_BUFFERS; i++) if (!c->buffers[i].in_use) { bidx = i; break; }
-                if (bidx >= 0 && o->aux >= 0 && o->aux < 16) {
+                if (bidx >= 0 && o->aux >= 0 && o->aux < 16 && c->dmabuf_params[o->aux].fd >= 0) {
                     WlBuffer *b = &c->buffers[bidx];
                     memset(b, 0, sizeof(*b));
                     b->in_use = true;
@@ -1113,7 +1123,11 @@ static void wl_dispatch_packet(EntropicWlCtx *ctx, WlClient *c, uint32_t obj_id,
                     b->width = (int32_t)args[1];
                     b->height = (int32_t)args[2];
                     b->format = args[3];
-                    wl_add_obj(c, args[0], OBJ_BUFFER, bidx);
+                    if (!wl_add_obj(c, args[0], OBJ_BUFFER, bidx)) {
+                        if (b->dmabuf_fd >= 0) close(b->dmabuf_fd);
+                        b->dmabuf_fd = -1;
+                        b->in_use = false;
+                    }
                 }
             } else if (op == 0) { /* destroy */
                 if (o->aux >= 0 && o->aux < 16) {
@@ -1310,6 +1324,27 @@ static void wl_dispatch_packet(EntropicWlCtx *ctx, WlClient *c, uint32_t obj_id,
     }
 }
 
+static bool wl_pick_surface_locked(EntropicWlCtx *ctx, int32_t x, int32_t y, int *out_ci, int *out_si) {
+    for (int pass = 2; pass >= 0; pass--) {
+        for (int ci = WL_MAX_CLIENTS - 1; ci >= 0; ci--) {
+            WlClient *c = &ctx->clients[ci];
+            if (!c->active) continue;
+            for (int si = WL_MAX_SURFACES - 1; si >= 0; si--) {
+                WlSurface *s = &c->surfaces[si];
+                if (!s->in_use || !s->mapped || s->w <= 0 || s->h <= 0) continue;
+                int rp = (s->xdg_popup_id != 0) ? 2 : (s->layer_surf_id != 0) ? 1 : 0;
+                if (rp != pass) continue;
+                if (x >= s->x && y >= s->y && x < s->x + s->w && y < s->y + s->h) {
+                    *out_ci = ci;
+                    *out_si = si;
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
 static void wl_flush_inputs_to_clients_locked(EntropicWlCtx *ctx) {
     if (ctx->pending_resize_notify || ctx->pending_pause_notify) {
         for (int i = 0; i < WL_MAX_CLIENTS; i++) {
@@ -1355,47 +1390,105 @@ static void wl_flush_inputs_to_clients_locked(EntropicWlCtx *ctx) {
             mods_changed = (ctx->kbd_mods != old_dep) || (ctx->kbd_mods_locked != old_lck);
         }
 
-        for (int i = 0; i < WL_MAX_CLIENTS; i++) {
-            WlClient *c = &ctx->clients[i];
-            if (!c->active || c->focused_surf_id == 0) continue;
-            if (type == IN_MOUSE_MOVE && c->pointer_id != 0) {
-                if (!c->pointer_entered) {
-                    uint32_t ep[4] = { ++c->next_serial, c->focused_surf_id, (uint32_t)(a << 8), (uint32_t)(b << 8) };
-                    wl_send_msg(c, c->pointer_id, 0 /* enter */, ep, 4, -1);
-                    c->pointer_entered = true;
+        if (type == IN_MOUSE_MOVE || type == IN_MOUSE_BUTTON) {
+            if (type == IN_MOUSE_MOVE) { ctx->ptr_x = a; ctx->ptr_y = b; }
+            int pci = -1, psi = -1;
+            if (!wl_pick_surface_locked(ctx, ctx->ptr_x, ctx->ptr_y, &pci, &psi)) {
+                for (int i = 0; i < WL_MAX_CLIENTS; i++) {
+                    WlClient *fc = &ctx->clients[i];
+                    if (fc->active && fc->pointer_id != 0 && fc->focused_surf_id != 0) { pci = i; break; }
                 }
-                uint32_t mp[3] = { ts, (uint32_t)(a << 8), (uint32_t)(b << 8) };
+            }
+            WlSurface *ps = (pci >= 0 && psi >= 0) ? &ctx->clients[pci].surfaces[psi] : NULL;
+            uint32_t psid = ps ? ps->obj_id : (pci >= 0 ? ctx->clients[pci].focused_surf_id : 0u);
+            int32_t sx = ps ? ps->x : 0;
+            int32_t sy = ps ? ps->y : 0;
+
+            int old = ctx->ptr_client - 1;
+            if (old >= 0 && old < WL_MAX_CLIENTS && (old != pci || ctx->clients[old].ptr_surf_id != psid)) {
+                WlClient *oc = &ctx->clients[old];
+                if (oc->active && oc->pointer_entered && oc->pointer_id != 0 && oc->ptr_surf_id != 0) {
+                    uint32_t lp[2] = { ++oc->next_serial, oc->ptr_surf_id };
+                    wl_send_msg(oc, oc->pointer_id, 1 /* leave */, lp, 2, -1);
+                    wl_send_msg(oc, oc->pointer_id, 5 /* frame */, NULL, 0, -1);
+                }
+                oc->pointer_entered = false;
+                oc->ptr_surf_id = 0;
+            }
+            ctx->ptr_client = (pci >= 0) ? pci + 1 : 0;
+            if (pci < 0 || psid == 0u) continue;
+            WlClient *c = &ctx->clients[pci];
+
+            if (type == IN_MOUSE_BUTTON && b != 0 && a >= 1 && a <= 3) {
+                int oldk = ctx->kbd_client - 1;
+                if (oldk != pci || c->focused_surf_id != psid) {
+                    if (oldk >= 0 && oldk < WL_MAX_CLIENTS) {
+                        WlClient *ok = &ctx->clients[oldk];
+                        if (ok->active && ok->kbd_entered && ok->keyboard_id != 0 && ok->focused_surf_id != 0) {
+                            uint32_t lp[2] = { ++ok->next_serial, ok->focused_surf_id };
+                            wl_send_msg(ok, ok->keyboard_id, 2 /* leave */, lp, 2, -1);
+                        }
+                        if (ok->active) ok->kbd_entered = false;
+                    }
+                    c->kbd_entered = false;
+                }
+                ctx->kbd_client = pci + 1;
+                c->focused_surf_id = psid;
+            }
+
+            if (c->pointer_id == 0) continue;
+            int32_t lx = a, ly = b;
+            if (type == IN_MOUSE_BUTTON) { lx = ctx->ptr_x; ly = ctx->ptr_y; }
+            lx -= sx; ly -= sy;
+            uint32_t fx = (uint32_t)(lx * 256), fy = (uint32_t)(ly * 256);
+            if (!c->pointer_entered) {
+                uint32_t ep[4] = { ++c->next_serial, psid, fx, fy };
+                wl_send_msg(c, c->pointer_id, 0 /* enter */, ep, 4, -1);
+                c->pointer_entered = true;
+                c->ptr_surf_id = psid;
+            }
+            if (type == IN_MOUSE_MOVE) {
+                uint32_t mp[3] = { ts, fx, fy };
                 wl_send_msg(c, c->pointer_id, 2 /* motion */, mp, 3, -1);
                 wl_send_msg(c, c->pointer_id, 5 /* frame */, NULL, 0, -1);
-            } else if (type == IN_MOUSE_BUTTON && c->pointer_id != 0) {
-                /* Map X11 button (1=L,2=M,3=R,4/5=scroll) to Linux BTN_* / axis */
-                if (a == 4 || a == 5) {
-                    if (b != 0) {
-                        int32_t val = (a == 4) ? -(15 << 8) : (15 << 8);
-                        uint32_t ap[3] = { ts, 0u /* vertical */, (uint32_t)val };
-                        wl_send_msg(c, c->pointer_id, 4 /* axis */, ap, 3, -1);
-                        wl_send_msg(c, c->pointer_id, 5 /* frame */, NULL, 0, -1);
-                    }
-                } else {
-                    uint32_t btn = (a == 3) ? 0x111u /* BTN_RIGHT */ : (a == 2) ? 0x112u /* BTN_MIDDLE */ : 0x110u /* BTN_LEFT */;
-                    uint32_t bp[4] = { ++c->next_serial, ts, btn, (uint32_t)(b ? 1u : 0u) };
-                    wl_send_msg(c, c->pointer_id, 3 /* button */, bp, 4, -1);
+            } else if (a == 4 || a == 5) {
+                if (b != 0) {
+                    int32_t val = (a == 4) ? -(15 << 8) : (15 << 8);
+                    uint32_t ap[3] = { ts, 0u /* vertical */, (uint32_t)val };
+                    wl_send_msg(c, c->pointer_id, 4 /* axis */, ap, 3, -1);
                     wl_send_msg(c, c->pointer_id, 5 /* frame */, NULL, 0, -1);
                 }
-            } else if (type == IN_KEY_EVENT && c->keyboard_id != 0) {
-                if (!c->kbd_entered) {
-                    uint32_t ep[3] = { ++c->next_serial, c->focused_surf_id, 0u };
-                    wl_send_msg(c, c->keyboard_id, 1 /* enter */, ep, 3, -1);
-                    uint32_t modp[5] = { ++c->next_serial, ctx->kbd_mods, 0u, ctx->kbd_mods_locked, 0u };
-                    wl_send_msg(c, c->keyboard_id, 4 /* modifiers */, modp, 5, -1);
-                    c->kbd_entered = true;
+            } else {
+                uint32_t btn = (a == 3) ? 0x111u /* BTN_RIGHT */ : (a == 2) ? 0x112u /* BTN_MIDDLE */ : 0x110u /* BTN_LEFT */;
+                uint32_t bp[4] = { ++c->next_serial, ts, btn, (uint32_t)(b ? 1u : 0u) };
+                wl_send_msg(c, c->pointer_id, 3 /* button */, bp, 4, -1);
+                wl_send_msg(c, c->pointer_id, 5 /* frame */, NULL, 0, -1);
+            }
+        } else if (type == IN_KEY_EVENT) {
+            int kci = ctx->kbd_client - 1;
+            if (kci < 0 || kci >= WL_MAX_CLIENTS || !ctx->clients[kci].active ||
+                ctx->clients[kci].keyboard_id == 0 || ctx->clients[kci].focused_surf_id == 0) {
+                kci = -1;
+                for (int i = 0; i < WL_MAX_CLIENTS; i++) {
+                    WlClient *fc = &ctx->clients[i];
+                    if (fc->active && fc->keyboard_id != 0 && fc->focused_surf_id != 0) { kci = i; break; }
                 }
-                uint32_t kp[4] = { ++c->next_serial, ts, evdev, (uint32_t)(b ? 1u : 0u) };
-                wl_send_msg(c, c->keyboard_id, 3 /* key */, kp, 4, -1);
-                if (mods_changed) {
-                    uint32_t modp[5] = { ++c->next_serial, ctx->kbd_mods, 0u, ctx->kbd_mods_locked, 0u };
-                    wl_send_msg(c, c->keyboard_id, 4 /* modifiers */, modp, 5, -1);
-                }
+                ctx->kbd_client = (kci >= 0) ? kci + 1 : 0;
+            }
+            if (kci < 0) continue;
+            WlClient *c = &ctx->clients[kci];
+            if (!c->kbd_entered) {
+                uint32_t ep[3] = { ++c->next_serial, c->focused_surf_id, 0u };
+                wl_send_msg(c, c->keyboard_id, 1 /* enter */, ep, 3, -1);
+                uint32_t modp[5] = { ++c->next_serial, ctx->kbd_mods, 0u, ctx->kbd_mods_locked, 0u };
+                wl_send_msg(c, c->keyboard_id, 4 /* modifiers */, modp, 5, -1);
+                c->kbd_entered = true;
+            }
+            uint32_t kp[4] = { ++c->next_serial, ts, evdev, (uint32_t)(b ? 1u : 0u) };
+            wl_send_msg(c, c->keyboard_id, 3 /* key */, kp, 4, -1);
+            if (mods_changed) {
+                uint32_t modp[5] = { ++c->next_serial, ctx->kbd_mods, 0u, ctx->kbd_mods_locked, 0u };
+                wl_send_msg(c, c->keyboard_id, 4 /* modifiers */, modp, 5, -1);
             }
         }
     }
@@ -1449,6 +1542,8 @@ static void *wl_worker_main(void *arg) {
         pthread_mutex_lock(&ctx->mtx);
         if (atomic_exchange_explicit(&ctx->switch_requested, false, memory_order_acq_rel) || ctx->listen_fd < 0) {
             for (int i = 0; i < WL_MAX_CLIENTS; i++) wl_close_client(&ctx->clients[i]);
+            ctx->ptr_client = 0;
+            ctx->kbd_client = 0;
             if (ctx->listen_fd >= 0) { close(ctx->listen_fd); ctx->listen_fd = -1; }
             if (ctx->sock_path[0] != '\0') {
                 ctx->listen_fd = wl_bind_socket(ctx->sock_path);
@@ -1511,12 +1606,14 @@ static void *wl_worker_main(void *arg) {
                 }
             }
         }
+        bool closed_any = false;
         for (int p = cstart; p < nfds; p++) {
             if (!pfds[p].revents) continue;
             WlClient *c = &ctx->clients[pmap[p - cstart]];
             if (!c->active) continue;
-            if (pfds[p].revents & (POLLHUP | POLLERR)) {
+            if ((pfds[p].revents & (POLLHUP | POLLERR)) && !(pfds[p].revents & POLLIN)) {
                 wl_close_client(c);
+                closed_any = true;
                 continue;
             }
             if (pfds[p].revents & POLLIN) {
@@ -1550,8 +1647,10 @@ static void *wl_worker_main(void *arg) {
                     }
                     wl_process_client_rx(ctx, c);
                 }
+                if (!c->active) closed_any = true;
             }
         }
+        if (closed_any) wl_composite_scene_locked(ctx);
         pthread_mutex_unlock(&ctx->mtx);
     }
 

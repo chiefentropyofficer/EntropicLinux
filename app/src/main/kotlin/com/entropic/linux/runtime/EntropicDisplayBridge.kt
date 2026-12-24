@@ -406,15 +406,23 @@ class EntropicDisplayBridge(private val context: Context) {
                 context.assets.open("scripts/entropic-shm-shim.c").use { true }
             }.getOrDefault(false)
             val hwcSo = File(context.applicationInfo.nativeLibraryDir, "libentropic_hwc.so")
+            val wlSo = File(context.applicationInfo.nativeLibraryDir, "libentropic_wl.so")
             val hasHwcSo = hwcSo.isFile
+            val hasWlSo = wlSo.isFile
             val nativeHz = HardwareProbe(context).queryNativeRefreshHz()
 
             details += "Host HWC engine: ASurfaceControl + AHardwareBuffer + NEON/Vulkan (lib=${if (hasHwcSo) "${hwcSo.length() / 1024}KB" else "MISSING"}, panel=${nativeHz}Hz)"
+            details += "Host Wayland compositor: libentropic_wl.so=${if (hasWlSo) "${wlSo.length() / 1024}KB" else "MISSING"}"
             details += "Guest sources: presentd-v2=$hasPresentdSrc | MIT-SHM shim=$hasShmShimSrc"
 
-            val hydrantHdr = distroId?.takeIf { it.isNotBlank() }?.let {
-                File(EntropicContracts.nodeRuntimeDir(context, it), XlorieBridge.STATE_HDR_FILE_NAME)
+            val hydrantRt = distroId?.takeIf { it.isNotBlank() }?.let {
+                EntropicContracts.nodeRuntimeDir(context, it)
             }
+            val hydrantWlSock = hydrantRt?.let { File(it, "wayland-0") }
+            if (hydrantWlSock != null && hydrantWlSock.exists()) {
+                details += "Live session: Native Wayland compositor active (${hydrantWlSock.name})"
+            }
+            val hydrantHdr = hydrantRt?.let { File(it, XlorieBridge.STATE_HDR_FILE_NAME) }
             val hdrFile = if (hydrantHdr != null && hydrantHdr.isFile) {
                 hydrantHdr
             } else {
@@ -442,7 +450,7 @@ class EntropicDisplayBridge(private val context: Context) {
             if (rootfsDir == null) {
                 return DisplayStackReport(
                     ready = hasHwcSo && hasPresentdSrc && hasShmShimSrc,
-                    summary = "Direct HWC display engine ready (${nativeHz}Hz ASurfaceControl + MIT-SHM)",
+                    summary = "Direct HWC${if (hasWlSo) " + Wayland" else ""} display engine ready (${nativeHz}Hz ASurfaceControl)",
                     details = details
                 )
             }
@@ -456,9 +464,9 @@ class EntropicDisplayBridge(private val context: Context) {
             val summary = when {
                 !ready -> "Native HWC display library missing from package"
                 hasXvfb && hasPresentd && hasShmSo ->
-                    "Direct HWC display stack ready (MIT-SHM + SCM_RIGHTS + ${nativeHz}Hz ASurfaceControl)"
+                    "Direct HWC${if (hasWlSo) " + Wayland" else ""} display stack ready (MIT-SHM + SCM_RIGHTS + ${nativeHz}Hz ASurfaceControl)"
                 else ->
-                    "Direct HWC host ready (${nativeHz}Hz ASurfaceControl; guest binaries provision on first boot)"
+                    "Direct HWC${if (hasWlSo) " + Wayland" else ""} host ready (${nativeHz}Hz ASurfaceControl; guest binaries provision on first boot)"
             }
             return DisplayStackReport(ready = ready, summary = summary, details = details)
         }

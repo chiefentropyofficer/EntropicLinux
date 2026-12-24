@@ -344,6 +344,15 @@ elif command -v cc >/dev/null 2>&1; then
     GUEST_CC="cc"
 fi
 
+X11_DEV_OK=0
+if [ -f /usr/include/X11/extensions/Xdamage.h ] && [ -f /usr/include/X11/extensions/Xfixes.h ] \
+   && [ -f /usr/include/X11/extensions/XTest.h ] && [ -f /usr/include/X11/extensions/Xrandr.h ] \
+   && [ -f /usr/include/X11/Xlib.h ]; then
+    X11_DEV_OK=1
+fi
+# Nix keeps headers in the store, not /usr/include; trust nix-env's own resolution there.
+if command -v nix-env >/dev/null 2>&1 && ! command -v apt-get >/dev/null 2>&1; then X11_DEV_OK=1; fi
+
 if [ "$NEED_BUILD" = "1" ]; then
     printf '[ENTROPIC:DISPLAY] Preparing headless Xvfb + entropic-presentd v2...\n'
     if command -v apt-get >/dev/null 2>&1; then
@@ -361,7 +370,7 @@ if [ "$NEED_BUILD" = "1" ]; then
                 xvfb gcc libc6-dev libx11-dev libxext-dev libxdamage-dev libxfixes-dev libxtst-dev libxrandr-dev
         fi
     elif command -v apk >/dev/null 2>&1; then
-        if ! command -v Xvfb >/dev/null 2>&1 || [ -z "$GUEST_CC" ]; then
+        if ! command -v Xvfb >/dev/null 2>&1 || [ -z "$GUEST_CC" ] || [ "$X11_DEV_OK" != "1" ]; then
             if [ "${ENTROPIC_DISTRO_ID:-}" = "chimera_arm64" ] || grep -qi 'chimera' /etc/os-release 2>/dev/null; then
                 apk add --no-cache xserver-xorg-xvfb clang musl-devel libx11-devel libxext-devel libxdamage-devel libxfixes-devel libxtst-devel libxrandr-devel
             else
@@ -369,30 +378,30 @@ if [ "$NEED_BUILD" = "1" ]; then
             fi
         fi
     elif command -v xbps-install >/dev/null 2>&1; then
-        if ! command -v Xvfb >/dev/null 2>&1 || [ -z "$GUEST_CC" ]; then
+        if ! command -v Xvfb >/dev/null 2>&1 || [ -z "$GUEST_CC" ] || [ "$X11_DEV_OK" != "1" ]; then
             DEV_LIBC="glibc-devel"; [ "$IS_MUSL" = "1" ] && DEV_LIBC="musl-devel"
             xbps-install -Sy xorg-server-xvfb gcc "$DEV_LIBC" libX11-devel libXext-devel libXdamage-devel libXfixes-devel libXtst-devel libXrandr-devel
         fi
     elif command -v pacman >/dev/null 2>&1; then
-        if ! command -v Xvfb >/dev/null 2>&1 || [ -z "$GUEST_CC" ]; then
+        if ! command -v Xvfb >/dev/null 2>&1 || [ -z "$GUEST_CC" ] || [ "$X11_DEV_OK" != "1" ]; then
             sed -i 's/^[[:space:]]*CheckSpace/#CheckSpace/' /etc/pacman.conf 2>/dev/null || true
             grep -q '^DisableSandbox' /etc/pacman.conf 2>/dev/null || sed -i '/^\[options\]/a DisableSandbox' /etc/pacman.conf 2>/dev/null || true
             pacman -Sy --noconfirm --needed xorg-server-xvfb gcc libx11 libxext libxdamage libxfixes libxtst libxrandr
         fi
     elif command -v dnf >/dev/null 2>&1; then
-        if ! command -v Xvfb >/dev/null 2>&1 || [ -z "$GUEST_CC" ]; then
+        if ! command -v Xvfb >/dev/null 2>&1 || [ -z "$GUEST_CC" ] || [ "$X11_DEV_OK" != "1" ]; then
             dnf -y --setopt=tsflags=nodocs --setopt=install_weak_deps=False install xorg-x11-server-Xvfb gcc glibc-devel libX11-devel libXext-devel libXdamage-devel libXfixes-devel libXtst-devel libXrandr-devel
         fi
     elif command -v zypper >/dev/null 2>&1; then
-        if ! command -v Xvfb >/dev/null 2>&1 || [ -z "$GUEST_CC" ]; then
+        if ! command -v Xvfb >/dev/null 2>&1 || [ -z "$GUEST_CC" ] || [ "$X11_DEV_OK" != "1" ]; then
             ZYPP_SINGLE_RPMTRANS=0 zypper --non-interactive install --no-recommends xorg-x11-server-extra gcc glibc-devel libX11-devel libXext-devel libXdamage-devel libXfixes-devel libXtst-devel libXrandr-devel
         fi
     elif command -v emerge >/dev/null 2>&1; then
-        if ! command -v Xvfb >/dev/null 2>&1 || [ -z "$GUEST_CC" ]; then
+        if ! command -v Xvfb >/dev/null 2>&1 || [ -z "$GUEST_CC" ] || [ "$X11_DEV_OK" != "1" ]; then
             emerge --getbinpkgonly --noreplace x11-base/xorg-server x11-libs/libX11 x11-libs/libXext x11-libs/libXdamage x11-libs/libXfixes x11-libs/libXtst x11-libs/libXrandr || true
         fi
     elif command -v nix-env >/dev/null 2>&1; then
-        if ! command -v Xvfb >/dev/null 2>&1 || [ -z "$GUEST_CC" ]; then
+        if ! command -v Xvfb >/dev/null 2>&1 || [ -z "$GUEST_CC" ] || [ "$X11_DEV_OK" != "1" ]; then
             NIX_REMOTE=local nix-env -iA nixpkgs.xorg.xorgserver nixpkgs.gcc nixpkgs.xorg.libX11 nixpkgs.xorg.libXext nixpkgs.xorg.libXdamage nixpkgs.xorg.libXfixes nixpkgs.xorg.libXtst nixpkgs.xorg.libXrandr || true
         fi
     fi

@@ -481,8 +481,18 @@ class SystemDiagnosticsRunner(
             sink.warn("No Linux system installed yet.")
             return
         }
-        val cmd = "echo 'DPKG_AUDIT_START'; dpkg --audit 2>&1 || true; echo 'DPKG_AUDIT_END'; " +
-            "for b in startxfce4 startlxqt mate-session xfwm4 eglinfo glxinfo vulkaninfo vainfo aplay ttyd; do " +
+        val pkgAuditSnippet = when (distro.pkgManager.lowercase()) {
+            "apt" -> "if command -v dpkg >/dev/null 2>&1; then dpkg --audit 2>&1 || true; fi"
+            "apk" -> "if command -v apk >/dev/null 2>&1; then apk fix --simulate >/dev/null 2>&1 || echo 'apk package database needs repair'; fi"
+            "xbps" -> "if command -v xbps-pkgdb >/dev/null 2>&1; then xbps-pkgdb -a 2>&1 | grep -iE 'ERROR|broken|unpacked' | head -n 6 || true; fi"
+            "pacman" -> "if [ -f /var/lib/pacman/db.lck ]; then echo 'stale /var/lib/pacman/db.lck lockfile'; fi"
+            "dnf", "zypper" -> "if command -v rpm >/dev/null 2>&1; then rpm -qa >/dev/null 2>&1 || echo 'rpm database needs rebuild'; fi"
+            "portage" -> "if ! command -v emerge >/dev/null 2>&1; then echo 'emerge missing from rootfs'; fi"
+            "nix" -> "if ! command -v nix-env >/dev/null 2>&1; then echo 'nix-env missing from rootfs'; fi"
+            else -> "if command -v dpkg >/dev/null 2>&1; then dpkg --audit 2>&1 || true; fi"
+        }
+        val cmd = "echo 'PKG_AUDIT_START'; $pkgAuditSnippet; echo 'PKG_AUDIT_END'; " +
+            "for b in startxfce4 startlxqt mate-session cinnamon-session gala cosmic-session labwc wayfire sway xfwm4 eglinfo glxinfo vulkaninfo vainfo aplay ttyd; do " +
             "  command -v \$b >/dev/null 2>&1 && echo \"BIN:\$b=OK\" || echo \"BIN:\$b=MISSING\"; " +
             "done; " +
             "for x in xfwm4 glxinfo eglinfo vulkaninfo vainfo; do " +
@@ -493,8 +503,8 @@ class SystemDiagnosticsRunner(
         val res = runProotCmd(distro.id, rootfsDir, synth, null, false, cfg.prootNoSeccomp, emptyMap(), cmd, 7000L)
         dumpExecOut(sink, "system/desktop audit", res, maxLiveLines = 18)
 
-        val auditStart = res.lines.indexOf("DPKG_AUDIT_START")
-        val auditEnd = res.lines.indexOf("DPKG_AUDIT_END")
+        val auditStart = res.lines.indexOf("PKG_AUDIT_START")
+        val auditEnd = res.lines.indexOf("PKG_AUDIT_END")
         val auditLines = if (auditStart >= 0 && auditEnd > auditStart) {
             res.lines.subList(auditStart + 1, auditEnd).filter { it.isNotBlank() }
         } else emptyList()
@@ -502,7 +512,7 @@ class SystemDiagnosticsRunner(
         if (auditLines.isNotEmpty()) {
             sink.fail("Incomplete package installation detected (${auditLines.size} item(s)).")
             sink.addFault(FaultCode.LINUX_DPKG_BROKEN, DiagScope.ROOTFS_DE, FaultSeverity.BLOCKER,
-                "Interrupted Linux package setup", "Running automatic package repair will finish configuring incomplete packages.")
+                "Interrupted Linux package setup (${distro.pkgManager})", "Running automatic package repair will finish configuring incomplete packages.")
         }
         if (res.lines.any { it.startsWith("LDD_MISS:") }) {
             sink.fail("Missing Linux shared library detected.")
@@ -515,7 +525,7 @@ class SystemDiagnosticsRunner(
                 "Browser terminal not installed", "Install ttyd so Browser Mode opens right in Chrome.")
         }
         if (auditLines.isEmpty() && res.lines.none { it.startsWith("LDD_MISS:") }) {
-            sink.pass("Linux desktop packages and libraries are healthy")
+            sink.pass("Linux desktop packages and libraries are healthy (${distro.pkgManager})")
         }
     }
 
@@ -799,7 +809,8 @@ class SystemDiagnosticsRunner(
                 runCatching { f.readLines().takeLast(limit).forEach { sink.verbose("  $it") } }
             }
         }
-        if (rootfsDir != null && EntropicContracts.isSessionLive(context)) {
+        val isWaylandHydrant = File(nodeRt, "wayland-0").exists()
+        if (rootfsDir != null && EntropicContracts.isDistroLive(context, distro.id) && !isWaylandHydrant) {
             val res = runProotCmd(distro.id, rootfsDir, synth, null, false, cfg.prootNoSeccomp, emptyMap(),
                 "DISPLAY=${EntropicContracts.nodeDisplayString(distro.id)} xrandr 2>&1 | head -n 8", 2500L)
             dumpExecOut(sink, "xrandr", res, maxLiveLines = 4)
@@ -873,7 +884,10 @@ class SystemDiagnosticsRunner(
         val sharedTmp = EntropicContracts.sharedTmpDir(context)
         val prootTmp = File(sharedTmp, "proot-tmp").apply { mkdirs() }
         val scratchDir = EntropicContracts.scratchDir(context, distroId).apply { mkdirs() }
-        val devShm = File(context.filesDir, "runtime_shm").apply { mkdirs() }
+        // Live hydrants keep their X11 socket + SHM under per-node dirs; probes must see the same view.
+        val hydrantLive = EntropicContracts.isDistroLive(context, distroId)
+        val guestTmp = if (hydrantLive) EntropicContracts.nodeTmpDir(context, distroId).apply { mkdirs() } else sharedTmp
+        val devShm = (if (hydrantLive) EntropicContracts.nodeShmDir(context, distroId) else File(context.filesDir, "runtime_shm")).apply { mkdirs() }
         File(sharedTmp, "entropic/runtime").mkdirs()
         File(rootfsDir, "dev/shm").mkdirs()
         File(rootfsDir, "opt/entropic/gpu").mkdirs()
@@ -891,7 +905,7 @@ class SystemDiagnosticsRunner(
             "-b", "${synth.procUptime.absolutePath}:/proc/uptime",
             "-b", "${synth.procMemInfo.absolutePath}:/proc/meminfo",
             "-b", "${synth.resolvConf.absolutePath}:/etc/resolv.conf",
-            "-b", "${sharedTmp.absolutePath}:/tmp",
+            "-b", "${guestTmp.absolutePath}:/tmp",
             "-b", "${scratchDir.absolutePath}:/var/tmp/entropic-cache"
         )
         if (File("/sdcard").exists()) args += listOf("-b", "/sdcard:/sdcard")

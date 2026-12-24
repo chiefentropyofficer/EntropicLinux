@@ -202,14 +202,24 @@ class ContainerSupervisor(private val context: Context) {
         } else {
             engine
         }
-        val liveHydrantSock = File(EntropicContracts.nodeRuntimeDir(context, distroId), XlorieBridge.SOCKET_FILE_NAME)
-        val attachToHydrant = EntropicContracts.isSessionLive(context) && liveHydrantSock.exists()
+        val nodeRt = EntropicContracts.nodeRuntimeDir(context, distroId)
+        val liveX11Sock = File(nodeRt, XlorieBridge.SOCKET_FILE_NAME)
+        val liveWlSock = File(nodeRt, "wayland-0")
+        val attachToHydrant = EntropicContracts.isDistroLive(context, distroId) &&
+            (liveX11Sock.exists() || liveWlSock.exists())
         val effectiveEnv = if (attachToHydrant) {
             val dispNum = EntropicContracts.nodeDisplayNum(distroId)
             val merged = LinkedHashMap<String, String>(extraEnv)
-            merged.putIfAbsent("DISPLAY", ":$dispNum")
-            merged.putIfAbsent("ENTROPIC_DISPLAY_NUM", dispNum.toString())
-            val dbusSock = File(EntropicContracts.nodeRuntimeDir(context, distroId), "dbus-session.sock")
+            merged.putIfAbsent("XDG_RUNTIME_DIR", "/tmp/entropic")
+            if (liveWlSock.exists()) {
+                merged.putIfAbsent("WAYLAND_DISPLAY", "wayland-0")
+            }
+            val x11UnixSock = File(File(EntropicContracts.nodeTmpDir(context, distroId), ".X11-unix"), "X$dispNum")
+            if (liveX11Sock.exists() || x11UnixSock.exists()) {
+                merged.putIfAbsent("DISPLAY", ":$dispNum")
+                merged.putIfAbsent("ENTROPIC_DISPLAY_NUM", dispNum.toString())
+            }
+            val dbusSock = File(nodeRt, "dbus-session.sock")
             if (dbusSock.exists()) {
                 merged.putIfAbsent("DBUS_SESSION_BUS_ADDRESS", "unix:path=/tmp/entropic/dbus-session.sock")
             }
@@ -430,8 +440,8 @@ class ContainerSupervisor(private val context: Context) {
         binds += "${synth.procMemInfo.absolutePath}:/proc/meminfo"
         binds += "${synth.resolvConf.absolutePath}:/etc/resolv.conf"
         binds += "${sharedTmp.absolutePath}:/tmp"
-        if (isolatedHydrant && activePipe.requiresVirglDaemon && ladderResolver.virglSocketFile.exists()) {
-            binds += "${ladderResolver.virglSocketFile.absolutePath}:/tmp/entropic/.virgl_test"
+        if (isolatedHydrant && activePipe.requiresVirglDaemon && ladderResolver.vtestSocketFile.exists()) {
+            binds += "${ladderResolver.vtestSocketFile.absolutePath}:/tmp/entropic/.virgl_test"
         }
         binds += "${scratchDir.absolutePath}:/var/tmp/entropic-cache"
         if (File("/sdcard").exists()) {

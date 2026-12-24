@@ -450,25 +450,34 @@ class AutoHealEngine(
                 true
             }
             HealActionId.REPAIR_SHARED_MEMORY -> {
-                val shm = File(context.filesDir, "runtime_shm").apply { mkdirs() }
-                runCatching { Os.chmod(shm.absolutePath, 0x3FF) }
+                val nodeShm = EntropicContracts.nodeShmDir(context, distro.id).apply { mkdirs() }
+                runCatching { Os.chmod(nodeShm.absolutePath, 0x3FF) }
+                val legacyShm = File(context.filesDir, "runtime_shm").apply { mkdirs() }
+                runCatching { Os.chmod(legacyShm.absolutePath, 0x3FF) }
                 if (rootfsDir.isDirectory) File(rootfsDir, "dev/shm").mkdirs()
-                onLog("[AUTO-FIX] Restored writable shared memory folder.")
+                onLog("[AUTO-FIX] Restored writable shared memory folders (hydrant + fallback).")
                 true
             }
             HealActionId.REPAIR_BROKEN_PACKAGES -> {
                 if (!rootfsDir.isDirectory) return false
-                val synth = synthGenerator.generateAll(cfg, safeGraphicsOverride = true)
+                val synth = synthGenerator.generateAll(cfg, safeGraphicsOverride = true, distroId = distro.id)
+                val repairCmd = when (distro.pkgManager.lowercase()) {
+                    "apk" -> "apk fix"
+                    "xbps" -> "xbps-reconfigure -fa"
+                    "pacman" -> "rm -f /var/lib/pacman/db.lck && pacman -Sy --noconfirm"
+                    "dnf" -> "rpm --rebuilddb && (dnf -y check || dnf -y distro-sync)"
+                    "zypper" -> "rpm --rebuilddb && ZYPP_SINGLE_RPMTRANS=0 zypper --non-interactive verify"
+                    "portage" -> "emerge --getbinpkgonly --noreplace @system || true"
+                    "nix" -> "nix-store --verify --check-contents --repair || true"
+                    else -> "dpkg --configure -a && apt-get -o Dpkg::Options::=--force-unsafe-io -f install -y"
+                }
                 val res = supervisor.runHeadlessCommand(
                     distroId = distro.id,
                     rootfsDir = rootfsDir,
                     engine = RuntimeEngine.PROOT,
                     synth = synth,
                     extraEnv = mapOf("DEBIAN_FRONTEND" to "noninteractive"),
-                    command = listOf(
-                        "/bin/sh", "-c",
-                        "dpkg --configure -a && apt-get -o Dpkg::Options::=--force-unsafe-io -f install -y"
-                    ),
+                    command = listOf("/bin/sh", "-c", repairCmd),
                     workDir = "/root",
                     prootNoSeccomp = cfg.prootNoSeccomp,
                     onLine = onLog
@@ -477,17 +486,24 @@ class AutoHealEngine(
             }
             HealActionId.INSTALL_BROWSER_TERMINAL -> {
                 if (!rootfsDir.isDirectory) return false
-                val synth = synthGenerator.generateAll(cfg, safeGraphicsOverride = true)
+                val synth = synthGenerator.generateAll(cfg, safeGraphicsOverride = true, distroId = distro.id)
+                val installCmd = when (distro.pkgManager.lowercase()) {
+                    "apk" -> "apk add --no-cache ttyd"
+                    "xbps" -> "xbps-install -Sy ttyd"
+                    "pacman" -> "rm -f /var/lib/pacman/db.lck && pacman -Sy --noconfirm --needed ttyd"
+                    "dnf" -> "dnf -y install ttyd"
+                    "zypper" -> "ZYPP_SINGLE_RPMTRANS=0 zypper --non-interactive install --no-recommends ttyd"
+                    "portage" -> "emerge --getbinpkgonly --noreplace www-apps/ttyd"
+                    "nix" -> "NIX_REMOTE=local nix-env -iA nixpkgs.ttyd"
+                    else -> "apt-get update -y && apt-get -o Dpkg::Options::=--force-unsafe-io install -y --no-install-recommends ttyd"
+                }
                 val res = supervisor.runHeadlessCommand(
                     distroId = distro.id,
                     rootfsDir = rootfsDir,
                     engine = RuntimeEngine.PROOT,
                     synth = synth,
                     extraEnv = mapOf("DEBIAN_FRONTEND" to "noninteractive"),
-                    command = listOf(
-                        "/bin/sh", "-c",
-                        "apt-get update -y && apt-get -o Dpkg::Options::=--force-unsafe-io install -y --no-install-recommends ttyd"
-                    ),
+                    command = listOf("/bin/sh", "-c", installCmd),
                     workDir = "/root",
                     prootNoSeccomp = cfg.prootNoSeccomp,
                     onLine = onLog
@@ -535,12 +551,18 @@ class AutoHealEngine(
                 true
             }
             HealActionId.SYNC_DNS_SERVERS -> {
-                val synth = synthGenerator.generateAll(cfg, safeGraphicsOverride = (cfg.gpuPipe == GpuPipe.SOFTWARE))
-                val text = synth.resolvConf.readText()
-                if (!text.contains("1.1.1.1")) {
-                    synth.resolvConf.appendText("nameserver 1.1.1.1\nnameserver 8.8.8.8\n")
+                val safeOverride = (cfg.gpuPipe == GpuPipe.SOFTWARE)
+                val targets = listOf(
+                    synthGenerator.generateAll(cfg, safeGraphicsOverride = safeOverride, distroId = distro.id),
+                    synthGenerator.generateAll(cfg, safeGraphicsOverride = safeOverride)
+                )
+                for (synth in targets) {
+                    val text = runCatching { synth.resolvConf.readText() }.getOrDefault("")
+                    if (!text.contains("1.1.1.1")) {
+                        runCatching { synth.resolvConf.appendText("nameserver 1.1.1.1\nnameserver 8.8.8.8\n") }
+                    }
                 }
-                onLog("[AUTO-FIX] Refreshed Linux DNS servers from Android network.")
+                onLog("[AUTO-FIX] Refreshed Linux DNS servers for '${distro.id}' from Android network.")
                 true
             }
             HealActionId.OPTIMIZE_LOW_RAM_PROFILE -> {
