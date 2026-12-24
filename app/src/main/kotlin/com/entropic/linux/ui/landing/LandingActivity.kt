@@ -558,6 +558,14 @@ class LandingActivity : AppCompatActivity() {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
             })
         }
+        items += "Render Forensics (GPU/Kdenlive)" to {
+            prefs.updateGlobalSettings { it.copy(activeDistroId = def.id) }
+            startActivity(Intent(this, ConsoleActivity::class.java).apply {
+                putExtra(EntropicContracts.EXTRA_DISTRO_ID, def.id)
+                putExtra(EntropicContracts.EXTRA_START_TAB, "SHELL")
+                putExtra(ConsoleActivity.EXTRA_RUN_FORENSICS_DISTRO, def.id)
+            })
+        }
         items += "Open in Shell" to {
             prefs.updateGlobalSettings { it.copy(activeDistroId = def.id) }
             openConsole("SHELL")
@@ -649,12 +657,20 @@ class LandingActivity : AppCompatActivity() {
         topRow.addView(titleCol)
         content.addView(topRow)
 
+        val actions = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.END
+            setPadding(0, dp(8), 0, 0)
+        }
+        actions.addView(miniBtn("Forensics", "#10222E", "#00E5FF") {
+            prefs.updateGlobalSettings { it.copy(activeDistroId = def.id) }
+            startActivity(Intent(this, ConsoleActivity::class.java).apply {
+                putExtra(EntropicContracts.EXTRA_DISTRO_ID, def.id)
+                putExtra(EntropicContracts.EXTRA_START_TAB, "SHELL")
+                putExtra(ConsoleActivity.EXTRA_RUN_FORENSICS_DISTRO, def.id)
+            })
+        })
         if (hydrant != null) {
-            val actions = LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.END
-                setPadding(0, dp(8), 0, 0)
-            }
             if (isRunning) {
                 actions.addView(miniBtn("Suspend", "#18212E", "#F59E0B") {
                     startService(Intent(this, EntropicSessionService::class.java).apply {
@@ -671,8 +687,8 @@ class LandingActivity : AppCompatActivity() {
                 })
                 Toast.makeText(this, "Stopping $label safely...", Toast.LENGTH_SHORT).show()
             })
-            content.addView(actions)
         }
+        content.addView(actions)
 
         outer.addView(content)
         return outer

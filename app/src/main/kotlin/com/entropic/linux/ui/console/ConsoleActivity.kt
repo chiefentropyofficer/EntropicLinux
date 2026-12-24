@@ -4,6 +4,8 @@ import com.entropic.linux.runtime.setAdaptiveMenuTrigger
 
 import android.Manifest
 import android.content.BroadcastReceiver
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
@@ -24,6 +26,7 @@ import android.widget.ImageButton
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ProgressBar
+import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
@@ -60,6 +63,7 @@ import com.entropic.linux.runtime.EntropicSessionService
 import com.entropic.linux.runtime.HardwareProbe
 import com.entropic.linux.runtime.HealAssessment
 import com.entropic.linux.runtime.HealVerdictType
+import com.entropic.linux.runtime.RenderForensicsRunner
 import com.entropic.linux.runtime.SynthProcGenerator
 import com.entropic.linux.runtime.SystemDiagnosticsRunner
 import com.entropic.linux.runtime.UprootBinaryRole
@@ -152,6 +156,8 @@ class ConsoleActivity : AppCompatActivity() {
     private lateinit var synthGenerator: SynthProcGenerator
     private lateinit var rootfsManager: RootfsManager
     private lateinit var autoHealEngine: AutoHealEngine
+    private lateinit var forensicsRunner: RenderForensicsRunner
+    private var forensicsInProgress = false
 
     private val shellAdapter = ShellLogAdapter()
     private val expandedPermissionIds = mutableSetOf<PermissionGateId>()
@@ -196,6 +202,7 @@ class ConsoleActivity : AppCompatActivity() {
             this, catalog, prefs, resolver, supervisor, synthGenerator, aliasManager
         )
         autoHealEngine = AutoHealEngine(this, supervisor, prefs, rootfsManager, synthGenerator)
+        forensicsRunner = RenderForensicsRunner(this, supervisor, prefs, synthGenerator)
 
         setupShellRecycler()
         setupNavControls()
@@ -231,6 +238,13 @@ class ConsoleActivity : AppCompatActivity() {
                 appendShellLine("[RECOVERY] System needs checking before opening.")
             }
             else -> switchTab(NavTab.DISTROS)
+        }
+
+        val autoForensicsId = intent.getStringExtra(EXTRA_RUN_FORENSICS_DISTRO)
+        if (!autoForensicsId.isNullOrBlank()) {
+            catalog.findById(autoForensicsId)?.let { def ->
+                rootConsole.post { runRenderForensics(def) }
+            }
         }
     }
 
@@ -939,6 +953,7 @@ class ConsoleActivity : AppCompatActivity() {
                 val openManage: () -> Unit = {
                     val hasSnap = rootfsManager.snapshotFileFor(def.id).isFile
                     val actions = mutableListOf<Pair<String, () -> Unit>>()
+                    actions += "Render Forensics (GPU/Kdenlive)" to { runRenderForensics(def) }
                     actions += "Check & Fix" to { if (!diagInProgress) runGuidedSystemCheck(def, DiagScope.FULL_ALL) }
                     actions += "Install Work Apps" to { if (!deployInProgress) confirmInstallWorkstationSuite(def) }
                     if (caps.canRunGui) {
@@ -959,6 +974,11 @@ class ConsoleActivity : AppCompatActivity() {
                 buttons += makeActionButton(primaryLabel, BtnTone.PRIMARY, enabled = gateReady && caps.canDeploy) {
                     launchDistro(def, safeGraphics = false, forceProot = false, mode = targetMode)
                 }
+                buttons += makeActionButton(
+                    if (forensicsInProgress) "Capturing..." else "Render Forensics",
+                    BtnTone.OUTLINED,
+                    enabled = !forensicsInProgress && !deployInProgress
+                ) { runRenderForensics(def) }
                 buttons += makeActionButton("Manage ▾", BtnTone.TONAL, enabled = !deployInProgress) { openManage() }
                 card.setAdaptiveMenuTrigger(openManage)
             } else {
@@ -2614,6 +2634,75 @@ class ConsoleActivity : AppCompatActivity() {
         container.addView(bar)
     }
 
+    private fun runRenderForensics(def: DistroDefinition) {
+        if (forensicsInProgress) {
+            Toast.makeText(this, "Render forensics capture already running...", Toast.LENGTH_SHORT).show()
+            return
+        }
+        forensicsInProgress = true
+        prefs.updateGlobalSettings { it.copy(activeDistroId = def.id) }
+        switchTab(NavTab.SHELL)
+        appendShellLine("[FORENSICS] Starting bottom-to-top GPU/Render forensics for ${def.displayName}...")
+        refreshAllUi()
+
+        lifecycleScope.launch {
+            try {
+                val report = forensicsRunner.capture(def) { line ->
+                    runOnUiThread { appendShellLine(line) }
+                }
+                val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                runCatching {
+                    cm?.setPrimaryClip(ClipData.newPlainText("Entropic Render Forensics", report.reportText))
+                }
+                val savedMsg = report.savedFile?.absolutePath ?: "(clipboard only)"
+                appendShellLine("[FORENSICS] Saved report -> $savedMsg (also copied to clipboard)")
+                Toast.makeText(this@ConsoleActivity, "Forensics copied & saved to $savedMsg", Toast.LENGTH_LONG).show()
+                showForensicsDialog(def, report.reportText, savedMsg)
+            } catch (err: Throwable) {
+                appendShellLine("[FORENSICS:ERR] ${err.message}")
+                Toast.makeText(this@ConsoleActivity, "Forensics failed: ${err.message}", Toast.LENGTH_LONG).show()
+            } finally {
+                forensicsInProgress = false
+                refreshAllUi()
+            }
+        }
+    }
+
+    private fun showForensicsDialog(def: DistroDefinition, reportText: String, savedPath: String) {
+        if (isFinishing || isDestroyed) return
+        val scroll = ScrollView(this).apply {
+            setPadding(dp(14), dp(10), dp(14), dp(10))
+        }
+        val tv = TextView(this).apply {
+            text = "Saved: $savedPath\n(Already copied to clipboard)\n\n$reportText"
+            typeface = Typeface.MONOSPACE
+            textSize = 10.5f
+            setTextIsSelectable(true)
+            setTextColor(ContextCompat.getColor(context, R.color.entropic_text_primary))
+        }
+        scroll.addView(tv)
+        AlertDialog.Builder(this)
+            .setTitle("Render Forensics — ${def.displayName}")
+            .setView(scroll)
+            .setPositiveButton("Copy Report") { _, _ ->
+                val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                runCatching {
+                    cm?.setPrimaryClip(ClipData.newPlainText("Entropic Render Forensics", reportText))
+                    Toast.makeText(this, "Copied full report to clipboard.", Toast.LENGTH_SHORT).show()
+                }
+            }
+            .setNeutralButton("Share") { _, _ ->
+                val share = Intent(Intent.ACTION_SEND).apply {
+                    type = "text/plain"
+                    putExtra(Intent.EXTRA_SUBJECT, "Entropic Render Forensics (${def.id})")
+                    putExtra(Intent.EXTRA_TEXT, reportText)
+                }
+                runCatching { startActivity(Intent.createChooser(share, "Share Render Forensics")) }
+            }
+            .setNegativeButton("Close", null)
+            .show()
+    }
+
     private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
 
     private fun readBatteryOrSocTempC(): String = runCatching {
@@ -2621,4 +2710,8 @@ class ConsoleActivity : AppCompatActivity() {
         val tenths = intent?.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, -1) ?: -1
         if (tenths > 0) "${tenths / 10.0}°C" else "N/A"
     }.getOrDefault("N/A")
+
+    companion object {
+        const val EXTRA_RUN_FORENSICS_DISTRO = "com.entropic.linux.EXTRA_RUN_FORENSICS_DISTRO"
+    }
 }
