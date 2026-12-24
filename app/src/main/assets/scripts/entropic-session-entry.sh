@@ -252,60 +252,113 @@ if [ -x /usr/bin/bwrap ] || [ -L /usr/bin/bwrap ] || [ -d /usr/libexec/glycin-lo
     mkdir -p /usr/local/lib/entropic /usr/local/bin
     cat << 'EBWRAPEOF' > /usr/local/lib/entropic/bwrap-shim
 #!/bin/sh
-# Entropic Linux rootless PRoot bubblewrap stand-in
-# Preserves inherited file descriptors (e.g. Glycin --dbus-fd) and strips namespace flags.
-while [ $# -gt 0 ]; do
+# Entropic Linux rootless PRoot bubblewrap 0.11+ stand-in
+# Applies env/chdir directives, answers --info-fd/--json-status-fd, handles --args FD,
+# preserves inherited file descriptors (e.g. Glycin --dbus-fd), and strips namespace flags.
+_entropic_bwrap_info_fd=""
+_entropic_bwrap_json_fd=""
+_entropic_parse_args() {
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --version)
+                printf 'bubblewrap 0.11.0\n'
+                exit 0
+                ;;
+            --help)
+                printf 'bwrap (entropic rootless passthrough)\n'
+                exit 0
+                ;;
+            --)
+                shift
+                break
+                ;;
+            --setenv)
+                if [ $# -ge 3 ]; then
+                    export "$2=$3" 2>/dev/null || true
+                    shift 3
+                else
+                    shift $#
+                fi
+                ;;
+            --unsetenv)
+                if [ $# -ge 2 ]; then
+                    unset "$2" 2>/dev/null || true
+                    shift 2
+                else
+                    shift $#
+                fi
+                ;;
+            --chdir)
+                if [ $# -ge 2 ]; then
+                    cd "$2" 2>/dev/null || true
+                    shift 2
+                else
+                    shift $#
+                fi
+                ;;
+            --info-fd)
+                [ $# -ge 2 ] && _entropic_bwrap_info_fd="$2"
+                shift 2 2>/dev/null || shift $#
+                ;;
+            --json-status-fd)
+                [ $# -ge 2 ] && _entropic_bwrap_json_fd="$2"
+                shift 2 2>/dev/null || shift $#
+                ;;
+            --args)
+                # Read NUL-separated bubblewrap arguments from inherited FD if readable
+                if [ $# -ge 2 ] && [ -r "/proc/self/fd/$2" ]; then
+                    _afd="$2"
+                    shift 2
+                    _saved_ifs="$IFS"
+                    IFS='
+'
+                    set -f
+                    # shellcheck disable=SC2046
+                    set -- $(tr '\0' '\n' < "/proc/self/fd/$_afd" 2>/dev/null) "$@"
+                    set +f
+                    IFS="$_saved_ifs"
+                else
+                    shift 2 2>/dev/null || shift $#
+                fi
+                ;;
+            --unshare-all|--unshare-user|--unshare-user-try|--unshare-ipc|--unshare-pid|--unshare-net|--unshare-uts|--unshare-cgroup|--unshare-cgroup-try|--share-net|--die-with-parent|--new-session|--as-pid-1|--clearenv|--disable-userns|--assert-userns-disabled|--level-prefix)
+                shift
+                ;;
+            --dev|--proc|--tmpfs|--mqueue|--dir|--remount-ro|--seccomp|--add-seccomp-fd|--sync-fd|--block-fd|--userns-block-fd|--userns|--userns2|--pidns|--uid|--gid|--hostname|--cap-add|--cap-drop|--perms|--size|--exec-label|--file-label|--lock-file|--overlay-src|--tmp-overlay|--ro-overlay)
+                shift 2 2>/dev/null || shift $#
+                ;;
+            --bind|--bind-try|--dev-bind|--dev-bind-try|--ro-bind|--ro-bind-try|--bind-data|--ro-bind-data|--file|--symlink|--chmod)
+                shift 3 2>/dev/null || shift $#
+                ;;
+            --overlay)
+                shift 4 2>/dev/null || shift $#
+                ;;
+            -*)
+                shift
+                ;;
+            *)
+                break
+                ;;
+        esac
+    done
+    [ $# -gt 0 ] || exit 0
     case "$1" in
-        --version)
-            printf 'bubblewrap 0.11.0\n'
-            exit 0
-            ;;
-        --help)
-            printf 'bwrap (entropic rootless passthrough)\n'
-            exit 0
-            ;;
-        --)
-            shift
-            break
-            ;;
-        --unshare-all|--unshare-user|--unshare-user-try|--unshare-ipc|--unshare-pid|\
-        --unshare-net|--unshare-uts|--unshare-cgroup|--unshare-cgroup-try|--share-net|\
-        --die-with-parent|--new-session|--as-pid-1|--clearenv|--disable-userns|\
-        --assert-userns-disabled|--level-prefix)
-            shift
-            ;;
-        --chdir|--dev|--proc|--tmpfs|--mqueue|--dir|--remount-ro|--unsetenv|\
-        --seccomp|--add-seccomp-fd|--info-fd|--json-status-fd|--sync-fd|--block-fd|\
-        --userns-block-fd|--userns|--userns2|--pidns|--uid|--gid|--hostname|\
-        --cap-add|--cap-drop|--perms|--size|--exec-label|--file-label|--lock-file|\
-        --args|--overlay-src|--tmp-overlay|--ro-overlay)
-            shift 2 2>/dev/null || shift $#
-            ;;
-        --bind|--bind-try|--dev-bind|--dev-bind-try|--ro-bind|--ro-bind-try|\
-        --bind-data|--ro-bind-data|--file|--symlink|--setenv|--chmod)
-            shift 3 2>/dev/null || shift $#
-            ;;
-        --overlay)
-            shift 4 2>/dev/null || shift $#
-            ;;
-        -*)
-            shift
-            ;;
-        *)
-            break
+        true|/bin/true|/usr/bin/true)
+            # Answer Glycin's sandbox availability probe the exact way bwrap fails without userns
+            # so libglycin switches directly to SandboxMechanism::NotSandboxed for the process lifetime.
+            printf 'bwrap: Creating new namespace failed: Operation not permitted\n' >&2
+            exit 1
             ;;
     esac
-done
-[ $# -gt 0 ] || exit 0
-case "$1" in
-    true|/bin/true|/usr/bin/true)
-        # Answer Glycin's sandbox availability probe the exact way bwrap fails without userns
-        # so libglycin switches directly to SandboxMechanism::NotSandboxed for the process lifetime.
-        printf 'bwrap: Creating new namespace failed: Operation not permitted\n' >&2
-        exit 1
-        ;;
-esac
-exec "$@"
+    if [ -n "$_entropic_bwrap_info_fd" ]; then
+        eval "printf '{\"child-pid\": %s}\n' \"\$\$\" >&${_entropic_bwrap_info_fd}" 2>/dev/null || true
+    fi
+    if [ -n "$_entropic_bwrap_json_fd" ]; then
+        eval "printf '{\"child-pid\": %s}\n' \"\$\$\" >&${_entropic_bwrap_json_fd}" 2>/dev/null || true
+    fi
+    exec "$@"
+}
+_entropic_parse_args "$@"
 EBWRAPEOF
     chmod 0755 /usr/local/lib/entropic/bwrap-shim 2>/dev/null || true
     ln -sf /usr/local/lib/entropic/bwrap-shim /usr/local/bin/bwrap 2>/dev/null || true
@@ -594,12 +647,17 @@ mkdir -p "${HOME}/.config" "${HOME}/.cache" "${HOME}/.local/share" /tmp/entropic
 chmod 0700 /tmp/entropic/runtime 2>/dev/null || true
 export XDG_RUNTIME_DIR="/tmp/entropic/runtime"
 export XDG_DATA_DIRS="${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
-# Suppress 5-6 dead Android-unsupported GVFS volume monitor daemons (UDisks2, AFC, MTP, GPhoto2, GOA)
-# per hydrant to stay well under Android's 32-phantom-process limit during multi-distro concurrency.
+# Suppress 8-10 dead Android-unsupported background daemons (GVFS monitors, AT-SPI a11y bus,
+# xdg-desktop-portal, PulseAudio/PipeWire autospawn) per hydrant so 3+ concurrent distros stay
+# well below Android's 32-phantom-process limit without losing audio (which uses Entropic's own bridge).
 export GVFS_DISABLE_FUSE=1
 export GIO_USE_VOLUME_MONITOR=unix
 export GIO_USE_VFS=local
 export NO_AT_BRIDGE="${NO_AT_BRIDGE:-1}"
+export GTK_A11Y="${GTK_A11Y:-none}"
+export GTK_USE_PORTAL=0
+export PULSE_AUTOSPAWN=0
+export PIPEWIRE_RUNTIME_DIR="/nonexistent"
 
 rm -f /tmp/entropic/dbus-session.sock /tmp/entropic/desktop.log \
       /tmp/entropic/wm-rescue.log /tmp/entropic/panel-rescue.log \
@@ -609,6 +667,7 @@ if [ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ]; then
     if command -v dbus-daemon >/dev/null 2>&1; then
         run_clean_display_proc env HOME="$HOME" XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" \
             GVFS_DISABLE_FUSE=1 GIO_USE_VOLUME_MONITOR=unix GIO_USE_VFS=local \
+            NO_AT_BRIDGE=1 GTK_A11Y=none GTK_USE_PORTAL=0 PULSE_AUTOSPAWN=0 PIPEWIRE_RUNTIME_DIR=/nonexistent \
             dbus-daemon --session --address="unix:path=/tmp/entropic/dbus-session.sock" --nofork --nopidfile \
             >/tmp/entropic/dbus.log 2>&1 &
         DBUS_PID=$!
@@ -661,11 +720,12 @@ if command -v dbus-update-activation-environment >/dev/null 2>&1 && [ -n "${DBUS
         XDG_DATA_DIRS="$XDG_DATA_DIRS" \
         GDK_BACKEND=x11 QT_QPA_PLATFORM="${QT_QPA_PLATFORM:-xcb}" QT_X11_NO_MITSHM=0 \
         GVFS_DISABLE_FUSE=1 GIO_USE_VOLUME_MONITOR=unix GIO_USE_VFS=local \
+        GTK_A11Y=none GTK_USE_PORTAL=0 PULSE_AUTOSPAWN=0 PIPEWIRE_RUNTIME_DIR=/nonexistent \
         HOME="$HOME" USER="$USER" LANG="${LANG:-C.UTF-8}" NO_AT_BRIDGE="${NO_AT_BRIDGE:-1}" \
         dbus-update-activation-environment \
         DISPLAY XDG_RUNTIME_DIR XDG_SESSION_TYPE XDG_CURRENT_DESKTOP DESKTOP_SESSION XDG_DATA_DIRS \
         GDK_BACKEND QT_QPA_PLATFORM QT_X11_NO_MITSHM GVFS_DISABLE_FUSE GIO_USE_VOLUME_MONITOR GIO_USE_VFS \
-        HOME USER LANG NO_AT_BRIDGE \
+        GTK_A11Y GTK_USE_PORTAL PULSE_AUTOSPAWN PIPEWIRE_RUNTIME_DIR HOME USER LANG NO_AT_BRIDGE \
         2>/dev/null || true
 fi
 
@@ -705,39 +765,109 @@ if [ -n "$PRELOAD_CHAIN" ]; then
     fi
 fi
 
-# Launch per-distro post-boot watchdog (rescuing stalled WM/panel if needed)
-if type entropic_distro_watchdog >/dev/null 2>&1; then
-    entropic_distro_watchdog &
-    WATCHDOG_PID=$!
-fi
+# Universal post-boot WM + Panel safety verifier (runs once after bespoke watchdog and exits = 0 steady-state PIDs)
+entropic_universal_shell_guard() {
+    [ -f /tmp/entropic/shutdown.flag ] && return 0
+    if ! hydrant_pgrep 'openbox|xfwm4|marco|metacity|fluxbox'; then
+        for _wm in openbox xfwm4 marco metacity fluxbox; do
+            if command -v "$_wm" >/dev/null 2>&1; then
+                printf '[ENTROPIC:GUARD] No WM live on %s — launching fallback %s\n' "$DISP_STR" "$_wm"
+                case "$_wm" in
+                    xfwm4)
+                        run_clean_gui_proc env DISPLAY="$DISPLAY" DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-}" \
+                            GDK_BACKEND=x11 GDK_GL=disable GSK_RENDERER=cairo \
+                            xfwm4 --compositor=off --replace >/tmp/entropic/wm-rescue.log 2>&1 &
+                        ;;
+                    marco)
+                        run_clean_gui_proc env DISPLAY="$DISPLAY" DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-}" \
+                            GDK_BACKEND=x11 GDK_GL=disable GSK_RENDERER=cairo \
+                            marco --no-composite --replace >/tmp/entropic/wm-rescue.log 2>&1 &
+                        ;;
+                    *)
+                        run_clean_gui_proc env DISPLAY="$DISPLAY" DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-}" \
+                            GDK_BACKEND=x11 GDK_GL=disable GSK_RENDERER=cairo \
+                            "$_wm" >/tmp/entropic/wm-rescue.log 2>&1 &
+                        ;;
+                esac
+                break
+            fi
+        done
+    fi
+    if ! hydrant_pgrep 'lxqt-panel|xfce4-panel|mate-panel|tint2|fbpanel'; then
+        for _pnl in lxqt-panel xfce4-panel mate-panel tint2 fbpanel; do
+            if command -v "$_pnl" >/dev/null 2>&1; then
+                printf '[ENTROPIC:GUARD] No panel live on %s — launching fallback %s\n' "$DISP_STR" "$_pnl"
+                run_clean_gui_proc env DISPLAY="$DISPLAY" DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-}" \
+                    GDK_BACKEND=x11 GDK_GL=disable GSK_RENDERER=cairo \
+                    QT_QPA_PLATFORM=xcb QT_X11_NO_MITSHM=0 QT_XCB_GL_INTEGRATION=none QT_QUICK_BACKEND=software \
+                    "$_pnl" >/tmp/entropic/panel-rescue.log 2>&1 &
+                break
+            fi
+        done
+    fi
+}
+
+# Launch bespoke watchdog + universal fallback verifier in a single one-shot subshell
+(
+    if type entropic_distro_watchdog >/dev/null 2>&1; then
+        entropic_distro_watchdog || true
+    else
+        sleep 5
+    fi
+    sleep 2
+    entropic_universal_shell_guard || true
+) &
+WATCHDOG_PID=$!
+
+launch_desktop_session_once() {
+    _use_clean="$1"
+    if [ "$_use_clean" = "1" ]; then
+        run_clean_gui_proc env \
+            DISPLAY="$DISPLAY" \
+            DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-}" \
+            HOME="$HOME" USER="$USER" PATH="$PATH" \
+            XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" \
+            XDG_SESSION_TYPE="${XDG_SESSION_TYPE:-x11}" \
+            XDG_CURRENT_DESKTOP="${XDG_CURRENT_DESKTOP:-}" \
+            DESKTOP_SESSION="${DESKTOP_SESSION:-}" \
+            XDG_DATA_DIRS="$XDG_DATA_DIRS" \
+            GDK_BACKEND=x11 GDK_GL="${GDK_GL:-disable}" GSK_RENDERER="${GSK_RENDERER:-cairo}" \
+            QT_QPA_PLATFORM="${QT_QPA_PLATFORM:-xcb}" QT_X11_NO_MITSHM=0 \
+            QT_XCB_GL_INTEGRATION="${QT_XCB_GL_INTEGRATION:-none}" QT_QUICK_BACKEND="${QT_QUICK_BACKEND:-software}" \
+            GVFS_DISABLE_FUSE=1 GIO_USE_VOLUME_MONITOR=unix GIO_USE_VFS=local \
+            GTK_A11Y=none GTK_USE_PORTAL=0 PULSE_AUTOSPAWN=0 PIPEWIRE_RUNTIME_DIR=/nonexistent \
+            NO_AT_BRIDGE="${NO_AT_BRIDGE:-1}" \
+            "$SESSION_CMD" >/tmp/entropic/desktop.log 2>&1 &
+    elif [ "${ENTROPIC_PIN_PERF_CORES:-1}" = "1" ] && [ -n "$PERF_CORES" ] && command -v taskset >/dev/null 2>&1; then
+        taskset -c "$PERF_CORES" "$SESSION_CMD" >/tmp/entropic/desktop.log 2>&1 &
+    else
+        "$SESSION_CMD" >/tmp/entropic/desktop.log 2>&1 &
+    fi
+    DESKTOP_PID=$!
+    write_session_pids
+}
 
 printf '[ENTROPIC:DESKTOP] Starting %s on DISPLAY=%s (distro=%s HWC=%sHz clean_shell=%s)\n' \
     "$SESSION_CMD" "$DISPLAY" "${ENTROPIC_DISTRO_ID:-unknown}" "$TARGET_FPS" "$ENTROPIC_CLEAN_SESSION_SHELL"
+SESSION_START_EPOCH="$(date +%s 2>/dev/null || echo 0)"
 set +e
-if [ "$ENTROPIC_CLEAN_SESSION_SHELL" = "1" ]; then
-    run_clean_gui_proc env \
-        DISPLAY="$DISPLAY" \
-        DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-}" \
-        HOME="$HOME" USER="$USER" PATH="$PATH" \
-        XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" \
-        XDG_SESSION_TYPE="${XDG_SESSION_TYPE:-x11}" \
-        XDG_CURRENT_DESKTOP="${XDG_CURRENT_DESKTOP:-}" \
-        DESKTOP_SESSION="${DESKTOP_SESSION:-}" \
-        XDG_DATA_DIRS="$XDG_DATA_DIRS" \
-        GDK_BACKEND=x11 GDK_GL="${GDK_GL:-}" GSK_RENDERER="${GSK_RENDERER:-}" \
-        QT_QPA_PLATFORM="${QT_QPA_PLATFORM:-xcb}" QT_X11_NO_MITSHM=0 QT_XCB_GL_INTEGRATION="${QT_XCB_GL_INTEGRATION:-}" \
-        GVFS_DISABLE_FUSE=1 GIO_USE_VOLUME_MONITOR=unix GIO_USE_VFS=local \
-        NO_AT_BRIDGE="${NO_AT_BRIDGE:-1}" \
-        "$SESSION_CMD" >/tmp/entropic/desktop.log 2>&1 &
-elif [ "${ENTROPIC_PIN_PERF_CORES:-1}" = "1" ] && [ -n "$PERF_CORES" ] && command -v taskset >/dev/null 2>&1; then
-    taskset -c "$PERF_CORES" "$SESSION_CMD" >/tmp/entropic/desktop.log 2>&1 &
-else
-    "$SESSION_CMD" >/tmp/entropic/desktop.log 2>&1 &
-fi
-DESKTOP_PID=$!
-write_session_pids
+launch_desktop_session_once "$ENTROPIC_CLEAN_SESSION_SHELL"
 wait "$DESKTOP_PID"
 WAIT_RC=$?
+SESSION_END_EPOCH="$(date +%s 2>/dev/null || echo 99)"
+SESSION_ELAPSED=$((SESSION_END_EPOCH - SESSION_START_EPOCH))
+
+# Self-healing early-crash recovery: if an un-isolated GPU shell crashes within 12s, immediately
+# re-launch under clean software shell chrome while preserving Turnip+Zink for user apps & 60Hz HWC.
+if [ ! -f /tmp/entropic/shutdown.flag ] && [ "$ENTROPIC_CLEAN_SESSION_SHELL" != "1" ] && [ "$SESSION_ELAPSED" -lt 12 ]; then
+    printf '[ENTROPIC:DESKTOP:RECOVER] %s exited early (rc=%s, %ss) — auto-retrying under clean shell chrome\n' \
+        "$SESSION_CMD" "$WAIT_RC" "$SESSION_ELAPSED"
+    tail -n 12 /tmp/entropic/desktop.log 2>/dev/null || true
+    launch_desktop_session_once 1
+    (sleep 4; entropic_universal_shell_guard || true) &
+    wait "$DESKTOP_PID"
+    WAIT_RC=$?
+fi
 set -e
 if [ -s /tmp/entropic/desktop.log ]; then
     printf '[ENTROPIC:DESKTOP] Session exited rc=%s — desktop.log tail:\n' "$WAIT_RC"

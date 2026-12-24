@@ -12,10 +12,14 @@ import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.graphics.BitmapFactory
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import android.os.PowerManager
+import android.provider.Settings
 import android.system.Os
 import android.system.OsConstants
+import android.widget.Toast
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import com.entropic.linux.EntropicContracts
@@ -469,22 +473,44 @@ class EntropicSessionService : Service() {
         hosesAttachedDistroId = null
     }
 
+    private fun isPhantomProcessMonitorDisabled(): Boolean = runCatching {
+        val v = Settings.Global.getString(contentResolver, "settings_enable_monitor_phantom_procs")
+        v != null && (v.equals("false", ignoreCase = true) || v == "0")
+    }.getOrDefault(false)
+
     private fun enforceResourceAdmissionGuardLocked(incomingDistroId: String) {
         val am = getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
         val memInfo = ActivityManager.MemoryInfo()
         am?.getMemoryInfo(memInfo)
         val availMb = if (am != null) memInfo.availMem / (1024L * 1024L) else 2048L
-        val childCount = collectDescendantPids(android.os.Process.myPid()).size
+        val childCount = collectDescendantPids(android.os.Process.myPid(), excludeDefunct = true).size
+        val phantomDisabled = isPhantomProcessMonitorDisabled()
+        val childCap = if (phantomDisabled) MAX_UNRESTRICTED_CHILDREN else MAX_PHANTOM_SAFE_CHILDREN
 
-        val needsEvict = (availMb < MIN_AVAIL_RAM_MB) || (childCount >= MAX_PHANTOM_SAFE_CHILDREN)
-        if (!needsEvict) return
+        val lowRam = availMb < MIN_AVAIL_RAM_MB
+        val hitProcCap = childCount >= childCap
+        if (!lowRam && !hitProcCap) return
 
         val lruSuspended = nodes.values
             .filter { it.distroId != incomingDistroId && it.phase == PHASE_PAUSED && !it.shutdownRequested.get() }
             .minByOrNull { it.lastActiveMs }
             ?: return
 
-        logLine("[VALVE:GUARD] FreeRAM=${availMb}MB ChildProcs=$childCount — evicting oldest suspended hydrant '${lruSuspended.distroId}' to prevent Android OOM/Phantom kill.")
+        val reason = if (lowRam) {
+            "low free RAM (${availMb}MB)"
+        } else {
+            "Android 32-child cap ($childCount/$childCap) — enable 'Disable child process restrictions' in Developer Options for 3+ concurrent distros"
+        }
+        logLine("[VALVE:GUARD] FreeRAM=${availMb}MB ChildProcs=$childCount/$childCap (phantomDisabled=$phantomDisabled) — gracefully saving & closing oldest suspended hydrant '${lruSuspended.distroId}' ($reason).")
+        Handler(Looper.getMainLooper()).post {
+            runCatching {
+                Toast.makeText(
+                    applicationContext,
+                    "Saved & closed ${lruSuspended.displayLabel} ($reason)",
+                    Toast.LENGTH_LONG
+                ).show()
+            }
+        }
         shutdownNode(lruSuspended.distroId)
     }
 
@@ -513,7 +539,7 @@ class EntropicSessionService : Service() {
         }
         writeAllStateFiles()
         broadcastState(PHASE_STOPPING, distroId)
-        logLine("[SESSION] Graceful shutdown requested for hydrant '$distroId' — syncing guest filesystem...")
+        logLine("[SESSION] Graceful shutdown requested for hydrant '$distroId' — flushing apps before display teardown...")
 
         val procToStop = node.process
         val previouslyPaused = node.pausedPids
@@ -527,12 +553,30 @@ class EntropicSessionService : Service() {
                 }
                 previouslyPaused.forEach { pid -> sendPosixSignal(pid, OsConstants.SIGCONT) }
                 node.pausedPids = emptySet()
+                delay(80L)
             }
 
             runCatching { File(node.runtimeDir, EntropicContracts.FILE_SHUTDOWN_FLAG).writeText("1\n") }
 
+            // Phase 1: Signal user GUI applications FIRST while Xvfb & D-Bus remain alive so
+            // editors/browsers/office apps flush recovery & autosave buffers instead of crashing on XIOError.
+            val infraPids = readGuestPidFile(node.runtimeDir).toSet()
+            val allDescendants = collectDescendantPids(prootPid)
+            val appPids = allDescendants.filter { it != myPid && it !in infraPids }
+            if (appPids.isNotEmpty()) {
+                for (pid in appPids) sendPosixSignal(pid, OsConstants.SIGTERM)
+                val appDeadline = System.currentTimeMillis() + 750L
+                while (System.currentTimeMillis() < appDeadline) {
+                    if (node.token.get() != myToken) return@launch
+                    val stillUp = collectDescendantPids(prootPid, excludeDefunct = true).any { it in appPids }
+                    if (!stillUp) break
+                    delay(75L)
+                }
+            }
+
+            // Phase 2: Tear down display infrastructure (Xvfb, presentd, dbus-daemon) + PRoot cleanly
             val guestPids = LinkedHashSet<Int>()
-            guestPids.addAll(readGuestPidFile(node.runtimeDir))
+            guestPids.addAll(infraPids)
             guestPids.addAll(collectDescendantPids(prootPid))
             guestPids.remove(myPid)
 
@@ -557,7 +601,7 @@ class EntropicSessionService : Service() {
                 remaining.forEach { pid -> sendPosixSignal(pid, OsConstants.SIGKILL) }
                 runCatching { procToStop.destroyForcibly() }
             } else {
-                logLine("[SESSION] Hydrant '$distroId' exited cleanly after filesystem sync.")
+                logLine("[SESSION] Hydrant '$distroId' exited cleanly after app flush & filesystem sync.")
             }
 
             if (node.token.get() != myToken) return@launch
@@ -1117,9 +1161,10 @@ class EntropicSessionService : Service() {
         return out
     }
 
-    private fun collectDescendantPids(rootPid: Int?): Set<Int> {
+    private fun collectDescendantPids(rootPid: Int?, excludeDefunct: Boolean = false): Set<Int> {
         if (rootPid == null || rootPid <= 1) return emptySet()
         val childrenMap = HashMap<Int, MutableList<Int>>()
+        val livePids = HashSet<Int>()
         runCatching {
             val procDir = File("/proc")
             procDir.listFiles()?.forEach { entry ->
@@ -1130,18 +1175,29 @@ class EntropicSessionService : Service() {
                 val rp = stat.lastIndexOf(')')
                 if (rp <= 0 || rp + 2 >= stat.length) return@forEach
                 val tailParts = stat.substring(rp + 2).trim().split(Regex("\\s+"))
+                val state = tailParts.getOrNull(0) ?: ""
                 val ppid = tailParts.getOrNull(1)?.toIntOrNull() ?: return@forEach
                 childrenMap.getOrPut(ppid) { mutableListOf() }.add(pid)
+                if (!excludeDefunct || (state != "Z" && state != "X")) {
+                    livePids.add(pid)
+                }
             }
         }
         val result = LinkedHashSet<Int>()
+        val visited = HashSet<Int>()
         val queue = ArrayDeque<Int>()
+        visited.add(rootPid)
         queue.addLast(rootPid)
         while (queue.isNotEmpty()) {
             val cur = queue.removeFirst()
             val kids = childrenMap[cur] ?: continue
             for (k in kids) {
-                if (result.add(k)) queue.addLast(k)
+                if (visited.add(k)) {
+                    if (!excludeDefunct || k in livePids) {
+                        result.add(k)
+                    }
+                    queue.addLast(k)
+                }
             }
         }
         return result
@@ -1213,6 +1269,7 @@ class EntropicSessionService : Service() {
         private const val SURVIVAL_WINDOW_MS = 15_000L
         private const val GRACEFUL_WAIT_MS = 2_000L
         private const val MIN_AVAIL_RAM_MB = 650L
-        private const val MAX_PHANTOM_SAFE_CHILDREN = 22
+        private const val MAX_PHANTOM_SAFE_CHILDREN = 24
+        private const val MAX_UNRESTRICTED_CHILDREN = 96
     }
 }
