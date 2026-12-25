@@ -470,13 +470,13 @@ mkdir -p /etc/entropic
 printf 'ENTROPIC_DE=%s\nENTROPIC_USER=%s\nENTROPIC_DISTRO_ID=%s\nENTROPIC_PKG_MGR=%s\nENTROPIC_MUSL=%s\nENTROPIC_GUI_TIER=%s\nENTROPIC_INIT_SYSTEM=%s\n' \
     "$DE_FLAVOR" "$USERNAME" "$DISTRO_ID" "$PKG_MGR" "$IS_MUSL" "${ENTROPIC_GUI_TIER:-thin}" "$INIT_SYS" > /etc/entropic/profile.conf
 
-# Apply optional Fat GUI beautification (non-fatal; preserves clean boot floor on any upstream mirror lag)
+# Apply optional Fat GUI beautification (logs loudly if any asset/package fails instead of silent fallback)
 if [ "${ENTROPIC_GUI_TIER:-thin}" = "fat" ]; then
     log_stage "5/5" "Applying Fat GUI Beautification (${DISTRO_ID}, class=${ENTROPIC_FAT_CLASS:-A})"
     if [ -f /tmp/entropic/distro-hook.sh ]; then
         . /tmp/entropic/distro-hook.sh || true
         if command -v distro_post_deploy_beautify >/dev/null 2>&1; then
-            distro_post_deploy_beautify || printf '[FLOOR:WARN] Distro Fat beautification partial; Thin floor preserved.\n'
+            distro_post_deploy_beautify || log_warn "Distro Fat beautification reported warnings; verifying assets..."
         fi
     fi
     # Universal Fat Class A polish for distros without a bespoke beautify function
@@ -485,30 +485,59 @@ if [ "${ENTROPIC_GUI_TIER:-thin}" = "fat" ]; then
             apt)
                 case "$DISTRO_ID" in
                     ubuntu_lts|ubuntu_rolling)
-                        apt-get -o Dpkg::Options::=--force-unsafe-io install -y --no-install-recommends \
-                            yaru-theme-gtk yaru-theme-icon ubuntu-wallpapers fonts-ubuntu plank 2>/dev/null || true
+                        for _p in librsvg2-common yaru-theme-gtk yaru-theme-icon ubuntu-wallpapers fonts-ubuntu papirus-icon-theme plank; do
+                            apt-get -o Dpkg::Options::=--force-unsafe-io install -y --no-install-recommends "$_p" || log_warn "FatGUI pkg failed: $_p"
+                        done
                         ;;
                     kali_arm64)
-                        apt-get -o Dpkg::Options::=--force-unsafe-io install -y --no-install-recommends \
-                            kali-themes kali-wallpapers-2025 xfce4-whiskermenu-plugin plank 2>/dev/null || \
-                        apt-get -o Dpkg::Options::=--force-unsafe-io install -y --no-install-recommends \
-                            kali-themes xfce4-whiskermenu-plugin plank 2>/dev/null || true
+                        for _p in librsvg2-common kali-themes kali-wallpapers-2025 xfce4-whiskermenu-plugin plank; do
+                            apt-get -o Dpkg::Options::=--force-unsafe-io install -y --no-install-recommends "$_p" || log_warn "FatGUI pkg failed: $_p"
+                        done
                         ;;
                     *)
-                        apt-get -o Dpkg::Options::=--force-unsafe-io install -y --no-install-recommends \
-                            arc-theme papirus-icon-theme xfce4-whiskermenu-plugin plank 2>/dev/null || true
+                        for _p in librsvg2-common arc-theme papirus-icon-theme xfce4-whiskermenu-plugin plank; do
+                            apt-get -o Dpkg::Options::=--force-unsafe-io install -y --no-install-recommends "$_p" || log_warn "FatGUI pkg failed: $_p"
+                        done
                         ;;
                 esac
                 ;;
-            apk)     apk add --no-cache adwaita-icon-theme papirus-icon-theme plank 2>/dev/null || apk add --no-cache adwaita-icon-theme 2>/dev/null || true ;;
-            xbps)    xbps-install -y void-artwork arc-theme papirus-icon-theme plank 2>/dev/null || true ;;
-            pacman)  pacman -S --noconfirm --needed archlinux-wallpaper arc-gtk-theme papirus-icon-theme plank 2>/dev/null || true ;;
-            dnf)     dnf install -y --setopt=install_weak_deps=False fedora-workstation-backgrounds adwaita-icon-theme plank 2>/dev/null || true ;;
-            zypper)  zypper --non-interactive install --no-recommends branding-openSUSE papirus-icon-theme plank 2>/dev/null || true ;;
-            portage) emerge --getbinpkgonly --noreplace x11-themes/arc-theme x11-themes/papirus-icon-theme 2>/dev/null || true ;;
-            nix)     NIX_REMOTE=local nix-env -iA nixpkgs.arc-theme nixpkgs.papirus-icon-theme 2>/dev/null || true ;;
+            apk)     apk add --no-cache librsvg adwaita-icon-theme papirus-icon-theme plank || log_warn "FatGUI apk partial" ;;
+            xbps)    xbps-install -y librsvg void-artwork arc-theme papirus-icon-theme plank || log_warn "FatGUI xbps partial" ;;
+            pacman)  pacman -S --noconfirm --needed librsvg archlinux-wallpaper arc-gtk-theme papirus-icon-theme plank || log_warn "FatGUI pacman partial" ;;
+            dnf)     dnf install -y --setopt=install_weak_deps=False librsvg2 fedora-workstation-backgrounds adwaita-icon-theme plank || log_warn "FatGUI dnf partial" ;;
+            zypper)  zypper --non-interactive install --no-recommends librsvg-2-2 branding-openSUSE papirus-icon-theme plank || log_warn "FatGUI zypper partial" ;;
+            portage) emerge --getbinpkgonly --noreplace x11-themes/arc-theme x11-themes/papirus-icon-theme || log_warn "FatGUI portage partial" ;;
+            nix)     NIX_REMOTE=local nix-env -iA nixpkgs.arc-theme nixpkgs.papirus-icon-theme || log_warn "FatGUI nix partial" ;;
         esac
     fi
+    # Always write guaranteed native PNG Entropic Fat wallpaper (zero librsvg dependency) and GTK3/GTK4 dark config
+    mkdir -p /usr/share/backgrounds "${USER_HOME}/.config/gtk-3.0" "${USER_HOME}/.config/gtk-4.0" 2>/dev/null || true
+    if [ ! -s /usr/share/backgrounds/entropic-fat-wallpaper.png ] && command -v base64 >/dev/null 2>&1; then
+        base64 -d << 'EFATPNG' > /usr/share/backgrounds/entropic-fat-wallpaper.png 2>/dev/null || rm -f /usr/share/backgrounds/entropic-fat-wallpaper.png
+iVBORw0KGgoAAAANSUhEUgAAACAAAAASCAYAAAA6yNxSAAAAAXNSR0IArs4c6QAAAARnQU1BAACxjwv8YQUAAAAJcEhZcwAADsMAAA7DAcdvqGQAAATBSURBVEhLddPnVxpZGMdx3t0yDWtQBFFBkF5VFJQiXUCMLbGkmGw2W7K7//+L3z73DqA5e/bF58wwnDPf596Z8SzlB1jK9bGY7ZEu6WDhFa+S68Kb78Ip9uCUBrAPhrDLY1iVCayTtzDr1zCbtzBb72F07mH0HmH0HyH7T4SOvQfIznvI1h1k8xqyNoGsjCDLfXh0NNOZamMh3XJlWvAq2TacXAdOQQ3Qp/g5xUdu/JTijRsKv4PRfYAx+AA5+gR58Qw5+QpxOTX5AjH+DDH8ANF/gOjcQTSvIE7GNEC6jUUVTJ1NNeGdSZ/BoSGcXBt2oQO71INFA1jHY5gnl7TyGxgqTiuWw48UptDbbxDX3yFufwe/m7r9DfzmV/CrX8AvPoOfP4F334HTEJ6FZBOuBryJuitZh6OkGnDSTdjZM9j5Niw1wOE5TDUArd5o0gC05VKtfPzsxlXs3Z/g93+BP/7teqDze7p2R/9dz4Z4AG/f0gAqGK+R0zlHSZBkDXaqDjvThJVrwSp2YB70YR6NYNAOqAH0sz2nraVtF1ff3BXf/9Bh9vQP2AeijjQEe/8HGO0Eu3wGGz6CdWkA794JvDGlCidWmbP3qrDjJHECK1WDlWnAzLdglrowygMY1TFk/a1+sfRzpWfP6Xnzm++0AxR6+AH2SFGNzu/p2t13sOuvYBefwAb3YO1rGiBKwd1jcjRnK1GXtXcMiwYxk6cwM3UY+TMYpQ69wQNIGkLQEKLtDsFHH2mIZ73N7JZWSlvuovDNN7CrLxT/CEbbzzo3YI0JPE6kDCd8qNnhgzlLiZDdQ5jRMkwaxEhUYaRPYeQakKU25GEPojKEoM9KnF27L9aABhk+gY0ppFY6ISo6omsq3LsDa12B1cdgFfoMnR0Kbu+TEinC3irC2irA2laKMHdIuAQzsg8jeggjfgSZqkJma5CFJsR+G4K+Z1EdgtcuwBuX4GdX9ILRCtUqFdpqHW1OwGojsGofrNwGKzXgUUE7VCB5WJu5qSzMmRDZysHYzsMIF2HsliBjB5B6kApE5gQiX4coNsEP2uDlLvhRD5xWxysDvUrtqOtG95tgxRpYtgKWOqQBVDCYJRlYASUNM5CCuUHoaChBspmGEcpAbmUhd/KQkQJktARBw4h4GSJ5BJGugGer4LkTcgqedzH6rYOZYx1l8X2wWAEskoFHRzfShIL+JEnAXI9rhv+VjThkIEGSkEESSkFspSG2sxDhHEQkD7FbAI+SWPEnOhbNUzALFk6DbSfBQntgwSgNoKLr0+janmasxaaic3JmnfhjmtjYgwiQYFzjmwnw0M9YKA62qWIxsEAUbCMC5t8BW9sG84XgmUVNHwV9FPPtwnijRKbCkP+xA+ELv1gLg7+2ruzQ+SzkxtibTbDVINhKAGx5g/hpAB0ls+iqEiY7kCvKNtmaEyuhVzY1/pOgxpZVZBpa8pN1sEVlDWxB8YF5ffC8hN2oMYsuU3A55FqikBYkAYhFZUPjmh98QVnXdMCrqMibF87MqstepQFUmKKGjr4KU1Cq4KIyDS4ofggvhbQ1l+Mj05vTTZm98v8sZXnO87JasjQNz6ILyktUh52XILcVCuqbTm9sLhF1/D/q/5kl/AsDPj2VWJ3p7AAAAABJRU5ErkJggg==
+EFATPNG
+    fi
+    _f_gtk="Adwaita-dark"
+    [ -d /usr/share/themes/Arc-Dark ] && _f_gtk="Arc-Dark"
+    [ -d /usr/share/themes/Kali-Dark ] && _f_gtk="Kali-Dark"
+    [ -d /usr/share/themes/Yaru-dark ] && _f_gtk="Yaru-dark"
+    _f_ico="Adwaita"
+    [ -d /usr/share/icons/Papirus-Dark ] && _f_ico="Papirus-Dark"
+    [ -d /usr/share/icons/Yaru ] && _f_ico="Yaru"
+    _f_font="DejaVu Sans 10"
+    if [ -d /usr/share/fonts/truetype/ubuntu ] || fc-list : family 2>/dev/null | grep -qi '^Ubuntu$'; then
+        _f_font="Ubuntu 11"
+    fi
+    for _gd in "${USER_HOME}/.config/gtk-3.0" "${USER_HOME}/.config/gtk-4.0"; do
+        cat << EFATGTK > "${_gd}/settings.ini"
+[Settings]
+gtk-theme-name=${_f_gtk}
+gtk-icon-theme-name=${_f_ico}
+gtk-font-name=${_f_font}
+gtk-application-prefer-dark-theme=1
+EFATGTK
+    done
+    log_info "Fat GUI verification: gtk=${_f_gtk} icons=${_f_ico} font=${_f_font} plank=$(command -v plank || echo missing)"
 else
     log_stage "5/5" "Wiring AAudio ALSA floor, /sdcard symlinks, and font cache (Thin GUI)"
 fi

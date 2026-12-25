@@ -366,6 +366,7 @@ class RootfsManager(
 
             val summary = "${distro.displayName} deployed (${chosenEngine.wireValue.uppercase()}, DE=${effectiveDe.wireValue}, kgsl=${installedKgslTag.ifBlank { "none" }})."
             onLog("[DEPLOY:OK] $summary")
+            com.entropic.linux.runtime.DistroStateHub.refreshNow(context)
             DeployOutcome(success = true, distroId = distro.id, summary = summary, uprootPromoted = uprootOk)
         } catch (err: Throwable) {
             val msg = "Deployment exception: ${err.message}"
@@ -464,6 +465,7 @@ class RootfsManager(
                 compiler.cloneFromBlueprint(bp, distro, updatedCfg, caps, prefs, overwriteAdvanced = false)
             }
         }
+        com.entropic.linux.runtime.DistroStateHub.refreshNow(context)
     }
 
     suspend fun wipeDistro(distro: DistroDefinition, onLog: (String) -> Unit): Boolean =
@@ -491,6 +493,7 @@ class RootfsManager(
             }
             aliasManager.syncAllAliases()
             onLog("[WIPE] Completed cleanly for ${distro.displayName} (shared GPU vaults preserved).")
+            com.entropic.linux.runtime.DistroStateHub.refreshNow(context)
             true
         }
 
@@ -585,6 +588,7 @@ class RootfsManager(
             }
             aliasManager.syncAllAliases()
             onLog("[SNAPSHOT] Restored ${distro.displayName} cleanly.")
+            com.entropic.linux.runtime.DistroStateHub.refreshNow(context)
             true
         }
 
@@ -711,45 +715,59 @@ class RootfsManager(
                 if [ -f /tmp/entropic/distro-hook.sh ]; then
                     . /tmp/entropic/distro-hook.sh || true
                     if command -v distro_post_deploy_beautify >/dev/null 2>&1; then
-                        distro_post_deploy_beautify || true
+                        distro_post_deploy_beautify || printf '[FATGUI:WARN] Distro hook beautify reported warnings\n'
                     fi
                 fi
                 if ! command -v distro_post_deploy_beautify >/dev/null 2>&1; then
                     if command -v apt-get >/dev/null 2>&1; then
                         export DEBIAN_FRONTEND=noninteractive
-                        apt-get update -y 2>/dev/null || true
-                        apt-get -o Dpkg::Options::=--force-unsafe-io install -y --no-install-recommends arc-theme papirus-icon-theme plank 2>/dev/null || true
+                        apt-get update -y || printf '[FATGUI:WARN] apt-get update failed\n'
+                        case "${'$'}{ENTROPIC_DISTRO_ID:-}" in
+                            ubuntu_lts|ubuntu_rolling)
+                                for _p in librsvg2-common yaru-theme-gtk yaru-theme-icon ubuntu-wallpapers fonts-ubuntu papirus-icon-theme plank; do
+                                    apt-get -o Dpkg::Options::=--force-unsafe-io install -y --no-install-recommends "${'$'}_p" || printf '[FATGUI:WARN] pkg failed: %s\n' "${'$'}_p"
+                                done
+                                ;;
+                            *)
+                                for _p in librsvg2-common arc-theme papirus-icon-theme xfce4-whiskermenu-plugin plank; do
+                                    apt-get -o Dpkg::Options::=--force-unsafe-io install -y --no-install-recommends "${'$'}_p" || printf '[FATGUI:WARN] pkg failed: %s\n' "${'$'}_p"
+                                done
+                                ;;
+                        esac
                         apt-get clean 2>/dev/null || true
                     elif command -v apk >/dev/null 2>&1; then
-                        apk add --no-cache adwaita-icon-theme papirus-icon-theme plank 2>/dev/null || apk add --no-cache adwaita-icon-theme 2>/dev/null || true
+                        apk add --no-cache librsvg adwaita-icon-theme papirus-icon-theme plank || printf '[FATGUI:WARN] apk FatGUI partial\n'
                     elif command -v xbps-install >/dev/null 2>&1; then
-                        xbps-install -Sy void-artwork arc-theme papirus-icon-theme plank 2>/dev/null || true
+                        xbps-install -Sy librsvg void-artwork arc-theme papirus-icon-theme plank || printf '[FATGUI:WARN] xbps FatGUI partial\n'
                     elif command -v pacman >/dev/null 2>&1; then
-                        pacman -Sy --noconfirm --needed arc-gtk-theme papirus-icon-theme plank 2>/dev/null || true
+                        pacman -Sy --noconfirm --needed librsvg arc-gtk-theme papirus-icon-theme plank || printf '[FATGUI:WARN] pacman FatGUI partial\n'
                     elif command -v dnf >/dev/null 2>&1; then
-                        dnf install -y --setopt=install_weak_deps=False adwaita-icon-theme plank 2>/dev/null || true
+                        dnf install -y --setopt=install_weak_deps=False librsvg2 adwaita-icon-theme plank || printf '[FATGUI:WARN] dnf FatGUI partial\n'
                     elif command -v zypper >/dev/null 2>&1; then
-                        zypper --non-interactive install --no-recommends papirus-icon-theme plank 2>/dev/null || true
+                        zypper --non-interactive install --no-recommends librsvg-2-2 papirus-icon-theme plank || printf '[FATGUI:WARN] zypper FatGUI partial\n'
                     elif command -v emerge >/dev/null 2>&1; then
-                        emerge --getbinpkgonly --noreplace x11-themes/arc-theme x11-themes/papirus-icon-theme 2>/dev/null || true
+                        emerge --getbinpkgonly --noreplace x11-themes/arc-theme x11-themes/papirus-icon-theme || printf '[FATGUI:WARN] portage FatGUI partial\n'
                     elif command -v nix-env >/dev/null 2>&1; then
-                        NIX_REMOTE=local nix-env -iA nixpkgs.arc-theme nixpkgs.papirus-icon-theme 2>/dev/null || true
+                        NIX_REMOTE=local nix-env -iA nixpkgs.arc-theme nixpkgs.papirus-icon-theme || printf '[FATGUI:WARN] nix FatGUI partial\n'
                     fi
                 fi
+                rm -f "${'$'}{UHOME}/.config/.entropic-"*-mate-* 2>/dev/null || true
                 printf '\n[ENTROPIC:STAGE 2/2] Refreshing icon & font caches (/home/entropic preserved)\n'
                 fc-cache -f >/dev/null 2>&1 || true
             else
                 printf '\n[ENTROPIC:STAGE 1/2] Reverting to Lightweight Thin GUI (/home/entropic preserved)\n'
-                rm -f "${'$'}{UHOME}/.config/autostart/entropic-plank.desktop" 2>/dev/null || true
-                if [ -f "${'$'}{UHOME}/.config/gtk-3.0/settings.ini" ]; then
-                    cat << 'EOFTHIN' > "${'$'}{UHOME}/.config/gtk-3.0/settings.ini"
+                rm -f "${'$'}{UHOME}/.config/autostart/entropic-plank.desktop" "${'$'}{UHOME}/.config/.entropic-"*-mate-* 2>/dev/null || true
+                rm -f "${'$'}{UHOME}/.config/xfce4/xfconf/xfce-perchannel-xml/xsettings.xml" "${'$'}{UHOME}/.config/xfce4/xfconf/xfce-perchannel-xml/xfce4-desktop.xml" 2>/dev/null || true
+                mkdir -p "${'$'}{UHOME}/.config/gtk-3.0" "${'$'}{UHOME}/.config/gtk-4.0" 2>/dev/null || true
+                for _gd in "${'$'}{UHOME}/.config/gtk-3.0" "${'$'}{UHOME}/.config/gtk-4.0"; do
+                    cat << 'EOFTHIN' > "${'$'}{_gd}/settings.ini"
 [Settings]
-gtk-theme-name=Adwaita-dark
+gtk-theme-name=Adwaita
 gtk-icon-theme-name=Adwaita
-gtk-application-prefer-dark-theme=1
+gtk-application-prefer-dark-theme=0
 EOFTHIN
-                    chown "${'$'}{ENTROPIC_USER:-entropic}:${'$'}{ENTROPIC_USER:-entropic}" "${'$'}{UHOME}/.config/gtk-3.0/settings.ini" 2>/dev/null || true
-                fi
+                done
+                chown -R "${'$'}{ENTROPIC_USER:-entropic}:${'$'}{ENTROPIC_USER:-entropic}" "${'$'}{UHOME}/.config" 2>/dev/null || true
                 printf '\n[ENTROPIC:STAGE 2/2] Lightweight Thin GUI floor active\n'
             fi
             """.trimIndent() + "\n"
@@ -790,6 +808,7 @@ EOFTHIN
             prefs.updateDistroConfig(distro.id, distro.defaultDe) {
                 it.copy(guiTier = targetTier, guiWmSafe = wmSafe)
             }
+            com.entropic.linux.runtime.DistroStateHub.refreshNow(context)
             DeployOutcome(true, distro.id, "Switched ${distro.displayName} to ${targetTier.displayLabel} (/home/entropic preserved).")
         } else {
             DeployOutcome(false, distro.id, "In-place GUI switch exited with code ${result.exitCode}.")

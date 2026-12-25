@@ -10,11 +10,118 @@
 #   5. Watchdog verifying mapped panel window geometry (not a 1x1 hidden window) and rescuing
 #      marco, mate-panel, and caja with clean Cairo/X11 wrappers.
 
+entropic_ensure_resolute_universe() {
+    if [ -f /etc/apt/sources.list.d/ubuntu.sources ]; then
+        if ! grep -q 'universe' /etc/apt/sources.list.d/ubuntu.sources 2>/dev/null; then
+            sed -i 's/^Components: main$/Components: main universe/' /etc/apt/sources.list.d/ubuntu.sources 2>/dev/null || true
+            sed -i 's/^Components: main restricted$/Components: main restricted universe/' /etc/apt/sources.list.d/ubuntu.sources 2>/dev/null || true
+            printf '[FATGUI:ubuntu_rolling] Enabled universe component in ubuntu.sources\n'
+        fi
+    elif [ -f /etc/apt/sources.list ]; then
+        if ! grep -q 'universe' /etc/apt/sources.list 2>/dev/null; then
+            sed -i 's/ main$/ main universe/g' /etc/apt/sources.list 2>/dev/null || true
+        fi
+    fi
+}
+
+entropic_write_resolute_fat_wallpaper() {
+    mkdir -p /usr/share/backgrounds 2>/dev/null || true
+    if [ ! -s /usr/share/backgrounds/entropic-ubuntu-fat.png ] && command -v base64 >/dev/null 2>&1; then
+        base64 -d << 'EPNGEOF' > /usr/share/backgrounds/entropic-ubuntu-fat.png 2>/dev/null || rm -f /usr/share/backgrounds/entropic-ubuntu-fat.png
+iVBORw0KGgoAAAANSUhEUgAAACAAAAASCAYAAAA6yNxSAAAAAXNSR0IArs4c6QAAAARnQU1BAACxjwv8YQUAAAAJcEhZcwAADsMAAA7DAcdvqGQAAAT+SURBVEhLldNHUxtZGIXh3g4odVbs3GrlHJGJBkzOIsMQHLDn/6/PnCtRLpdrZuHFUyVt9H7fvVfSo7mBB3Mdd8Yabo1V3BgruDKWcalPaAlTfUwjXOhDTI0B9XBpdnFldnCdbuMm08JtpoG7bB33uRoeclU85itUxgPd50u4y0W4yRZxmSniPB3imA7MADtGAEmEbxi+1lcYXGZswtgSzhk+Z/iM4TN9QH2cG11cGB1MzTau0i1cM3z7Hn7MV/HE8HOhjBerhFcrmnmxiniyQjwWAg4T4JqmuQCn2QAHGQ5wxfCU4QttgnNtCWfaGKfaCCfakAbUpx5O9A5O9TaHaOHCbOIy3eD2NW4+3/iJ4VeGv9gRvjpFfJsJ+TnAF/pMz/Rg+7ixfEwLPk5yPqRzhs8YPlHHOFZHOFKHOFQH1KcedXGotXGktXCsN3FqNHBu1jFN13gCFR5vmQOU8MxtP9tFBkO8uSG+uwF+eOT7+E7f6LPn49n1ce/4uLI9nBU8SMcMHzF8qAxxoAywr/Sxp/Swq3SpQ23sqU3sqw0caHUc6TUOUeVdVninZV5BxLvmMReKeLXnG7+9h/8J5n7QG33xPTx7Hh5cD9cOB7A4wAHDewzvyn3syD18krvYljvYktvU4ucmtpU6Pik17KpV7GsVHOplnJglDhHNHtZNLsQD7/jJnh/1V276JjZnVHgLPHylV/qbQ9xygKnj4sR2Ie0wvM3wVqqLzVQHH1NtbKRaWE81qUF1fq/io1zBplLGtlrCjhZhXy/iyAhxyhc95YMSj+veCvDI4xXH/MIhXhkTXuiJHkTcczF1GecA+xYH2GR4I9nBerKNtWQLq8kmVhINLCfqVMNyskoVrCRLWE1FWJOL2FBCbGkhdvQQ+/w7HfM1n/FBTfO8Wz6wGz60Wx7xHTcVxMbXjIrwGcNH3HzXcrBZcCCtMbySaDHWxAeGJ/E6luI1jONVjOIVKlMJo0SEcaKISSrEshxiVQ2woQXY5H/5k+ljL+PjIOvjKO/hmI/rlPc7w5g4ahHdpx2Gtxheyzv4QNIHhifxBoN1jGI1DGJV9GMV9GJlKqEbi6iIXjxEPxFikAwxTAUYKwEmHGJZ87Fq+FjnEBtpD5sZD1tZD9s5F9t5F1u0SR8ZE9EVmuQcDHM2ulkb0ihWx5DhPsO9xQo6i2W0F0toLURoLhTRXAzRjBEHaCUCtJMBOhygK/voKT76qo+h5mGkexgbHpZMF5M0ZeaWMg7GWQcjGlA3Y6NFdaqkLUgi2hXRhRKDERqM1qm2EKLGuFCNBajG52oJH7Wkj3qKZA8NxUNTJQ7R0ly0dBdtQ3DQMueaVE/bqFKZItNCQB5Jrfdw/S9GqcpwRWC4vBigxPhM3EckcICIA0RJD1HKQ4lDlBR3TiXNmdMdRLqNIoWGjYA8w4JLNuWNAnIkzaIkomUqCQxHVGQ4jPkIGQ4Exv2EB59xwUu5czIpDlxBFWw4mg2bLM1CQWeQcpTRC0iT+U76NTyLUkgBwz55DHtxDy45jAt20oUlMF5IOSjIDvKCYiNHWQ6QVRmjNAcwtQIM0t9p71SS/jdMsyjZZCUYozzDQi7pIMt4RpBtpMlk3FCsGZ1xTWXkF8pvZJJmUfoZpZ9RmkUpR1lGM5RmVDBTDDKskyZbUBlWSFbmP/5fUr+R/ihMsyjppDGsMqyQzHCK4eQfKeBf1HRJFrn5fXwAAAAASUVORK5CYII=
+EPNGEOF
+    fi
+}
+
+distro_post_deploy_beautify() {
+    [ "${ENTROPIC_GUI_TIER:-thin}" = "fat" ] || return 0
+    printf '[FATGUI:ubuntu_rolling] Installing Ubuntu Rolling Fat GUI stack (Yaru-dark + Ubuntu fonts + wallpapers + Plank dock)...\n'
+    export DEBIAN_FRONTEND=noninteractive
+    entropic_ensure_resolute_universe
+    entropic_write_resolute_fat_wallpaper
+    apt-get update -y || printf '[FATGUI:WARN] apt-get update returned non-zero\n'
+    for _pkg in librsvg2-common yaru-theme-gtk yaru-theme-icon fonts-ubuntu ubuntu-wallpapers papirus-icon-theme plank; do
+        if ! apt-get -o Dpkg::Options::=--force-unsafe-io install -y --no-install-recommends "$_pkg"; then
+            printf '[FATGUI:WARN] Package %s failed to install (continuing)\n' "$_pkg"
+        fi
+    done
+    _uhome="/home/${ENTROPIC_USER:-entropic}"
+    mkdir -p "${_uhome}/.config/gtk-3.0" "${_uhome}/.config/gtk-4.0"
+    _gtk_t="Adwaita-dark"
+    [ -d /usr/share/themes/Yaru-dark ] && _gtk_t="Yaru-dark"
+    _ico_t="Adwaita"
+    [ -d /usr/share/icons/Papirus-Dark ] && _ico_t="Papirus-Dark"
+    [ -d /usr/share/icons/Yaru ] && _ico_t="Yaru"
+    for _gd in "${_uhome}/.config/gtk-3.0" "${_uhome}/.config/gtk-4.0"; do
+        cat << EGTKEOF > "${_gd}/settings.ini"
+[Settings]
+gtk-theme-name=${_gtk_t}
+gtk-icon-theme-name=${_ico_t}
+gtk-font-name=Ubuntu 11
+gtk-application-prefer-dark-theme=1
+EGTKEOF
+    done
+    chown -R "${ENTROPIC_USER:-entropic}:${ENTROPIC_USER:-entropic}" "${_uhome}/.config" 2>/dev/null || true
+    printf '[FATGUI:OK] Ubuntu Rolling Fat GUI ready (gtk=%s icons=%s plank=%s)\n' \
+        "$_gtk_t" "$_ico_t" "$(command -v plank || echo missing)"
+}
+
 entropic_write_resolute_panel_dconf() {
+    _tier="${ENTROPIC_GUI_TIER:-thin}"
     if command -v dconf >/dev/null 2>&1; then
-        run_clean_display_proc env DISPLAY="$DISPLAY" DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-}" \
-            HOME="$HOME" XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" \
-            dconf load /org/mate/panel/ << 'EOF' 2>/dev/null || true
+        if [ "$_tier" = "fat" ]; then
+            run_clean_display_proc env DISPLAY="$DISPLAY" DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-}" \
+                HOME="$HOME" XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" \
+                dconf load /org/mate/panel/ << 'EOF' 2>/dev/null || true
+[general]
+default-layout='entropic-resolute-fat'
+toplevel-id-list=['top']
+object-id-list=['menu-bar', 'window-list', 'workspace-switcher', 'clock']
+
+[toplevels/top]
+orientation='top'
+expand=true
+size=30
+screen=0
+monitor=0
+
+[toplevels/top/background]
+type='color'
+color='#18141E'
+
+[objects/menu-bar]
+object-type='menu-bar'
+toplevel-id='top'
+position=0
+locked=true
+
+[objects/window-list]
+object-type='applet'
+applet-iid='WnckletFactory::WindowListApplet'
+toplevel-id='top'
+position=180
+locked=true
+
+[objects/workspace-switcher]
+object-type='applet'
+applet-iid='WnckletFactory::WorkspaceSwitcherApplet'
+toplevel-id='top'
+position=110
+panel-right-stick=true
+locked=true
+
+[objects/clock]
+object-type='applet'
+applet-iid='ClockAppletFactory::ClockApplet'
+toplevel-id='top'
+position=0
+panel-right-stick=true
+locked=true
+EOF
+        else
+            run_clean_display_proc env DISPLAY="$DISPLAY" DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-}" \
+                HOME="$HOME" XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" \
+                dconf load /org/mate/panel/ << 'EOF' 2>/dev/null || true
 [general]
 default-layout='entropic-resolute'
 toplevel-id-list=['top', 'bottom']
@@ -63,6 +170,7 @@ position=0
 panel-right-stick=true
 locked=true
 EOF
+        fi
     fi
 }
 
@@ -179,6 +287,41 @@ locked=true
 object-type=applet
 applet-iid=WnckletFactory::WorkspaceSwitcherApplet
 toplevel-id=bottom
+position=0
+panel-right-stick=true
+locked=true
+EOF
+        cat << 'EOF' > /usr/share/mate-panel/layouts/entropic-resolute-fat.layout
+[Toplevel top]
+orientation=top
+expand=true
+size=30
+
+[Object menu-bar]
+object-type=menu-bar
+toplevel-id=top
+position=0
+locked=true
+
+[Object window-list]
+object-type=applet
+applet-iid=WnckletFactory::WindowListApplet
+toplevel-id=top
+position=180
+locked=true
+
+[Object workspace-switcher]
+object-type=applet
+applet-iid=WnckletFactory::WorkspaceSwitcherApplet
+toplevel-id=top
+position=110
+panel-right-stick=true
+locked=true
+
+[Object clock]
+object-type=applet
+applet-iid=ClockAppletFactory::ClockApplet
+toplevel-id=top
 position=0
 panel-right-stick=true
 locked=true
@@ -317,12 +460,64 @@ EMETAEOF
         run_clean_display_proc env DISPLAY="$DISPLAY" DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-}" \
             HOME="$HOME" XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" \
             gsettings set org.mate.background show-desktop-icons true 2>/dev/null || true
-        run_clean_display_proc env DISPLAY="$DISPLAY" DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-}" \
-            HOME="$HOME" XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" \
-            gsettings set org.mate.background color-shading-type 'solid' 2>/dev/null || true
-        run_clean_display_proc env DISPLAY="$DISPLAY" DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-}" \
-            HOME="$HOME" XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" \
-            gsettings set org.mate.background primary-color '#1A1F2B' 2>/dev/null || true
+        _gui_tier="${ENTROPIC_GUI_TIER:-thin}"
+        entropic_write_resolute_fat_wallpaper
+        if [ "$_gui_tier" = "fat" ]; then
+            _gtk_t="Adwaita-dark"
+            [ -d /usr/share/themes/Arc-Dark ] && _gtk_t="Arc-Dark"
+            [ -d /usr/share/themes/Yaru-dark ] && _gtk_t="Yaru-dark"
+            _ico_t="Adwaita"
+            [ -d /usr/share/icons/Papirus-Dark ] && _ico_t="Papirus-Dark"
+            [ -d /usr/share/icons/Yaru ] && _ico_t="Yaru"
+            _wall="/usr/share/backgrounds/entropic-ubuntu-fat.png"
+            for _cand in /usr/share/backgrounds/warty-final-ubuntu.png /usr/share/backgrounds/*ubuntu*.jpg /usr/share/backgrounds/*ubuntu*.png; do
+                if [ -s "$_cand" ] && [ "$_cand" != "/usr/share/backgrounds/entropic-ubuntu-fat.png" ]; then
+                    _wall="$_cand"
+                    break
+                fi
+            done
+            run_clean_display_proc env DISPLAY="$DISPLAY" DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-}" \
+                HOME="$HOME" XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" \
+                gsettings set org.mate.interface gtk-theme "$_gtk_t" 2>/dev/null || true
+            run_clean_display_proc env DISPLAY="$DISPLAY" DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-}" \
+                HOME="$HOME" XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" \
+                gsettings set org.mate.interface icon-theme "$_ico_t" 2>/dev/null || true
+            run_clean_display_proc env DISPLAY="$DISPLAY" DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-}" \
+                HOME="$HOME" XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" \
+                gsettings set org.mate.interface font-name 'Ubuntu 11' 2>/dev/null || true
+            run_clean_display_proc env DISPLAY="$DISPLAY" DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-}" \
+                HOME="$HOME" XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" \
+                gsettings set org.mate.background color-shading-type 'vertical-gradient' 2>/dev/null || true
+            run_clean_display_proc env DISPLAY="$DISPLAY" DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-}" \
+                HOME="$HOME" XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" \
+                gsettings set org.mate.background primary-color '#300A24' 2>/dev/null || true
+            run_clean_display_proc env DISPLAY="$DISPLAY" DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-}" \
+                HOME="$HOME" XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" \
+                gsettings set org.mate.background secondary-color '#12081B' 2>/dev/null || true
+            run_clean_display_proc env DISPLAY="$DISPLAY" DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-}" \
+                HOME="$HOME" XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" \
+                gsettings set org.mate.background picture-filename "$_wall" 2>/dev/null || true
+            run_clean_display_proc env DISPLAY="$DISPLAY" DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-}" \
+                HOME="$HOME" XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" \
+                gsettings set org.mate.background picture-options 'zoom' 2>/dev/null || true
+            if command -v plank >/dev/null 2>&1; then
+                export ENTROPIC_FAT_DOCK="plank"
+            fi
+        else
+            run_clean_display_proc env DISPLAY="$DISPLAY" DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-}" \
+                HOME="$HOME" XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" \
+                gsettings set org.mate.interface gtk-theme 'Adwaita' 2>/dev/null || true
+            run_clean_display_proc env DISPLAY="$DISPLAY" DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-}" \
+                HOME="$HOME" XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" \
+                gsettings set org.mate.background color-shading-type 'solid' 2>/dev/null || true
+            run_clean_display_proc env DISPLAY="$DISPLAY" DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-}" \
+                HOME="$HOME" XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" \
+                gsettings set org.mate.background primary-color '#1A1F2B' 2>/dev/null || true
+            run_clean_display_proc env DISPLAY="$DISPLAY" DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-}" \
+                HOME="$HOME" XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" \
+                gsettings set org.mate.background picture-filename '' 2>/dev/null || true
+            unset ENTROPIC_FAT_DOCK
+        fi
         run_clean_display_proc env DISPLAY="$DISPLAY" DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-}" \
             HOME="$HOME" XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" \
             gsettings set org.mate.caja.desktop home-icon-visible true 2>/dev/null || true
@@ -330,28 +525,35 @@ EMETAEOF
             HOME="$HOME" XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" \
             gsettings set org.mate.caja.desktop computer-icon-visible true 2>/dev/null || true
 
-        _stamp="${HOME}/.config/.entropic-resolute-mate-v4"
+        _stamp="${HOME}/.config/.entropic-resolute-mate-${_gui_tier}-v5"
         _top_list="$(run_clean_display_proc env DISPLAY="$DISPLAY" DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-}" \
             HOME="$HOME" XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" \
             gsettings get org.mate.panel toplevel-id-list 2>/dev/null || true)"
         if [ ! -f "$_stamp" ] || [ -z "$_top_list" ] || [ "$_top_list" = "@as []" ] || [ "$_top_list" = "[]" ]; then
+            rm -f "${HOME}/.config/.entropic-resolute-mate-"* 2>/dev/null || true
             if command -v dconf >/dev/null 2>&1; then
                 run_clean_display_proc env DISPLAY="$DISPLAY" DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-}" \
                     HOME="$HOME" XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" \
                     dconf reset -f /org/mate/panel/ 2>/dev/null || true
             fi
             entropic_write_resolute_panel_dconf
+            _layout="entropic-resolute"
+            [ "$_gui_tier" = "fat" ] && _layout="entropic-resolute-fat"
             run_clean_display_proc env DISPLAY="$DISPLAY" DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-}" \
                 HOME="$HOME" XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" \
-                gsettings set org.mate.panel default-layout 'entropic-resolute' 2>/dev/null || true
+                gsettings set org.mate.panel default-layout "$_layout" 2>/dev/null || true
             touch "$_stamp" 2>/dev/null || true
-            printf '[ENTROPIC:HOOK:ubuntu_rolling] Seeded populated MATE panel dconf tree -> entropic-resolute\n'
+            printf '[ENTROPIC:HOOK:ubuntu_rolling] Seeded populated MATE panel dconf tree -> %s\n' "$_layout"
         fi
     fi
 
     # 4. Paint solid backdrop immediately so cursor-only black screen is impossible
     if command -v xsetroot >/dev/null 2>&1; then
-        xsetroot -solid "#1A1F2B" 2>/dev/null || true
+        if [ "${ENTROPIC_GUI_TIER:-thin}" = "fat" ]; then
+            xsetroot -solid "#300A24" 2>/dev/null || true
+        else
+            xsetroot -solid "#1A1F2B" 2>/dev/null || true
+        fi
     fi
 
     printf '[ENTROPIC:HOOK:ubuntu_rolling] Ubuntu Rolling Resolute MATE profile ready (clean_shell=1, bins: ms=%s mc=%s mp=%s cj=%s)\n' \
@@ -399,10 +601,10 @@ entropic_distro_watchdog() {
             "$(command -v mate-terminal || echo NONE)"
         ps -ef 2>/dev/null | grep -E 'mate|marco|caja|dbus' | head -n 15 || true
         if command -v xwininfo >/dev/null 2>&1; then
-            printf '--- xwininfo ---\n'
+            printf -- '--- xwininfo ---\n'
             xwininfo -root -children 2>/dev/null | head -n 25 || true
         fi
-        printf '--- desktop.log ---\n'
+        printf -- '--- desktop.log ---\n'
         tail -n 20 /tmp/entropic/desktop.log 2>/dev/null || true
     } > /tmp/entropic/panel-rescue.log 2>&1
 

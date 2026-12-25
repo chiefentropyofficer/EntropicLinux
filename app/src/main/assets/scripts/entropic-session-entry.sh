@@ -1287,6 +1287,169 @@ if [ -f /tmp/entropic/distro-hook.sh ]; then
     fi
 fi
 
+# Universal FatGUI / ThinGUI runtime applicator (guarantees visible FatGUI parity on ALL 22 distros)
+entropic_apply_universal_gui_tier() {
+    _tier="${ENTROPIC_GUI_TIER:-thin}"
+    mkdir -p "${HOME}/.config/gtk-3.0" "${HOME}/.config/gtk-4.0" /usr/share/backgrounds 2>/dev/null || true
+    if [ "$_tier" = "fat" ]; then
+        if [ ! -s /usr/share/backgrounds/entropic-fat-wallpaper.png ] && command -v base64 >/dev/null 2>&1; then
+            base64 -d << 'EFATPNG' > /usr/share/backgrounds/entropic-fat-wallpaper.png 2>/dev/null || rm -f /usr/share/backgrounds/entropic-fat-wallpaper.png
+iVBORw0KGgoAAAANSUhEUgAAACAAAAASCAYAAAA6yNxSAAAAAXNSR0IArs4c6QAAAARnQU1BAACxjwv8YQUAAAAJcEhZcwAADsMAAA7DAcdvqGQAAATBSURBVEhLddPnVxpZGMdx3t0yDWtQBFFBkF5VFJQiXUCMLbGkmGw2W7K7//+L3z73DqA5e/bF58wwnDPf596Z8SzlB1jK9bGY7ZEu6WDhFa+S68Kb78Ip9uCUBrAPhrDLY1iVCayTtzDr1zCbtzBb72F07mH0HmH0HyH7T4SOvQfIznvI1h1k8xqyNoGsjCDLfXh0NNOZamMh3XJlWvAq2TacXAdOQQ3Qp/g5xUdu/JTijRsKv4PRfYAx+AA5+gR58Qw5+QpxOTX5AjH+DDH8ANF/gOjcQTSvIE7GNEC6jUUVTJ1NNeGdSZ/BoSGcXBt2oQO71INFA1jHY5gnl7TyGxgqTiuWw48UptDbbxDX3yFufwe/m7r9DfzmV/CrX8AvPoOfP4F334HTEJ6FZBOuBryJuitZh6OkGnDSTdjZM9j5Niw1wOE5TDUArd5o0gC05VKtfPzsxlXs3Z/g93+BP/7teqDze7p2R/9dz4Z4AG/f0gAqGK+R0zlHSZBkDXaqDjvThJVrwSp2YB70YR6NYNAOqAH0sz2nraVtF1ff3BXf/9Bh9vQP2AeijjQEe/8HGO0Eu3wGGz6CdWkA794JvDGlCidWmbP3qrDjJHECK1WDlWnAzLdglrowygMY1TFk/a1+sfRzpWfP6Xnzm++0AxR6+AH2SFGNzu/p2t13sOuvYBefwAb3YO1rGiBKwd1jcjRnK1GXtXcMiwYxk6cwM3UY+TMYpQ69wQNIGkLQEKLtDsFHH2mIZ73N7JZWSlvuovDNN7CrLxT/CEbbzzo3YI0JPE6kDCd8qNnhgzlLiZDdQ5jRMkwaxEhUYaRPYeQakKU25GEPojKEoM9KnF27L9aABhk+gY0ppFY6ISo6omsq3LsDa12B1cdgFfoMnR0Kbu+TEinC3irC2irA2laKMHdIuAQzsg8jeggjfgSZqkJma5CFJsR+G4K+Z1EdgtcuwBuX4GdX9ILRCtUqFdpqHW1OwGojsGofrNwGKzXgUUE7VCB5WJu5qSzMmRDZysHYzsMIF2HsliBjB5B6kApE5gQiX4coNsEP2uDlLvhRD5xWxysDvUrtqOtG95tgxRpYtgKWOqQBVDCYJRlYASUNM5CCuUHoaChBspmGEcpAbmUhd/KQkQJktARBw4h4GSJ5BJGugGer4LkTcgqedzH6rYOZYx1l8X2wWAEskoFHRzfShIL+JEnAXI9rhv+VjThkIEGSkEESSkFspSG2sxDhHEQkD7FbAI+SWPEnOhbNUzALFk6DbSfBQntgwSgNoKLr0+janmasxaaic3JmnfhjmtjYgwiQYFzjmwnw0M9YKA62qWIxsEAUbCMC5t8BW9sG84XgmUVNHwV9FPPtwnijRKbCkP+xA+ELv1gLg7+2ruzQ+SzkxtibTbDVINhKAGx5g/hpAB0ls+iqEiY7kCvKNtmaEyuhVzY1/pOgxpZVZBpa8pN1sEVlDWxB8YF5ffC8hN2oMYsuU3A55FqikBYkAYhFZUPjmh98QVnXdMCrqMibF87MqstepQFUmKKGjr4KU1Cq4KIyDS4ofggvhbQ1l+Mj05vTTZm98v8sZXnO87JasjQNz6ILyktUh52XILcVCuqbTm9sLhF1/D/q/5kl/AsDPj2VWJ3p7AAAAABJRU5ErkJggg==
+EFATPNG
+        fi
+
+        _gtk_t="Adwaita-dark"
+        [ -d /usr/share/themes/Arc-Dark ] && _gtk_t="Arc-Dark"
+        [ -d /usr/share/themes/Kali-Dark ] && _gtk_t="Kali-Dark"
+        [ -d /usr/share/themes/Yaru-dark ] && _gtk_t="Yaru-dark"
+        _ico_t="Adwaita"
+        [ -d /usr/share/icons/Papirus ] && _ico_t="Papirus"
+        [ -d /usr/share/icons/Papirus-Dark ] && _ico_t="Papirus-Dark"
+        [ -d /usr/share/icons/Yaru ] && _ico_t="Yaru"
+        _font_n="DejaVu Sans 10"
+        if fc-list : family 2>/dev/null | grep -qi '^Ubuntu$'; then _font_n="Ubuntu 11"; fi
+
+        for _gd in "${HOME}/.config/gtk-3.0" "${HOME}/.config/gtk-4.0"; do
+            cat << EGTKEOF > "${_gd}/settings.ini" 2>/dev/null || true
+[Settings]
+gtk-theme-name=${_gtk_t}
+gtk-icon-theme-name=${_ico_t}
+gtk-font-name=${_font_n}
+gtk-application-prefer-dark-theme=1
+EGTKEOF
+        done
+
+        _wall="/usr/share/backgrounds/entropic-fat-wallpaper.png"
+        [ -s /usr/share/backgrounds/entropic-ubuntu-fat.png ] && _wall="/usr/share/backgrounds/entropic-ubuntu-fat.png"
+        for _wcand in /usr/share/backgrounds/warty-final-ubuntu.png /usr/share/backgrounds/*kali*.png /usr/share/backgrounds/*arch*.png /usr/share/backgrounds/*.jpg /usr/share/backgrounds/*.png; do
+            if [ -s "$_wcand" ] && [ "$_wcand" != "/usr/share/backgrounds/entropic-fat-wallpaper.png" ] && [ "$_wcand" != "/usr/share/backgrounds/entropic-ubuntu-fat.png" ]; then
+                _wall="$_wcand"
+                break
+            fi
+        done
+
+        case "$DE_FLAVOR" in
+            xfce)
+                _xfd="${HOME}/.config/xfce4/xfconf/xfce-perchannel-xml"
+                mkdir -p "$_xfd" 2>/dev/null || true
+                cat << EXSETEOF > "${_xfd}/xsettings.xml" 2>/dev/null || true
+<?xml version="1.0" encoding="UTF-8"?>
+<channel name="xsettings" version="1.0">
+  <property name="Net" type="empty">
+    <property name="ThemeName" type="string" value="${_gtk_t}"/>
+    <property name="IconThemeName" type="string" value="${_ico_t}"/>
+  </property>
+  <property name="Gtk" type="empty">
+    <property name="FontName" type="string" value="${_font_n}"/>
+  </property>
+</channel>
+EXSETEOF
+                cat << EXDTEOF > "${_xfd}/xfce4-desktop.xml" 2>/dev/null || true
+<?xml version="1.0" encoding="UTF-8"?>
+<channel name="xfce4-desktop" version="1.0">
+  <property name="backdrop" type="empty">
+    <property name="screen0" type="empty">
+      <property name="monitorscreen" type="empty">
+        <property name="workspace0" type="empty">
+          <property name="color-style" type="int" value="1"/>
+          <property name="image-style" type="int" value="5"/>
+          <property name="last-image" type="string" value="${_wall}"/>
+        </property>
+      </property>
+      <property name="monitor0" type="empty">
+        <property name="workspace0" type="empty">
+          <property name="color-style" type="int" value="1"/>
+          <property name="image-style" type="int" value="5"/>
+          <property name="last-image" type="string" value="${_wall}"/>
+        </property>
+      </property>
+      <property name="monitorVirtual1" type="empty">
+        <property name="workspace0" type="empty">
+          <property name="color-style" type="int" value="1"/>
+          <property name="image-style" type="int" value="5"/>
+          <property name="last-image" type="string" value="${_wall}"/>
+        </property>
+      </property>
+    </property>
+  </property>
+</channel>
+EXDTEOF
+                ;;
+            mate)
+                if [ "${ENTROPIC_DISTRO_ID:-}" != "ubuntu_lts" ] && [ "${ENTROPIC_DISTRO_ID:-}" != "ubuntu_rolling" ] && command -v gsettings >/dev/null 2>&1; then
+                    run_clean_display_proc env DISPLAY="$DISPLAY" DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-}" \
+                        HOME="$HOME" XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" \
+                        gsettings set org.mate.interface gtk-theme "$_gtk_t" 2>/dev/null || true
+                    run_clean_display_proc env DISPLAY="$DISPLAY" DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-}" \
+                        HOME="$HOME" XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" \
+                        gsettings set org.mate.interface icon-theme "$_ico_t" 2>/dev/null || true
+                    run_clean_display_proc env DISPLAY="$DISPLAY" DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-}" \
+                        HOME="$HOME" XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" \
+                        gsettings set org.mate.background draw-background true 2>/dev/null || true
+                    run_clean_display_proc env DISPLAY="$DISPLAY" DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-}" \
+                        HOME="$HOME" XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" \
+                        gsettings set org.mate.background picture-filename "$_wall" 2>/dev/null || true
+                    run_clean_display_proc env DISPLAY="$DISPLAY" DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-}" \
+                        HOME="$HOME" XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" \
+                        gsettings set org.mate.background picture-options 'zoom' 2>/dev/null || true
+                fi
+                ;;
+            lxqt)
+                mkdir -p "${HOME}/.config/lxqt" 2>/dev/null || true
+                cat << ELXQTEOF > "${HOME}/.config/lxqt/lxqt.conf" 2>/dev/null || true
+[General]
+theme=dark
+icon_theme=${_ico_t}
+ELXQTEOF
+                ;;
+        esac
+
+        if command -v plank >/dev/null 2>&1; then
+            export ENTROPIC_FAT_DOCK="plank"
+            # Seed Plank dock launchers & opaque Gtk+ theme (zero black-box artifacts under uncomposited X11)
+            _pdir="${HOME}/.config/plank/dock1/launchers"
+            mkdir -p "$_pdir" 2>/dev/null || true
+            if [ -z "$(ls -A "$_pdir" 2>/dev/null || true)" ]; then
+                for _df in \
+                    /usr/share/applications/org.kde.kdenlive.desktop \
+                    /usr/share/applications/mate-terminal.desktop \
+                    /usr/share/applications/xfce4-terminal.desktop \
+                    /usr/share/applications/qterminal.desktop \
+                    /usr/share/applications/caja-browser.desktop \
+                    /usr/share/applications/thunar.desktop \
+                    /usr/share/applications/pcmanfm-qt.desktop \
+                    /usr/share/applications/firefox-esr.desktop \
+                    /usr/share/applications/firefox.desktop \
+                    /usr/share/applications/pluma.desktop \
+                    /usr/share/applications/mousepad.desktop; do
+                    if [ -f "$_df" ]; then
+                        _bn="$(basename "$_df" .desktop)"
+                        printf '[PlankDockItemPreferences]\nLauncher=file://%s\n' "$_df" > "${_pdir}/${_bn}.dockitem"
+                    fi
+                done
+            fi
+            if command -v dconf >/dev/null 2>&1; then
+                run_clean_display_proc env DISPLAY="$DISPLAY" DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-}" \
+                    HOME="$HOME" XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" \
+                    dconf load /net/launchpad/plank/docks/dock1/ << 'EPLANKEOF' 2>/dev/null || true
+[/]
+theme='Gtk+'
+icon-size=40
+position='bottom'
+hide-mode='none'
+alignment='center'
+EPLANKEOF
+            fi
+        fi
+        printf '[ENTROPIC:GUI] tier=fat de=%s gtk=%s icons=%s wall=%s dock=%s\n' \
+            "$DE_FLAVOR" "$_gtk_t" "$_ico_t" "$_wall" "${ENTROPIC_FAT_DOCK:-none}"
+    else
+        unset ENTROPIC_FAT_DOCK
+        printf '[ENTROPIC:GUI] tier=thin de=%s\n' "$DE_FLAVOR"
+    fi
+}
+entropic_apply_universal_gui_tier || true
+
 if command -v dbus-update-activation-environment >/dev/null 2>&1 && [ -n "${DBUS_SESSION_BUS_ADDRESS:-}" ]; then
     env -u LD_PRELOAD -u LD_LIBRARY_PATH -u LIBGL_ALWAYS_SOFTWARE -u QT_QUICK_BACKEND -u GDK_GL -u GSK_RENDERER \
         DISPLAY="$DISPLAY" \
