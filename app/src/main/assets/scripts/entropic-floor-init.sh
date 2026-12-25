@@ -541,12 +541,25 @@ for pair in "DCIM:Pictures" "Movies:Videos" "Download:Downloads" "Documents:Docu
     src_dir="/sdcard/${pair%%:*}"
     dst_dir="${USER_HOME}/${pair##*:}"
     if [ -d "$src_dir" ]; then
-        rm -rf "$dst_dir"
+        # DATA SAFETY: never rm -rf here. $dst_dir may be a bind-mount of real Android
+        # storage (custom mounts), and rm -rf would delete the user's actual files.
+        if [ -L "$dst_dir" ]; then
+            rm -f "$dst_dir"                       # symlink only; never follows the target
+        elif [ -d "$dst_dir" ]; then
+            # Real dir or live mount: only replace if truly empty and not a mountpoint
+            if grep -qs " ${dst_dir} " /proc/self/mounts 2>/dev/null; then
+                continue
+            fi
+            rmdir "$dst_dir" 2>/dev/null || continue
+        elif [ -e "$dst_dir" ]; then
+            continue
+        fi
         ln -s "$src_dir" "$dst_dir"
     fi
 done
 
-chown -R "${USERNAME}:${USERNAME}" "${USER_HOME}" 2>/dev/null || true
+# -xdev + -h: never cross into bind-mounted Android storage or follow symlinks into /sdcard
+find "${USER_HOME}" -xdev -mindepth 0 -not -path '*/sdcard*' -exec chown -h "${USERNAME}:${USERNAME}" {} + 2>/dev/null || true
 fc-cache -f >/dev/null 2>&1 || true
 
 case "$PKG_MGR" in
