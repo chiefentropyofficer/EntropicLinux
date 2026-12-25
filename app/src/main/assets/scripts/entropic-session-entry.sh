@@ -149,12 +149,8 @@ else
         fi
         if [ -f /tmp/entropic/qt-gl.env ]; then
             . /tmp/entropic/qt-gl.env
-        elif [ -f /usr/lib/aarch64-linux-gnu/qt6/plugins/xcbglintegrations/libqxcb-egl-integration.so ] || \
-             [ -f /usr/lib/aarch64-linux-gnu/qt5/plugins/xcbglintegrations/libqxcb-egl-integration.so ] || \
-             [ -f /usr/lib/qt6/plugins/xcbglintegrations/libqxcb-egl-integration.so ]; then
-            export QT_XCB_GL_INTEGRATION=xcb_egl
         else
-            unset QT_XCB_GL_INTEGRATION
+            export QT_XCB_GL_INTEGRATION=xcb_egl
         fi
     else
         unset LD_LIBRARY_PATH LIBGL_DRIVERS_PATH __EGL_VENDOR_LIBRARY_DIRS VK_ICD_FILENAMES VK_DRIVER_FILES VK_ADD_LAYER_PATH
@@ -200,6 +196,9 @@ if [ -f /usr/local/lib/libentropic_shm.so ]; then
 fi
 EHWEOF
 chmod 0644 /etc/profile.d/entropic-hw.sh 2>/dev/null || true
+if [ -f /etc/bash.bashrc ] && ! grep -qs '/etc/profile.d/entropic-hw.sh' /etc/bash.bashrc 2>/dev/null; then
+    printf '\n[ -f /etc/profile.d/entropic-hw.sh ] && . /etc/profile.d/entropic-hw.sh\n' >> /etc/bash.bashrc 2>/dev/null || true
+fi
 if [ -f /etc/profile.d/entropic-hw.sh ]; then
     . /etc/profile.d/entropic-hw.sh
     [ -n "$_ENV_GUI_TIER" ] && export ENTROPIC_GUI_TIER="$_ENV_GUI_TIER"
@@ -1181,13 +1180,7 @@ if [ "${ENTROPIC_SAFE_GRAPHICS:-0}" != "1" ]; then
         fi
     fi
 
-    if [ "$_HAS_XCB_EGL" = "1" ] && [ "$_EGL_X11_OK" = "1" ]; then
-        export QT_XCB_GL_INTEGRATION=xcb_egl
-        printf 'export QT_XCB_GL_INTEGRATION="xcb_egl"\n' > /tmp/entropic/qt-gl.env
-    elif [ "$_GLX_X11_OK" = "1" ]; then
-        unset QT_XCB_GL_INTEGRATION
-        printf 'unset QT_XCB_GL_INTEGRATION\n' > /tmp/entropic/qt-gl.env
-    elif [ "$_HAS_XCB_EGL" = "1" ]; then
+    if [ "$_EGL_X11_OK" = "1" ] || [ "$_GLX_X11_OK" != "1" ]; then
         export QT_XCB_GL_INTEGRATION=xcb_egl
         printf 'export QT_XCB_GL_INTEGRATION="xcb_egl"\n' > /tmp/entropic/qt-gl.env
     else

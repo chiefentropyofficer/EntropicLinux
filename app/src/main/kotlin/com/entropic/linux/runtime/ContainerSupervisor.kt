@@ -370,7 +370,7 @@ class ContainerSupervisor(private val context: Context) {
 
         val dispNum = EntropicContracts.nodeDisplayNum(distroId)
         val effectivePipe = if (safeGraphics) GpuPipe.SOFTWARE else activePipe
-        val env = mapOf(
+        val env = linkedMapOf(
             "ENTROPIC_DISTRO_ID" to distroId,
             "ENTROPIC_DE" to config.deFlavor.wireValue,
             "ENTROPIC_GUI_TIER" to config.guiTier.wireValue,
@@ -383,6 +383,9 @@ class ContainerSupervisor(private val context: Context) {
             "ENTROPIC_DISPLAY_NUM" to dispNum.toString(),
             "DISPLAY" to ":$dispNum"
         )
+        if (effectivePipe != GpuPipe.SOFTWARE && !config.displayDriver.isWayland) {
+            env["QT_XCB_GL_INTEGRATION"] = "xcb_egl"
+        }
 
         val pb = buildContainerProcess(
             distroId = distroId,

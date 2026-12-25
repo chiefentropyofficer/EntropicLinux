@@ -801,6 +801,12 @@ static void present_surface_before_swap(EGLDisplay edpy, EGLSurface surf,
         return;
     }
 
+    /* If X11 window geometry disagrees with EGL surface (mid-resize/layout), force a full-frame
+     * readback so partial damage rects from a different height can never land at the wrong Y. */
+    if ((rects && n_rects > 0) && (surf_w != ts->win_w || surf_h != ts->win_h)) {
+        rx = 0; ry_gl = 0; rw = surf_w; rh = surf_h;
+    }
+
     /* Clamp damage rect to live X11 window geometry to prevent resize BadMatch */
     int ry_x11 = surf_h - (ry_gl + rh);
     if (ry_x11 < 0) { rh += ry_x11; ry_x11 = 0; }
@@ -819,18 +825,12 @@ static void present_surface_before_swap(EGLDisplay edpy, EGLSurface surf,
         return;
     }
 
-    /* Select destination buffer (double-buffered XShm[2] with tear-free pre-reuse sync) */
+    /* Select destination buffer (double-buffered XShm[2]) */
     uint8_t *dst_base = NULL;
     int dst_stride = 0;
     int use_shm = (!ts->shm_disabled && ts->shm[0].ready);
     int cur_slot = ts->shm_idx;
     if (use_shm) {
-        if (ts->frame_seq >= (uint64_t)SHM_SLOTS) {
-            /* Wait only for Xvfb to finish reading the older slot from 2 frames ago */
-            xerr_trap_begin_locked();
-            p_XSync(g_xdpy, False);
-            xerr_trap_end_locked(0);
-        }
         dst_base   = (uint8_t *)ts->shm[cur_slot].info.shmaddr;
         dst_stride = ts->shm[cur_slot].img->bytes_per_line;
     } else if (ts->xput_img && ts->xput_buf) {
@@ -914,26 +914,34 @@ static void present_surface_before_swap(EGLDisplay edpy, EGLSurface surf,
             if (ps->id != 0) {
                 g_glBindBuffer(GL_PIXEL_PACK_BUFFER, ps->id);
                 size_t full_bytes = (size_t)surf_w * (size_t)surf_h * 4u;
-                if (ps->bytes < full_bytes) {
+                if (ps->bytes != full_bytes) {
                     g_glBufferData(GL_PIXEL_PACK_BUFFER, (GLsizeiptr)full_bytes, NULL, GL_STREAM_READ);
                     ps->bytes = full_bytes;
                 }
                 g_glReadPixels(rx, ry_gl, rw, rh, read_fmt, GL_UNSIGNED_BYTE, (void *)0);
+                int fence_ready = 0;
                 if (g_glFenceSync && g_glClientWaitSync && g_glDeleteSync) {
                     GLsync fence = g_glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
                     if (fence) {
-                        g_glClientWaitSync(fence, GL_SYNC_FLUSH_COMMANDS_BIT, 100000000ull); /* 100ms cap */
+                        GLenum wr = g_glClientWaitSync(fence, GL_SYNC_FLUSH_COMMANDS_BIT, 250000000ull);
                         g_glDeleteSync(fence);
+                        if (wr == GL_ALREADY_SIGNALED || wr == GL_CONDITION_SATISFIED) {
+                            fence_ready = 1;
+                        }
                     }
-                } else if (g_glFinish) {
-                    g_glFinish();
                 }
-                const uint8_t *mapped = (const uint8_t *)g_glMapBufferRange(
-                    GL_PIXEL_PACK_BUFFER, 0, (GLsizeiptr)tight_bytes, GL_MAP_READ_BIT);
-                if (mapped) {
-                    yflip_copy_rect(dst_base, dst_stride, mapped, rx, ry_x11, rw, rh, rb_swap);
-                    g_glUnmapBuffer(GL_PIXEL_PACK_BUFFER);
-                    copied = 1;
+                if (!fence_ready && g_glFinish) {
+                    g_glFinish();
+                    fence_ready = 1;
+                }
+                if (fence_ready) {
+                    const uint8_t *mapped = (const uint8_t *)g_glMapBufferRange(
+                        GL_PIXEL_PACK_BUFFER, 0, (GLsizeiptr)tight_bytes, GL_MAP_READ_BIT);
+                    if (mapped) {
+                        yflip_copy_rect(dst_base, dst_stride, mapped, rx, ry_x11, rw, rh, rb_swap);
+                        g_glUnmapBuffer(GL_PIXEL_PACK_BUFFER);
+                        copied = 1;
+                    }
                 }
             }
         }
@@ -949,6 +957,7 @@ static void present_surface_before_swap(EGLDisplay edpy, EGLSurface surf,
             }
         }
         if (ts->scratch_buf && ts->scratch_bytes >= tight_bytes) {
+            if (g_glFinish) g_glFinish();
             g_glReadPixels(rx, ry_gl, rw, rh, read_fmt, GL_UNSIGNED_BYTE, ts->scratch_buf);
             yflip_copy_rect(dst_base, dst_stride, ts->scratch_buf, rx, ry_x11, rw, rh, rb_swap);
             copied = 1;
@@ -972,7 +981,8 @@ static void present_surface_before_swap(EGLDisplay edpy, EGLSurface surf,
         g_glBindFramebuffer(GL_FRAMEBUFFER, (GLuint)prev_read_fbo);
     }
 
-    /* Commit to Xvfb over isolated private Display* */
+    /* Commit to Xvfb over isolated private Display* and XSync so the full rect lands
+     * atomically in Xvfb before returning to Mesa's swap (eliminates partial-blit tearing). */
     if (copied) {
         xerr_trap_begin_locked();
         if (use_shm) {
@@ -991,7 +1001,7 @@ static void present_surface_before_swap(EGLDisplay edpy, EGLSurface surf,
                             (unsigned int)rw, (unsigned int)chunk);
             }
         }
-        p_XFlush(g_xdpy);
+        p_XSync(g_xdpy, False);
         xerr_trap_end_locked(0);
         ts->frame_seq++;
     }

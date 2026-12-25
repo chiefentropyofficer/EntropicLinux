@@ -379,6 +379,7 @@ class SynthProcGenerator(private val context: Context) {
                     appendLine("export SDL_VIDEODRIVER=\"wayland,x11\"")
                 } else {
                     appendLine("export LIBGL_DRI3_DISABLE=\"1\"")
+                    appendLine("export QT_XCB_GL_INTEGRATION=\"xcb_egl\"")
                 }
             } else {
                 // Strict Safe 2D isolation: strip all GPU vault and hardware driver overrides cleanly
@@ -417,6 +418,7 @@ class SynthProcGenerator(private val context: Context) {
                 appendLine("export GDK_BACKEND=\"x11\"")
                 appendLine("export QT_QPA_PLATFORM=\"xcb\"")
                 appendLine("export LIBGL_DRI3_DISABLE=\"1\"")
+                appendLine("export QT_XCB_GL_INTEGRATION=\"xcb_egl\"")
             }
         }
     }
