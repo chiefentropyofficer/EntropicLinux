@@ -166,7 +166,7 @@ object SafeFs {
 
     private fun unlink(path: String, report: Report, isLink: Boolean) {
         try {
-            Os.unlink(path) // unlink(2) never follows the final path component
+            Os.remove(path) // remove(3) on a non-directory == unlink(2): never follows the final component
             if (isLink) report.linksUnlinked++ else report.removed++
         } catch (e: ErrnoException) {
             report.errors++
@@ -175,7 +175,7 @@ object SafeFs {
 
     private fun rmdir(path: String, report: Report) {
         try {
-            Os.rmdir(path) // fails (ENOTEMPTY/EBUSY) if a foreign mount survives inside: intended
+            Os.remove(path) // remove(3) on a directory == rmdir(2): fails (ENOTEMPTY/EBUSY) if a foreign mount survives inside: intended
             report.removed++
         } catch (_: ErrnoException) {
         }
