@@ -516,7 +516,12 @@ class EntropicSessionService : Service() {
         if (hosesAttachedDistroId == node.distroId) return
         audioBridge.start(serviceScope, node.audioBufferMs, ::logLine, targetRuntimeDir = node.runtimeDir)
         if (node.vaapiEnabled) {
-            vaServer.start(serviceScope, ::logLine, targetRuntimeDir = node.runtimeDir)
+            vaServer.start(
+                scope = serviceScope,
+                onLog = ::logLine,
+                targetRuntimeDir = node.runtimeDir,
+                targetRootfsDir = EntropicContracts.distroBaseDir(this, node.distroId)
+            )
         } else {
             vaServer.stop()
         }

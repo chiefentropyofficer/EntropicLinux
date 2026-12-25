@@ -174,6 +174,10 @@ if [ "${ENTROPIC_VAAPI_ENABLE:-1}" = "1" ]; then
         fi
     done
 fi
+if [ "${ENTROPIC_VAAPI_ENABLE:-1}" = "1" ]; then
+    export ENTROPIC_CODEC_SOCKET=/tmp/entropic/termux-va.sock
+    export ENTROPIC_CODEC_CAPS=/tmp/entropic/codecs.json
+fi
 if [ "$_ent_has_va" = "1" ]; then
     export LIBVA_DRIVER_NAME=termuxva
     export TERMUX_VA_BRIDGE=1
@@ -380,6 +384,18 @@ if [ "${ENTROPIC_DISPLAY_DRIVER:-}" = "wayland_dmabuf" ] || [ "${ENTROPIC_DISPLA
                     && mv -f /usr/local/lib/libentropic_v4l2.so.tmp.$$ /usr/local/lib/libentropic_v4l2.so \
                     && printf '%s\n' "$_WL_V4L_H" > /usr/local/share/entropic-v4l2.ver \
                     || rm -f /usr/local/lib/libentropic_v4l2.so.tmp.$$ 2>/dev/null || true
+            fi
+        fi
+        if [ -f /tmp/entropic/entropic-codec.c ]; then
+            _WL_CODEC_H="$(cksum /tmp/entropic/entropic-codec.c | awk '{print $1"-"$2}')"
+            if [ ! -x /usr/local/bin/entropic-codec ] || [ "$(cat /usr/local/share/entropic-codec.ver 2>/dev/null || true)" != "$_WL_CODEC_H" ]; then
+                mkdir -p /usr/local/bin /usr/local/share
+                env -u LD_LIBRARY_PATH -u LD_PRELOAD "$_WL_CC" -O2 /tmp/entropic/entropic-codec.c \
+                    -o /usr/local/bin/entropic-codec.tmp.$$ 2>/dev/null \
+                    && mv -f /usr/local/bin/entropic-codec.tmp.$$ /usr/local/bin/entropic-codec \
+                    && chmod 0755 /usr/local/bin/entropic-codec \
+                    && printf '%s\n' "$_WL_CODEC_H" > /usr/local/share/entropic-codec.ver \
+                    || rm -f /usr/local/bin/entropic-codec.tmp.$$ 2>/dev/null || true
             fi
         fi
     fi
@@ -707,6 +723,47 @@ EGLVEOF
         printf '[ENTROPIC:EGL] Activated libglvnd X11 present proxy (%s)\n' "$EGL_PRESENT_SO"
     fi
 fi
+
+# Auto-compile Universal Android Hardware Codec CLI (/usr/local/bin/entropic-codec)
+CODEC_CLI_SRC="/tmp/entropic/entropic-codec.c"
+CODEC_CLI_BIN="/usr/local/bin/entropic-codec"
+CODEC_CLI_VER="/usr/local/share/entropic-codec.ver"
+if [ -f "$CODEC_CLI_SRC" ]; then
+    CODEC_CC=""
+    for _cc in gcc clang cc; do
+        if command -v "$_cc" >/dev/null 2>&1; then CODEC_CC="$_cc"; break; fi
+    done
+    if [ -n "$CODEC_CC" ]; then
+        CODEC_HASH="$(cksum "$CODEC_CLI_SRC" | awk '{print $1"-"$2}')"
+        if [ ! -x "$CODEC_CLI_BIN" ] || [ "$(cat "$CODEC_CLI_VER" 2>/dev/null || true)" != "$CODEC_HASH" ]; then
+            mkdir -p /usr/local/bin /usr/local/share
+            if env -u LD_LIBRARY_PATH -u LD_PRELOAD "$CODEC_CC" -O2 -Wall -Wextra "$CODEC_CLI_SRC" -o "${CODEC_CLI_BIN}.tmp.$$" 2>/tmp/entropic/codec-build.log; then
+                mv -f "${CODEC_CLI_BIN}.tmp.$$" "$CODEC_CLI_BIN"
+                chmod 0755 "$CODEC_CLI_BIN"
+                printf '%s\n' "$CODEC_HASH" > "$CODEC_CLI_VER"
+                printf '[ENTROPIC:CODEC] Compiled %s cleanly (hash=%s)\n' "$CODEC_CLI_BIN" "$CODEC_HASH"
+            else
+                rm -f "${CODEC_CLI_BIN}.tmp.$$" 2>/dev/null || true
+            fi
+        fi
+    fi
+fi
+
+# Auto-seed Kdenlive Android Hardware VA-API export presets for both user & root (non-destructive)
+for _khome in "${HOME}" /root; do
+    [ -d "$_khome" ] || continue
+    _kdir="${_khome}/.local/share/kdenlive/export"
+    _kxml="${_kdir}/customprofiles.xml"
+    if [ ! -f "$_kxml" ] && command -v kdenlive >/dev/null 2>&1; then
+        mkdir -p "$_kdir" 2>/dev/null || true
+        cat << 'KDENEOF' > "$_kxml" 2>/dev/null || true
+<profiles version="1">
+ <profile name="Entropic Android HW H.264 (VA-API)" category="Hardware Accelerated (experimental)" extension="mp4" args="vaapi_device=/dev/dri/renderD128 f=mp4 vcodec=h264_vaapi vb=12000k acodec=aac ab=192k"/>
+ <profile name="Entropic Android HW H.265/HEVC (VA-API)" category="Hardware Accelerated (experimental)" extension="mp4" args="vaapi_device=/dev/dri/renderD128 f=mp4 vcodec=hevc_vaapi vb=10000k acodec=aac ab=192k"/>
+</profiles>
+KDENEOF
+    fi
+done
 
 cat << 'ECAMEOF' > /usr/local/bin/entropic-cam
 #!/bin/sh

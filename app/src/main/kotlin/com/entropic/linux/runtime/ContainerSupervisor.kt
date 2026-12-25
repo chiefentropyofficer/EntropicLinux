@@ -322,6 +322,12 @@ class ContainerSupervisor(private val context: Context) {
                 eglPresentSrc.outputStream().use { output -> input.copyTo(output) }
             }
         }
+        val codecClientSrc = File(nodeRuntime, "entropic-codec.c")
+        runCatching {
+            context.assets.open("scripts/entropic-codec.c").use { input ->
+                codecClientSrc.outputStream().use { output -> input.copyTo(output) }
+            }
+        }
         val cubeBenchSrc = File(nodeRuntime, "entropic-cube-bench.c")
         runCatching {
             context.assets.open("scripts/entropic-cube-bench.c").use { input ->
