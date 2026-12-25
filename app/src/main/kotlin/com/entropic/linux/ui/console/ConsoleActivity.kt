@@ -63,6 +63,8 @@ import com.entropic.linux.deploy.PermissionGate
 import com.entropic.linux.deploy.PermissionGateId
 import com.entropic.linux.deploy.RootfsManager
 import com.entropic.linux.runtime.AutoHealEngine
+import com.entropic.linux.runtime.EntropicUiCompanion
+import com.entropic.linux.ui.SystemsQuickSwitcher
 import com.entropic.linux.runtime.ContainerSupervisor
 import com.entropic.linux.runtime.DeviceCaps
 import com.entropic.linux.runtime.DiagRunResult
@@ -100,6 +102,7 @@ class ConsoleActivity : AppCompatActivity() {
     private lateinit var tvTelemetryStatus: TextView
     private lateinit var btnStopActiveSession: MaterialButton
     private var btnPauseActiveSession: MaterialButton? = null
+    private var topQuickControlsHost: LinearLayout? = null
     private var sessionReceiverRegistered = false
     private var activeConsoleAlert: AlertDialog? = null
     private val sessionStateReceiver = object : BroadcastReceiver() {
@@ -366,6 +369,22 @@ class ConsoleActivity : AppCompatActivity() {
         tvTelemetryStatus = findViewById(R.id.tvTelemetryStatus)
         btnStopActiveSession = findViewById(R.id.btnStopActiveSession)
 
+        // Mount desktop Live Systems Quick-Dropdown + optional EntropicUI Home chip in workstation titlebar
+        val quickHost = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val stopIdx = topTelemetryBar.indexOfChild(btnStopActiveSession).coerceAtLeast(0)
+        topTelemetryBar.addView(
+            quickHost,
+            stopIdx,
+            LinearLayout.LayoutParams(
+                android.view.ViewGroup.LayoutParams.WRAP_CONTENT,
+                android.view.ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { marginEnd = dp(6) }
+        )
+        topQuickControlsHost = quickHost
+
         navIconRail = findViewById(R.id.navIconRail)
         navRailDivider = findViewById(R.id.navRailDivider)
         btnRailPermissions = findViewById(R.id.btnRailPermissions)
@@ -492,6 +511,7 @@ class ConsoleActivity : AppCompatActivity() {
     }
 
     override fun onPause() {
+        SystemsQuickSwitcher.dismiss()
         if (sessionReceiverRegistered) {
             runCatching { unregisterReceiver(sessionStateReceiver) }
             sessionReceiverRegistered = false
@@ -753,6 +773,76 @@ class ConsoleActivity : AppCompatActivity() {
         return catalog.findById(activeId) ?: catalog.allDistros().first()
     }
 
+    private fun renderTopQuickControls() {
+        val host = topQuickControlsHost ?: return
+        host.removeAllViews()
+        val snap = latestSnapshot
+        val installedCount = if (snap.revision > 0L) {
+            snap.installedIds.size
+        } else {
+            catalog.allDistros().count { def ->
+                val c = prefs.getDistroConfig(def.id, def.defaultDe)
+                c.isDeployed && EntropicContracts.isDistroFilesystemReady(this, def.id)
+            }
+        }
+        val liveCount = snap.liveHydrants.count {
+            it.phase != EntropicSessionService.PHASE_STOPPED && it.phase != EntropicSessionService.PHASE_PAUSED
+        }
+        val sysChip = SystemsQuickSwitcher.createSystemsChip(this, installedCount, liveCount) { anchor ->
+            SystemsQuickSwitcher.showDropdown(
+                activity = this,
+                anchor = anchor,
+                catalog = catalog,
+                prefs = prefs,
+                liveHydrants = snap.liveHydrants,
+                currentDistroId = prefs.getGlobalSettings().activeDistroId,
+                onLaunch = { id, safe2d ->
+                    catalog.findById(id)?.let { def ->
+                        val cfg = prefs.getDistroConfig(def.id, def.defaultDe)
+                        launchDistro(def, safeGraphics = safe2d, forceProot = false, mode = cfg.launchMode)
+                    }
+                },
+                onSuspend = { id ->
+                    runCatching {
+                        startService(Intent(this, EntropicSessionService::class.java).apply {
+                            action = EntropicContracts.ACTION_PAUSE_SESSION
+                            putExtra(EntropicContracts.EXTRA_DISTRO_ID, id)
+                        })
+                    }
+                },
+                onStop = { id ->
+                    runCatching {
+                        startService(Intent(this, EntropicSessionService::class.java).apply {
+                            action = EntropicContracts.ACTION_GRACEFUL_SHUTDOWN
+                            putExtra(EntropicContracts.EXTRA_DISTRO_ID, id)
+                        })
+                    }
+                },
+                onOpenManage = { id ->
+                    if (!id.isNullOrBlank()) {
+                        prefs.updateGlobalSettings { it.copy(activeDistroId = id) }
+                    }
+                    switchTab(NavTab.DISTROS)
+                }
+            )
+        }
+        host.addView(sysChip)
+
+        if (EntropicUiCompanion.isInstalled(this)) {
+            val homeChip = SystemsQuickSwitcher.createEntropicHomeChip(this) {
+                if (!EntropicUiCompanion.openEntropicUiDesktop(this)) {
+                    Toast.makeText(this, "Unable to open EntropicUI", Toast.LENGTH_SHORT).show()
+                }
+            }.apply {
+                layoutParams = LinearLayout.LayoutParams(
+                    android.view.ViewGroup.LayoutParams.WRAP_CONTENT,
+                    android.view.ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { marginStart = dp(6) }
+            }
+            host.addView(homeChip)
+        }
+    }
+
     private fun refreshAllUi() {
         val readiness = permissionGate.evaluate()
         val caps = hardwareProbe.probe()
@@ -762,6 +852,7 @@ class ConsoleActivity : AppCompatActivity() {
         btnStopActiveSession.visibility = if (showControls) View.VISIBLE else View.GONE
         btnPauseActiveSession?.visibility = if (showControls) View.VISIBLE else View.GONE
         btnPauseActiveSession?.text = if (sessionPhase == EntropicSessionService.PHASE_PAUSED) "Continue" else "Suspend"
+        renderTopQuickControls()
 
         val gateOk = readiness.allRequiredGranted && caps.canDeploy
         val gateColor = ContextCompat.getColor(
@@ -1664,10 +1755,10 @@ class ConsoleActivity : AppCompatActivity() {
         mode: LaunchMode
     ) {
         prefs.updateGlobalSettings { it.copy(activeDistroId = def.id) }
-        runCatching {
-            File(EntropicContracts.entropicRuntimeDir(this), EntropicContracts.FILE_SESSION_PHASE)
-                .writeText("${EntropicSessionService.PHASE_BOOTING}\n")
-        }
+        EntropicContracts.writeTextAtomic(
+            File(EntropicContracts.entropicRuntimeDir(this), EntropicContracts.FILE_SESSION_PHASE),
+            "${EntropicSessionService.PHASE_BOOTING}\n"
+        )
         val svcIntent = Intent(this, EntropicSessionService::class.java).apply {
             action = EntropicContracts.ACTION_START_SESSION
             putExtra(EntropicContracts.EXTRA_DISTRO_ID, def.id)
@@ -2080,12 +2171,14 @@ class ConsoleActivity : AppCompatActivity() {
                 textSize = 12.5f
                 setTypeface(null, Typeface.BOLD)
             })
+            val chRenderer = chEntry?.renderer.orEmpty()
+            val chReason = chEntry?.reason.orEmpty()
             val subText = when {
-                chamberEliminated -> "Eliminated on-device: ${chEntry?.reason.orEmpty()}"
+                chamberEliminated -> "Eliminated on-device: $chReason"
                 !gate.unlocked -> gate.blockerReason ?: "Not supported on this device"
-                chamberVerified && !chEntry?.renderer.isNullOrBlank() ->
-                    "${chEntry!!.renderer}${if (chEntry.reason.isNotBlank()) " • ${chEntry.reason}" else ""}"
-                chamberVerified && !chEntry?.reason.isNullOrBlank() -> chEntry!!.reason
+                chamberVerified && chRenderer.isNotBlank() ->
+                    "$chRenderer${if (chReason.isNotBlank()) " • $chReason" else ""}"
+                chamberVerified && chReason.isNotBlank() -> chReason
                 isLatched && activeCfg.lastProbeRenderer.isNotBlank() -> activeCfg.lastProbeRenderer
                 isDemoted -> "Had an issue earlier. Re-run Elimination Chamber to re-test."
                 else -> "Tap to select this verified graphics pipeline."
@@ -2422,11 +2515,13 @@ class ConsoleActivity : AppCompatActivity() {
                     )
                 )
             })
+            val drvRenderer = chEntry?.renderer.orEmpty()
+            val drvReason = chEntry?.reason.orEmpty()
             val subLine = when {
-                eliminated -> "Blocked by on-device test: ${chEntry?.reason.orEmpty()}"
-                verified && !chEntry?.renderer.isNullOrBlank() ->
-                    "${chEntry!!.renderer}${if (chEntry.reason.isNotBlank()) " • ${chEntry.reason}" else ""}"
-                verified && !chEntry?.reason.isNullOrBlank() -> chEntry!!.reason
+                eliminated -> "Blocked by on-device test: $drvReason"
+                verified && drvRenderer.isNotBlank() ->
+                    "$drvRenderer${if (drvReason.isNotBlank()) " • $drvReason" else ""}"
+                verified && drvReason.isNotBlank() -> drvReason
                 drv == DisplayDriver.AUTO -> "Automatically chooses the highest-ranked surviving driver."
                 else -> "Tap to force this display transport."
             }
@@ -2923,8 +3018,8 @@ class ConsoleActivity : AppCompatActivity() {
                 val nextLens = when (s.cameraLens) { "front" -> "back"; "back" -> "off"; else -> "front" }
                 InteractionStore.save(this, s.copy(cameraLens = nextLens))
                 val activeId = prefs.getGlobalSettings().activeDistroId
-                runCatching { File(EntropicContracts.nodeRuntimeDir(this, activeId), "cam.cfg").writeText("$nextLens\n") }
-                runCatching { File(EntropicContracts.entropicRuntimeDir(this), "cam.cfg").writeText("$nextLens\n") }
+                EntropicContracts.writeTextAtomic(File(EntropicContracts.nodeRuntimeDir(this, activeId), "cam.cfg"), "$nextLens\n")
+                EntropicContracts.writeTextAtomic(File(EntropicContracts.entropicRuntimeDir(this), "cam.cfg"), "$nextLens\n")
                 if (EntropicContracts.isDistroLive(this, activeId)) {
                     startService(Intent(this, EntropicSessionService::class.java).apply {
                         action = EntropicContracts.ACTION_UPDATE_CAMERA

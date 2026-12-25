@@ -273,6 +273,7 @@ object DistroIconCustomizer {
             prefs.updateDistroConfig(def.id, def.defaultDe) {
                 it.copy(customLabel = label, customIconUrl = selectedUrl)
             }
+            com.entropic.linux.runtime.EntropicUiCompanion.notifyProviderChanged(activity)
             onUpdated()
             return label
         }

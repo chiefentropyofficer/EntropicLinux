@@ -14,6 +14,7 @@ import com.entropic.linux.data.PrefsStore
 import com.entropic.linux.deploy.PermissionGate
 import com.entropic.linux.runtime.EntropicDisplayBridge
 import com.entropic.linux.runtime.EntropicSessionService
+import com.entropic.linux.runtime.EntropicUiCompanion
 import com.entropic.linux.ui.console.ConsoleActivity
 import com.entropic.linux.ui.desktop.DesktopActivity
 import java.io.File
@@ -31,6 +32,48 @@ class DistroLaunchTrampolineActivity : Activity() {
         if (distroId.isNullOrBlank()) {
             routeToConsole(null, openRecovery = false)
             return
+        }
+
+        val isInternalCaller = isInternalAppCaller()
+        val isTrustedCaller = isInternalCaller || isTrustedCompanionCaller()
+        val uiAction = if (isTrustedCaller) {
+            intent.getStringExtra(EntropicContracts.EXTRA_UI_ACTION)?.uppercase().orEmpty()
+        } else {
+            ""
+        }
+
+        // Handle direct companion control actions (from EntropicUI or internal callers)
+        when (uiAction) {
+            EntropicContracts.UI_ACTION_OPEN_CONSOLE -> {
+                routeToConsole(distroId, openRecovery = false)
+                return
+            }
+            EntropicContracts.UI_ACTION_SUSPEND -> {
+                if (EntropicContracts.isDistroLive(this, distroId)) {
+                    runCatching {
+                        startService(Intent(this, EntropicSessionService::class.java).apply {
+                            action = EntropicContracts.ACTION_PAUSE_SESSION
+                            putExtra(EntropicContracts.EXTRA_DISTRO_ID, distroId)
+                        })
+                    }
+                    EntropicUiCompanion.notifyProviderChanged(this)
+                }
+                finish()
+                return
+            }
+            EntropicContracts.UI_ACTION_STOP -> {
+                if (EntropicContracts.isDistroLive(this, distroId)) {
+                    runCatching {
+                        startService(Intent(this, EntropicSessionService::class.java).apply {
+                            action = EntropicContracts.ACTION_GRACEFUL_SHUTDOWN
+                            putExtra(EntropicContracts.EXTRA_DISTRO_ID, distroId)
+                        })
+                    }
+                    EntropicUiCompanion.notifyProviderChanged(this)
+                }
+                finish()
+                return
+            }
         }
 
         val def = catalog.findById(distroId)
@@ -54,8 +97,12 @@ class DistroLaunchTrampolineActivity : Activity() {
             }
         }
 
-        val isInternalCaller = isInternalAppCaller()
-        val safeGraphics = if (isInternalCaller) intent.getBooleanExtra(EntropicContracts.EXTRA_SAFE_GRAPHICS, false) else false
+        val safeGraphics = if (isTrustedCaller) {
+            intent.getBooleanExtra(EntropicContracts.EXTRA_SAFE_GRAPHICS, false) ||
+                uiAction == EntropicContracts.UI_ACTION_SAFE_2D
+        } else {
+            false
+        }
         val forceProot = if (isInternalCaller) intent.getBooleanExtra(EntropicContracts.EXTRA_FORCE_PROOT, false) else false
         val targetMode = cfg.launchMode
 
@@ -69,6 +116,7 @@ class DistroLaunchTrampolineActivity : Activity() {
             putExtra(EntropicSessionService.EXTRA_LAUNCH_MODE, targetMode.wireValue)
         }
         ContextCompat.startForegroundService(this, serviceIntent)
+        EntropicUiCompanion.notifyProviderChanged(this)
 
         val desktopIntent = Intent(this, DesktopActivity::class.java).apply {
             putExtra(EntropicContracts.EXTRA_DISTRO_ID, distroId)
@@ -86,6 +134,15 @@ class DistroLaunchTrampolineActivity : Activity() {
             if (runCatching { launchedFromPackage == packageName }.getOrDefault(false)) return true
         }
         return referrer?.host == packageName
+    }
+
+    private fun isTrustedCompanionCaller(): Boolean {
+        val uiPkg = EntropicUiCompanion.PACKAGE_NAME
+        if (callingPackage == uiPkg) return true
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            if (runCatching { launchedFromPackage == uiPkg }.getOrDefault(false)) return true
+        }
+        return referrer?.host == uiPkg
     }
 
     private fun resolveTargetDistroId(catalog: DistroCatalog): String? {

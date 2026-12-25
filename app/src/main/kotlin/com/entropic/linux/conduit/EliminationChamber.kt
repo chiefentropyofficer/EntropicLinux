@@ -418,11 +418,13 @@ class EliminationChamberRunner(
 
         // Assemble GPU Pipe Verdicts
         val pipeMap = LinkedHashMap<GpuPipe, ChamberEntry>()
+        val verifiedAdapterRenderer = sealedAdapter?.verifiedRenderer.orEmpty()
+        val verifiedAdapterPct = sealedAdapter?.scorecard?.percentage ?: 0
         pipeMap[GpuPipe.TURNIP_ZINK] = when {
             turnipAlreadyVerified -> ChamberEntry(
                 true, "VERIFIED",
-                renderer = sealedAdapter!!.verifiedRenderer,
-                reason = "Verified by Adapter K5 pixel readback (${sealedAdapter.scorecard.percentage}%)"
+                renderer = verifiedAdapterRenderer,
+                reason = "Verified by Adapter K5 pixel readback ($verifiedAdapterPct%)"
             )
             isMusl -> ChamberEntry(false, "ELIMINATED", reason = "musl libc incompatible with glibc Turnip vault")
             !caps.kgslExists -> ChamberEntry(false, "ELIMINATED", reason = "No Snapdragon Adreno GPU detected")
@@ -446,7 +448,7 @@ class EliminationChamberRunner(
         pipeMap[GpuPipe.PANVK_ZINK] = when {
             panvkAlreadyVerified -> ChamberEntry(
                 true, "VERIFIED",
-                renderer = sealedAdapter!!.verifiedRenderer,
+                renderer = verifiedAdapterRenderer,
                 reason = "Verified by Adapter K5 pixel readback"
             )
             isMusl -> ChamberEntry(false, "ELIMINATED", reason = "musl libc incompatible with glibc PanVK vault")
@@ -535,11 +537,11 @@ class EliminationChamberRunner(
 
         // Log concise verdicts
         GpuPipe.orderedByPriority.forEach { p ->
-            val e = pipeMap[p]!!
+            val e = pipeMap[p] ?: return@forEach
             onLog("[CHAMBER:GPU] ${if (e.supported) "✓ VERIFIED  " else "✕ ELIMINATED"} ${p.displayLabel} — ${e.reason}")
         }
         DisplayDriver.entries.filter { it != DisplayDriver.AUTO }.forEach { d ->
-            val e = drvMap[d]!!
+            val e = drvMap[d] ?: return@forEach
             onLog("[CHAMBER:DRV] ${if (e.supported) "✓ VERIFIED  " else "✕ ELIMINATED"} ${d.displayLabel} — ${e.reason}")
         }
         onLog("[CHAMBER:RES] ${if (nativeOk) "✓ VERIFIED  " else "✕ FALLBACK  "} Native ${nativeProf.safeWidth}x${nativeProf.safeHeight} — $nativeReason")

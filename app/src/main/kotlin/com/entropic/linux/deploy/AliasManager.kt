@@ -10,6 +10,7 @@ import com.entropic.linux.EntropicContracts
 import com.entropic.linux.R
 import com.entropic.linux.data.DistroCatalog
 import com.entropic.linux.data.PrefsStore
+import com.entropic.linux.runtime.EntropicUiCompanion
 import com.entropic.linux.ui.trampoline.DistroLaunchTrampolineActivity
 import java.io.File
 
@@ -58,6 +59,9 @@ class AliasManager(
         }
 
         prefs.updateGlobalSettings { it.copy(pendingAliasSync = false) }
+        if (changedCount > 0) {
+            EntropicUiCompanion.notifyProviderChanged(context)
+        }
         return if (changedCount > 0) AliasSyncOutcome.APPLIED else AliasSyncOutcome.NO_CHANGES
     }
 
@@ -66,7 +70,10 @@ class AliasManager(
         prefs.updateDistroConfig(distro.id, distro.defaultDe) {
             it.copy(aliasEnabled = enabled)
         }
-        return syncAllAliases()
+        val outcome = syncAllAliases()
+        // Always notify companion launchers (EntropicUI) immediately even if manifest alias toggle was deferred
+        EntropicUiCompanion.notifyProviderChanged(context)
+        return outcome
     }
 
     private fun resolveDistroIconRes(distroId: String): Int = when (distroId) {

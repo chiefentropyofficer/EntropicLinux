@@ -108,7 +108,8 @@ class HostRadioBridge(private val context: Context) {
                 if (!reply.endsWith("\n")) w.write("\n")
                 w.flush()
             }
-        } catch (_: Throwable) {
+        } catch (t: Throwable) {
+            if (running.get()) logger?.invoke("[RADIO:WARN] Client request error: ${t.message}")
         } finally {
             runCatching { client.close() }
         }
