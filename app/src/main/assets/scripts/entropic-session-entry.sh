@@ -739,7 +739,7 @@ if [ -f "$SHM_SRC" ] && [ -n "$GUEST_CC" ]; then
                 cat /tmp/entropic/shm-build.log 2>/dev/null | head -n 12 || true
             fi
         fi
-        rm -f "$1/pid" 2>/dev/null || true; rmdir "$1" 2>/dev/null || true
+        rm -f "$SLOCK/pid" 2>/dev/null || true; rmdir "$SLOCK" 2>/dev/null || true
     fi
 fi
 
@@ -766,7 +766,7 @@ if [ -f "$V4L2_SRC" ] && [ -n "$GUEST_CC" ]; then
                 cat /tmp/entropic/v4l2-build.log 2>/dev/null | head -n 12 || true
             fi
         fi
-        rm -f "$1/pid" 2>/dev/null || true; rmdir "$1" 2>/dev/null || true
+        rm -f "$VLOCK/pid" 2>/dev/null || true; rmdir "$VLOCK" 2>/dev/null || true
     fi
 fi
 
@@ -794,7 +794,7 @@ if [ -f "$EGL_PRESENT_SRC" ] && [ -n "$GUEST_CC" ]; then
                 cat /tmp/entropic/egl-present-build.log 2>/dev/null | head -n 12 || true
             fi
         fi
-        rm -f "$1/pid" 2>/dev/null || true; rmdir "$1" 2>/dev/null || true
+        rm -f "$ELOCK/pid" 2>/dev/null || true; rmdir "$ELOCK" 2>/dev/null || true
     fi
 fi
 rm -rf /tmp/entropic/egl_vendor.d 2>/dev/null || true
@@ -840,7 +840,7 @@ if [ -f "$GLX_BRIDGE_SRC" ] && [ -n "$GUEST_CC" ]; then
                 cat /tmp/entropic/glx-bridge-build.log 2>/dev/null | head -n 12 || true
             fi
         fi
-        rm -f "$1/pid" 2>/dev/null || true; rmdir "$1" 2>/dev/null || true
+        rm -f "$GLOCK/pid" 2>/dev/null || true; rmdir "$GLOCK" 2>/dev/null || true
     fi
 fi
 if [ "${ENTROPIC_SAFE_GRAPHICS:-0}" != "1" ] && [ -f "$GLX_BRIDGE_SO" ] && [ -f "$EGL_PRESENT_SO" ] && [ -f /tmp/entropic/egl_vendor.d/50_mesa.json ]; then
@@ -877,7 +877,7 @@ if [ -f "$CODEC_CLI_SRC" ]; then
                     rm -f "${CODEC_CLI_BIN}.tmp.$$" 2>/dev/null || true
                 fi
             fi
-            rm -f "$1/pid" 2>/dev/null || true; rmdir "$1" 2>/dev/null || true
+            rm -f "$CLOCK/pid" 2>/dev/null || true; rmdir "$CLOCK" 2>/dev/null || true
         fi
     fi
 fi
@@ -907,7 +907,7 @@ if [ -f "$CODEC_SHIM_SRC" ]; then
                     rm -f "${CODEC_SHIM_SO}.tmp.$$" 2>/dev/null || true
                 fi
             fi
-            rm -f "$1/pid" 2>/dev/null || true; rmdir "$1" 2>/dev/null || true
+            rm -f "$CSLOCK/pid" 2>/dev/null || true; rmdir "$CSLOCK" 2>/dev/null || true
         fi
     fi
 fi
