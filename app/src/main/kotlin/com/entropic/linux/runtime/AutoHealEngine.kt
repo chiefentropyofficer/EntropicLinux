@@ -433,7 +433,7 @@ class AutoHealEngine(
                     }
                 }
                 val staging = EntropicContracts.distroStagingDir(context, distro.id)
-                if (staging.exists()) staging.deleteRecursively()
+                if (staging.exists()) staging.deleteTreeSafely()
                 onLog("[AUTO-FIX] Cleared ${freed / (1024 * 1024)} MB of temporary files.")
                 true
             }

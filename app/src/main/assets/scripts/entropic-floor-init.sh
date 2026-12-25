@@ -537,29 +537,25 @@ EOF
 mkdir -p /var/tmp/entropic-cache
 chmod 1777 /var/tmp/entropic-cache
 
-for pair in "DCIM:Pictures" "Movies:Videos" "Download:Downloads" "Documents:Documents"; do
-    src_dir="/sdcard/${pair%%:*}"
-    dst_dir="${USER_HOME}/${pair##*:}"
-    if [ -d "$src_dir" ]; then
-        # DATA SAFETY: never rm -rf here. $dst_dir may be a bind-mount of real Android
-        # storage (custom mounts), and rm -rf would delete the user's actual files.
-        if [ -L "$dst_dir" ]; then
-            rm -f "$dst_dir"                       # symlink only; never follows the target
-        elif [ -d "$dst_dir" ]; then
-            # Real dir or live mount: only replace if truly empty and not a mountpoint
-            if grep -qs " ${dst_dir} " /proc/self/mounts 2>/dev/null; then
-                continue
-            fi
-            rmdir "$dst_dir" 2>/dev/null || continue
-        elif [ -e "$dst_dir" ]; then
-            continue
-        fi
-        ln -s "$src_dir" "$dst_dir"
+# Android media folders are provided by the HOST as bind mounts onto empty mountpoints
+# (ContainerSupervisor ANDROID_MEDIA_BINDS), exactly like mounting an exFAT drive.
+# This script must NEVER create links into /sdcard and NEVER rm -r anything in $HOME:
+# an absolute link stored in the rootfs (~/Pictures -> /sdcard/DCIM) resolves to the real
+# Android folder on the host, so any host-side tree removal could reach real user data.
+MEDIA_MOUNTPOINTS="Pictures Videos Downloads Documents Music"
+for name in $MEDIA_MOUNTPOINTS; do
+    mp="${USER_HOME}/${name}"
+    if [ -L "$mp" ]; then
+        rm -f "$mp"            # legacy symlink from older builds: unlink the LINK only
     fi
+    [ -e "$mp" ] || mkdir -p "$mp"
 done
 
-# -xdev + -h: never cross into bind-mounted Android storage or follow symlinks into /sdcard
-find "${USER_HOME}" -xdev -mindepth 0 -not -path '*/sdcard*' -exec chown -h "${USERNAME}:${USERNAME}" {} + 2>/dev/null || true
+# chown only what physically lives in $HOME: -xdev stops at mount boundaries, the media
+# mountpoints are pruned explicitly, and -h never dereferences links.
+find "${USER_HOME}" -xdev \( -path "${USER_HOME}/Pictures" -o -path "${USER_HOME}/Videos" \
+    -o -path "${USER_HOME}/Downloads" -o -path "${USER_HOME}/Documents" -o -path "${USER_HOME}/Music" \) -prune \
+    -o -exec chown -h "${USERNAME}:${USERNAME}" {} + 2>/dev/null || true
 fc-cache -f >/dev/null 2>&1 || true
 
 case "$PKG_MGR" in

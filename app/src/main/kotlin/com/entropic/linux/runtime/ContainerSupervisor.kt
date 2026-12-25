@@ -44,6 +44,15 @@ data class CommandResult(
     val outputTail: String
 )
 
+/** Android shared-storage folder -> guest ~/ mountpoint. Exposed as proot binds, never symlinks. */
+internal val ANDROID_MEDIA_BINDS: List<Pair<String, String>> = listOf(
+    "DCIM" to "Pictures",
+    "Movies" to "Videos",
+    "Download" to "Downloads",
+    "Documents" to "Documents",
+    "Music" to "Music"
+)
+
 class ContainerSupervisor(private val context: Context) {
 
     private val nativeDir: File
@@ -500,6 +509,19 @@ class ContainerSupervisor(private val context: Context) {
         binds += "${scratchDir.absolutePath}:/var/tmp/entropic-cache"
         if (File("/sdcard").exists()) {
             binds += "/sdcard:/sdcard"
+            // Android media folders are exposed as BIND MOUNTS onto empty mountpoints (exFAT-style),
+            // never as symlinks stored in the rootfs. A bind only exists inside the proot process,
+            // so nothing on the host side can ever traverse from the rootfs into real storage.
+            val guestHome = File(rootfsDir, "home/entropic")
+            if (guestHome.isDirectory && !SafeFs.isSymlink(guestHome)) {
+                for ((androidDir, guestName) in ANDROID_MEDIA_BINDS) {
+                    val host = File("/sdcard", androidDir)
+                    if (!host.isDirectory) continue
+                    if (SafeFs.prepareMountpoint(File(guestHome, guestName))) {
+                        binds += "${host.absolutePath}:/home/entropic/$guestName"
+                    }
+                }
+            }
         }
         runCatching {
             val cfgMounts = PrefsStore(context).getDistroConfig(distroId).customMounts
@@ -508,7 +530,7 @@ class ContainerSupervisor(private val context: Context) {
                 if (!hostDir.isDirectory || hostDir.absolutePath.contains(':')) continue
                 val safeName = rule.safeMountName().replace(':', '_')
                 val guestRel = if (rule.targetRoot == MountTargetRoot.HOME) "home/entropic/$safeName" else "mnt/$safeName"
-                File(rootfsDir, guestRel).mkdirs()
+                SafeFs.prepareMountpoint(File(rootfsDir, guestRel)) // unlinks legacy symlinks, never follows them
                 binds += "${hostDir.absolutePath}:/$guestRel"
             }
         }

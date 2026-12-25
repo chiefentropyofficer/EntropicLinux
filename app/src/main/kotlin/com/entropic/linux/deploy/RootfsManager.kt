@@ -1,5 +1,6 @@
 package com.entropic.linux.deploy
 
+import com.entropic.linux.runtime.deleteTreeSafely
 import android.content.Context
 import android.system.Os
 import android.system.OsConstants
@@ -187,7 +188,7 @@ class RootfsManager(
             onStageProgress(4, 7, "Extracting rootfs into .staging")
             if (stagingDir.exists()) {
                 onLog("[DEPLOY] Clearing previous staging directory...")
-                stagingDir.deleteRecursively()
+                stagingDir.deleteTreeSafely()
             }
             stagingDir.mkdirs()
 
@@ -300,7 +301,7 @@ class RootfsManager(
             val upperDir = EntropicContracts.distroUpperDir(context, distro.id)
             val oldBackup = File(distroRoot, "base.old")
 
-            if (oldBackup.exists()) oldBackup.deleteRecursively()
+            if (oldBackup.exists()) oldBackup.deleteTreeSafely()
             if (baseDir.exists()) {
                 check(baseDir.renameTo(oldBackup)) { "Failed to move existing base/ aside before promotion" }
             }
@@ -308,7 +309,7 @@ class RootfsManager(
                 if (oldBackup.exists()) oldBackup.renameTo(baseDir)
                 error("Atomic rename of .staging -> base/ failed")
             }
-            oldBackup.deleteRecursively()
+            oldBackup.deleteTreeSafely()
             upperDir.mkdirs()
             EntropicContracts.scratchDir(context, distro.id).mkdirs()
 
@@ -482,10 +483,10 @@ class RootfsManager(
                 return@withContext false
             }
             onLog("[WIPE] Removing rootfs, overlay, hydrant state, and scratch for ${distro.displayName}...")
-            EntropicContracts.distroRootDir(context, distro.id).deleteRecursively()
-            EntropicContracts.distroStagingDir(context, distro.id).deleteRecursively()
-            EntropicContracts.scratchDir(context, distro.id).deleteRecursively()
-            EntropicContracts.nodeBaseDir(context, distro.id).deleteRecursively()
+            EntropicContracts.distroRootDir(context, distro.id).deleteTreeSafely()
+            EntropicContracts.distroStagingDir(context, distro.id).deleteTreeSafely()
+            EntropicContracts.scratchDir(context, distro.id).deleteTreeSafely()
+            EntropicContracts.nodeBaseDir(context, distro.id).deleteTreeSafely()
 
             prefs.updateDistroConfig(distro.id, distro.defaultDe) {
                 it.copy(
@@ -573,17 +574,17 @@ class RootfsManager(
             }
             val stagingDir = EntropicContracts.distroStagingDir(context, distro.id)
             val baseDir = EntropicContracts.distroBaseDir(context, distro.id)
-            if (stagingDir.exists()) stagingDir.deleteRecursively()
+            if (stagingDir.exists()) stagingDir.deleteTreeSafely()
             stagingDir.mkdirs()
             onLog("[SNAPSHOT] Restoring ${srcFile.name} (${srcFile.length() / (1024L * 1024L)} MB) into staging...")
             val rc = extractWithBsdtar(srcFile, stagingDir, onLog)
             if (rc != 0 || !File(stagingDir, "etc/entropic/profile.conf").isFile) {
-                stagingDir.deleteRecursively()
+                stagingDir.deleteTreeSafely()
                 onLog("[SNAPSHOT:ERR] Restore failed or archive missing etc/entropic/profile.conf (exit=$rc).")
                 return@withContext false
             }
             val oldBackup = File(EntropicContracts.distroRootDir(context, distro.id), "base.old")
-            if (oldBackup.exists()) oldBackup.deleteRecursively()
+            if (oldBackup.exists()) oldBackup.deleteTreeSafely()
             baseDir.parentFile?.mkdirs()
             if (baseDir.exists()) baseDir.renameTo(oldBackup)
             if (!stagingDir.renameTo(baseDir)) {
@@ -591,8 +592,8 @@ class RootfsManager(
                 onLog("[SNAPSHOT:ERR] Failed to promote restored rootfs atomically.")
                 return@withContext false
             }
-            oldBackup.deleteRecursively()
-            EntropicContracts.nodeBaseDir(context, distro.id).deleteRecursively()
+            oldBackup.deleteTreeSafely()
+            EntropicContracts.nodeBaseDir(context, distro.id).deleteTreeSafely()
             prefs.updateDistroConfig(distro.id, distro.defaultDe) {
                 it.copy(isDeployed = true, aliasEnabled = true, lastError = "")
             }

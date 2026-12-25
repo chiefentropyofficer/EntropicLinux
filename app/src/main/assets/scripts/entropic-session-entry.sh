@@ -1236,13 +1236,16 @@ fi
 # 6. Start isolated session D-Bus + invoke bespoke per-distro hook (/tmp/entropic/distro-hook.sh)
 mkdir -p "${HOME}/.config" "${HOME}/.cache" "${HOME}/.local/share" "${HOME}/Inbox" /tmp/entropic/runtime
 chmod 0700 /tmp/entropic/runtime 2>/dev/null || true
-if [ -d /sdcard/Download ]; then
-    if [ ! -e "${HOME}/Downloads" ]; then
-        ln -s /sdcard/Download "${HOME}/Downloads" 2>/dev/null || true
-    elif [ -d "${HOME}/Downloads" ] && [ ! -L "${HOME}/Downloads" ] && [ -z "$(ls -A "${HOME}/Downloads" 2>/dev/null || true)" ]; then
-        rmdir "${HOME}/Downloads" 2>/dev/null && ln -s /sdcard/Download "${HOME}/Downloads" 2>/dev/null || true
+# ~/Downloads etc. are host bind mounts (see ContainerSupervisor ANDROID_MEDIA_BINDS).
+# Only migrate away legacy links into /sdcard; never create new ones, never delete contents.
+for _mp in Pictures Videos Downloads Documents Music; do
+    if [ -L "${HOME}/${_mp}" ]; then
+        case "$(readlink "${HOME}/${_mp}" 2>/dev/null)" in
+            /sdcard/*|/storage/*) rm -f "${HOME}/${_mp}" 2>/dev/null || true ;;
+        esac
     fi
-fi
+    [ -e "${HOME}/${_mp}" ] || mkdir -p "${HOME}/${_mp}" 2>/dev/null || true
+done
 export XDG_RUNTIME_DIR="/tmp/entropic/runtime"
 export XDG_DATA_DIRS="${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
 # Suppress 8-10 dead Android-unsupported background daemons (GVFS monitors, AT-SPI a11y bus,

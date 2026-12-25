@@ -1608,10 +1608,10 @@ class EntropicSessionService : Service() {
         runCatching { File(rt, "host-power.req").delete() }
         runCatching { File(rt, "vram_ledger.shm").delete() }
         runCatching { File(rt, "drirc").delete() }
-        runCatching { File(rt, "vk_layers").deleteRecursively() }
-        runCatching { File(rt, ".presentd-build.lock").deleteRecursively() }
-        runCatching { File(rt, ".shm-build.lock").deleteRecursively() }
-        runCatching { File(rt, ".v4l2-build.lock").deleteRecursively() }
+        runCatching { File(rt, "vk_layers").deleteTreeSafely() }
+        runCatching { File(rt, ".presentd-build.lock").deleteTreeSafely() }
+        runCatching { File(rt, ".shm-build.lock").deleteTreeSafely() }
+        runCatching { File(rt, ".v4l2-build.lock").deleteTreeSafely() }
         runCatching { File(shm, ".entropic_sysv_v2").delete() }
         runCatching { File(shm, ".entropic_sysv_v3").delete() }
         runCatching { shm.listFiles()?.forEach { if (it.name.startsWith("entropic_seg_")) it.delete() } }
