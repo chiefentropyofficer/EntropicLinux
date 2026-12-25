@@ -764,7 +764,16 @@ class EntropicSessionService : Service() {
                 cfg = prefs.clearPipeDemotions(def.id, fingerprint, def.defaultDe)
             }
 
-            val requestedMode = modeOverride ?: cfg.launchMode
+            val resolvedDriver = if (cfg.displayDriver != com.entropic.linux.data.DisplayDriver.AUTO) {
+                cfg.displayDriver
+            } else {
+                cfg.latchedDisplayDriver ?: com.entropic.linux.data.DisplayDriver.X11_ZINK_HWC
+            }
+            val requestedMode = when {
+                modeOverride != null -> modeOverride
+                resolvedDriver == com.entropic.linux.data.DisplayDriver.WEBVIEW_FLOOR -> LaunchMode.HEADLESS_WEB
+                else -> cfg.launchMode
+            }
             val effectiveMode = if (requestedMode == LaunchMode.DESKTOP && !caps.canRunGui) {
                 logLine("[SESSION:WARN] Routing to Browser Mode (${caps.guiBlockReason})")
                 LaunchMode.HEADLESS_WEB
@@ -774,14 +783,32 @@ class EntropicSessionService : Service() {
             node.launchMode = effectiveMode
             val rootfsBase = EntropicContracts.distroBaseDir(this@EntropicSessionService, def.id)
 
-            var effectivePipe = GpuPipe.SOFTWARE
-            var rendererSummary = "Compatibility 2D"
+            val forceSafe2D = safeGraphics ||
+                resolvedDriver == com.entropic.linux.data.DisplayDriver.X11_SW_HWC ||
+                resolvedDriver == com.entropic.linux.data.DisplayDriver.WEBVIEW_FLOOR
 
-            if (effectiveMode == LaunchMode.DESKTOP && !safeGraphics) {
+            var effectivePipe = GpuPipe.SOFTWARE
+            var rendererSummary = if (resolvedDriver == com.entropic.linux.data.DisplayDriver.X11_SW_HWC) {
+                "Safe 2D + HWC (llvmpipe)"
+            } else {
+                "Compatibility 2D"
+            }
+
+            if (effectiveMode == LaunchMode.DESKTOP && !forceSafe2D) {
+                val sealedAdapter = com.entropic.linux.conduit.ConduitAdapterStore.loadPrimary(this@EntropicSessionService, def.id)
                 val gates = supervisor.hardwareProbe.evaluateGpuGates(caps, def.mesaAbiKey, supervisor.vaultManager)
                     .associateBy { it.pipe }
                 val latchedPipe = cfg.latchedPipe
-                if (latchedPipe != null &&
+                if (sealedAdapter != null &&
+                    sealedAdapter.scorecard.pixelGatePassed &&
+                    sealedAdapter.resolvedGpuPipe !in cfg.demotedPipes &&
+                    gates[sealedAdapter.resolvedGpuPipe]?.unlocked == true &&
+                    (cfg.gpuAutoSelect || sealedAdapter.resolvedGpuPipe == cfg.gpuPipe)
+                ) {
+                    effectivePipe = sealedAdapter.resolvedGpuPipe
+                    rendererSummary = sealedAdapter.verifiedRenderer.ifBlank { effectivePipe.displayLabel }
+                    logLine("[ADAPTER] Using Sealed Primary Adapter (${sealedAdapter.scorecard.percentage}%): ${effectivePipe.displayLabel} ($rendererSummary)")
+                } else if (latchedPipe != null &&
                     latchedPipe !in cfg.demotedPipes &&
                     gates[latchedPipe]?.unlocked == true &&
                     (cfg.gpuAutoSelect || latchedPipe == cfg.gpuPipe)
@@ -1039,9 +1066,21 @@ class EntropicSessionService : Service() {
                     continue
                 }
 
-                // 2. GPU / accelerated pipe rapid-exit -> first relax Strict VRAM wall or fence, then step down GpuPipe and continue!
+                // 2. GPU / accelerated pipe rapid-exit -> first restore .prev adapter if available, then relax VRAM/fence, then step down
                 val isGpuFaultExit = exitCode == 134 || exitCode == 139 || exitCode == 159
                 if (survivedMs <= SURVIVAL_WINDOW_MS && effectivePipe != GpuPipe.SOFTWARE) {
+                    if (attempt == 1 && com.entropic.linux.conduit.ConduitAdapterStore.hasPrevious(this@EntropicSessionService, def.id)) {
+                        val prevAd = com.entropic.linux.conduit.ConduitAdapterStore.rollbackToPrevious(this@EntropicSessionService, def.id)
+                        if (prevAd != null) {
+                            val action = "Restored previous verified Conduit Adapter (${prevAd.scorecard.percentage}%) and retrying..."
+                            logLine("[ADAPTER:ROLLBACK] $action")
+                            effectivePipe = prevAd.resolvedGpuPipe
+                            rendererSummary = prevAd.verifiedRenderer.ifBlank { effectivePipe.displayLabel }
+                            node.rendererSummary = rendererSummary
+                            scrubHydrantLocks(def.id)
+                            continue
+                        }
+                    }
                     if (isGpuFaultExit && cfg.vramEnforcement == com.entropic.linux.data.VramEnforcement.STRICT) {
                         val action = "Relaxing Vulkan VRAM Wall from Strict -> Advisory on ${effectivePipe.displayLabel} and retrying..."
                         logLine("[VRAM:RELAX] $action")

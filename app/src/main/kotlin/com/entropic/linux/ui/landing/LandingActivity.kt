@@ -32,6 +32,7 @@ import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.lifecycle.lifecycleScope
 import com.entropic.linux.EntropicContracts
+import com.entropic.linux.conduit.ConduitAdapterStore
 import com.entropic.linux.data.DistroCatalog
 import com.entropic.linux.data.DistroDefinition
 import com.entropic.linux.data.LaunchMode
@@ -84,6 +85,7 @@ class LandingActivity : AppCompatActivity() {
         buildShell()
         handleIncomingShareIntent(intent)
         renderLaunchpad()
+        maybePromptFirstLaunchAdapterSetup()
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -91,6 +93,7 @@ class LandingActivity : AppCompatActivity() {
         setIntent(intent)
         handleIncomingShareIntent(intent)
         renderLaunchpad()
+        maybePromptFirstLaunchAdapterSetup()
     }
 
     private fun allocateUniqueInboxFile(inboxDir: File, rawName: String?): File {
@@ -199,6 +202,7 @@ class LandingActivity : AppCompatActivity() {
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
         renderLaunchpad()
+        maybePromptFirstLaunchAdapterSetup()
     }
 
     override fun onResume() {
@@ -214,6 +218,7 @@ class LandingActivity : AppCompatActivity() {
             }
         }
         renderLaunchpad()
+        maybePromptFirstLaunchAdapterSetup()
     }
 
     override fun onPause() {
@@ -394,6 +399,15 @@ class LandingActivity : AppCompatActivity() {
         renderLiveSessionBar(liveHydrants)
 
         bodyHost.removeAllViews()
+        val unbuiltDistros = findInstalledDistrosNeedingAdapter()
+        if (unbuiltDistros.isNotEmpty()) {
+            bodyHost.addView(
+                buildAdapterSetupBanner(unbuiltDistros),
+                LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    bottomMargin = dp(12)
+                }
+            )
+        }
         val distrosSection = buildInstalledDistrosSection(liveHydrants)
         bodyHost.addView(
             distrosSection,
@@ -558,6 +572,12 @@ class LandingActivity : AppCompatActivity() {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
             })
         }
+        items += "Build Hardware Adapter (Quick)" to {
+            openAdapterBuilderInConsole(def.id, "quick")
+        }
+        items += "Advanced Adapter Workbench" to {
+            openAdapterBuilderInConsole(def.id, "advanced")
+        }
         items += "Render Forensics (GPU/Kdenlive)" to {
             prefs.updateGlobalSettings { it.copy(activeDistroId = def.id) }
             startActivity(Intent(this, ConsoleActivity::class.java).apply {
@@ -636,12 +656,17 @@ class LandingActivity : AppCompatActivity() {
             setTextColor(Color.parseColor("#F1F5F9"))
             maxLines = 1
         })
+        val savedAdapter = ConduitAdapterStore.loadPrimary(this, def.id)
         val metaText = when {
             hydrant != null && hydrant.pidCount > 0 ->
                 "${if (isRunning) "ACT" else "SUS"} ${hydrant.display} • ${hydrant.pidCount}p/${hydrant.rssMb}M"
             isRunning -> "ACTIVE ${hydrant?.display.orEmpty()}"
             isPaused -> "SUSPENDED ${hydrant?.display.orEmpty()}"
-            else -> "${cfg.deFlavor.wireValue.uppercase()} • ${(cfg.latchedPipe ?: cfg.gpuPipe).wireValue.uppercase()}"
+            savedAdapter != null -> {
+                val gbTag = if (savedAdapter.gloveboxEntries.isNotEmpty() || savedAdapter.gloveboxGlobalMask != 0) " ⛨" else ""
+                "CUBE ${savedAdapter.scorecard.percentage}%$gbTag • ${cfg.deFlavor.wireValue.uppercase()}"
+            }
+            else -> "NO ADAPTER • ${cfg.deFlavor.wireValue.uppercase()}"
         }
         titleCol.addView(TextView(this).apply {
             text = metaText
@@ -749,6 +774,80 @@ class LandingActivity : AppCompatActivity() {
         startActivity(Intent(this, DesktopActivity::class.java).apply {
             putExtra(EntropicContracts.EXTRA_DISTRO_ID, distroId)
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+        })
+    }
+
+    private fun findInstalledDistrosNeedingAdapter(): List<DistroDefinition> =
+        catalog.allDistros().filter { def ->
+            val cfg = prefs.getDistroConfig(def.id, def.defaultDe)
+            cfg.isDeployed && EntropicContracts.isDistroFilesystemReady(this, def.id) &&
+                ConduitAdapterStore.needsBuild(this, def.id)
+        }
+
+    private fun buildAdapterSetupBanner(unbuilt: List<DistroDefinition>): LinearLayout {
+        val primary = unbuilt.firstOrNull { it.id == prefs.getGlobalSettings().activeDistroId } ?: unbuilt.first()
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = cardDrawable("#151C28", "#00E5FF", 10)
+            setPadding(dp(14), dp(12), dp(14), dp(12))
+        }
+        card.addView(TextView(this).apply {
+            text = "FIRST-LAUNCH HARDWARE ADAPTER SETUP"
+            textSize = 11.5f
+            setTypeface(Typeface.MONOSPACE, Typeface.BOLD)
+            setTextColor(Color.parseColor("#00E5FF"))
+        })
+        val names = unbuilt.joinToString(", ") { it.displayName }
+        card.addView(TextView(this).apply {
+            text = "Build a silicon-verified Primary Conduit Adapter for $names to unlock peak GPU speed & Glovebox quirk isolation."
+            textSize = 12f
+            setTextColor(Color.parseColor("#CBD5E1"))
+            setPadding(0, dp(4), 0, dp(10))
+        })
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.END
+        }
+        row.addView(miniBtn("Advanced Build", "#162436", "#CBD5E1") {
+            openAdapterBuilderInConsole(primary.id, "advanced")
+        })
+        row.addView(miniBtn("Quick Build", "#00E5FF", "#081018") {
+            openAdapterBuilderInConsole(primary.id, "first_launch")
+        })
+        card.addView(row)
+        return card
+    }
+
+    private fun maybePromptFirstLaunchAdapterSetup() {
+        if (firstLaunchAdapterPromptShown || isFinishing || isDestroyed) return
+        val unbuilt = findInstalledDistrosNeedingAdapter()
+        if (unbuilt.isEmpty()) return
+        val target = unbuilt.firstOrNull { it.id == prefs.getGlobalSettings().activeDistroId } ?: unbuilt.first()
+        firstLaunchAdapterPromptShown = true
+        AlertDialog.Builder(this)
+            .setTitle("Build Hardware Conduit Adapter")
+            .setMessage(
+                "Entropic detected ${target.displayName} does not have a sealed Hardware Conduit Adapter yet " +
+                    "(fresh setup or app update).\n\n" +
+                    "Run Quick Build to probe your GPU hardware, verify real rendered pixels, isolate quirks in the Glovebox, and seal your Primary Adapter."
+            )
+            .setPositiveButton("Quick Build") { _, _ ->
+                openAdapterBuilderInConsole(target.id, "first_launch")
+            }
+            .setNeutralButton("Advanced Build") { _, _ ->
+                openAdapterBuilderInConsole(target.id, "advanced")
+            }
+            .setNegativeButton("Later", null)
+            .show()
+    }
+
+    private fun openAdapterBuilderInConsole(distroId: String, mode: String) {
+        prefs.updateGlobalSettings { it.copy(activeDistroId = distroId) }
+        startActivity(Intent(this, ConsoleActivity::class.java).apply {
+            putExtra(EntropicContracts.EXTRA_DISTRO_ID, distroId)
+            putExtra(EntropicContracts.EXTRA_START_TAB, "SETTINGS")
+            putExtra(ConsoleActivity.EXTRA_OPEN_ADAPTER_BUILDER, mode)
+            addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP)
         })
     }
 
@@ -863,4 +962,9 @@ class LandingActivity : AppCompatActivity() {
     }.getOrDefault("N/A")
 
     private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
+
+    companion object {
+        @Volatile
+        private var firstLaunchAdapterPromptShown: Boolean = false
+    }
 }

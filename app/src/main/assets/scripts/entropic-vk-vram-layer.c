@@ -23,6 +23,7 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 #define LEDGER_PATH  "/tmp/entropic/vram_ledger.shm"
@@ -41,6 +42,7 @@ typedef void (*PFN_vkVoidFunction)(void);
 
 #define VK_SUCCESS                              0
 #define VK_ERROR_OUT_OF_DEVICE_MEMORY          -2
+#define VK_ERROR_DEVICE_LOST                   -4
 #define VK_MAX_MEMORY_TYPES                    32
 #define VK_MAX_MEMORY_HEAPS                    16
 #define VK_STRUCTURE_TYPE_LOADER_INSTANCE_CREATE_INFO 47
@@ -104,6 +106,10 @@ typedef void     (*PFN_vkGetPhysicalDeviceMemoryProperties)(VkPhysicalDevice, Vk
 typedef void     (*PFN_vkGetPhysicalDeviceMemoryProperties2)(VkPhysicalDevice, VkPhysicalDeviceMemoryProperties2*);
 typedef VkResult (*PFN_vkAllocateMemory)(VkDevice, const VkMemoryAllocateInfo*, const void*, VkDeviceMemory*);
 typedef void     (*PFN_vkFreeMemory)(VkDevice, VkDeviceMemory, const void*);
+typedef void*    VkQueue;
+typedef VkResult (*PFN_vkQueueSubmit)(VkQueue, uint32_t, const void*, uint64_t);
+typedef VkResult (*PFN_vkQueueWaitIdle)(VkQueue);
+typedef VkResult (*PFN_vkDeviceWaitIdle)(VkDevice);
 
 typedef struct VkLayerInstanceLink_ {
     struct VkLayerInstanceLink_ *pNext;
@@ -210,6 +216,9 @@ typedef struct {
     PFN_vkDestroyDevice       destroy_dev;
     PFN_vkAllocateMemory      alloc_mem;
     PFN_vkFreeMemory          free_mem;
+    PFN_vkQueueSubmit         queue_submit;
+    PFN_vkQueueWaitIdle       queue_wait_idle;
+    PFN_vkDeviceWaitIdle      device_wait_idle;
 } DevDispatch;
 
 typedef struct {
@@ -652,6 +661,125 @@ static VkResult hook_vkCreateInstance(const void *pCreateInfo, const void *pAllo
     return res;
 }
 
+/* ==================== BI-DIRECTIONAL GLOVEBOX OUTBOUND FAULT TRAP ==================== */
+#define VK_EGBX_PATH        "/tmp/entropic/cube_glovebox.shm"
+#define VK_EGBX_MAGIC       0x45474258u
+#define VK_EGBX_MAX_ENTRIES 64
+#define VK_EGBX_BIT_SYSMEM  (1u << 0)
+
+typedef struct {
+    _Atomic uint32_t comm_hash;
+    _Atomic uint32_t policy_mask;
+    _Atomic uint32_t fault_mask;
+    _Atomic uint32_t fault_count;
+    char             comm_name[16];
+} VkEgbxEntry;
+
+typedef struct {
+    uint32_t         magic;
+    uint32_t         version;
+    _Atomic uint32_t global_mask;
+    _Atomic uint32_t active_quarantines;
+    _Atomic uint64_t last_fault_ns;
+    uint8_t          reserved[40];
+    VkEgbxEntry      entries[VK_EGBX_MAX_ENTRIES];
+} VkEgbxShm;
+
+static void vk_glovebox_report_fault(uint32_t fault_bit, uint32_t escalate_policy) {
+    const char *bypass = getenv("ENTROPIC_GLOVEBOX_BYPASS");
+    if (bypass && bypass[0] == '1') return;
+    int fd = open(VK_EGBX_PATH, O_RDWR | O_CLOEXEC);
+    if (fd < 0) return;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || (size_t)st.st_size < sizeof(VkEgbxShm)) { close(fd); return; }
+    void *m = mmap(NULL, sizeof(VkEgbxShm), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    close(fd);
+    if (m == MAP_FAILED) return;
+    VkEgbxShm *gb = (VkEgbxShm *)m;
+    if (gb->magic != VK_EGBX_MAGIC) { munmap(m, sizeof(VkEgbxShm)); return; }
+
+    char comm[16] = {0};
+    int cfd = open("/proc/self/comm", O_RDONLY | O_CLOEXEC);
+    if (cfd >= 0) {
+        ssize_t n = read(cfd, comm, sizeof(comm) - 1);
+        close(cfd);
+        if (n > 0) {
+            comm[n] = '\0';
+            while (n > 0 && (comm[n - 1] == '\n' || comm[n - 1] == '\r')) comm[--n] = '\0';
+        }
+    }
+    if (!comm[0]) snprintf(comm, sizeof(comm), "pid_%d", (int)getpid());
+    uint32_t h = 2166136261u;
+    for (size_t i = 0; comm[i]; i++) { h ^= (uint32_t)(unsigned char)comm[i]; h *= 16777619u; }
+    if (h == 0u) h = 1u;
+
+    int slot = -1;
+    for (int i = 0; i < VK_EGBX_MAX_ENTRIES; i++) {
+        if (atomic_load_explicit(&gb->entries[i].comm_hash, memory_order_acquire) == h) { slot = i; break; }
+    }
+    if (slot < 0) {
+        for (int i = 0; i < VK_EGBX_MAX_ENTRIES; i++) {
+            uint32_t expected = 0u;
+            if (atomic_compare_exchange_strong_explicit(&gb->entries[i].comm_hash, &expected, h,
+                                                        memory_order_acq_rel, memory_order_relaxed)) {
+                memcpy(gb->entries[i].comm_name, comm, sizeof(gb->entries[i].comm_name));
+                atomic_fetch_add_explicit(&gb->active_quarantines, 1u, memory_order_relaxed);
+                slot = i;
+                break;
+            }
+        }
+    }
+    if (slot >= 0) {
+        atomic_fetch_or_explicit(&gb->entries[slot].fault_mask, fault_bit, memory_order_acq_rel);
+        atomic_fetch_or_explicit(&gb->entries[slot].policy_mask, escalate_policy, memory_order_acq_rel);
+        atomic_fetch_add_explicit(&gb->entries[slot].fault_count, 1u, memory_order_relaxed);
+        struct timespec ts;
+        clock_gettime(CLOCK_REALTIME, &ts);
+        uint64_t now_ns = (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+        atomic_store_explicit(&gb->last_fault_ns, now_ns, memory_order_release);
+    }
+    munmap(m, sizeof(VkEgbxShm));
+}
+
+static VkResult hook_vkQueueSubmit(VkQueue queue, uint32_t submitCount, const void *pSubmits, uint64_t fence) {
+    pthread_mutex_lock(&g_mtx);
+    DevDispatch *dd = find_dev_dispatch_locked((VkDevice)queue);
+    PFN_vkQueueSubmit fn = dd ? dd->queue_submit : NULL;
+    pthread_mutex_unlock(&g_mtx);
+    if (!fn) return VK_ERROR_DEVICE_LOST;
+    VkResult res = fn(queue, submitCount, pSubmits, fence);
+    if (__builtin_expect(res == VK_ERROR_DEVICE_LOST, 0)) {
+        vk_glovebox_report_fault(VK_EGBX_BIT_SYSMEM, VK_EGBX_BIT_SYSMEM);
+    }
+    return res;
+}
+
+static VkResult hook_vkQueueWaitIdle(VkQueue queue) {
+    pthread_mutex_lock(&g_mtx);
+    DevDispatch *dd = find_dev_dispatch_locked((VkDevice)queue);
+    PFN_vkQueueWaitIdle fn = dd ? dd->queue_wait_idle : NULL;
+    pthread_mutex_unlock(&g_mtx);
+    if (!fn) return VK_ERROR_DEVICE_LOST;
+    VkResult res = fn(queue);
+    if (__builtin_expect(res == VK_ERROR_DEVICE_LOST, 0)) {
+        vk_glovebox_report_fault(VK_EGBX_BIT_SYSMEM, VK_EGBX_BIT_SYSMEM);
+    }
+    return res;
+}
+
+static VkResult hook_vkDeviceWaitIdle(VkDevice dev) {
+    pthread_mutex_lock(&g_mtx);
+    DevDispatch *dd = find_dev_dispatch_locked(dev);
+    PFN_vkDeviceWaitIdle fn = dd ? dd->device_wait_idle : NULL;
+    pthread_mutex_unlock(&g_mtx);
+    if (!fn) return VK_ERROR_DEVICE_LOST;
+    VkResult res = fn(dev);
+    if (__builtin_expect(res == VK_ERROR_DEVICE_LOST, 0)) {
+        vk_glovebox_report_fault(VK_EGBX_BIT_SYSMEM, VK_EGBX_BIT_SYSMEM);
+    }
+    return res;
+}
+
 static VkResult hook_vkCreateDevice(VkPhysicalDevice pd, const void *pCreateInfo, const void *pAllocator, VkDevice *pDevice) {
     VkLayerDeviceCreateInfo *ci = (VkLayerDeviceCreateInfo *)((const VkBaseInStructure *)pCreateInfo)->pNext;
     while (ci && !(ci->sType == VK_STRUCTURE_TYPE_LOADER_DEVICE_CREATE_INFO && ci->function == 0)) {
@@ -679,6 +807,9 @@ static VkResult hook_vkCreateDevice(VkPhysicalDevice pd, const void *pCreateInfo
         g_dev_tbl[slot].destroy_dev = (PFN_vkDestroyDevice)next_gdpa(*pDevice, "vkDestroyDevice");
         g_dev_tbl[slot].alloc_mem = (PFN_vkAllocateMemory)next_gdpa(*pDevice, "vkAllocateMemory");
         g_dev_tbl[slot].free_mem = (PFN_vkFreeMemory)next_gdpa(*pDevice, "vkFreeMemory");
+        g_dev_tbl[slot].queue_submit = (PFN_vkQueueSubmit)next_gdpa(*pDevice, "vkQueueSubmit");
+        g_dev_tbl[slot].queue_wait_idle = (PFN_vkQueueWaitIdle)next_gdpa(*pDevice, "vkQueueWaitIdle");
+        g_dev_tbl[slot].device_wait_idle = (PFN_vkDeviceWaitIdle)next_gdpa(*pDevice, "vkDeviceWaitIdle");
         pthread_mutex_unlock(&g_mtx);
     }
     return res;
@@ -691,6 +822,9 @@ PFN_vkVoidFunction vkGetDeviceProcAddr(VkDevice dev, const char *pName) {
     if (strcmp(pName, "vkDestroyDevice") == 0)     return (PFN_vkVoidFunction)hook_vkDestroyDevice;
     if (strcmp(pName, "vkAllocateMemory") == 0)    return (PFN_vkVoidFunction)hook_vkAllocateMemory;
     if (strcmp(pName, "vkFreeMemory") == 0)        return (PFN_vkVoidFunction)hook_vkFreeMemory;
+    if (strcmp(pName, "vkQueueSubmit") == 0)       return (PFN_vkVoidFunction)hook_vkQueueSubmit;
+    if (strcmp(pName, "vkQueueWaitIdle") == 0)     return (PFN_vkVoidFunction)hook_vkQueueWaitIdle;
+    if (strcmp(pName, "vkDeviceWaitIdle") == 0)    return (PFN_vkVoidFunction)hook_vkDeviceWaitIdle;
     pthread_mutex_lock(&g_mtx);
     DevDispatch *dd = find_dev_dispatch_locked(dev);
     PFN_vkGetDeviceProcAddr gdpa = dd ? dd->gdpa : NULL;
@@ -725,6 +859,9 @@ PFN_vkVoidFunction vkGetInstanceProcAddr(VkInstance inst, const char *pName) {
     if (strcmp(pName, "vkGetPhysicalDeviceMemoryProperties2KHR") == 0) return (PFN_vkVoidFunction)hook_vkGetPhysicalDeviceMemoryProperties2KHR;
     if (strcmp(pName, "vkAllocateMemory") == 0)      return (PFN_vkVoidFunction)hook_vkAllocateMemory;
     if (strcmp(pName, "vkFreeMemory") == 0)          return (PFN_vkVoidFunction)hook_vkFreeMemory;
+    if (strcmp(pName, "vkQueueSubmit") == 0)         return (PFN_vkVoidFunction)hook_vkQueueSubmit;
+    if (strcmp(pName, "vkQueueWaitIdle") == 0)       return (PFN_vkVoidFunction)hook_vkQueueWaitIdle;
+    if (strcmp(pName, "vkDeviceWaitIdle") == 0)      return (PFN_vkVoidFunction)hook_vkDeviceWaitIdle;
     pthread_mutex_lock(&g_mtx);
     InstDispatch *id = find_inst_dispatch_locked(inst);
     PFN_vkGetInstanceProcAddr gipa = id ? id->gipa : NULL;

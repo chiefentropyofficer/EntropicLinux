@@ -50,7 +50,14 @@ class RenderForensicsRunner(
         val ts = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(Date())
         val caps = HardwareProbe(context).probe()
         val cfg = prefs.getDistroConfig(distro.id, distro.defaultDe)
-        val activePipe = cfg.latchedPipe ?: cfg.gpuPipe
+        val resolvedDriver = if (cfg.displayDriver != com.entropic.linux.data.DisplayDriver.AUTO) {
+            cfg.displayDriver
+        } else {
+            cfg.latchedDisplayDriver ?: com.entropic.linux.data.DisplayDriver.X11_ZINK_HWC
+        }
+        val forceSw = resolvedDriver == com.entropic.linux.data.DisplayDriver.X11_SW_HWC ||
+            resolvedDriver == com.entropic.linux.data.DisplayDriver.WEBVIEW_FLOOR
+        val activePipe = if (forceSw) GpuPipe.SOFTWARE else (cfg.latchedPipe ?: cfg.gpuPipe)
         val rootfs = EntropicContracts.distroBaseDir(context, distro.id)
         val isLive = EntropicContracts.isDistroLive(context, distro.id)
         val dispNum = EntropicContracts.nodeDisplayNum(distro.id)
@@ -100,6 +107,23 @@ class RenderForensicsRunner(
         dumpFile(out, "shm-build.log", File(rtDir, "shm-build.log"), 20)
         dumpFile(out, "v4l2-build.log", File(rtDir, "v4l2-build.log"), 20)
         dumpFile(out, "egl-present-build.log", File(rtDir, "egl-present-build.log"), 20)
+        val primaryAd = com.entropic.linux.conduit.ConduitAdapterStore.loadPrimary(context, distro.id)
+        if (primaryAd != null) {
+            emit("[conduit-adapter.json] score=${primaryAd.scorecard.actualTotal}/${primaryAd.scorecard.potentialTotal} (${primaryAd.scorecard.percentage}%) mode=${primaryAd.buildMode} pipe=${primaryAd.resolvedGpuPipe.wireValue} driver=${primaryAd.resolvedDisplayDriver.wireValue} renderer=${primaryAd.verifiedRenderer}")
+            emit("  silicon: ${primaryAd.silicon.compactSummary()}")
+            emit("  slots: ${primaryAd.chosenRecipeIds.entries.joinToString { "${it.key.shortTag}=${it.value}" }}")
+        } else {
+            emit("[conduit-adapter.json] (not built yet)")
+        }
+        val gbSnap = com.entropic.linux.conduit.GloveboxIo.readShm(File(rtDir, EntropicContracts.FILE_GLOVEBOX_SHM))
+        if (gbSnap != null) {
+            emit("[cube_glovebox.shm] global=${com.entropic.linux.conduit.GloveboxBits.describeMask(gbSnap.globalMask)} active=${gbSnap.activeQuarantines} entries=${gbSnap.entries.size}")
+            gbSnap.entries.forEach { e ->
+                emit("  quarantine: comm=${e.commName} policy=${com.entropic.linux.conduit.GloveboxBits.describeMask(e.policyMask)} faults=${e.faultCount}(0x${e.faultMask.toString(16)})")
+            }
+        } else {
+            emit("[cube_glovebox.shm] (absent)")
+        }
 
         if (!rootfs.isDirectory) {
             emit("\n[ERR] Rootfs directory missing: ${rootfs.absolutePath}")
@@ -230,7 +254,7 @@ if [ -f /tmp/entropic/entropic-egl-present.c ] && [ -n "${'$'}CC_BIN" ]; then
             rm -f /usr/local/lib/libEGL_entropic.so.tmp 2>/dev/null || true
         fi
     fi
-    if [ -f /usr/local/lib/libEGL_entropic.so ]; then
+    if [ "${'$'}{ENTROPIC_SAFE_GRAPHICS:-0}" != "1" ] && [ -f /usr/local/lib/libEGL_entropic.so ]; then
         mkdir -p /tmp/entropic/egl_vendor.d
         printf '{\n    "file_format_version" : "1.0.0",\n    "ICD" : {\n        "library_path" : "/usr/local/lib/libEGL_entropic.so"\n    }\n}\n' > /tmp/entropic/egl_vendor.d/50_mesa.json
         export __EGL_VENDOR_LIBRARY_DIRS="/tmp/entropic/egl_vendor.d"

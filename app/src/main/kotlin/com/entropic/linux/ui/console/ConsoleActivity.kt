@@ -42,6 +42,10 @@ import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import com.entropic.linux.EntropicContracts
 import com.entropic.linux.R
+import com.entropic.linux.conduit.ConduitAdapterStore
+import com.entropic.linux.conduit.ConduitCubeCompiler
+import com.entropic.linux.conduit.GloveboxBits
+import com.entropic.linux.conduit.GloveboxIo
 import com.entropic.linux.data.DesktopFlavor
 import com.entropic.linux.data.DistroCatalog
 import com.entropic.linux.data.DistroDefinition
@@ -220,11 +224,23 @@ class ConsoleActivity : AppCompatActivity() {
             }
         })
 
-        intent.getStringExtra(EntropicContracts.EXTRA_DISTRO_ID)?.takeIf { it.isNotBlank() }?.let { id ->
+        handleLaunchExtras(intent)
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleLaunchExtras(intent)
+        refreshAllUi()
+    }
+
+    private fun handleLaunchExtras(launchIntent: Intent?) {
+        val src = launchIntent ?: return
+        src.getStringExtra(EntropicContracts.EXTRA_DISTRO_ID)?.takeIf { it.isNotBlank() }?.let { id ->
             prefs.updateGlobalSettings { it.copy(activeDistroId = id) }
         }
 
-        val requestedTab = intent.getStringExtra(EntropicContracts.EXTRA_START_TAB)?.uppercase()
+        val requestedTab = src.getStringExtra(EntropicContracts.EXTRA_START_TAB)?.uppercase()
         val readiness = permissionGate.evaluate()
         when {
             requestedTab == "SETTINGS" -> switchTab(NavTab.SETTINGS)
@@ -233,17 +249,41 @@ class ConsoleActivity : AppCompatActivity() {
             requestedTab == "PERMISSIONS" -> switchTab(NavTab.PERMISSIONS)
             requestedTab == "DISTROS" -> switchTab(NavTab.DISTROS)
             !readiness.allRequiredGranted -> switchTab(NavTab.PERMISSIONS)
-            intent.getBooleanExtra(EntropicContracts.EXTRA_OPEN_RECOVERY, false) -> {
+            src.getBooleanExtra(EntropicContracts.EXTRA_OPEN_RECOVERY, false) -> {
                 switchTab(NavTab.HARDWARE)
                 appendShellLine("[RECOVERY] System needs checking before opening.")
             }
             else -> switchTab(NavTab.DISTROS)
         }
 
-        val autoForensicsId = intent.getStringExtra(EXTRA_RUN_FORENSICS_DISTRO)
+        val autoForensicsId = src.getStringExtra(EXTRA_RUN_FORENSICS_DISTRO)
         if (!autoForensicsId.isNullOrBlank()) {
+            src.removeExtra(EXTRA_RUN_FORENSICS_DISTRO)
             catalog.findById(autoForensicsId)?.let { def ->
                 rootConsole.post { runRenderForensics(def) }
+            }
+        }
+
+        val openAdapterMode = src.getStringExtra(EXTRA_OPEN_ADAPTER_BUILDER)
+        if (!openAdapterMode.isNullOrBlank()) {
+            src.removeExtra(EXTRA_OPEN_ADAPTER_BUILDER)
+            firstLaunchAdapterPrompted = true
+            val targetId = src.getStringExtra(EntropicContracts.EXTRA_DISTRO_ID)
+                ?.takeIf { it.isNotBlank() }
+                ?: prefs.getGlobalSettings().activeDistroId
+            val targetDef = catalog.findById(targetId)
+                ?: catalog.allDistros().firstOrNull { def ->
+                    val c = prefs.getDistroConfig(def.id, def.defaultDe)
+                    c.isDeployed && EntropicContracts.isDistroFilesystemReady(this, def.id)
+                }
+            if (targetDef != null) {
+                rootConsole.post {
+                    if (openAdapterMode.equals("advanced", ignoreCase = true)) {
+                        openAdvancedAdapterBuilder(targetDef)
+                    } else {
+                        openQuickAdapterBuilder(targetDef, buildMode = openAdapterMode.lowercase(Locale.US))
+                    }
+                }
             }
         }
     }
@@ -346,6 +386,7 @@ class ConsoleActivity : AppCompatActivity() {
         checkCrashTombstone()
         applyOrientationChrome()
         refreshAllUi()
+        maybePromptFirstLaunchAdapterSetup()
     }
 
     override fun onPause() {
@@ -1873,6 +1914,69 @@ class ConsoleActivity : AppCompatActivity() {
         })
         container.addView(tuneCard)
 
+        val adapterCard = makeCardLayout()
+        adapterCard.addView(sectionHeader("Hardware Conduit Adapter (Rubik's Cube)"))
+        val savedAdapter = ConduitAdapterStore.loadPrimary(this, activeDef.id)
+        val liveGbPath = File(EntropicContracts.nodeRuntimeDir(this, activeDef.id), EntropicContracts.FILE_GLOVEBOX_SHM)
+        val liveGb = GloveboxIo.readShm(liveGbPath)
+        val adapterStatusText = if (savedAdapter != null) {
+            val sc = savedAdapter.scorecard
+            val gbCount = (savedAdapter.gloveboxEntries.map { it.commName } + (liveGb?.entries?.map { it.commName }.orEmpty())).distinct().size
+            val gbSummary = when {
+                savedAdapter.gloveboxGlobalMask != 0 -> "Global: ${GloveboxBits.describeMask(savedAdapter.gloveboxGlobalMask)}"
+                gbCount > 0 -> "$gbCount scoped app(s) quarantined"
+                else -> "Clean (zero quarantines)"
+            }
+            "Primary Sealed: ${sc.actualTotal}/${sc.potentialTotal} (${sc.percentage}% of Silicon Potential)\n" +
+                "Renderer: ${savedAdapter.verifiedRenderer}\n" +
+                "Silicon: ${savedAdapter.silicon.compactSummary()}\n" +
+                "Glovebox: $gbSummary"
+        } else {
+            "Not Built Yet — Run Quick Build or Advanced Build to probe your silicon, verify real GPU pixels, and seal your Primary Hardware Adapter."
+        }
+        adapterCard.addView(TextView(this).apply {
+            text = adapterStatusText
+            setTextColor(
+                ContextCompat.getColor(
+                    context,
+                    if (savedAdapter != null) R.color.entropic_text_secondary else R.color.entropic_amber
+                )
+            )
+            textSize = 12f
+            setPadding(0, dp(2), 0, dp(8))
+        })
+        val adapterBtns = mutableListOf<View>()
+        val isDistroInstalled = activeCfg.isDeployed && EntropicContracts.isDistroFilesystemReady(this, activeDef.id)
+        adapterBtns += makeActionButton("Quick Build Adapter", BtnTone.PRIMARY, enabled = isDistroInstalled && !deployInProgress) {
+            openQuickAdapterBuilder(activeDef, buildMode = "quick")
+        }
+        adapterBtns += makeActionButton("Advanced Build", BtnTone.TONAL, enabled = isDistroInstalled && !deployInProgress) {
+            openAdvancedAdapterBuilder(activeDef)
+        }
+        if (ConduitAdapterStore.hasPrevious(this, activeDef.id)) {
+            adapterBtns += makeActionButton("Rollback Previous", BtnTone.OUTLINED, enabled = isDistroInstalled && !deployInProgress) {
+                val restored = ConduitAdapterStore.rollbackToPrevious(this, activeDef.id)
+                if (restored != null) {
+                    val compiler = ConduitCubeCompiler(this, supervisor, synthGenerator)
+                    compiler.compileAdapterIntoRuntime(restored, EntropicContracts.nodeRuntimeDir(this, activeDef.id))
+                    val fp = hardwareProbe.computeFingerprint(activeDef.mesaAbiKey, supervisor.vaultManager)
+                    prefs.latchResolvedPipe(activeDef.id, restored.resolvedGpuPipe, restored.verifiedRenderer, fp, activeDef.defaultDe)
+                    prefs.updateDistroConfig(activeDef.id, activeDef.defaultDe) {
+                        it.copy(
+                            latchedDisplayDriver = restored.resolvedDisplayDriver,
+                            displayDriverSummary = "Rolled back: ${restored.scorecard.percentage}% (${restored.verifiedRenderer.take(28)})"
+                        )
+                    }
+                    Toast.makeText(this, "Restored previous Primary Adapter (${restored.scorecard.percentage}%).", Toast.LENGTH_LONG).show()
+                    refreshAllUi()
+                } else {
+                    Toast.makeText(this, "No previous adapter backup available.", Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
+        adapterCard.addView(makeScrollableButtonRow(adapterBtns))
+        container.addView(adapterCard)
+
         val driverCard = makeCardLayout()
         driverCard.addView(sectionHeader("Display Driver (Wayland / X11)"))
         driverCard.addView(TextView(this).apply {
@@ -2711,7 +2815,91 @@ class ConsoleActivity : AppCompatActivity() {
         if (tenths > 0) "${tenths / 10.0}°C" else "N/A"
     }.getOrDefault("N/A")
 
+    private fun openQuickAdapterBuilder(def: DistroDefinition, buildMode: String = "quick") {
+        val cfg = prefs.getDistroConfig(def.id, def.defaultDe)
+        if (!cfg.isDeployed || !EntropicContracts.isDistroFilesystemReady(this, def.id)) {
+            Toast.makeText(this, "Install ${def.displayName} first before building a Hardware Adapter.", Toast.LENGTH_LONG).show()
+            return
+        }
+        prefs.updateGlobalSettings { it.copy(activeDistroId = def.id) }
+        val caps = hardwareProbe.probe()
+        AdapterBuilderDialog.showQuickBuild(
+            activity = this,
+            distro = def,
+            cfg = cfg,
+            caps = caps,
+            prefs = prefs,
+            supervisor = supervisor,
+            synthGenerator = synthGenerator,
+            buildMode = buildMode
+        ) { sealed ->
+            if (sealed != null) {
+                appendShellLine("[ADAPTER] Sealed Primary for ${def.displayName}: ${sealed.scorecard.percentage}% (${sealed.verifiedRenderer})")
+            }
+            refreshAllUi()
+        }
+    }
+
+    private fun openAdvancedAdapterBuilder(def: DistroDefinition) {
+        val cfg = prefs.getDistroConfig(def.id, def.defaultDe)
+        if (!cfg.isDeployed || !EntropicContracts.isDistroFilesystemReady(this, def.id)) {
+            Toast.makeText(this, "Install ${def.displayName} first before opening the Advanced Adapter Workbench.", Toast.LENGTH_LONG).show()
+            return
+        }
+        prefs.updateGlobalSettings { it.copy(activeDistroId = def.id) }
+        val caps = hardwareProbe.probe()
+        AdapterBuilderDialog.showAdvancedBuild(
+            activity = this,
+            distro = def,
+            cfg = cfg,
+            caps = caps,
+            prefs = prefs,
+            supervisor = supervisor,
+            synthGenerator = synthGenerator
+        ) { sealed ->
+            if (sealed != null) {
+                appendShellLine("[ADAPTER] Sealed Advanced Primary for ${def.displayName}: ${sealed.scorecard.percentage}% (${sealed.verifiedRenderer})")
+            }
+            refreshAllUi()
+        }
+    }
+
+    private fun maybePromptFirstLaunchAdapterSetup() {
+        if (firstLaunchAdapterPrompted || deployInProgress || forensicsInProgress) return
+        if (isFinishing || isDestroyed) return
+        if (activeConsoleAlert?.isShowing == true) return
+        val activeId = prefs.getGlobalSettings().activeDistroId
+        val installed = catalog.allDistros().filter { def ->
+            val cfg = prefs.getDistroConfig(def.id, def.defaultDe)
+            cfg.isDeployed && EntropicContracts.isDistroFilesystemReady(this, def.id)
+        }
+        val target = installed.firstOrNull { it.id == activeId && ConduitAdapterStore.needsBuild(this, it.id) }
+            ?: installed.firstOrNull { ConduitAdapterStore.needsBuild(this, it.id) }
+            ?: return
+
+        firstLaunchAdapterPrompted = true
+        activeConsoleAlert = AlertDialog.Builder(this)
+            .setTitle("Hardware Conduit Adapter Setup")
+            .setMessage(
+                "No sealed Primary Hardware Adapter was found for ${target.displayName} " +
+                    "(first run or app update).\n\n" +
+                    "Quick Build automatically probes your GPU silicon, tests constructors with live pixel verification, " +
+                    "quarantines per-app quirks in the Glovebox, and seals the optimal Primary Adapter."
+            )
+            .setPositiveButton("Quick Build Now") { _, _ ->
+                openQuickAdapterBuilder(target, buildMode = "first_launch")
+            }
+            .setNeutralButton("Advanced Build") { _, _ ->
+                openAdvancedAdapterBuilder(target)
+            }
+            .setNegativeButton("Later", null)
+            .show()
+    }
+
     companion object {
         const val EXTRA_RUN_FORENSICS_DISTRO = "com.entropic.linux.EXTRA_RUN_FORENSICS_DISTRO"
+        const val EXTRA_OPEN_ADAPTER_BUILDER = "com.entropic.linux.EXTRA_OPEN_ADAPTER_BUILDER"
+        @Volatile
+        private var firstLaunchAdapterPrompted: Boolean = false
     }
 }

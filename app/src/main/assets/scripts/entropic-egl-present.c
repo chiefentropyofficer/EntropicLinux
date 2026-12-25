@@ -886,8 +886,10 @@ static void present_surface_before_swap(EGLDisplay edpy, EGLSurface surf,
     size_t tight_bytes = (size_t)rw * (size_t)rh * 4u;
     int copied = 0;
 
-    /* Context-keyed PBO UMA readback (handles multi-context Qt6 cleanly without ID clashes) */
-    if (ts->has_pbo) {
+    /* Context-keyed PBO UMA readback (bypassed cleanly if Glovebox sets ENTROPIC_EGL_SYNC_READBACK=1) */
+    const char *force_sync = getenv("ENTROPIC_EGL_SYNC_READBACK");
+    int allow_pbo = !(force_sync && force_sync[0] == '1');
+    if (allow_pbo && ts->has_pbo) {
         CtxPboSlot *ps = NULL;
         for (int i = 0; i < PBO_CTX_SLOTS; i++) {
             if (ts->pbo_cache[i].ctx == cur_ctx && ts->pbo_cache[i].id != 0) {

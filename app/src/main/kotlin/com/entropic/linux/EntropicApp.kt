@@ -60,6 +60,9 @@ object EntropicContracts {
     const val FILE_SESSION_PIDS = "session.pids"
     const val FILE_SHUTDOWN_FLAG = "shutdown.flag"
     const val FILE_NODES_STATE = "nodes_state.json"
+    const val FILE_CONDUIT_ADAPTER = "conduit-adapter.json"
+    const val FILE_CONDUIT_PREV = "conduit-adapter.prev.json"
+    const val FILE_GLOVEBOX_SHM = "cube_glovebox.shm"
     const val DISPLAY_NUMBER = ":0"
 
     const val ACTION_SUSPEND_NODE = "com.entropic.linux.action.SUSPEND_NODE"
@@ -122,6 +125,8 @@ object EntropicContracts {
     fun distroRootDir(context: Context, distroId: String): File = File(distrosDir(context), distroId)
     fun distroBaseDir(context: Context, distroId: String): File = File(distroRootDir(context, distroId), "base")
     fun distroUpperDir(context: Context, distroId: String): File = File(distroRootDir(context, distroId), "upper")
+    fun distroConduitDir(context: Context, distroId: String): File =
+        File(distroRootDir(context, distroId), "conduit").apply { mkdirs() }
     fun distroStagingDir(context: Context, distroId: String): File = File(distrosDir(context), "$distroId.staging")
 
     fun isDistroFilesystemReady(context: Context, distroId: String): Boolean {

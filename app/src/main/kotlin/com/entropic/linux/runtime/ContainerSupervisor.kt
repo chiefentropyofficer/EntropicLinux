@@ -307,6 +307,12 @@ class ContainerSupervisor(private val context: Context) {
                 eglPresentSrc.outputStream().use { output -> input.copyTo(output) }
             }
         }
+        val cubeBenchSrc = File(nodeRuntime, "entropic-cube-bench.c")
+        runCatching {
+            context.assets.open("scripts/entropic-cube-bench.c").use { input ->
+                cubeBenchSrc.outputStream().use { output -> input.copyTo(output) }
+            }
+        }
         val shadowOut = File(nodeRuntime, "entropic-systemd-shadow.sh")
         runCatching {
             context.assets.open("scripts/entropic-systemd-shadow.sh").use { input ->
@@ -375,6 +381,42 @@ class ContainerSupervisor(private val context: Context) {
             extraEnv = env,
             command = listOf("/bin/sh", "/tmp/entropic/entropic-session-entry.sh"),
             workDir = "/home/entropic",
+            isolatedHydrant = true
+        )
+        return pb.start()
+    }
+
+    /**
+     * Launches a persistent, isolated guest bench worker bound strictly to this distro's nodeRuntimeDir
+     * (so /tmp/entropic is always nodeRuntimeDir whether the distro desktop is running or offline).
+     */
+    fun startBenchWorkerProcess(
+        distroId: String,
+        rootfsDir: File,
+        engine: RuntimeEngine,
+        synth: SynthMountFiles,
+        activePipe: GpuPipe,
+        abiKey: String,
+        prootNoSeccomp: Boolean,
+        shellCommand: String
+    ): Process {
+        val safeEngine = if (engine == RuntimeEngine.UPROOT && detectUprootRole() != UprootBinaryRole.CONTAINER_ENGINE) {
+            RuntimeEngine.PROOT
+        } else {
+            engine
+        }
+        val pb = buildContainerProcess(
+            distroId = distroId,
+            rootfsDir = rootfsDir,
+            upperDir = null,
+            engine = safeEngine,
+            synth = synth,
+            activePipe = activePipe,
+            abiKey = abiKey,
+            prootNoSeccomp = prootNoSeccomp,
+            extraEnv = mapOf("ENTROPIC_GLOVEBOX_BYPASS" to "1"),
+            command = listOf("/bin/sh", "-c", shellCommand),
+            workDir = "/root",
             isolatedHydrant = true
         )
         return pb.start()

@@ -55,19 +55,22 @@ class SynthProcGenerator(private val context: Context) {
         val resolvFile = File(runtimeDir, "resolv.conf").apply {
             writeText(buildLiveResolvConf())
         }
-        val effectivePipe = if (safeGraphicsOverride) GpuPipe.SOFTWARE else activePipe
         val resolvedDriver = if (config.displayDriver != com.entropic.linux.data.DisplayDriver.AUTO) {
             config.displayDriver
         } else {
             config.latchedDisplayDriver ?: com.entropic.linux.data.DisplayDriver.X11_ZINK_HWC
         }
+        val forceSoftware = safeGraphicsOverride ||
+            resolvedDriver == com.entropic.linux.data.DisplayDriver.X11_SW_HWC ||
+            resolvedDriver == com.entropic.linux.data.DisplayDriver.WEBVIEW_FLOOR
+        val effectivePipe = if (forceSoftware) GpuPipe.SOFTWARE else activePipe
         val distroDef = distroId?.let { runCatching { com.entropic.linux.data.DistroCatalog(context).findById(it) }.getOrNull() }
         val vramPlan = VramBudgetPolicy.resolvePlan(effectiveCaps, distroDef, config, effectivePipe, resolvedDriver)
         val memInfoFile = File(synthDir, "meminfo").apply {
             writeText(buildSyntheticProcMemInfo(vramPlan.splitSystemRamMb, effectiveCaps))
         }
         val displayEnvFile = File(runtimeDir, EntropicContracts.FILE_DISPLAY_ENV).apply {
-            writeText(buildDisplayEnv(config, safeGraphicsOverride, activePipe, abiKey, effectiveCaps, ladderResolver, launchModeOverride, distroId))
+            writeText(buildDisplayEnv(config, forceSoftware, effectivePipe, abiKey, effectiveCaps, ladderResolver, launchModeOverride, distroId))
         }
 
         return SynthMountFiles(
@@ -204,8 +207,20 @@ class SynthProcGenerator(private val context: Context) {
         launchModeOverride: LaunchMode?,
         distroId: String? = null
     ): String {
-        val effectivePipe = if (safeGraphicsOverride) GpuPipe.SOFTWARE else activePipe
-        val effectiveMode = launchModeOverride ?: config.launchMode
+        val resolvedDriver = if (config.displayDriver != com.entropic.linux.data.DisplayDriver.AUTO) {
+            config.displayDriver
+        } else {
+            config.latchedDisplayDriver ?: com.entropic.linux.data.DisplayDriver.X11_ZINK_HWC
+        }
+        val forceSoftware = safeGraphicsOverride ||
+            resolvedDriver == com.entropic.linux.data.DisplayDriver.X11_SW_HWC ||
+            resolvedDriver == com.entropic.linux.data.DisplayDriver.WEBVIEW_FLOOR
+        val effectivePipe = if (forceSoftware) GpuPipe.SOFTWARE else activePipe
+        val effectiveMode = when {
+            launchModeOverride != null -> launchModeOverride
+            resolvedDriver == com.entropic.linux.data.DisplayDriver.WEBVIEW_FLOOR -> LaunchMode.HEADLESS_WEB
+            else -> config.launchMode
+        }
         val (w, h, dpi) = resolveEffectiveDisplayGeometry(config, effectivePipe)
         val dispNum = if (!distroId.isNullOrBlank()) EntropicContracts.nodeDisplayNum(distroId) else 0
         val dispStr = ":$dispNum"
@@ -218,8 +233,17 @@ class SynthProcGenerator(private val context: Context) {
         }
         val gdkScale = if (dpi >= 168) "2" else "1"
 
+        val sealedAdapter = distroId?.takeIf { it.isNotBlank() }?.let {
+            com.entropic.linux.conduit.ConduitAdapterStore.loadPrimary(context, it)
+        }?.takeIf { ad ->
+            ad.scorecard.pixelGatePassed &&
+                !forceSoftware &&
+                ad.resolvedGpuPipe == effectivePipe &&
+                (config.displayDriver == com.entropic.linux.data.DisplayDriver.AUTO || ad.resolvedDisplayDriver == resolvedDriver)
+        }
+
         val pipeEnv = if (ladderResolver != null && abiKey.isNotBlank()) {
-            ladderResolver.buildPipeEnv(effectivePipe, abiKey, config, caps, safeGraphicsOverride)
+            ladderResolver.buildPipeEnv(effectivePipe, abiKey, config, caps, forceSoftware)
         } else {
             if (effectivePipe == GpuPipe.SOFTWARE) {
                 mapOf(
@@ -244,11 +268,6 @@ class SynthProcGenerator(private val context: Context) {
             else -> "inline"
         }
 
-        val resolvedDriver = if (config.displayDriver != com.entropic.linux.data.DisplayDriver.AUTO) {
-            config.displayDriver
-        } else {
-            config.latchedDisplayDriver ?: com.entropic.linux.data.DisplayDriver.X11_ZINK_HWC
-        }
         val distroDef = distroId?.let { runCatching { com.entropic.linux.data.DistroCatalog(context).findById(it) }.getOrNull() }
         val vramPlan = VramBudgetPolicy.resolvePlan(caps, distroDef, config, effectivePipe, resolvedDriver)
         val runtimeDir = if (!distroId.isNullOrBlank()) {
@@ -257,7 +276,43 @@ class SynthProcGenerator(private val context: Context) {
             EntropicContracts.entropicRuntimeDir(context)
         }
         writeVramLedgerInit(File(runtimeDir, "vram_ledger.shm"), vramPlan.resolvedVramMb)
-        writeMesaDrirc(File(runtimeDir, "driconf/00-entropic.conf"), vramPlan.resolvedVramMb)
+        val gbFile = File(runtimeDir, EntropicContracts.FILE_GLOVEBOX_SHM)
+        if (sealedAdapter != null) {
+            // Preserve live runtime-trapped Vulkan fault quarantines across session restarts
+            val mergedGb = LinkedHashMap<String, com.entropic.linux.conduit.GloveboxEntryRecord>()
+            sealedAdapter.gloveboxEntries.forEach { mergedGb[it.commName] = it }
+            com.entropic.linux.conduit.GloveboxIo.readShm(gbFile)?.entries
+                ?.filter { it.faultCount > 0 && it.commName.isNotBlank() }
+                ?.forEach { live ->
+                    val cur = mergedGb[live.commName]
+                    mergedGb[live.commName] = if (cur == null) live else cur.copy(
+                        policyMask = cur.policyMask or live.policyMask,
+                        faultMask = cur.faultMask or live.faultMask,
+                        faultCount = maxOf(cur.faultCount, live.faultCount)
+                    )
+                }
+            com.entropic.linux.conduit.GloveboxIo.writeShm(
+                gbFile,
+                sealedAdapter.gloveboxGlobalMask,
+                mergedGb.values.toList()
+            )
+            if (sealedAdapter.compiledDriconf.isNotEmpty()) {
+                writeCustomMesaDrirc(File(runtimeDir, "driconf/00-entropic.conf"), sealedAdapter.compiledDriconf)
+            } else {
+                writeMesaDrirc(File(runtimeDir, "driconf/00-entropic.conf"), vramPlan.resolvedVramMb)
+            }
+        } else {
+            com.entropic.linux.conduit.GloveboxIo.writeShm(
+                gbFile,
+                0,
+                emptyList()
+            )
+            if (forceSoftware) {
+                runCatching { File(runtimeDir, "driconf/00-entropic.conf").delete() }
+            } else {
+                writeMesaDrirc(File(runtimeDir, "driconf/00-entropic.conf"), vramPlan.resolvedVramMb)
+            }
+        }
 
         val shaderCacheMb = (vramPlan.resolvedVramMb / 4).coerceIn(64, 1024)
         val shmMaxMb = (vramPlan.resolvedVramMb / 2).coerceIn(64, 1024)
@@ -311,14 +366,37 @@ class SynthProcGenerator(private val context: Context) {
                 } else {
                     appendLine("export LIBGL_DRI3_DISABLE=\"1\"")
                 }
+            } else {
+                // Strict Safe 2D isolation: strip all GPU vault and hardware driver overrides cleanly
+                appendLine("unset LD_LIBRARY_PATH LIBGL_DRIVERS_PATH __EGL_VENDOR_LIBRARY_DIRS VK_ICD_FILENAMES VK_DRIVER_FILES ENABLE_ENTROPIC_VRAM MESA_LOADER_DRIVER_OVERRIDE TU_DEBUG FD_DEV_FEATURES ZINK_DESCRIPTORS QT_XCB_GL_INTEGRATION")
             }
             pipeEnv.forEach { (k, v) ->
                 appendLine("export $k=\"$v\"")
+            }
+            if (sealedAdapter != null) {
+                // Apply sealed Rubik's Cube adapter overrides (e.g., measured UBWC/GMEM/sync-readback recipes)
+                sealedAdapter.compiledEnvUnset.forEach { k -> appendLine("unset $k") }
+                sealedAdapter.compiledEnvSet.forEach { (k, v) ->
+                    if (k != "ENTROPIC_DISPLAY_DRIVER" && k != "ENTROPIC_LAUNCH_MODE") {
+                        appendLine("export $k=\"$v\"")
+                    }
+                }
+                appendLine("export ENTROPIC_ADAPTER_SCORE=\"${sealedAdapter.scorecard.percentage}\"")
             }
             if (effectivePipe != GpuPipe.SOFTWARE && resolvedDriver == com.entropic.linux.data.DisplayDriver.WAYLAND_DMABUF) {
                 // Never force software WSI on the native Wayland DMA-BUF lane
                 appendLine("unset MESA_VK_WSI_DEBUG")
             }
+        }
+    }
+
+    private fun writeCustomMesaDrirc(drircFile: File, opts: Map<String, String>) {
+        runCatching {
+            drircFile.parentFile?.mkdirs()
+            val body = opts.entries.joinToString("\n") { (k, v) ->
+                "      <option name=\"$k\" value=\"$v\" />"
+            }
+            drircFile.writeText("<driconf>\n  <device>\n    <application name=\"Default\">\n$body\n    </application>\n  </device>\n</driconf>\n")
         }
     }
 

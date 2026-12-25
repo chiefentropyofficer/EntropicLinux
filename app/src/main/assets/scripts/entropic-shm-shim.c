@@ -1004,6 +1004,111 @@ static void entropic_shim_dtor(void) {
     shim_sub_raw_gpu(leaked);
 }
 
+/* ==================== BI-DIRECTIONAL GLOVEBOX PRE-MAIN SELECTIVE QUARANTINE ==================== */
+
+#define EGBX_PATH        "/tmp/entropic/cube_glovebox.shm"
+#define EGBX_MAGIC       0x45474258u /* "EGBX" */
+#define EGBX_MAX_ENTRIES 64
+#define EGBX_BIT_SYSMEM        (1u << 0)
+#define EGBX_BIT_NOUBWC        (1u << 1)
+#define EGBX_BIT_UBWC_HINT     (1u << 2)
+#define EGBX_BIT_NO_GLTHREAD   (1u << 3)
+#define EGBX_BIT_SYNC_READBACK (1u << 4)
+
+typedef struct {
+    _Atomic uint32_t comm_hash;
+    _Atomic uint32_t policy_mask;
+    _Atomic uint32_t fault_mask;
+    _Atomic uint32_t fault_count;
+    char             comm_name[16];
+} EgbxEntry;
+
+typedef struct {
+    uint32_t         magic;
+    uint32_t         version;
+    _Atomic uint32_t global_mask;
+    _Atomic uint32_t active_quarantines;
+    _Atomic uint64_t last_fault_ns;
+    uint8_t          reserved[40];
+    EgbxEntry        entries[EGBX_MAX_ENTRIES];
+} EgbxShm;
+
+static uint32_t egbx_fnv1a(const char *s) {
+    uint32_t h = 2166136261u;
+    if (!s) return 0u;
+    for (size_t i = 0; s[i]; i++) {
+        h ^= (uint32_t)(unsigned char)s[i];
+        h *= 16777619u;
+    }
+    return h ? h : 1u;
+}
+
+static void egbx_append_csv_env(const char *var, const char *token) {
+    const char *cur = getenv(var);
+    if (!cur || !cur[0]) {
+        setenv(var, token, 1);
+        return;
+    }
+    if (strstr(cur, token) != NULL) return;
+    char buf[256];
+    snprintf(buf, sizeof(buf), "%s,%s", cur, token);
+    setenv(var, buf, 1);
+}
+
+__attribute__((constructor))
+static void entropic_glovebox_apply_early(void) {
+    /* Runs before main() & vkCreateInstance: scopes silicon quirks per-executable without global amputation */
+    const char *bypass = getenv("ENTROPIC_GLOVEBOX_BYPASS");
+    if (bypass && bypass[0] == '1') return;
+
+    int fd = open(EGBX_PATH, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || (size_t)st.st_size < sizeof(EgbxShm)) {
+        shim_raw_close(fd);
+        return;
+    }
+    void *m = mmap(NULL, sizeof(EgbxShm), PROT_READ, MAP_SHARED, fd, 0);
+    shim_raw_close(fd);
+    if (m == MAP_FAILED) return;
+
+    const EgbxShm *gb = (const EgbxShm *)m;
+    if (gb->magic != EGBX_MAGIC) {
+        munmap(m, sizeof(EgbxShm));
+        return;
+    }
+
+    char comm[32] = {0};
+    int cfd = open("/proc/self/comm", O_RDONLY | O_CLOEXEC);
+    if (cfd >= 0) {
+        ssize_t n = read(cfd, comm, sizeof(comm) - 1);
+        shim_raw_close(cfd);
+        if (n > 0) {
+            comm[n] = '\0';
+            while (n > 0 && (comm[n - 1] == '\n' || comm[n - 1] == '\r')) comm[--n] = '\0';
+        }
+    }
+    uint32_t my_hash = comm[0] ? egbx_fnv1a(comm) : 0u;
+    uint32_t eff_mask = atomic_load_explicit(&gb->global_mask, memory_order_acquire);
+
+    if (my_hash != 0u) {
+        for (int i = 0; i < EGBX_MAX_ENTRIES; i++) {
+            uint32_t eh = atomic_load_explicit(&gb->entries[i].comm_hash, memory_order_acquire);
+            if (eh == my_hash) {
+                eff_mask |= atomic_load_explicit(&gb->entries[i].policy_mask, memory_order_acquire);
+                break;
+            }
+        }
+    }
+    munmap(m, sizeof(EgbxShm));
+
+    if (eff_mask & EGBX_BIT_SYSMEM)        egbx_append_csv_env("TU_DEBUG", "sysmem");
+    if (eff_mask & EGBX_BIT_NOUBWC)        egbx_append_csv_env("TU_DEBUG", "noubwc");
+    if (eff_mask & EGBX_BIT_UBWC_HINT)     egbx_append_csv_env("FD_DEV_FEATURES", "enable_tp_ubwc_flag_hint=1");
+    if (eff_mask & EGBX_BIT_NO_GLTHREAD)   setenv("mesa_glthread", "false", 1);
+    if (eff_mask & EGBX_BIT_SYNC_READBACK) setenv("ENTROPIC_EGL_SYNC_READBACK", "1", 1);
+}
+
 int close(int fd) {
     pthread_once(&g_syms_once, resolve_shim_syms);
     if (fd >= 0 && atomic_load_explicit(&g_dmabuf_active, memory_order_relaxed) > 0 && g_evr_ledger != NULL) {
