@@ -253,18 +253,45 @@ entropic_cc_abi_sig() {
     printf '%s-%s' "${_cv:-0}" "${_lv:-0}"
 }
 
+# Future-proof stale build-lock reaper: flush locks BEFORE any entropic_lock_acquire call
+# (fixes 967f52e/b76903d ordering bug where rmdir ran at line ~1315 after all acquires).
+_ENT_BUILD_LOCKS="/tmp/entropic/.presentd-build.lock /tmp/entropic/.wl-presentd-build.lock /tmp/entropic/.shm-build.lock /tmp/entropic/.v4l2-build.lock /tmp/entropic/.egl-present-build.lock /tmp/entropic/.glx-bridge-build.lock /tmp/entropic/.codec-build.lock /tmp/entropic/.codec-shim-build.lock /tmp/entropic/.vk-vram-build.lock"
+_ENT_ENTRY_SIG="$(cksum "$0" 2>/dev/null | awk '{print $1"-"$2}' || echo 'unknown')"
+_ENT_STAMP_FILE="/tmp/entropic/.entry-align.stamp"
+_ENT_PREV_SIG="$(cat "$_ENT_STAMP_FILE" 2>/dev/null || true)"
+if [ "$_ENT_PREV_SIG" != "$_ENT_ENTRY_SIG" ]; then
+    printf '[ENTROPIC:FLUSH] New build detected (%s -> %s); flushing stale build locks & re-aligning guest shims (user data untouched)...\n' "${_ENT_PREV_SIG:-none}" "$_ENT_ENTRY_SIG"
+    for _ld in $_ENT_BUILD_LOCKS; do
+        rm -f "${_ld}/pid" 2>/dev/null || true
+        rmdir "$_ld" 2>/dev/null || true
+    done
+    printf '%s\n' "$_ENT_ENTRY_SIG" > "$_ENT_STAMP_FILE" 2>/dev/null || true
+fi
+
 entropic_lock_acquire() {
     _lpath="$1"
-    _lmax="${2:-100}"
+    _lmax="${2:-40}"
     _lw=0
+    # Reap lock immediately if owner PID file points to a dead process
+    if [ -d "$_lpath" ] && [ -f "${_lpath}/pid" ]; then
+        _lpid="$(cat "${_lpath}/pid" 2>/dev/null || true)"
+        if [ -n "$_lpid" ] && ! kill -0 "$_lpid" 2>/dev/null; then
+            printf '[ENTROPIC:LOCK] Reaping stale lock %s (dead pid=%s)\n' "$_lpath" "$_lpid"
+            rm -f "${_lpath}/pid" 2>/dev/null || true
+            rmdir "$_lpath" 2>/dev/null || true
+        fi
+    fi
     while ! mkdir "$_lpath" 2>/dev/null; do
         sleep 0.2
         _lw=$((_lw + 1))
         if [ "$_lw" -ge "$_lmax" ]; then
+            printf '[ENTROPIC:LOCK] Force-releasing timed-out lock %s after %d retries\n' "$_lpath" "$_lmax"
+            rm -f "${_lpath}/pid" 2>/dev/null || true
             rmdir "$_lpath" 2>/dev/null || true
             break
         fi
     done
+    [ -d "$_lpath" ] && printf '%s\n' "$$" > "${_lpath}/pid" 2>/dev/null || true
 }
 
 # 0a. Per-hydrant native-libc build of libVkLayer_entropic_vram.so (exact glibc/musl ABI parity)
@@ -288,7 +315,7 @@ if [ -f "$VK_LAYER_SRC" ]; then
                     && printf '%s\n' "$VK_LAYER_HASH" > "$VK_LAYER_VER" \
                     || rm -f "${VK_LAYER_SO}.tmp.$$"
             fi
-            rmdir "/tmp/entropic/.vk-vram-build.lock" 2>/dev/null || true
+            rm -f "/tmp/entropic/.vk-vram-build.lock/pid" 2>/dev/null || true; rmdir "/tmp/entropic/.vk-vram-build.lock" 2>/dev/null || true
         fi
     fi
     if [ -f "$VK_LAYER_SO" ]; then
@@ -409,7 +436,7 @@ if [ "${ENTROPIC_DISPLAY_DRIVER:-}" = "wayland_dmabuf" ] || [ "${ENTROPIC_DISPLA
                         rm -f "${WL_COMP_BIN}.tmp.$$" 2>/dev/null || true
                     fi
                 fi
-                rmdir "/tmp/entropic/.wl-presentd-build.lock" 2>/dev/null || true
+                rm -f "/tmp/entropic/.wl-presentd-build.lock/pid" 2>/dev/null || true; rmdir "/tmp/entropic/.wl-presentd-build.lock" 2>/dev/null || true
             fi
         fi
         if [ -f /tmp/entropic/entropic-shm-shim.c ]; then
@@ -424,7 +451,7 @@ if [ "${ENTROPIC_DISPLAY_DRIVER:-}" = "wayland_dmabuf" ] || [ "${ENTROPIC_DISPLA
                         && printf '%s\n' "$_WL_SHM_H" > /usr/local/share/entropic-shm.ver \
                         || rm -f /usr/local/lib/libentropic_shm.so.tmp.$$ 2>/dev/null || true
                 fi
-                rmdir "/tmp/entropic/.shm-build.lock" 2>/dev/null || true
+                rm -f "/tmp/entropic/.shm-build.lock/pid" 2>/dev/null || true; rmdir "/tmp/entropic/.shm-build.lock" 2>/dev/null || true
             fi
         fi
         if [ -f /tmp/entropic/entropic-v4l2-shim.c ]; then
@@ -439,7 +466,7 @@ if [ "${ENTROPIC_DISPLAY_DRIVER:-}" = "wayland_dmabuf" ] || [ "${ENTROPIC_DISPLA
                         && printf '%s\n' "$_WL_V4L_H" > /usr/local/share/entropic-v4l2.ver \
                         || rm -f /usr/local/lib/libentropic_v4l2.so.tmp.$$ 2>/dev/null || true
                 fi
-                rmdir "/tmp/entropic/.v4l2-build.lock" 2>/dev/null || true
+                rm -f "/tmp/entropic/.v4l2-build.lock/pid" 2>/dev/null || true; rmdir "/tmp/entropic/.v4l2-build.lock" 2>/dev/null || true
             fi
         fi
         if [ -f /tmp/entropic/entropic-codec.c ]; then
@@ -455,7 +482,7 @@ if [ "${ENTROPIC_DISPLAY_DRIVER:-}" = "wayland_dmabuf" ] || [ "${ENTROPIC_DISPLA
                         && printf '%s\n' "$_WL_CODEC_H" > /usr/local/share/entropic-codec.ver \
                         || rm -f /usr/local/bin/entropic-codec.tmp.$$ 2>/dev/null || true
                 fi
-                rmdir "/tmp/entropic/.codec-build.lock" 2>/dev/null || true
+                rm -f "/tmp/entropic/.codec-build.lock/pid" 2>/dev/null || true; rmdir "/tmp/entropic/.codec-build.lock" 2>/dev/null || true
             fi
         fi
         if [ -f /tmp/entropic/entropic-codec-shim.c ]; then
@@ -471,7 +498,7 @@ if [ "${ENTROPIC_DISPLAY_DRIVER:-}" = "wayland_dmabuf" ] || [ "${ENTROPIC_DISPLA
                         && printf '%s\n' "$_WL_CSHIM_H" > /usr/local/share/entropic-codec-shim.ver \
                         || rm -f /usr/local/lib/libentropic_codec.so.tmp.$$ 2>/dev/null || true
                 fi
-                rmdir "/tmp/entropic/.codec-shim-build.lock" 2>/dev/null || true
+                rm -f "/tmp/entropic/.codec-shim-build.lock/pid" 2>/dev/null || true; rmdir "/tmp/entropic/.codec-shim-build.lock" 2>/dev/null || true
             fi
         fi
         [ -f /usr/local/lib/libentropic_codec.so ] && export ENTROPIC_CODEC_SHIM=/usr/local/lib/libentropic_codec.so
@@ -712,7 +739,7 @@ if [ -f "$SHM_SRC" ] && [ -n "$GUEST_CC" ]; then
                 cat /tmp/entropic/shm-build.log 2>/dev/null | head -n 12 || true
             fi
         fi
-        rmdir "$SLOCK" 2>/dev/null || true
+        rm -f "$1/pid" 2>/dev/null || true; rmdir "$1" 2>/dev/null || true
     fi
 fi
 
@@ -739,7 +766,7 @@ if [ -f "$V4L2_SRC" ] && [ -n "$GUEST_CC" ]; then
                 cat /tmp/entropic/v4l2-build.log 2>/dev/null | head -n 12 || true
             fi
         fi
-        rmdir "$VLOCK" 2>/dev/null || true
+        rm -f "$1/pid" 2>/dev/null || true; rmdir "$1" 2>/dev/null || true
     fi
 fi
 
@@ -767,7 +794,7 @@ if [ -f "$EGL_PRESENT_SRC" ] && [ -n "$GUEST_CC" ]; then
                 cat /tmp/entropic/egl-present-build.log 2>/dev/null | head -n 12 || true
             fi
         fi
-        rmdir "$ELOCK" 2>/dev/null || true
+        rm -f "$1/pid" 2>/dev/null || true; rmdir "$1" 2>/dev/null || true
     fi
 fi
 rm -rf /tmp/entropic/egl_vendor.d 2>/dev/null || true
@@ -813,7 +840,7 @@ if [ -f "$GLX_BRIDGE_SRC" ] && [ -n "$GUEST_CC" ]; then
                 cat /tmp/entropic/glx-bridge-build.log 2>/dev/null | head -n 12 || true
             fi
         fi
-        rmdir "$GLOCK" 2>/dev/null || true
+        rm -f "$1/pid" 2>/dev/null || true; rmdir "$1" 2>/dev/null || true
     fi
 fi
 if [ "${ENTROPIC_SAFE_GRAPHICS:-0}" != "1" ] && [ -f "$GLX_BRIDGE_SO" ] && [ -f "$EGL_PRESENT_SO" ] && [ -f /tmp/entropic/egl_vendor.d/50_mesa.json ]; then
@@ -850,7 +877,7 @@ if [ -f "$CODEC_CLI_SRC" ]; then
                     rm -f "${CODEC_CLI_BIN}.tmp.$$" 2>/dev/null || true
                 fi
             fi
-            rmdir "$CLOCK" 2>/dev/null || true
+            rm -f "$1/pid" 2>/dev/null || true; rmdir "$1" 2>/dev/null || true
         fi
     fi
 fi
@@ -880,7 +907,7 @@ if [ -f "$CODEC_SHIM_SRC" ]; then
                     rm -f "${CODEC_SHIM_SO}.tmp.$$" 2>/dev/null || true
                 fi
             fi
-            rmdir "$CSLOCK" 2>/dev/null || true
+            rm -f "$1/pid" 2>/dev/null || true; rmdir "$1" 2>/dev/null || true
         fi
     fi
 fi
