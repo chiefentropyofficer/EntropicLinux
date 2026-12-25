@@ -239,7 +239,9 @@ class SynthProcGenerator(private val context: Context) {
             ad.scorecard.pixelGatePassed &&
                 !forceSoftware &&
                 ad.resolvedGpuPipe == effectivePipe &&
-                (config.displayDriver == com.entropic.linux.data.DisplayDriver.AUTO || ad.resolvedDisplayDriver == resolvedDriver)
+                (config.displayDriver == com.entropic.linux.data.DisplayDriver.AUTO ||
+                    ad.resolvedDisplayDriver == resolvedDriver ||
+                    resolvedDriver.isWayland)
         }
 
         val pipeEnv = if (ladderResolver != null && abiKey.isNotBlank()) {
@@ -360,9 +362,13 @@ class SynthProcGenerator(private val context: Context) {
                 // Guarantee clean-chrome desktop panels (run_clean_gui_proc) never leak software flags into user terminals/apps
                 appendLine("unset LIBGL_ALWAYS_SOFTWARE QT_QUICK_BACKEND GDK_GL GSK_RENDERER")
                 if (resolvedDriver.isWayland) {
-                    appendLine("unset LIBGL_DRI3_DISABLE")
+                    appendLine("unset LIBGL_DRI3_DISABLE QT_XCB_GL_INTEGRATION")
+                    appendLine("export XDG_RUNTIME_DIR=\"/tmp/entropic\"")
                     appendLine("export WAYLAND_DISPLAY=\"wayland-0\"")
                     appendLine("export XDG_SESSION_TYPE=\"wayland\"")
+                    appendLine("export GDK_BACKEND=\"wayland,x11\"")
+                    appendLine("export QT_QPA_PLATFORM=\"wayland;xcb\"")
+                    appendLine("export SDL_VIDEODRIVER=\"wayland,x11\"")
                 } else {
                     appendLine("export LIBGL_DRI3_DISABLE=\"1\"")
                 }
@@ -383,9 +389,26 @@ class SynthProcGenerator(private val context: Context) {
                 }
                 appendLine("export ENTROPIC_ADAPTER_SCORE=\"${sealedAdapter.scorecard.percentage}\"")
             }
-            if (effectivePipe != GpuPipe.SOFTWARE && resolvedDriver == com.entropic.linux.data.DisplayDriver.WAYLAND_DMABUF) {
-                // Never force software WSI on the native Wayland DMA-BUF lane
-                appendLine("unset MESA_VK_WSI_DEBUG")
+            // Re-assert active DisplayDriver WSI contract AFTER sealedAdapter so switching X11 <-> Wayland
+            // works seamlessly even before rebuilding the adapter.
+            if (resolvedDriver.isWayland) {
+                appendLine("unset LIBGL_DRI3_DISABLE QT_XCB_GL_INTEGRATION")
+                appendLine("export XDG_RUNTIME_DIR=\"/tmp/entropic\"")
+                appendLine("export WAYLAND_DISPLAY=\"wayland-0\"")
+                appendLine("export XDG_SESSION_TYPE=\"wayland\"")
+                appendLine("export GDK_BACKEND=\"wayland,x11\"")
+                appendLine("export QT_QPA_PLATFORM=\"wayland;xcb\"")
+                appendLine("export SDL_VIDEODRIVER=\"wayland,x11\"")
+                if (effectivePipe != GpuPipe.SOFTWARE && resolvedDriver == com.entropic.linux.data.DisplayDriver.WAYLAND_DMABUF) {
+                    appendLine("unset MESA_VK_WSI_DEBUG")
+                } else {
+                    appendLine("export MESA_VK_WSI_DEBUG=\"sw\"")
+                }
+            } else if (resolvedDriver == com.entropic.linux.data.DisplayDriver.X11_ZINK_HWC && effectivePipe != GpuPipe.SOFTWARE) {
+                appendLine("unset WAYLAND_DISPLAY XDG_SESSION_TYPE")
+                appendLine("export GDK_BACKEND=\"x11\"")
+                appendLine("export QT_QPA_PLATFORM=\"xcb\"")
+                appendLine("export LIBGL_DRI3_DISABLE=\"1\"")
             }
         }
     }

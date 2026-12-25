@@ -293,6 +293,12 @@ class ContainerSupervisor(private val context: Context) {
         context.assets.open("scripts/entropic-presentd.c").use { input ->
             presentdSrc.outputStream().use { output -> input.copyTo(output) }
         }
+        val wlPresentdSrc = File(nodeRuntime, "entropic-wl-presentd.c")
+        runCatching {
+            context.assets.open("scripts/entropic-wl-presentd.c").use { input ->
+                wlPresentdSrc.outputStream().use { output -> input.copyTo(output) }
+            }
+        }
         val shmSrc = File(nodeRuntime, "entropic-shm-shim.c")
         context.assets.open("scripts/entropic-shm-shim.c").use { input ->
             shmSrc.outputStream().use { output -> input.copyTo(output) }

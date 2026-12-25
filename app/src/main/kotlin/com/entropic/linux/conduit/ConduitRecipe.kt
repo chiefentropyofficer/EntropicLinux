@@ -626,6 +626,61 @@ object UniversalFloorPack : SiliconPack {
 
         CtorSlot.WSI_PRESENT -> listOf(
             CtorRecipe(
+                id = "WSI_WAYLAND_DMABUF_HWC",
+                slot = CtorSlot.WSI_PRESENT,
+                vendorPackId = packId,
+                title = "Native Wayland (DMA-BUF) + HWC DPU Cursor",
+                description = "Guest entropic-wl-presentd stacking compositor -> Host Vulkan PKT_DMABUF_COMMIT + cursor_sc.",
+                priority = 110,
+                requires = { v, caps ->
+                    CapToken.GL_TRANSLATOR_HW in caps && v.hasHwcEngine &&
+                        v.requestedDriverWire == DisplayDriver.WAYLAND_DMABUF.wireValue
+                },
+                provides = setOf(CapToken.WSI_DMABUF_VERIFIED),
+                envSet = mapOf(
+                    "ENTROPIC_DISPLAY_DRIVER" to DisplayDriver.WAYLAND_DMABUF.wireValue,
+                    "ENTROPIC_SAFE_GRAPHICS" to "0",
+                    "XDG_RUNTIME_DIR" to "/tmp/entropic",
+                    "WAYLAND_DISPLAY" to "wayland-0",
+                    "XDG_SESSION_TYPE" to "wayland",
+                    "GDK_BACKEND" to "wayland,x11",
+                    "QT_QPA_PLATFORM" to "wayland;xcb",
+                    "SDL_VIDEODRIVER" to "wayland,x11"
+                ),
+                envUnset = setOf("LIBGL_DRI3_DISABLE", "MESA_VK_WSI_DEBUG", "QT_XCB_GL_INTEGRATION"),
+                weightPoints = 15,
+                realizationRatio = 1.0,
+                mapsToDisplayDriver = DisplayDriver.WAYLAND_DMABUF
+            ),
+            CtorRecipe(
+                id = "WSI_WAYLAND_SHM_HWC",
+                slot = CtorSlot.WSI_PRESENT,
+                vendorPackId = packId,
+                title = "Native Wayland (SHM) + HWC DPU Cursor",
+                description = "Guest entropic-wl-presentd stacking compositor -> 8-tile NEON AHardwareBuffer + cursor_sc.",
+                priority = 105,
+                requires = { v, caps ->
+                    CapToken.GL_TRANSLATOR_HW in caps && v.hasHwcEngine &&
+                        v.requestedDriverWire == DisplayDriver.WAYLAND_SHM.wireValue
+                },
+                provides = setOf(CapToken.WSI_WAYLAND_SHM_VERIFIED),
+                envSet = mapOf(
+                    "ENTROPIC_DISPLAY_DRIVER" to DisplayDriver.WAYLAND_SHM.wireValue,
+                    "ENTROPIC_SAFE_GRAPHICS" to "0",
+                    "XDG_RUNTIME_DIR" to "/tmp/entropic",
+                    "WAYLAND_DISPLAY" to "wayland-0",
+                    "XDG_SESSION_TYPE" to "wayland",
+                    "GDK_BACKEND" to "wayland,x11",
+                    "QT_QPA_PLATFORM" to "wayland;xcb",
+                    "SDL_VIDEODRIVER" to "wayland,x11",
+                    "MESA_VK_WSI_DEBUG" to "sw"
+                ),
+                envUnset = setOf("LIBGL_DRI3_DISABLE", "QT_XCB_GL_INTEGRATION"),
+                weightPoints = 15,
+                realizationRatio = 0.94,
+                mapsToDisplayDriver = DisplayDriver.WAYLAND_SHM
+            ),
+            CtorRecipe(
                 id = "WSI_X11_EGL_PROXY_PBO",
                 slot = CtorSlot.WSI_PRESENT,
                 vendorPackId = packId,
@@ -635,7 +690,9 @@ object UniversalFloorPack : SiliconPack {
                 requires = { v, caps ->
                     CapToken.GL_TRANSLATOR_HW in caps && v.hasHwcEngine &&
                         v.requestedDriverWire != DisplayDriver.X11_SW_HWC.wireValue &&
-                        v.requestedDriverWire != DisplayDriver.WEBVIEW_FLOOR.wireValue
+                        v.requestedDriverWire != DisplayDriver.WEBVIEW_FLOOR.wireValue &&
+                        v.requestedDriverWire != DisplayDriver.WAYLAND_SHM.wireValue &&
+                        v.requestedDriverWire != DisplayDriver.WAYLAND_DMABUF.wireValue
                 },
                 provides = setOf(CapToken.WSI_X11_VERIFIED),
                 envSet = mapOf(
@@ -661,7 +718,9 @@ object UniversalFloorPack : SiliconPack {
                 requires = { v, caps ->
                     CapToken.GL_TRANSLATOR_HW in caps && v.hasHwcEngine &&
                         v.requestedDriverWire != DisplayDriver.X11_SW_HWC.wireValue &&
-                        v.requestedDriverWire != DisplayDriver.WEBVIEW_FLOOR.wireValue
+                        v.requestedDriverWire != DisplayDriver.WEBVIEW_FLOOR.wireValue &&
+                        v.requestedDriverWire != DisplayDriver.WAYLAND_SHM.wireValue &&
+                        v.requestedDriverWire != DisplayDriver.WAYLAND_DMABUF.wireValue
                 },
                 provides = setOf(CapToken.WSI_X11_VERIFIED),
                 envSet = mapOf(
@@ -680,6 +739,44 @@ object UniversalFloorPack : SiliconPack {
                 mapsToDisplayDriver = DisplayDriver.X11_ZINK_HWC
             ),
             CtorRecipe(
+                id = "WSI_WAYLAND_SHM_SW",
+                slot = CtorSlot.WSI_PRESENT,
+                vendorPackId = packId,
+                title = "Native Wayland (SHM Software Floor)",
+                description = "Vault-isolated software 2D over entropic-wl-presentd + ASurfaceControl + DPU cursor.",
+                priority = 42,
+                requires = { v, caps ->
+                    v.hasHwcEngine && CapToken.ICD_SOFTWARE_ONLY in caps &&
+                        (v.requestedDriverWire == DisplayDriver.WAYLAND_SHM.wireValue ||
+                            v.requestedDriverWire == DisplayDriver.WAYLAND_DMABUF.wireValue)
+                },
+                provides = setOf(CapToken.WSI_WAYLAND_SHM_VERIFIED),
+                conflictsWith = ConduitRecipeRegistry.HW_GPU_RECIPE_IDS,
+                envSet = mapOf(
+                    "ENTROPIC_DISPLAY_DRIVER" to DisplayDriver.WAYLAND_SHM.wireValue,
+                    "ENTROPIC_SAFE_GRAPHICS" to "1",
+                    "XDG_RUNTIME_DIR" to "/tmp/entropic",
+                    "WAYLAND_DISPLAY" to "wayland-0",
+                    "XDG_SESSION_TYPE" to "wayland",
+                    "GDK_BACKEND" to "wayland,x11",
+                    "QT_QPA_PLATFORM" to "wayland;xcb",
+                    "SDL_VIDEODRIVER" to "wayland,x11",
+                    "LIBGL_ALWAYS_SOFTWARE" to "1",
+                    "GALLIUM_DRIVER" to "llvmpipe",
+                    "GSK_RENDERER" to "cairo",
+                    "QT_QUICK_BACKEND" to "software"
+                ),
+                envUnset = setOf(
+                    "LD_LIBRARY_PATH", "LIBGL_DRIVERS_PATH", "__EGL_VENDOR_LIBRARY_DIRS",
+                    "VK_ICD_FILENAMES", "VK_DRIVER_FILES", "VK_ADD_LAYER_PATH", "ENABLE_ENTROPIC_VRAM",
+                    "MESA_LOADER_DRIVER_OVERRIDE", "TU_DEBUG", "FD_DEV_FEATURES", "ZINK_DESCRIPTORS",
+                    "LIBGL_DRI3_DISABLE", "QT_XCB_GL_INTEGRATION"
+                ),
+                weightPoints = 15,
+                realizationRatio = 0.50,
+                mapsToDisplayDriver = DisplayDriver.WAYLAND_SHM
+            ),
+            CtorRecipe(
                 id = "WSI_X11_SAFE_2D",
                 slot = CtorSlot.WSI_PRESENT,
                 vendorPackId = packId,
@@ -688,7 +785,9 @@ object UniversalFloorPack : SiliconPack {
                 priority = 40,
                 requires = { v, caps ->
                     v.hasHwcEngine && CapToken.ICD_SOFTWARE_ONLY in caps &&
-                        v.requestedDriverWire != DisplayDriver.WEBVIEW_FLOOR.wireValue
+                        v.requestedDriverWire != DisplayDriver.WEBVIEW_FLOOR.wireValue &&
+                        v.requestedDriverWire != DisplayDriver.WAYLAND_SHM.wireValue &&
+                        v.requestedDriverWire != DisplayDriver.WAYLAND_DMABUF.wireValue
                 },
                 provides = setOf(CapToken.WSI_X11_VERIFIED),
                 conflictsWith = ConduitRecipeRegistry.HW_GPU_RECIPE_IDS,

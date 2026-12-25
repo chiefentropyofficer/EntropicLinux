@@ -127,9 +127,11 @@ if [ "${ENTROPIC_DISPLAY_DRIVER:-}" = "wayland_dmabuf" ] || [ "${ENTROPIC_DISPLA
         export GDK_BACKEND="wayland,x11"
         export QT_QPA_PLATFORM="wayland;xcb"
         export SDL_VIDEODRIVER="wayland,x11"
-        unset LIBGL_DRI3_DISABLE
+        unset LIBGL_DRI3_DISABLE QT_XCB_GL_INTEGRATION
         if [ "${ENTROPIC_DISPLAY_DRIVER:-}" = "wayland_dmabuf" ]; then
             unset MESA_VK_WSI_DEBUG
+        else
+            export MESA_VK_WSI_DEBUG="sw"
         fi
     else
         export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/tmp/entropic/runtime}"
@@ -270,9 +272,9 @@ if [ -e /lib/ld-musl-aarch64.so.1 ] || (ldd --version 2>&1 | grep -qi musl); the
     fi
 fi
 
-# 0b. Native Host Wayland Lane (libentropic_wl.so directly inside Android :display, zero Xvfb)
+# 0b. Native Wayland Compositor & Stacking Desktop Lane (entropic-wl-presentd -> unified libentropic_hwc.so)
 if [ "${ENTROPIC_DISPLAY_DRIVER:-}" = "wayland_dmabuf" ] || [ "${ENTROPIC_DISPLAY_DRIVER:-}" = "wayland_shm" ]; then
-    printf '[ENTROPIC:WAYLAND] Native Host Wayland lane active (%s) — bypassing Xvfb/presentd\n' "$ENTROPIC_DISPLAY_DRIVER"
+    printf '[ENTROPIC:WAYLAND] Unified Wayland->HWC Compositor lane active (%s) — zero Xvfb, DPU cursor_sc enabled\n' "$ENTROPIC_DISPLAY_DRIVER"
     export XDG_RUNTIME_DIR="/tmp/entropic"
     export WAYLAND_DISPLAY="wayland-0"
     export XDG_SESSION_TYPE="wayland"
@@ -281,9 +283,13 @@ if [ "${ENTROPIC_DISPLAY_DRIVER:-}" = "wayland_dmabuf" ] || [ "${ENTROPIC_DISPLA
     export MOZ_ENABLE_WAYLAND=1
     export ELECTRON_OZONE_PLATFORM_HINT="wayland"
     export SDL_VIDEODRIVER="wayland,x11"
-    unset LIBGL_DRI3_DISABLE
+    unset LIBGL_DRI3_DISABLE QT_XCB_GL_INTEGRATION
     if [ "${ENTROPIC_DISPLAY_DRIVER:-}" = "wayland_dmabuf" ]; then
         unset MESA_VK_WSI_DEBUG
+        WL_MODE_FLAG="--dmabuf"
+    else
+        export MESA_VK_WSI_DEBUG="sw"
+        WL_MODE_FLAG="--shm"
     fi
     export GVFS_DISABLE_FUSE=1
     export GIO_USE_VOLUME_MONITOR=unix
@@ -295,13 +301,46 @@ if [ "${ENTROPIC_DISPLAY_DRIVER:-}" = "wayland_dmabuf" ] || [ "${ENTROPIC_DISPLA
     export PIPEWIRE_RUNTIME_DIR="/nonexistent"
     mkdir -p "$XDG_RUNTIME_DIR" "${HOME}/.config" "${HOME}/.cache" "${HOME}/.local/share" 2>/dev/null || true
 
-    # Ensure guest SHM/UMA/V4L2 LD_PRELOAD shims are built even on Wayland-first boots
+    # Locate C compiler (install minimal gcc only if completely absent and compositor not yet built)
     _WL_CC=""
     command -v gcc >/dev/null 2>&1 && _WL_CC="gcc"
     [ -z "$_WL_CC" ] && command -v clang >/dev/null 2>&1 && _WL_CC="clang"
     [ -z "$_WL_CC" ] && command -v cc >/dev/null 2>&1 && _WL_CC="cc"
+    WL_COMP_BIN="/usr/local/bin/entropic-wl-presentd"
+    WL_COMP_SRC="/tmp/entropic/entropic-wl-presentd.c"
+    WL_COMP_VER="/usr/local/share/entropic-wl-presentd.ver"
+    if [ -z "$_WL_CC" ] && [ ! -x "$WL_COMP_BIN" ]; then
+        if command -v apt-get >/dev/null 2>&1; then
+            export DEBIAN_FRONTEND=noninteractive
+            apt-get update -y >/dev/null 2>&1 || true
+            apt-get -o Dpkg::Options::=--force-unsafe-io install -y --no-install-recommends gcc libc6-dev >/dev/null 2>&1 || true
+        elif command -v apk >/dev/null 2>&1; then
+            apk add --no-cache gcc musl-dev >/dev/null 2>&1 || true
+        elif command -v pacman >/dev/null 2>&1; then
+            pacman -Sy --noconfirm --needed gcc >/dev/null 2>&1 || true
+        fi
+        command -v gcc >/dev/null 2>&1 && _WL_CC="gcc"
+        [ -z "$_WL_CC" ] && command -v clang >/dev/null 2>&1 && _WL_CC="clang"
+        [ -z "$_WL_CC" ] && command -v cc >/dev/null 2>&1 && _WL_CC="cc"
+    fi
+
     if [ -n "$_WL_CC" ]; then
-        mkdir -p /usr/local/lib /usr/local/share 2>/dev/null || true
+        mkdir -p /usr/local/bin /usr/local/lib /usr/local/share 2>/dev/null || true
+        if [ -f "$WL_COMP_SRC" ]; then
+            _WL_CH="$(cksum "$WL_COMP_SRC" | awk '{print $1"-"$2}')"
+            if [ ! -x "$WL_COMP_BIN" ] || [ "$(cat "$WL_COMP_VER" 2>/dev/null || true)" != "$_WL_CH" ]; then
+                printf '[ENTROPIC:WAYLAND] Compiling entropic-wl-presentd (pure C11, zero external -dev deps)...\n'
+                if env -u LD_LIBRARY_PATH -u LD_PRELOAD "$_WL_CC" -O2 -Wall -Wextra "$WL_COMP_SRC" \
+                    -o "${WL_COMP_BIN}.tmp.$$" -lm -lpthread >/tmp/entropic/wl-build.log 2>&1; then
+                    mv -f "${WL_COMP_BIN}.tmp.$$" "$WL_COMP_BIN"
+                    chmod 0755 "$WL_COMP_BIN"
+                    printf '%s\n' "$_WL_CH" > "$WL_COMP_VER"
+                else
+                    printf '[ENTROPIC:WAYLAND:WARN] entropic-wl-presentd compile failed (see wl-build.log)\n'
+                    rm -f "${WL_COMP_BIN}.tmp.$$" 2>/dev/null || true
+                fi
+            fi
+        fi
         if [ -f /tmp/entropic/entropic-shm-shim.c ]; then
             _WL_SHM_H="$(cksum /tmp/entropic/entropic-shm-shim.c | awk '{print $1"-"$2}')"
             if [ ! -f /usr/local/lib/libentropic_shm.so ] || [ "$(cat /usr/local/share/entropic-shm.ver 2>/dev/null || true)" != "$_WL_SHM_H" ]; then
@@ -324,20 +363,15 @@ if [ "${ENTROPIC_DISPLAY_DRIVER:-}" = "wayland_dmabuf" ] || [ "${ENTROPIC_DISPLA
         fi
     fi
 
-    # Wait up to 8s for Android :display's libentropic_wl.so socket
-    WL_WAIT=0
-    while [ "$WL_WAIT" -lt 80 ] && [ ! -S "${XDG_RUNTIME_DIR}/${WAYLAND_DISPLAY}" ]; do
-        sleep 0.1
-        WL_WAIT=$((WL_WAIT + 1))
-    done
-    if [ ! -S "${XDG_RUNTIME_DIR}/${WAYLAND_DISPLAY}" ]; then
-        printf '[ENTROPIC:WAYLAND:WARN] Host wayland-0 socket not ready; falling back cleanly to X11 HWC lane\n'
+    if [ ! -x "$WL_COMP_BIN" ]; then
+        printf '[ENTROPIC:WAYLAND:WARN] entropic-wl-presentd unavailable; falling back cleanly to X11 HWC lane\n'
     else
-        printf '[ENTROPIC:WAYLAND] Connected to host %s/%s\n' "$XDG_RUNTIME_DIR" "$WAYLAND_DISPLAY"
+        # Start session D-Bus
         WL_DBUS_PID=""
-        rm -f /tmp/entropic/dbus-session.sock 2>/dev/null || true
+        rm -f /tmp/entropic/dbus-session.sock /tmp/entropic/wayland-0 /tmp/entropic/entropic-display.sock 2>/dev/null || true
         if command -v dbus-daemon >/dev/null 2>&1; then
-            env -u LD_PRELOAD dbus-daemon --session --address="unix:path=/tmp/entropic/dbus-session.sock" --nofork --nopidfile \
+            env -u LD_PRELOAD -u LD_LIBRARY_PATH dbus-daemon --session \
+                --address="unix:path=/tmp/entropic/dbus-session.sock" --nofork --nopidfile \
                 >/tmp/entropic/dbus.log 2>&1 &
             WL_DBUS_PID=$!
             _WD=0
@@ -350,19 +384,7 @@ if [ "${ENTROPIC_DISPLAY_DRIVER:-}" = "wayland_dmabuf" ] || [ "${ENTROPIC_DISPLA
             fi
         fi
 
-        # Optional rootless Xwayland bridge for X11 desktop panels/apps inside Wayland sessions.
-        # Isolate Xwayland from vault Mesa 27 LD_LIBRARY_PATH so missing GBM Wayland interfaces cannot SIGSEGV it.
-        XWL_PID=""
-        if command -v Xwayland >/dev/null 2>&1; then
-            rm -f "/tmp/.X${ENTROPIC_DISPLAY_NUM:-0}-lock" "/tmp/.X11-unix/X${ENTROPIC_DISPLAY_NUM:-0}" 2>/dev/null || true
-            env -u LD_PRELOAD -u LD_LIBRARY_PATH -u MESA_LOADER_DRIVER_OVERRIDE -u GALLIUM_DRIVER \
-                -u VK_ICD_FILENAMES -u VK_DRIVER_FILES \
-                Xwayland ":${ENTROPIC_DISPLAY_NUM:-0}" -rootless -noreset -ac >/tmp/entropic/xwayland.log 2>&1 &
-            XWL_PID=$!
-            export DISPLAY=":${ENTROPIC_DISPLAY_NUM:-0}"
-        fi
-
-        # Source bespoke per-distro hook (keeping Wayland env intact)
+        # Source bespoke per-distro hook (preserving Wayland env)
         if [ -f /tmp/entropic/distro-hook.sh ]; then
             . /tmp/entropic/distro-hook.sh
             if type entropic_distro_prepare >/dev/null 2>&1; then
@@ -370,17 +392,15 @@ if [ "${ENTROPIC_DISPLAY_DRIVER:-}" = "wayland_dmabuf" ] || [ "${ENTROPIC_DISPLA
             elif type distro_pre_start >/dev/null 2>&1; then
                 distro_pre_start || true
             fi
+            export XDG_RUNTIME_DIR="/tmp/entropic"
+            export WAYLAND_DISPLAY="wayland-0"
             export XDG_SESSION_TYPE="wayland"
             export GDK_BACKEND="wayland,x11"
             export QT_QPA_PLATFORM="wayland;xcb"
+            export SDL_VIDEODRIVER="wayland,x11"
         fi
 
-        if command -v dbus-update-activation-environment >/dev/null 2>&1 && [ -n "${DBUS_SESSION_BUS_ADDRESS:-}" ]; then
-            dbus-update-activation-environment \
-                WAYLAND_DISPLAY DISPLAY XDG_RUNTIME_DIR XDG_SESSION_TYPE GDK_BACKEND QT_QPA_PLATFORM \
-                MOZ_ENABLE_WAYLAND HOME USER LANG NO_AT_BRIDGE 2>/dev/null || true
-        fi
-
+        # Arm Bi-Directional Glovebox + UMA VRAM + V4L2 shims for all apps launched from Wayland shell
         _WL_PRELOAD=""
         [ -f /usr/local/lib/libentropic_shm.so ] && _WL_PRELOAD="/usr/local/lib/libentropic_shm.so"
         if [ -f /usr/local/lib/libentropic_v4l2.so ]; then
@@ -388,68 +408,50 @@ if [ "${ENTROPIC_DISPLAY_DRIVER:-}" = "wayland_dmabuf" ] || [ "${ENTROPIC_DISPLA
         fi
         [ -n "$_WL_PRELOAD" ] && export LD_PRELOAD="${_WL_PRELOAD}${LD_PRELOAD:+:${LD_PRELOAD}}"
 
-        WL_PANEL_PID=""
-        if [ -n "$XWL_PID" ]; then
-            for _pnl in xfce4-panel lxqt-panel mate-panel; do
-                if command -v "$_pnl" >/dev/null 2>&1; then
-                    GDK_BACKEND=x11 "$_pnl" >/tmp/entropic/wayland-panel.log 2>&1 &
-                    WL_PANEL_PID=$!
-                    break
-                fi
-            done
-        fi
-        WL_DOCK_PID=""
-        if [ "${ENTROPIC_GUI_TIER:-thin}" = "fat" ] && [ -n "${ENTROPIC_FAT_DOCK:-}" ] && command -v "$ENTROPIC_FAT_DOCK" >/dev/null 2>&1; then
-            "$ENTROPIC_FAT_DOCK" >/tmp/entropic/wayland-dock.log 2>&1 &
-            WL_DOCK_PID=$!
-        fi
-
-        WL_CMD=""
-        for _cand in foot xfce4-terminal qterminal mate-terminal firefox; do
-            if command -v "$_cand" >/dev/null 2>&1; then
-                WL_CMD="$_cand"
-                break
+        if command -v kdenlive >/dev/null 2>&1; then
+            if [ ! -f /usr/lib/aarch64-linux-gnu/qt6/plugins/platforms/libqwayland-generic.so ] && \
+               [ ! -f /usr/lib/qt6/plugins/platforms/libqwayland-generic.so ]; then
+                printf '[ENTROPIC:WAYLAND:TIP] qt6-wayland plugin not detected; install qt6-wayland for native Wayland Kdenlive.\n'
             fi
-        done
+        fi
 
-        # Record PIDs for Stop Valve suspend/resume + clean shutdown
-        printf '%s\n%s\n%s\n%s\n' "${WL_DBUS_PID:-}" "${XWL_PID:-}" "${WL_PANEL_PID:-}" "${WL_DOCK_PID:-}" \
-            | awk 'NF>0' > /tmp/entropic/session.pids 2>/dev/null || true
+        if command -v dbus-update-activation-environment >/dev/null 2>&1 && [ -n "${DBUS_SESSION_BUS_ADDRESS:-}" ]; then
+            dbus-update-activation-environment \
+                WAYLAND_DISPLAY XDG_RUNTIME_DIR XDG_SESSION_TYPE GDK_BACKEND QT_QPA_PLATFORM \
+                MOZ_ENABLE_WAYLAND HOME USER LANG NO_AT_BRIDGE 2>/dev/null || true
+        fi
 
-        WL_START_EPOCH="$(date +%s 2>/dev/null || echo 0)"
+        # Launch unified guest Wayland Compositor & Stacking Desktop Shell (zero forced Terminal!)
+        WL_W="${ENTROPIC_DISPLAY_WIDTH:-1280}"
+        WL_H="${ENTROPIC_DISPLAY_HEIGHT:-720}"
+        WL_HZ="${ENTROPIC_TARGET_FPS:-60}"
         WL_FAST_FAILS=0
         while [ ! -f /tmp/entropic/shutdown.flag ]; do
-            if [ -n "$WL_CMD" ]; then
-                _T0="$(date +%s 2>/dev/null || echo 0)"
-                "$WL_CMD" >/tmp/entropic/wayland-session.log 2>&1 &
-                WL_APP_PID=$!
-                printf '%s\n' "$WL_APP_PID" >> /tmp/entropic/session.pids 2>/dev/null || true
-                printf '[ENTROPIC:WAYLAND] Launched native Wayland client %s (pid=%s)\n' "$WL_CMD" "$WL_APP_PID"
-                set +e
-                wait "$WL_APP_PID"
-                WL_RC=$?
-                set -e
-                _T1="$(date +%s 2>/dev/null || echo 99)"
-                if [ -f /tmp/entropic/shutdown.flag ]; then break; fi
-                if [ $((_T1 - _T0)) -lt 4 ] && [ "$WL_RC" -ne 0 ]; then
-                    WL_FAST_FAILS=$((WL_FAST_FAILS + 1))
-                    if [ "$WL_FAST_FAILS" -ge 2 ]; then
-                        printf '[ENTROPIC:WAYLAND:ERR] Wayland client %s crashed repeatedly (rc=%s)\n' "$WL_CMD" "$WL_RC"
-                        [ -n "$WL_DOCK_PID" ] && kill -TERM "$WL_DOCK_PID" 2>/dev/null || true
-                        [ -n "$WL_PANEL_PID" ] && kill -TERM "$WL_PANEL_PID" 2>/dev/null || true
-                        [ -n "$XWL_PID" ] && kill -TERM "$XWL_PID" 2>/dev/null || true
-                        [ -n "$WL_DBUS_PID" ] && kill -TERM "$WL_DBUS_PID" 2>/dev/null || true
-                        exit "$WL_RC"
-                    fi
+            _T0="$(date +%s 2>/dev/null || echo 0)"
+            "$WL_COMP_BIN" \
+                --width "$WL_W" --height "$WL_H" --hz "$WL_HZ" \
+                --sock /tmp/entropic/entropic-display.sock \
+                --wl-sock /tmp/entropic/wayland-0 \
+                "$WL_MODE_FLAG" >/tmp/entropic/wl-presentd.log 2>&1 &
+            WL_COMP_PID=$!
+            printf '%s\n%s\n' "${WL_DBUS_PID:-}" "$WL_COMP_PID" | awk 'NF>0' > /tmp/entropic/session.pids 2>/dev/null || true
+            printf '[ENTROPIC:WAYLAND] Started entropic-wl-presentd (%sx%s@%sHz %s, pid=%s)\n' "$WL_W" "$WL_H" "$WL_HZ" "$WL_MODE_FLAG" "$WL_COMP_PID"
+            set +e
+            wait "$WL_COMP_PID"
+            WL_RC=$?
+            set -e
+            _T1="$(date +%s 2>/dev/null || echo 99)"
+            if [ -f /tmp/entropic/shutdown.flag ]; then break; fi
+            if [ $((_T1 - _T0)) -lt 4 ] && [ "$WL_RC" -ne 0 ]; then
+                WL_FAST_FAILS=$((WL_FAST_FAILS + 1))
+                if [ "$WL_FAST_FAILS" -ge 2 ]; then
+                    printf '[ENTROPIC:WAYLAND:ERR] entropic-wl-presentd exited repeatedly (rc=%s)\n' "$WL_RC"
+                    [ -n "$WL_DBUS_PID" ] && kill -TERM "$WL_DBUS_PID" 2>/dev/null || true
+                    exit "$WL_RC"
                 fi
-                sleep 0.5
-            else
-                sleep 2
             fi
+            sleep 0.3
         done
-        [ -n "$WL_DOCK_PID" ] && kill -TERM "$WL_DOCK_PID" 2>/dev/null || true
-        [ -n "$WL_PANEL_PID" ] && kill -TERM "$WL_PANEL_PID" 2>/dev/null || true
-        [ -n "$XWL_PID" ] && kill -TERM "$XWL_PID" 2>/dev/null || true
         [ -n "$WL_DBUS_PID" ] && kill -TERM "$WL_DBUS_PID" 2>/dev/null || true
         exit 0
     fi

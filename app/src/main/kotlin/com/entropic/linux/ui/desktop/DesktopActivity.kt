@@ -1422,13 +1422,17 @@ class DesktopActivity : AppCompatActivity() {
             val hwcLast = runCatching {
                 File(rtDir, "hwc-trace.log").takeIf { it.isFile }?.readLines()?.lastOrNull { it.isNotBlank() }
             }.getOrNull()
+            val isWl = displayBridge.isWaylandActive()
             val presLast = runCatching {
-                File(rtDir, "presentd.log").takeIf { it.isFile }?.readLines()?.lastOrNull { it.isNotBlank() }
+                val primaryLog = if (isWl) File(rtDir, "wl-presentd.log") else File(rtDir, "presentd.log")
+                val fallbackLog = File(rtDir, "presentd.log")
+                val chosen = if (primaryLog.isFile) primaryLog else fallbackLog
+                chosen.takeIf { it.isFile }?.readLines()?.lastOrNull { it.isNotBlank() }
             }.getOrNull()
             tvFallbackTitle.text = "$name Direct HWC Display Starting..."
             tvFallbackDetail.text = buildString {
-                appendLine("Hydrant: $distroId ($dispTag) • Graphics: $renderer")
-                appendLine("Display: ${st.transportBadge()} @ ${st.refreshHz}Hz (MIT-SHM + ASurfaceControl)")
+                appendLine("Hydrant: $distroId (${if (isWl) "wayland-0" else dispTag}) • Graphics: $renderer")
+                appendLine("Display: ${st.transportBadge()} @ ${st.refreshHz}Hz (${if (isWl) "Wayland + ASurfaceControl" else "MIT-SHM + ASurfaceControl"})")
                 appendLine("Pointer: ${interaction.touchMode.label} • 4-Finger Bonk = Keyboard")
                 appendLine("Socket: ${if (st.socketConnected) "Connected" else "Connecting"} • Seq: ${st.frameSeq.coerceAtLeast(lastFrameSeq)}")
                 if (!hwcLast.isNullOrBlank()) appendLine("HWC: ${hwcLast.take(86)}")

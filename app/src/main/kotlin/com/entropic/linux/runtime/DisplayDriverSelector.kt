@@ -44,9 +44,10 @@ object DisplayDriverSelector {
         onLog: (String) -> Unit = {}
     ): DisplayDriverScorecard {
         val t0 = System.nanoTime()
-        val wlLoaded = EntropicWlNative.ensureLoaded()
-        val vkCaps = if (wlLoaded) runCatching { EntropicWlNative.nativeProbeCapabilities() }.getOrDefault(0) else 0
-        val hasHostDmabuf = (vkCaps and EntropicWlNative.VK_CAP_DMABUF_AHB) != 0
+        val hwcLoaded = EntropicHwcNative.ensureLoaded()
+        val sealedAd = com.entropic.linux.conduit.ConduitAdapterStore.loadPrimary(context, distro.id)
+        val hasHostDmabuf = caps.hasVulkan11 && (sealedAd?.silicon?.dmabufExportOk == true)
+        val vkCaps = (if (caps.hasVulkan11) 1 else 0) or (if (hasHostDmabuf) 2 else 0)
         val hasAsurface = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
 
         val rootfs = EntropicContracts.distroBaseDir(context, distro.id)
@@ -63,27 +64,29 @@ object DisplayDriverSelector {
         val probeMs = ((System.nanoTime() - t0) / 1_000_000.0).coerceAtLeast(0.1)
         val speedFactor = (16.6 / (probeMs + 6.0)).coerceIn(0.4, 1.0)
 
-        // If user explicitly locked a non-AUTO driver, respect it (unless impossible on this API)
+        // If user explicitly locked a non-AUTO driver, respect it directly via unified libentropic_hwc.so
         if (cfg.displayDriver != DisplayDriver.AUTO) {
-            val forced = if (cfg.displayDriver.isWayland && !wlLoaded) DisplayDriver.X11_ZINK_HWC else cfg.displayDriver
-            val msg = "Manual lock: ${forced.displayLabel} (wlLoaded=$wlLoaded, vkCaps=0x${vkCaps.toString(16)})"
+            val forced = if (cfg.displayDriver.isWayland && !hwcLoaded) DisplayDriver.WEBVIEW_FLOOR else cfg.displayDriver
+            val msg = "Manual lock: ${forced.displayLabel} (hwcLoaded=$hwcLoaded, dmabufExport=$hasHostDmabuf)"
             onLog("[DRIVER:PROBE] $msg")
             return DisplayDriverScorecard(forced, 1.0, vkCaps, hasGuestWayland, hasGuestXwayland, hasGuestXvfb, msg)
         }
 
         val candidates = mutableListOf<Pair<DisplayDriver, Double>>()
 
-        // 1. Native Wayland + DMA-BUF Zero-Copy
-        if (wlLoaded && hasAsurface && hasHostDmabuf && (hasNativeWaylandDe || hasGuestXwayland)) {
-            val rStab = if (hasNativeWaylandDe) 1.0 else 0.85
+        // Hard Reliability Gate: in AUTO mode, keep X11-native desktops (XFCE/MATE/LXQt) on X11_ZINK_HWC
+        // unless a native Wayland compositor/DE is installed; explicit Wayland picks are honored above.
+        // 1. Native Wayland + DMA-BUF Zero-Copy (guest entropic-wl-presentd -> Host Vulkan PKT_DMABUF_COMMIT)
+        if (hwcLoaded && hasAsurface && hasHostDmabuf && hasGuestWayland && hasNativeWaylandDe && effectivePipe != GpuPipe.SOFTWARE) {
+            val rStab = 0.98
             val sSpd = 1.0
             val eZero = 1.0
             candidates += DisplayDriver.WAYLAND_DMABUF to (0.50 * rStab + 0.35 * sSpd + 0.15 * eZero)
         }
 
-        // 2. Native Wayland + wl_shm NEON HWC
-        if (wlLoaded && hasAsurface && (hasNativeWaylandDe || hasGuestXwayland)) {
-            val rStab = if (hasNativeWaylandDe) 0.96 else 0.82
+        // 2. Native Wayland + wl_shm NEON HWC (guest entropic-wl-presentd -> libentropic_hwc.so)
+        if (hwcLoaded && hasAsurface && hasGuestWayland && hasNativeWaylandDe) {
+            val rStab = 0.96
             val sSpd = 0.88 * speedFactor + 0.12
             val eZero = 0.50
             candidates += DisplayDriver.WAYLAND_SHM to (0.50 * rStab + 0.35 * sSpd + 0.15 * eZero)
