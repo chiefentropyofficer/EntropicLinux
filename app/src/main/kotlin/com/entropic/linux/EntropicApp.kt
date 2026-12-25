@@ -46,6 +46,7 @@ object EntropicContracts {
     const val DIR_SCRATCH = "scratch"
     const val DIR_TMP = "tmp"
     const val DIR_LOGS = "logs"
+    const val DIR_CONDUIT_REPO = "conduit_repo"
 
     const val FILE_STATE_JSON = "entropic_state.json"
     const val FILE_REMOTE_REGISTRY = "remote_registry.json"
@@ -62,6 +63,7 @@ object EntropicContracts {
     const val FILE_NODES_STATE = "nodes_state.json"
     const val FILE_CONDUIT_ADAPTER = "conduit-adapter.json"
     const val FILE_CONDUIT_PREV = "conduit-adapter.prev.json"
+    const val FILE_SILICON_BLUEPRINT = "silicon-blueprint.json"
     const val FILE_GLOVEBOX_SHM = "cube_glovebox.shm"
     const val DISPLAY_NUMBER = ":0"
 
@@ -82,6 +84,7 @@ object EntropicContracts {
     fun entropicRuntimeDir(context: Context): File =
         File(sharedTmpDir(context), REL_ENTROPIC_TMP).apply { mkdirs() }
     fun logsDir(context: Context): File = File(context.filesDir, DIR_LOGS).apply { mkdirs() }
+    fun conduitRepoDir(context: Context): File = File(context.filesDir, DIR_CONDUIT_REPO).apply { mkdirs() }
 
     /** Per-distro isolated hydrant directories (zero /tmp, /dev/shm, or X11 socket collisions) */
     fun nodeBaseDir(context: Context, distroId: String): File =

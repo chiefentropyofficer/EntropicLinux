@@ -1,9 +1,11 @@
 package com.entropic.linux.conduit
 
 import android.content.Context
+import android.os.Build
 import com.entropic.linux.EntropicContracts
 import com.entropic.linux.data.DisplayDriver
 import com.entropic.linux.data.GpuPipe
+import com.entropic.linux.runtime.DeviceCaps
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -190,6 +192,44 @@ object ConduitAdapterStore {
 
     fun previousFile(context: Context, distroId: String): File =
         File(EntropicContracts.distroConduitDir(context, distroId), EntropicContracts.FILE_CONDUIT_PREV)
+
+    fun blueprintFile(context: Context): File =
+        File(EntropicContracts.conduitRepoDir(context), EntropicContracts.FILE_SILICON_BLUEPRINT)
+
+    /** Pure physical silicon signature (independent of distroId or mesaAbiKey). */
+    fun computeHardwareSignature(caps: DeviceCaps): String =
+        "${Build.BOARD}|${Build.HARDWARE}|api${Build.VERSION.SDK_INT}|ram${caps.totalRamBytes / (1024L * 1024L)}|kgsl${caps.kgslRw}|mali${caps.maliRw}|s${ResolvedConduitAdapter.CURRENT_SCHEMA_VERSION}"
+
+    fun saveAsBlueprint(context: Context, adapter: ResolvedConduitAdapter, hardwareSignature: String): Boolean = runCatching {
+        val dst = blueprintFile(context)
+        dst.parentFile?.mkdirs()
+        val obj = adapter.toJson().apply {
+            put("hardware_signature", hardwareSignature)
+        }
+        val tmp = File(dst.parentFile, "${dst.name}.tmp")
+        tmp.writeText(obj.toString(2), Charsets.UTF_8)
+        tmp.renameTo(dst)
+    }.getOrDefault(false)
+
+    fun loadBlueprint(context: Context, expectedHardwareSignature: String? = null): ResolvedConduitAdapter? {
+        val f = blueprintFile(context)
+        if (!f.isFile || f.length() < 16L) return null
+        return runCatching {
+            val obj = JSONObject(f.readText(Charsets.UTF_8))
+            val sig = obj.optString("hardware_signature", "")
+            if (!expectedHardwareSignature.isNullOrBlank() && sig.isNotBlank() && sig != expectedHardwareSignature) {
+                return@runCatching null
+            }
+            val ad = ResolvedConduitAdapter.fromJson(obj) ?: return@runCatching null
+            if (ad.schemaVersion < ResolvedConduitAdapter.CURRENT_SCHEMA_VERSION || !ad.scorecard.pixelGatePassed) {
+                return@runCatching null
+            }
+            ad
+        }.getOrNull()
+    }
+
+    fun hasValidBlueprint(context: Context, expectedHardwareSignature: String? = null): Boolean =
+        loadBlueprint(context, expectedHardwareSignature) != null
 
     fun loadPrimary(context: Context, distroId: String): ResolvedConduitAdapter? {
         val f = primaryFile(context, distroId)

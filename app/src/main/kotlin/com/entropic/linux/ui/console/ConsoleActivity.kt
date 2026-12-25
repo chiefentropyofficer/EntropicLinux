@@ -1917,6 +1917,8 @@ class ConsoleActivity : AppCompatActivity() {
         val adapterCard = makeCardLayout()
         adapterCard.addView(sectionHeader("Hardware Conduit Adapter (Rubik's Cube)"))
         val savedAdapter = ConduitAdapterStore.loadPrimary(this, activeDef.id)
+        val hwSig = ConduitAdapterStore.computeHardwareSignature(caps)
+        val masterBlueprint = ConduitAdapterStore.loadBlueprint(this, hwSig)
         val liveGbPath = File(EntropicContracts.nodeRuntimeDir(this, activeDef.id), EntropicContracts.FILE_GLOVEBOX_SHM)
         val liveGb = GloveboxIo.readShm(liveGbPath)
         val adapterStatusText = if (savedAdapter != null) {
@@ -1927,12 +1929,20 @@ class ConsoleActivity : AppCompatActivity() {
                 gbCount > 0 -> "$gbCount scoped app(s) quarantined"
                 else -> "Clean (zero quarantines)"
             }
-            "Primary Sealed: ${sc.actualTotal}/${sc.potentialTotal} (${sc.percentage}% of Silicon Potential)\n" +
+            val originTag = when {
+                savedAdapter.buildMode.startsWith("cloned_from:") ->
+                    "Blueprint Clone (from ${savedAdapter.buildMode.removePrefix("cloned_from:")})"
+                masterBlueprint?.distroId == activeDef.id -> "Master Silicon Blueprint"
+                else -> "Primary (${savedAdapter.buildMode})"
+            }
+            "$originTag: ${sc.actualTotal}/${sc.potentialTotal} (${sc.percentage}% of Silicon Potential)\n" +
                 "Renderer: ${savedAdapter.verifiedRenderer}\n" +
                 "Silicon: ${savedAdapter.silicon.compactSummary()}\n" +
                 "Glovebox: $gbSummary"
+        } else if (masterBlueprint != null) {
+            "Master Blueprint Ready (${masterBlueprint.scorecard.percentage}% from ${masterBlueprint.distroId}) — Tap 'Clone to Installed' or launch to auto-assign without re-probing."
         } else {
-            "Not Built Yet — Run Quick Build or Advanced Build to probe your silicon, verify real GPU pixels, and seal your Primary Hardware Adapter."
+            "Not Built Yet — Run Quick Build once to probe your silicon, seal the Master Blueprint, and auto-clone it onto every installed & future distro."
         }
         adapterCard.addView(TextView(this).apply {
             text = adapterStatusText
@@ -1952,6 +1962,34 @@ class ConsoleActivity : AppCompatActivity() {
         }
         adapterBtns += makeActionButton("Advanced Build", BtnTone.TONAL, enabled = isDistroInstalled && !deployInProgress) {
             openAdvancedAdapterBuilder(activeDef)
+        }
+        val syncSource = savedAdapter ?: masterBlueprint
+        if (syncSource != null) {
+            adapterBtns += makeActionButton("Clone to Installed", BtnTone.OUTLINED, enabled = !deployInProgress) {
+                lifecycleScope.launch {
+                    val count = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                        val compiler = ConduitCubeCompiler(this@ConsoleActivity, supervisor, synthGenerator)
+                        ConduitAdapterStore.saveAsBlueprint(this@ConsoleActivity, syncSource, hwSig)
+                        var n = 0
+                        if (savedAdapter == null && isDistroInstalled) {
+                            if (compiler.cloneFromBlueprint(syncSource, activeDef, activeCfg, caps, prefs, overwriteAdvanced = false) != null) n++
+                        }
+                        n + compiler.cloneBlueprintToInstalledDistros(
+                            blueprint = syncSource,
+                            catalog = catalog,
+                            prefs = prefs,
+                            caps = caps,
+                            overwriteAdvanced = true
+                        ) { line -> runOnUiThread { appendShellLine(line) } }
+                    }
+                    Toast.makeText(
+                        this@ConsoleActivity,
+                        if (count > 0) "Cloned Master Blueprint to $count installed distro(s)." else "All installed distros already match Master Blueprint.",
+                        Toast.LENGTH_LONG
+                    ).show()
+                    refreshAllUi()
+                }
+            }
         }
         if (ConduitAdapterStore.hasPrevious(this, activeDef.id)) {
             adapterBtns += makeActionButton("Rollback Previous", BtnTone.OUTLINED, enabled = isDistroInstalled && !deployInProgress) {
@@ -2876,6 +2914,37 @@ class ConsoleActivity : AppCompatActivity() {
         val target = installed.firstOrNull { it.id == activeId && ConduitAdapterStore.needsBuild(this, it.id) }
             ?: installed.firstOrNull { ConduitAdapterStore.needsBuild(this, it.id) }
             ?: return
+
+        // Flutter-style build-once: if a Master Silicon Blueprint already exists for this phone's silicon,
+        // clone & assign it silently to all installed distros needing an adapter — zero repeat popups!
+        val caps = hardwareProbe.probe()
+        val hwSig = ConduitAdapterStore.computeHardwareSignature(caps)
+        val existingBlueprint = ConduitAdapterStore.loadBlueprint(this, hwSig)
+            ?: installed.firstNotNullOfOrNull { def ->
+                ConduitAdapterStore.loadPrimary(this, def.id)?.takeIf { it.scorecard.pixelGatePassed }
+            }?.also { existingPrimary ->
+                ConduitAdapterStore.saveAsBlueprint(this, existingPrimary, hwSig)
+            }
+        if (existingBlueprint != null) {
+            firstLaunchAdapterPrompted = true
+            lifecycleScope.launch {
+                val cloned = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                    val compiler = ConduitCubeCompiler(this@ConsoleActivity, supervisor, synthGenerator)
+                    compiler.cloneBlueprintToInstalledDistros(
+                        blueprint = existingBlueprint,
+                        catalog = catalog,
+                        prefs = prefs,
+                        caps = caps,
+                        overwriteAdvanced = false
+                    ) { line -> runOnUiThread { appendShellLine(line) } }
+                }
+                if (cloned > 0) {
+                    appendShellLine("[BLUEPRINT] Auto-cloned Master Silicon Adapter (${existingBlueprint.scorecard.percentage}%) -> $cloned distro(s).")
+                    refreshAllUi()
+                }
+            }
+            return
+        }
 
         firstLaunchAdapterPrompted = true
         activeConsoleAlert = AlertDialog.Builder(this)

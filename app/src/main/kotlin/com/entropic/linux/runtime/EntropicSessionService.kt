@@ -795,7 +795,22 @@ class EntropicSessionService : Service() {
             }
 
             if (effectiveMode == LaunchMode.DESKTOP && !forceSafe2D) {
-                val sealedAdapter = com.entropic.linux.conduit.ConduitAdapterStore.loadPrimary(this@EntropicSessionService, def.id)
+                var sealedAdapter = com.entropic.linux.conduit.ConduitAdapterStore.loadPrimary(this@EntropicSessionService, def.id)
+                if (sealedAdapter == null) {
+                    val hwSig = com.entropic.linux.conduit.ConduitAdapterStore.computeHardwareSignature(caps)
+                    val bp = com.entropic.linux.conduit.ConduitAdapterStore.loadBlueprint(this@EntropicSessionService, hwSig)
+                    if (bp != null) {
+                        val compiler = com.entropic.linux.conduit.ConduitCubeCompiler(
+                            this@EntropicSessionService,
+                            supervisor,
+                            synthGenerator
+                        )
+                        sealedAdapter = compiler.cloneFromBlueprint(bp, def, cfg, caps, prefs, overwriteAdvanced = false)
+                        if (sealedAdapter != null) {
+                            logLine("[BLUEPRINT] Auto-cloned Master Silicon Adapter (${sealedAdapter.scorecard.percentage}%) -> ${def.displayName}")
+                        }
+                    }
+                }
                 val gates = supervisor.hardwareProbe.evaluateGpuGates(caps, def.mesaAbiKey, supervisor.vaultManager)
                     .associateBy { it.pipe }
                 val latchedPipe = cfg.latchedPipe

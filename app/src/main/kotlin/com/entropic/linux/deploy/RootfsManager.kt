@@ -341,6 +341,29 @@ class RootfsManager(
             aliasManager.syncAllAliases()
             onLog("[ALIAS] Deployed in-app first. Tap 'Pin to Drawer' on the distro card to add an OS launcher icon.")
 
+            // Clone device Master Silicon Blueprint automatically onto newly deployed distro (zero re-probing)
+            val hwSig = com.entropic.linux.conduit.ConduitAdapterStore.computeHardwareSignature(caps)
+            val masterBlueprint = com.entropic.linux.conduit.ConduitAdapterStore.loadBlueprint(context, hwSig)
+            if (masterBlueprint != null) {
+                val deployedCfg = prefs.getDistroConfig(distro.id, distro.defaultDe)
+                val compiler = com.entropic.linux.conduit.ConduitCubeCompiler(
+                    context,
+                    supervisor,
+                    com.entropic.linux.runtime.SynthProcGenerator(context)
+                )
+                val cloned = compiler.cloneFromBlueprint(
+                    blueprint = masterBlueprint,
+                    targetDistro = distro,
+                    targetCfg = deployedCfg,
+                    caps = caps,
+                    prefs = prefs,
+                    overwriteAdvanced = false
+                )
+                if (cloned != null) {
+                    onLog("[BLUEPRINT] Cloned Master Hardware Adapter (${cloned.scorecard.percentage}% • ${cloned.verifiedRenderer}) -> ${distro.displayName}")
+                }
+            }
+
             val summary = "${distro.displayName} deployed (${chosenEngine.wireValue.uppercase()}, DE=${effectiveDe.wireValue}, kgsl=${installedKgslTag.ifBlank { "none" }})."
             onLog("[DEPLOY:OK] $summary")
             DeployOutcome(success = true, distroId = distro.id, summary = summary, uprootPromoted = uprootOk)
@@ -425,6 +448,21 @@ class RootfsManager(
                 latchedPipe = null,
                 probeFingerprint = fp
             )
+        }
+        // Re-project Master Silicon Blueprint immediately so newly pulled GPU vault paths take effect without rebuilding
+        runCatching {
+            val caps = supervisor.hardwareProbe.probe()
+            val hwSig = com.entropic.linux.conduit.ConduitAdapterStore.computeHardwareSignature(caps)
+            val bp = com.entropic.linux.conduit.ConduitAdapterStore.loadBlueprint(context, hwSig)
+            if (bp != null && EntropicContracts.isDistroFilesystemReady(context, distro.id)) {
+                val updatedCfg = prefs.getDistroConfig(distro.id, distro.defaultDe)
+                val compiler = com.entropic.linux.conduit.ConduitCubeCompiler(
+                    context,
+                    supervisor,
+                    com.entropic.linux.runtime.SynthProcGenerator(context)
+                )
+                compiler.cloneFromBlueprint(bp, distro, updatedCfg, caps, prefs, overwriteAdvanced = false)
+            }
         }
     }
 

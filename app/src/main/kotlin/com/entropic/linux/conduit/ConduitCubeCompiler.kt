@@ -5,9 +5,11 @@ import android.graphics.Bitmap
 import android.os.SystemClock
 import com.entropic.linux.EntropicContracts
 import com.entropic.linux.data.DisplayDriver
+import com.entropic.linux.data.DistroCatalog
 import com.entropic.linux.data.DistroDefinition
 import com.entropic.linux.data.DistroRuntimeConfig
 import com.entropic.linux.data.GpuPipe
+import com.entropic.linux.data.PrefsStore
 import com.entropic.linux.runtime.ContainerSupervisor
 import com.entropic.linux.runtime.DeviceCaps
 import com.entropic.linux.runtime.SynthProcGenerator
@@ -556,6 +558,10 @@ class ConduitCubeCompiler(
         val sealed = ConduitAdapterStore.saveAsPrimary(context, adapter)
         if (sealed) {
             compileAdapterIntoRuntime(adapter, rtDir)
+            val hwSig = ConduitAdapterStore.computeHardwareSignature(caps)
+            if (ConduitAdapterStore.saveAsBlueprint(context, adapter, hwSig)) {
+                log("[BLUEPRINT] Saved as device Master Silicon Blueprint (${scorecard.percentage}% • ${distro.id}).")
+            }
         }
         val elapsed = SystemClock.elapsedRealtime() - tStart
         val summary = "Primary Adapter Sealed (${scorecard.actualTotal}/${scorecard.potentialTotal} = ${scorecard.percentage}%) • $verifiedRenderer • ${elapsed}ms"
@@ -565,6 +571,169 @@ class ConduitCubeCompiler(
         }
 
         AdapterBuildOutcome(sealed, adapter, summary, logLines)
+    }
+
+    /**
+     * Clones the device's verified Master Silicon Blueprint and adapts ONLY distro-specific
+     * parameters (libc boundary, mesaAbiKey vault paths, DisplayDriver WSI slot, VRAM budget)
+     * before saving & assigning it as that distro's Primary Adapter (< 3 ms, zero container boot).
+     */
+    fun cloneFromBlueprint(
+        blueprint: ResolvedConduitAdapter,
+        targetDistro: DistroDefinition,
+        targetCfg: DistroRuntimeConfig,
+        caps: DeviceCaps,
+        prefs: PrefsStore? = null,
+        overwriteAdvanced: Boolean = false
+    ): ResolvedConduitAdapter? {
+        if (!overwriteAdvanced) {
+            val existing = ConduitAdapterStore.loadPrimary(context, targetDistro.id)
+            if (existing != null && existing.buildMode == "advanced" && existing.scorecard.pixelGatePassed) {
+                return existing
+            }
+        }
+
+        val rootfs = EntropicContracts.distroBaseDir(context, targetDistro.id)
+        val tier1 = buildTierP1Vector(targetDistro, targetCfg, caps, rootfs)
+        val isMusl = targetDistro.libc.equals("musl", ignoreCase = true)
+
+        // Preserve every empirically measured physical silicon field from the Master Blueprint,
+        // substituting ONLY targetDistro's vault paths, ABI key, and requested DisplayDriver.
+        val adaptedVec = blueprint.silicon.copy(
+            abiKey = targetDistro.mesaAbiKey,
+            requestedDriverWire = tier1.requestedDriverWire,
+            hasKgslVault = if (isMusl) false else tier1.hasKgslVault,
+            hasPanvkVault = if (isMusl) false else tier1.hasPanvkVault,
+            hasTermuxVa = tier1.hasTermuxVa,
+            hasXvfb = tier1.hasXvfb,
+            hasEglProxy = tier1.hasEglProxy,
+            kgslVaultLibPath = if (isMusl) "" else tier1.kgslVaultLibPath,
+            kgslVaultDriPath = if (isMusl) "" else tier1.kgslVaultDriPath,
+            kgslVaultIcdPath = if (isMusl) "" else tier1.kgslVaultIcdPath,
+            panvkVaultLibPath = if (isMusl) "" else tier1.panvkVaultLibPath,
+            panvkVaultDriPath = if (isMusl) "" else tier1.panvkVaultDriPath,
+            panvkVaultIcdPath = if (isMusl) "" else tier1.panvkVaultIcdPath
+        )
+
+        val needSoftwareFloor = isMusl ||
+            targetCfg.displayDriver == DisplayDriver.X11_SW_HWC ||
+            targetCfg.displayDriver == DisplayDriver.WEBVIEW_FLOOR ||
+            (blueprint.resolvedGpuPipe == GpuPipe.TURNIP_ZINK && !adaptedVec.hasKgslVault) ||
+            (blueprint.resolvedGpuPipe == GpuPipe.FREEDRENO && !adaptedVec.hasKgslVault) ||
+            (blueprint.resolvedGpuPipe == GpuPipe.PANVK_ZINK && !adaptedVec.hasPanvkVault)
+
+        val resolvedRecipes = mutableListOf<CtorRecipe>()
+        for (slot in CtorSlot.ordered) {
+            val picked = when {
+                needSoftwareFloor && slot == CtorSlot.SHADER_FRONTEND ->
+                    ConduitRecipeRegistry.findById("ICD_LLVMPIPE_CPU", adaptedVec)
+                needSoftwareFloor && slot == CtorSlot.TILE_BINNING ->
+                    ConduitRecipeRegistry.findById("BINNING_BYPASS_SW", adaptedVec)
+                needSoftwareFloor && slot == CtorSlot.COMPRESSION_TILING ->
+                    ConduitRecipeRegistry.findById("COMPRESSION_LINEAR_SW", adaptedVec)
+                needSoftwareFloor && slot == CtorSlot.GL_TRANSLATOR ->
+                    ConduitRecipeRegistry.findById("GL_SWRAST_FLOOR", adaptedVec)
+                slot == CtorSlot.WSI_PRESENT -> {
+                    val wantId = when (targetCfg.displayDriver) {
+                        DisplayDriver.WAYLAND_DMABUF ->
+                            if (needSoftwareFloor) "WSI_WAYLAND_SHM_SW" else "WSI_WAYLAND_DMABUF_HWC"
+                        DisplayDriver.WAYLAND_SHM ->
+                            if (needSoftwareFloor) "WSI_WAYLAND_SHM_SW" else "WSI_WAYLAND_SHM_HWC"
+                        DisplayDriver.X11_SW_HWC -> "WSI_X11_SAFE_2D"
+                        DisplayDriver.WEBVIEW_FLOOR -> "WSI_WEBVIEW_TOKEN_PTY"
+                        DisplayDriver.X11_ZINK_HWC, DisplayDriver.AUTO -> {
+                            if (needSoftwareFloor) "WSI_X11_SAFE_2D"
+                            else blueprint.chosenRecipeIds[slot] ?: "WSI_X11_EGL_PROXY_PBO"
+                        }
+                    }
+                    ConduitRecipeRegistry.findById(wantId, adaptedVec)
+                        ?: ConduitRecipeRegistry.candidatesForSlot(slot, adaptedVec).firstOrNull()
+                }
+                else -> {
+                    val bpId = blueprint.chosenRecipeIds[slot]
+                    (bpId?.let { ConduitRecipeRegistry.findById(it, adaptedVec) })
+                        ?: ConduitRecipeRegistry.candidatesForSlot(slot, adaptedVec).firstOrNull()
+                }
+            }
+            if (picked != null) resolvedRecipes += picked
+        }
+
+        val (compiledSet, compiledUnset, compiledDri) = mergeRecipesToIr(
+            resolvedRecipes, adaptedVec, targetCfg, caps, probeOwnerId = null
+        )
+        val chosenMap = resolvedRecipes.associate { it.slot to it.id }
+        val resolvedPipe = resolvedRecipes.firstNotNullOfOrNull { it.mapsToGpuPipe } ?: GpuPipe.SOFTWARE
+        val resolvedDriver = resolvedRecipes.firstNotNullOfOrNull { it.mapsToDisplayDriver } ?: DisplayDriver.X11_SW_HWC
+        val verifiedRenderer = if (resolvedPipe == GpuPipe.SOFTWARE) {
+            "llvmpipe (${if (isMusl) "musl" else "Safe 2D"})"
+        } else {
+            blueprint.verifiedRenderer
+        }
+
+        val scorecard = if (resolvedPipe == blueprint.resolvedGpuPipe && resolvedDriver == blueprint.resolvedDisplayDriver) {
+            blueprint.scorecard
+        } else {
+            computeScorecard(adaptedVec, resolvedRecipes, emptyMap())
+        }
+
+        val fp = computeAdapterFingerprint(targetDistro.mesaAbiKey, targetCfg.displayDriver.wireValue)
+        val clone = ResolvedConduitAdapter(
+            schemaVersion = ResolvedConduitAdapter.CURRENT_SCHEMA_VERSION,
+            distroId = targetDistro.id,
+            fingerprint = fp,
+            builtAtMs = System.currentTimeMillis(),
+            buildMode = "cloned_from:${blueprint.distroId}",
+            silicon = adaptedVec,
+            chosenRecipeIds = chosenMap,
+            compiledEnvSet = compiledSet,
+            compiledEnvUnset = compiledUnset,
+            compiledDriconf = compiledDri,
+            gloveboxGlobalMask = if (needSoftwareFloor) 0 else blueprint.gloveboxGlobalMask,
+            gloveboxEntries = if (needSoftwareFloor) emptyList() else blueprint.gloveboxEntries,
+            resolvedGpuPipe = resolvedPipe,
+            resolvedDisplayDriver = resolvedDriver,
+            verifiedRenderer = verifiedRenderer,
+            scorecard = scorecard
+        )
+
+        val saved = ConduitAdapterStore.saveAsPrimary(context, clone)
+        if (!saved) return null
+        compileAdapterIntoRuntime(clone, EntropicContracts.nodeRuntimeDir(context, targetDistro.id))
+
+        if (prefs != null) {
+            val probeFp = supervisor.hardwareProbe.computeFingerprint(targetDistro.mesaAbiKey, supervisor.vaultManager)
+            prefs.latchResolvedPipe(targetDistro.id, clone.resolvedGpuPipe, clone.verifiedRenderer, probeFp, targetDistro.defaultDe)
+            prefs.updateDistroConfig(targetDistro.id, targetDistro.defaultDe) { cur ->
+                cur.copy(
+                    latchedDisplayDriver = if (cur.displayDriver == DisplayDriver.AUTO) clone.resolvedDisplayDriver else cur.displayDriver,
+                    displayDriverSummary = "Blueprint Clone ${clone.scorecard.percentage}% (${clone.verifiedRenderer.take(28)})"
+                )
+            }
+        }
+        return clone
+    }
+
+    /** Clones the Master Blueprint to every other installed distro on this device. */
+    fun cloneBlueprintToInstalledDistros(
+        blueprint: ResolvedConduitAdapter,
+        catalog: DistroCatalog,
+        prefs: PrefsStore,
+        caps: DeviceCaps,
+        overwriteAdvanced: Boolean = false,
+        onLog: (String) -> Unit = {}
+    ): Int {
+        var cloned = 0
+        for (def in catalog.allDistros()) {
+            if (def.id == blueprint.distroId && !ConduitAdapterStore.needsBuild(context, def.id)) continue
+            val cfg = prefs.getDistroConfig(def.id, def.defaultDe)
+            if (!cfg.isDeployed || !EntropicContracts.isDistroFilesystemReady(context, def.id)) continue
+            val res = cloneFromBlueprint(blueprint, def, cfg, caps, prefs, overwriteAdvanced)
+            if (res != null && res.buildMode.startsWith("cloned_from:")) {
+                cloned++
+                onLog("[BLUEPRINT] Cloned (${res.scorecard.percentage}% • ${res.resolvedGpuPipe.wireValue}) -> ${def.displayName}")
+            }
+        }
+        return cloned
     }
 
     /** Writes compiled driconf and cube_glovebox.shm into a hydrant's runtime directory. */

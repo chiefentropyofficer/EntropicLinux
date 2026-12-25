@@ -37,6 +37,7 @@ import com.entropic.linux.conduit.ResolvedConduitAdapter
 import com.entropic.linux.conduit.SiliconVector
 import com.entropic.linux.conduit.SlotBuildUpdate
 import java.io.File
+import com.entropic.linux.data.DistroCatalog
 import com.entropic.linux.data.DistroDefinition
 import com.entropic.linux.data.DistroRuntimeConfig
 import com.entropic.linux.data.PrefsStore
@@ -327,6 +328,16 @@ object AdapterBuilderDialog {
                             displayDriverSummary = "Adapter ${ad.scorecard.percentage}% (${ad.verifiedRenderer.take(32)})"
                         )
                     }
+                    // Clone the Master Blueprint automatically into any other installed distros on this device
+                    val clonedCount = withContext(Dispatchers.IO) {
+                        compiler.cloneBlueprintToInstalledDistros(
+                            blueprint = ad,
+                            catalog = DistroCatalog(activity),
+                            prefs = prefs,
+                            caps = caps,
+                            overwriteAdvanced = false
+                        )
+                    }
 
                     badgeTv.text = "SEALED ${ad.scorecard.percentage}%"
                     badgeTv.background = pill(activity, "#10B981", "#10B981", 6)
@@ -344,8 +355,9 @@ object AdapterBuilderDialog {
                                 appendLine("  ⛨ ${g.commName}: ${GloveboxBits.describeMask(g.policyMask)}")
                             }
                         }
+                        appendLine("Blueprint: Master saved" + if (clonedCount > 0) " • cloned to $clonedCount other distro(s)" else " • auto-clones on future distro deploys")
                     }.trimEnd()
-                    posBtn.text = "Done (Primary Saved)"
+                    posBtn.text = "Done (Blueprint Saved)"
                     posBtn.isEnabled = true
                 } else {
                     badgeTv.text = "FAILED"
