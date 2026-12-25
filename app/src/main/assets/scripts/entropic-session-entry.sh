@@ -127,7 +127,7 @@ if [ "${ENTROPIC_DISPLAY_DRIVER:-}" = "wayland_dmabuf" ] || [ "${ENTROPIC_DISPLA
         export GDK_BACKEND="wayland,x11"
         export QT_QPA_PLATFORM="wayland;xcb"
         export SDL_VIDEODRIVER="wayland,x11"
-        unset LIBGL_DRI3_DISABLE QT_XCB_GL_INTEGRATION
+        unset LIBGL_DRI3_DISABLE QT_XCB_GL_INTEGRATION __GLX_VENDOR_LIBRARY_NAME SDL_VIDEO_X11_FORCE_EGL
         if [ "${ENTROPIC_DISPLAY_DRIVER:-}" = "wayland_dmabuf" ]; then
             unset MESA_VK_WSI_DEBUG
         else
@@ -144,8 +144,20 @@ else
     if [ "${ENTROPIC_SAFE_GRAPHICS:-0}" != "1" ]; then
         unset LIBGL_ALWAYS_SOFTWARE QT_QUICK_BACKEND GDK_GL GSK_RENDERER
         export LIBGL_DRI3_DISABLE=1
+        export SDL_VIDEO_X11_FORCE_EGL=1
+        export MESA_VK_WSI_DEBUG="${MESA_VK_WSI_DEBUG:-sw}"
         if [ -f /tmp/entropic/egl_vendor.d/50_mesa.json ] && [ -f /usr/local/lib/libEGL_entropic.so ]; then
             export __EGL_VENDOR_LIBRARY_DIRS="/tmp/entropic/egl_vendor.d"
+            if [ -f /usr/local/lib/libGLX_entropic.so.0 ]; then
+                export __GLX_VENDOR_LIBRARY_NAME="entropic"
+                case ":${LD_LIBRARY_PATH:-}:" in
+                    *:/usr/local/lib:*) ;;
+                    *) export LD_LIBRARY_PATH="${LD_LIBRARY_PATH:+${LD_LIBRARY_PATH}:}/usr/local/lib" ;;
+                esac
+            fi
+        fi
+        if [ -f /tmp/entropic/vk_layers/VkLayer_entropic_vram.json ]; then
+            export VK_ADD_LAYER_PATH="/tmp/entropic/vk_layers"
         fi
         if [ -f /tmp/entropic/qt-gl.env ]; then
             . /tmp/entropic/qt-gl.env
@@ -153,8 +165,8 @@ else
             export QT_XCB_GL_INTEGRATION=xcb_egl
         fi
     else
-        unset LD_LIBRARY_PATH LIBGL_DRIVERS_PATH __EGL_VENDOR_LIBRARY_DIRS VK_ICD_FILENAMES VK_DRIVER_FILES VK_ADD_LAYER_PATH
-        unset ENABLE_ENTROPIC_VRAM MESA_LOADER_DRIVER_OVERRIDE TU_DEBUG FD_DEV_FEATURES ZINK_DESCRIPTORS QT_XCB_GL_INTEGRATION
+        unset LD_LIBRARY_PATH LIBGL_DRIVERS_PATH __EGL_VENDOR_LIBRARY_DIRS __GLX_VENDOR_LIBRARY_NAME VK_ICD_FILENAMES VK_DRIVER_FILES VK_ADD_LAYER_PATH
+        unset ENABLE_ENTROPIC_VRAM MESA_LOADER_DRIVER_OVERRIDE MESA_VK_WSI_DEBUG TU_DEBUG FD_DEV_FEATURES ZINK_DESCRIPTORS QT_XCB_GL_INTEGRATION SDL_VIDEO_X11_FORCE_EGL
         export LIBGL_ALWAYS_SOFTWARE=1
         export GALLIUM_DRIVER=llvmpipe
         export GSK_RENDERER=cairo
@@ -724,6 +736,45 @@ EGLVEOF
     fi
 fi
 
+# 1d. Compile libglvnd GLX-to-EGL Hardware Bridge (/usr/local/lib/libGLX_entropic.so.0)
+# App-agnostic hardware OpenGL 4.6 Core/Compat for Blender, FreeCAD, Godot, GLFW, GLUT, SDL2, Wine over DRI3=0 Xvfb
+GLX_BRIDGE_SO="/usr/local/lib/libGLX_entropic.so.0"
+GLX_BRIDGE_SRC="/tmp/entropic/entropic-glx-bridge.c"
+GLX_BRIDGE_VER="/usr/local/share/entropic-glx-bridge.ver"
+if [ -f "$GLX_BRIDGE_SRC" ] && [ -n "$GUEST_CC" ]; then
+    GLX_HASH="$(cksum "$GLX_BRIDGE_SRC" | awk '{print $1"-"$2}')"
+    if [ ! -f "$GLX_BRIDGE_SO" ] || [ "$(cat "$GLX_BRIDGE_VER" 2>/dev/null || true)" != "$GLX_HASH" ]; then
+        GLOCK="/tmp/entropic/.glx-bridge-build.lock"
+        GW=0
+        while ! mkdir "$GLOCK" 2>/dev/null; do
+            sleep 0.2; GW=$((GW + 1))
+            [ "$GW" -ge 100 ] && { rmdir "$GLOCK" 2>/dev/null || true; break; }
+        done
+        if [ ! -f "$GLX_BRIDGE_SO" ] || [ "$(cat "$GLX_BRIDGE_VER" 2>/dev/null || true)" != "$GLX_HASH" ]; then
+            mkdir -p /usr/local/lib /usr/local/share
+            if env -u LD_LIBRARY_PATH -u LD_PRELOAD "$GUEST_CC" -O2 -shared -fPIC -Wall -Wextra "$GLX_BRIDGE_SRC" -o "${GLX_BRIDGE_SO}.tmp.$$" -ldl -lpthread 2>/tmp/entropic/glx-bridge-build.log; then
+                mv -f "${GLX_BRIDGE_SO}.tmp.$$" "$GLX_BRIDGE_SO"
+                chmod 0755 "$GLX_BRIDGE_SO"
+                printf '%s\n' "$GLX_HASH" > "$GLX_BRIDGE_VER"
+                printf '[ENTROPIC:GLX] Compiled %s cleanly (hash=%s)\n' "$GLX_BRIDGE_SO" "$GLX_HASH"
+            else
+                rm -f "${GLX_BRIDGE_SO}.tmp.$$" 2>/dev/null || true
+                printf '[ENTROPIC:GLX:WARN] GLX bridge compile warning (desktop continues):\n'
+                cat /tmp/entropic/glx-bridge-build.log 2>/dev/null | head -n 12 || true
+            fi
+        fi
+        rmdir "$GLOCK" 2>/dev/null || true
+    fi
+fi
+if [ "${ENTROPIC_SAFE_GRAPHICS:-0}" != "1" ] && [ -f "$GLX_BRIDGE_SO" ] && [ -f "$EGL_PRESENT_SO" ] && [ -f /tmp/entropic/egl_vendor.d/50_mesa.json ]; then
+    export __GLX_VENDOR_LIBRARY_NAME="entropic"
+    case ":${LD_LIBRARY_PATH:-}:" in
+        *:/usr/local/lib:*) ;;
+        *) export LD_LIBRARY_PATH="${LD_LIBRARY_PATH:+${LD_LIBRARY_PATH}:}/usr/local/lib" ;;
+    esac
+    printf '[ENTROPIC:GLX] Activated libglvnd GLX-to-EGL hardware bridge (%s)\n' "$GLX_BRIDGE_SO"
+fi
+
 # Auto-compile Universal Android Hardware Codec CLI (/usr/local/bin/entropic-codec)
 CODEC_CLI_SRC="/tmp/entropic/entropic-codec.c"
 CODEC_CLI_BIN="/usr/local/bin/entropic-codec"
@@ -1064,8 +1115,9 @@ rm -f "/tmp/.X${DISP_NUM}-lock" "/tmp/.X11-unix/X${DISP_NUM}" \
       /tmp/entropic/entropic-dmabuf.sock /tmp/entropic/entropic-display.hdr \
       /tmp/entropic/presentd.log /tmp/entropic/xvfb.log \
       /tmp/entropic/session.pids /tmp/entropic/shutdown.flag \
-      /tmp/entropic/.presentd-build.lock /tmp/entropic/.shm-build.lock /tmp/entropic/.v4l2-build.lock /tmp/entropic/.egl-present-build.lock \
       /dev/shm/.entropic_sysv_v2 /dev/shm/.entropic_sysv_v3 /dev/shm/entropic_seg_* 2>/dev/null || true
+rmdir /tmp/entropic/.presentd-build.lock /tmp/entropic/.shm-build.lock /tmp/entropic/.v4l2-build.lock \
+      /tmp/entropic/.egl-present-build.lock /tmp/entropic/.glx-bridge-build.lock 2>/dev/null || true
 
 FB_DIR="/dev/shm"
 if [ ! -d "$FB_DIR" ] || [ ! -w "$FB_DIR" ]; then
@@ -1178,6 +1230,7 @@ rm -f /tmp/entropic/qt-gl.env 2>/dev/null || true
 if [ "${ENTROPIC_SAFE_GRAPHICS:-0}" != "1" ]; then
     unset LIBGL_ALWAYS_SOFTWARE QT_QUICK_BACKEND GDK_GL GSK_RENDERER
     export LIBGL_DRI3_DISABLE=1
+    export SDL_VIDEO_X11_FORCE_EGL=1
     export MESA_VK_WSI_DEBUG="${MESA_VK_WSI_DEBUG:-sw}"
     export MESA_VK_WSI_PRESENT_MODE="${MESA_VK_WSI_PRESENT_MODE:-fifo}"
     if [ "${ENTROPIC_ACTIVE_PIPE:-}" = "freedreno" ]; then

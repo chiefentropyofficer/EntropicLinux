@@ -16,6 +16,7 @@ import android.net.LocalSocketAddress
 import android.os.Bundle
 import android.os.SystemClock
 import android.system.Os
+import android.view.Surface
 import com.entropic.linux.EntropicContracts
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -456,6 +457,7 @@ class MediaCodecVaServer(private val context: Context) {
     ) {
         val bufferInfo = MediaCodec.BufferInfo()
         val expectedNv12Size = (width * height * 3) / 2
+        val (encStride, encSlice) = queryEncoderInputLayout(codec, width, height)
         var inScratch = ByteArray(expectedNv12Size)
         var outScratch = ByteArray(256 * 1024)
 
@@ -474,7 +476,8 @@ class MediaCodecVaServer(private val context: Context) {
                     val copyLen = writeRawVideoFrameToEncoder(
                         codec, inIndex, encoderColorFormat,
                         ByteBuffer.wrap(inScratch, 0, frameLen),
-                        frameLen, width, height, srcIsI420 = false
+                        frameLen, width, height, srcIsI420 = false,
+                        encStride = encStride, encSliceHeight = encSlice
                     )
                     codec.queueInputBuffer(inIndex, 0, copyLen, ptsUs, 0)
                 }
@@ -721,6 +724,11 @@ class MediaCodecVaServer(private val context: Context) {
         var cropTop = 0
         var cachedCsd: ByteArray? = initialCsd
         var csdProbeBuf = ByteArray(4096)
+        val (encStride, encSlice) = if (isEncode && !isAudio) {
+            queryEncoderInputLayout(codec, initWidth, initHeight)
+        } else {
+            Pair(initWidth, initHeight)
+        }
 
         fun sendResp(
             status: Int,
@@ -879,7 +887,8 @@ class MediaCodecVaServer(private val context: Context) {
                             srcSlice.limit(inOff + copyBytes)
                             val qLen = writeRawVideoFrameToEncoder(
                                 codec, inIdx, encoderColorFormat, srcSlice, copyBytes,
-                                initWidth, initHeight, srcIsI420 = inI420
+                                initWidth, initHeight, srcIsI420 = inI420,
+                                encStride = encStride, encSliceHeight = encSlice
                             )
                             val mcFlags = if ((flags and CMD_FLAG_KEYFRAME) != 0) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0
                             codec.queueInputBuffer(inIdx, 0, qLen, ptsUs, mcFlags)
@@ -960,6 +969,7 @@ class MediaCodecVaServer(private val context: Context) {
         var extractor: MediaExtractor? = null
         var decoder: MediaCodec? = null
         var encoder: MediaCodec? = null
+        var encSurface: Surface? = null
         var muxer: MediaMuxer? = null
 
         try {
@@ -1005,17 +1015,66 @@ class MediaCodecVaServer(private val context: Context) {
             val cbr = (reqFlags and FLAG_CBR) != 0
             val copyAudio = (reqFlags and FLAG_COPY_AUDIO) != 0 && audioTrack >= 0 && srcAudioFmt != null
 
-            val openedDec = openVideoDecoderFromFormat(srcMime, srcVideoFmt, srcW, srcH)
-            val openedEnc = openVideoEncoder(targetMime, outW, outH, outFps, reqBitrate, iFrameSec, cbr, maxSpeed = true)
-            if (openedDec == null || openedEnc == null) {
-                runCatching { openedDec?.codec?.release() }
-                runCatching { openedEnc?.codec?.release() }
-                writeV4OpenResp(output, STATUS_INIT_FAIL, 0, 0, 0, 0, 0, 0, false, 0, 0, "", "")
-                return
+            // Zero-copy VPU-to-VPU Surface handoff when resolution matches 1:1 (no CPU YUV copy at all!)
+            var openedDec: OpenedCodec? = null
+            var openedEnc: OpenedCodec? = null
+            var useSurfacePath = false
+            if (outW == srcW && outH == srcH) {
+                val surfEnc = openVideoEncoderSurface(targetMime, outW, outH, outFps, reqBitrate, iFrameSec, cbr, maxSpeed = true)
+                if (surfEnc != null) {
+                    val encCandidate = surfEnc.first
+                    val surface = surfEnc.second
+                    val decCandidate = openVideoDecoderFromFormat(
+                        srcMime, srcVideoFmt, srcW, srcH,
+                        preferLowLatency = false, outputSurface = surface, maxSpeed = true
+                    )
+                    if (decCandidate != null) {
+                        val encCodec = encCandidate.codec
+                        val decCodec = decCandidate.codec
+                        val startedOk = runCatching {
+                            encCodec.start()
+                            decCodec.start()
+                        }.isSuccess
+                        if (startedOk) {
+                            openedDec = decCandidate
+                            openedEnc = encCandidate
+                            encSurface = surface
+                            useSurfacePath = true
+                        } else {
+                            runCatching { decCodec.release() }
+                            runCatching { encCodec.release() }
+                            runCatching { surface.release() }
+                        }
+                    } else {
+                        runCatching { encCandidate.codec.release() }
+                        runCatching { surface.release() }
+                    }
+                }
             }
 
-            val dec = openedDec.codec
-            val enc = openedEnc.codec
+            // ByteBuffer fallback (resized transcode or codecs without Surface input support)
+            if (!useSurfacePath) {
+                val decFallback = openVideoDecoderFromFormat(
+                    srcMime, srcVideoFmt, srcW, srcH,
+                    preferLowLatency = false, outputSurface = null, maxSpeed = true
+                )
+                val encFallback = openVideoEncoder(targetMime, outW, outH, outFps, reqBitrate, iFrameSec, cbr, maxSpeed = true)
+                if (decFallback == null || encFallback == null) {
+                    runCatching { decFallback?.codec?.release() }
+                    runCatching { encFallback?.codec?.release() }
+                    writeV4OpenResp(output, STATUS_INIT_FAIL, 0, 0, 0, 0, 0, 0, false, 0, 0, "", "")
+                    return
+                }
+                encFallback.codec.start()
+                decFallback.codec.start()
+                openedDec = decFallback
+                openedEnc = encFallback
+            }
+
+            val activeDec = openedDec ?: return
+            val activeEnc = openedEnc ?: return
+            val dec = activeDec.codec
+            val enc = activeEnc.codec
             decoder = dec
             encoder = enc
 
@@ -1030,10 +1089,13 @@ class MediaCodecVaServer(private val context: Context) {
                 runCatching { mux.setOrientationHint(srcVideoFmt.getInteger(MediaFormat.KEY_ROTATION)) }
             }
 
-            dec.start()
-            enc.start()
+            val (encStride, encSlice) = if (useSurfacePath) {
+                Pair(outW, outH)
+            } else {
+                queryEncoderInputLayout(enc, outW, outH)
+            }
 
-            val codecLabel = "${openedDec.codecName}->${openedEnc.codecName}"
+            val codecLabel = "${activeDec.codecName}->${activeEnc.codecName}" + if (useSurfacePath) " [surface]" else ""
             writeV4OpenResp(
                 output = output,
                 status = STATUS_OK,
@@ -1043,7 +1105,7 @@ class MediaCodecVaServer(private val context: Context) {
                 outSlotBytes = 0,
                 inBaseOffset = 0,
                 outBaseOffset = 0,
-                isHardware = openedDec.isHardware && openedEnc.isHardware,
+                isHardware = activeDec.isHardware && activeEnc.isHardware,
                 actualWidth = outW,
                 actualHeight = outH,
                 ringName = "",
@@ -1062,8 +1124,11 @@ class MediaCodecVaServer(private val context: Context) {
             var decCropL = 0
             var decCropT = 0
 
-            var rawFrameBuf = ByteArray((srcW * srcH * 3) / 2)
-            var scaledFrameBuf = if (outW != srcW || outH != srcH) ByteArray((outW * outH * 3) / 2) else rawFrameBuf
+            var rawFrameBuf = if (useSurfacePath) ByteArray(0) else ByteArray((srcW * srcH * 3) / 2)
+            var scaledFrameBuf = if (useSurfacePath || (outW == srcW && outH == srcH)) rawFrameBuf else ByteArray((outW * outH * 3) / 2)
+            var scaleLutSrcW = -1
+            var scaleXLut = IntArray(0)
+            var scaleUvXLut = IntArray(0)
 
             var extractorDone = false
             var decDone = false
@@ -1099,102 +1164,148 @@ class MediaCodecVaServer(private val context: Context) {
             }
 
             while (running.get() && !encDone) {
-                // 1. Feed compressed video samples into hardware decoder
-                if (!extractorDone && pendingDecOutIdx < 0) {
-                    val inIdx = dec.dequeueInputBuffer(2_000L)
-                    if (inIdx >= 0) {
-                        val ib = dec.getInputBuffer(inIdx)
-                        if (ib != null) {
-                            val sz = ext.readSampleData(ib, 0)
-                            if (sz < 0) {
-                                dec.queueInputBuffer(inIdx, 0, 0, 0L, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
-                                extractorDone = true
-                            } else {
-                                val pts = ext.sampleTime
-                                val sampleFlags = ext.sampleFlags
-                                val mcFlags = if ((sampleFlags and MediaExtractor.SAMPLE_FLAG_SYNC) != 0) {
-                                    MediaCodec.BUFFER_FLAG_KEY_FRAME
-                                } else 0
-                                dec.queueInputBuffer(inIdx, 0, sz, pts, mcFlags)
-                                ext.advance()
+                var didWork = false
+
+                // 1. Feed compressed video samples into hardware decoder (keep VPU input queue saturated)
+                var fedCount = 0
+                while (!extractorDone && fedCount < 4) {
+                    val inIdx = dec.dequeueInputBuffer(0L)
+                    if (inIdx < 0) break
+                    val ib = dec.getInputBuffer(inIdx) ?: break
+                    val sz = ext.readSampleData(ib, 0)
+                    if (sz < 0) {
+                        dec.queueInputBuffer(inIdx, 0, 0, 0L, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                        extractorDone = true
+                    } else {
+                        val pts = ext.sampleTime
+                        val sampleFlags = ext.sampleFlags
+                        val mcFlags = if ((sampleFlags and MediaExtractor.SAMPLE_FLAG_SYNC) != 0) {
+                            MediaCodec.BUFFER_FLAG_KEY_FRAME
+                        } else 0
+                        dec.queueInputBuffer(inIdx, 0, sz, pts, mcFlags)
+                        ext.advance()
+                    }
+                    didWork = true
+                    fedCount++
+                }
+
+                // 2. Drain hardware decoder -> hand off to hardware encoder
+                if (useSurfacePath) {
+                    if (!decDone) {
+                        val outIdx = dec.dequeueOutputBuffer(decInfo, 0L)
+                        when {
+                            outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
+                                didWork = true
+                            }
+                            outIdx >= 0 -> {
+                                didWork = true
+                                val isEos = (decInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0
+                                val doRender = decInfo.size > 0
+                                // Zero-copy gralloc/UBWC handoff straight into encoder InputSurface
+                                dec.releaseOutputBuffer(outIdx, doRender)
+                                if (isEos) {
+                                    decDone = true
+                                    if (!encEosQueued) {
+                                        enc.signalEndOfInputStream()
+                                        encEosQueued = true
+                                    }
+                                }
                             }
                         }
                     }
-                }
-
-                // 2. Dequeue next decoded frame if none is waiting on encoder backpressure
-                if (!decDone && pendingDecOutIdx < 0) {
-                    val outIdx = dec.dequeueOutputBuffer(decInfo, 2_000L)
-                    when {
-                        outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
-                            val p = parseOutputVideoFormat(dec.outputFormat, decOutW, decOutH)
-                            decOutW = p.width; decOutH = p.height
-                            decStride = p.stride; decSlice = p.sliceHeight
-                            decCropL = p.cropLeft; decCropT = p.cropTop
-                            val need = (decOutW * decOutH * 3) / 2
-                            if (rawFrameBuf.size < need) rawFrameBuf = ByteArray(need)
-                        }
-                        outIdx >= 0 -> {
-                            pendingDecOutIdx = outIdx
-                            pendingDecPtsUs = decInfo.presentationTimeUs
-                            pendingDecSize = decInfo.size
-                            pendingDecEos = (decInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0
+                } else {
+                    if (!decDone && pendingDecOutIdx < 0) {
+                        val outIdx = dec.dequeueOutputBuffer(decInfo, 0L)
+                        when {
+                            outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
+                                didWork = true
+                                val p = parseOutputVideoFormat(dec.outputFormat, decOutW, decOutH)
+                                decOutW = p.width; decOutH = p.height
+                                decStride = p.stride; decSlice = p.sliceHeight
+                                decCropL = p.cropLeft; decCropT = p.cropTop
+                                val need = (decOutW * decOutH * 3) / 2
+                                if (rawFrameBuf.size < need) rawFrameBuf = ByteArray(need)
+                            }
+                            outIdx >= 0 -> {
+                                didWork = true
+                                pendingDecOutIdx = outIdx
+                                pendingDecPtsUs = decInfo.presentationTimeUs
+                                pendingDecSize = decInfo.size
+                                pendingDecEos = (decInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0
+                            }
                         }
                     }
-                }
 
-                // 2b. Hand off pending decoded frame to hardware encoder (never drops a frame!)
-                if (pendingDecOutIdx >= 0) {
-                    if (pendingDecSize > 0) {
-                        val encInIdx = enc.dequeueInputBuffer(5_000L)
-                        if (encInIdx >= 0) {
-                            val written = extractDecodedFrameToArray(
-                                dec, pendingDecOutIdx, decInfo, decOutW, decOutH,
-                                decStride, decSlice, decCropL, decCropT,
-                                rawFrameBuf, wantI420 = false
-                            )
-                            val feedBuf: ByteArray
-                            val feedLen: Int
-                            if (decOutW == outW && decOutH == outH) {
-                                feedBuf = rawFrameBuf
-                                feedLen = written
-                            } else {
-                                val needScaled = (outW * outH * 3) / 2
-                                if (scaledFrameBuf.size < needScaled) scaledFrameBuf = ByteArray(needScaled)
-                                scaleNv12Nearest(rawFrameBuf, decOutW, decOutH, scaledFrameBuf, outW, outH)
-                                feedBuf = scaledFrameBuf
-                                feedLen = needScaled
+                    if (pendingDecOutIdx >= 0) {
+                        if (pendingDecSize > 0) {
+                            val encInIdx = enc.dequeueInputBuffer(0L)
+                            if (encInIdx >= 0) {
+                                val written = extractDecodedFrameToArray(
+                                    dec, pendingDecOutIdx, decInfo, decOutW, decOutH,
+                                    decStride, decSlice, decCropL, decCropT,
+                                    rawFrameBuf, wantI420 = false
+                                )
+                                val feedBuf: ByteArray
+                                val feedLen: Int
+                                if (decOutW == outW && decOutH == outH) {
+                                    feedBuf = rawFrameBuf
+                                    feedLen = written
+                                } else {
+                                    val needScaled = (outW * outH * 3) / 2
+                                    if (scaledFrameBuf.size < needScaled) scaledFrameBuf = ByteArray(needScaled)
+                                    if (scaleLutSrcW != decOutW) {
+                                        val sW = decOutW
+                                        val dUvW = outW / 2
+                                        val sUvW = sW / 2
+                                        scaleXLut = IntArray(outW) { (it * sW) / outW }
+                                        scaleUvXLut = IntArray(dUvW) { ((it * sUvW) / dUvW) shl 1 }
+                                        scaleLutSrcW = sW
+                                    }
+                                    scaleNv12Nearest(
+                                        rawFrameBuf, decOutW, decOutH,
+                                        scaledFrameBuf, outW, outH,
+                                        scaleXLut, scaleUvXLut
+                                    )
+                                    feedBuf = scaledFrameBuf
+                                    feedLen = needScaled
+                                }
+                                val qLen = writeRawVideoFrameToEncoder(
+                                    enc, encInIdx, activeEnc.colorFormat,
+                                    ByteBuffer.wrap(feedBuf, 0, feedLen), feedLen,
+                                    outW, outH, srcIsI420 = false,
+                                    encStride = encStride, encSliceHeight = encSlice
+                                )
+                                enc.queueInputBuffer(encInIdx, 0, qLen, pendingDecPtsUs, 0)
+                                dec.releaseOutputBuffer(pendingDecOutIdx, false)
+                                pendingDecOutIdx = -1
+                                didWork = true
+                                if (pendingDecEos) decDone = true
                             }
-                            val qLen = writeRawVideoFrameToEncoder(
-                                enc, encInIdx, openedEnc.colorFormat,
-                                ByteBuffer.wrap(feedBuf, 0, feedLen), feedLen,
-                                outW, outH, srcIsI420 = false
-                            )
-                            enc.queueInputBuffer(encInIdx, 0, qLen, pendingDecPtsUs, 0)
+                        } else {
                             dec.releaseOutputBuffer(pendingDecOutIdx, false)
                             pendingDecOutIdx = -1
+                            didWork = true
                             if (pendingDecEos) decDone = true
                         }
-                    } else {
-                        dec.releaseOutputBuffer(pendingDecOutIdx, false)
-                        pendingDecOutIdx = -1
-                        if (pendingDecEos) decDone = true
+                    }
+
+                    if (decDone && !encEosQueued) {
+                        val encInIdx = enc.dequeueInputBuffer(0L)
+                        if (encInIdx >= 0) {
+                            enc.queueInputBuffer(encInIdx, 0, 0, 0L, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                            encEosQueued = true
+                            didWork = true
+                        }
                     }
                 }
 
-                if (decDone && !encEosQueued) {
-                    val encInIdx = enc.dequeueInputBuffer(5_000L)
-                    if (encInIdx >= 0) {
-                        enc.queueInputBuffer(encInIdx, 0, 0, 0L, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
-                        encEosQueued = true
-                    }
-                }
-
-                // 3. Drain compressed frames from hardware encoder -> write MediaMuxer
+                // 3. Drain all ready compressed frames from hardware encoder -> write MediaMuxer
                 while (true) {
-                    val encOutIdx = enc.dequeueOutputBuffer(encInfo, 2_000L)
+                    val pollTimeout = if (didWork) 0L else 1_000L
+                    val encOutIdx = enc.dequeueOutputBuffer(encInfo, pollTimeout)
                     when {
                         encOutIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
+                            didWork = true
                             if (!muxStarted) {
                                 muxVideoTrack = mux.addTrack(enc.outputFormat)
                                 if (copyAudio && srcAudioFmt != null) {
@@ -1205,6 +1316,7 @@ class MediaCodecVaServer(private val context: Context) {
                             }
                         }
                         encOutIdx >= 0 -> {
+                            didWork = true
                             val ob = enc.getOutputBuffer(encOutIdx)
                             val isCsd = (encInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0
                             val isEos = (encInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0
@@ -1270,6 +1382,7 @@ class MediaCodecVaServer(private val context: Context) {
             runCatching { decoder?.release() }
             runCatching { encoder?.stop() }
             runCatching { encoder?.release() }
+            runCatching { encSurface?.release() }
             runCatching { muxer?.release() }
             runCatching { extractor?.release() }
         }
@@ -1325,7 +1438,10 @@ class MediaCodecVaServer(private val context: Context) {
                 setByteBuffer("csd-0", ByteBuffer.wrap(csd))
             }
         }
-        return openVideoDecoderFromFormat(mime, format, width, height, preferLowLatency = lowLatency)
+        return openVideoDecoderFromFormat(
+            mime, format, width, height,
+            preferLowLatency = lowLatency, outputSurface = null, maxSpeed = maxSpeed
+        )
     }
 
     private fun openVideoDecoderFromFormat(
@@ -1333,31 +1449,106 @@ class MediaCodecVaServer(private val context: Context) {
         srcFormat: MediaFormat,
         width: Int,
         height: Int,
-        preferLowLatency: Boolean = false
+        preferLowLatency: Boolean = false,
+        outputSurface: Surface? = null,
+        maxSpeed: Boolean = false
     ): OpenedCodec? {
+        val configuredColorFmt = if (outputSurface != null) {
+            MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface
+        } else {
+            MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible
+        }
+        fun prepareFormat(allowOperatingRate: Boolean) {
+            if (outputSurface != null) {
+                srcFormat.removeKey(MediaFormat.KEY_COLOR_FORMAT)
+            } else {
+                srcFormat.setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible)
+            }
+            srcFormat.setInteger(MediaFormat.KEY_PRIORITY, 0)
+            if (maxSpeed && allowOperatingRate) {
+                srcFormat.setInteger(MediaFormat.KEY_OPERATING_RATE, Short.MAX_VALUE.toInt())
+            } else if (!allowOperatingRate) {
+                srcFormat.removeKey(MediaFormat.KEY_OPERATING_RATE)
+            }
+        }
+
         val ranked = rankedCodecsFor(mime, isEncoder = false, width = width, height = height, preferLowLatency = preferLowLatency)
         for (entry in ranked) {
-            var dec: MediaCodec? = null
-            val ok = runCatching {
-                dec = MediaCodec.createByCodecName(entry.name)
-                srcFormat.setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible)
-                dec!!.configure(srcFormat, null, null, 0)
-                OpenedCodec(dec!!, entry.name, entry.isHardware, MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible)
-            }.getOrNull()
-            if (ok != null) return ok
-            runCatching { dec?.release() }
+            val attempts = if (maxSpeed) booleanArrayOf(true, false) else booleanArrayOf(false)
+            for (allowOpRate in attempts) {
+                var dec: MediaCodec? = null
+                val ok = runCatching {
+                    val codec = MediaCodec.createByCodecName(entry.name)
+                    dec = codec
+                    prepareFormat(allowOpRate)
+                    codec.configure(srcFormat, outputSurface, null, 0)
+                    OpenedCodec(codec, entry.name, entry.isHardware, configuredColorFmt)
+                }.getOrNull()
+                if (ok != null) return ok
+                runCatching { dec?.release() }
+            }
         }
         // Last-resort generic MediaCodec lookup
         var dec: MediaCodec? = null
         return runCatching {
-            dec = MediaCodec.createDecoderByType(mime)
-            srcFormat.setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible)
-            dec!!.configure(srcFormat, null, null, 0)
-            OpenedCodec(dec!!, dec!!.name, false, MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible)
+            val codec = MediaCodec.createDecoderByType(mime)
+            dec = codec
+            prepareFormat(allowOperatingRate = false)
+            codec.configure(srcFormat, outputSurface, null, 0)
+            OpenedCodec(codec, codec.name, false, configuredColorFmt)
         }.getOrElse {
             runCatching { dec?.release() }
             null
         }
+    }
+
+    private fun openVideoEncoderSurface(
+        mime: String,
+        width: Int,
+        height: Int,
+        fps: Int,
+        reqBitrate: Int,
+        iFrameSec: Int,
+        cbr: Boolean,
+        maxSpeed: Boolean
+    ): Pair<OpenedCodec, Surface>? {
+        val bitrate = if (reqBitrate > 0) reqBitrate.coerceIn(250_000, 120_000_000)
+        else ((width.toLong() * height.toLong() * fps.toLong()) / 5L).toInt().coerceIn(2_000_000, 40_000_000)
+        val iFrame = if (iFrameSec > 0) iFrameSec else 2
+
+        val ranked = rankedCodecsFor(mime, isEncoder = true, width = width, height = height, preferLowLatency = false)
+        for (entry in ranked) {
+            var enc: MediaCodec? = null
+            var surf: Surface? = null
+            val ok = runCatching {
+                val codec = MediaCodec.createByCodecName(entry.name)
+                enc = codec
+                val fmt = MediaFormat.createVideoFormat(mime, width, height).apply {
+                    setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
+                    setInteger(MediaFormat.KEY_BIT_RATE, bitrate)
+                    setInteger(MediaFormat.KEY_FRAME_RATE, fps)
+                    setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, iFrame)
+                    setInteger(MediaFormat.KEY_PRIORITY, 0)
+                    setInteger(
+                        MediaFormat.KEY_BITRATE_MODE,
+                        if (cbr) MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR
+                        else MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR
+                    )
+                    if (maxSpeed) setInteger(MediaFormat.KEY_OPERATING_RATE, Short.MAX_VALUE.toInt())
+                }
+                codec.configure(fmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                val inputSurface = codec.createInputSurface()
+                surf = inputSurface
+                Pair(
+                    OpenedCodec(codec, entry.name, entry.isHardware, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface),
+                    inputSurface
+                )
+            }.getOrNull()
+            if (ok != null) return ok
+            runCatching { surf?.release() }
+            runCatching { enc?.release() }
+        }
+        return null
     }
 
     private fun openVideoEncoder(
@@ -1375,9 +1566,10 @@ class MediaCodecVaServer(private val context: Context) {
         val iFrame = if (iFrameSec > 0) iFrameSec else 2
 
         val ranked = rankedCodecsFor(mime, isEncoder = true, width = width, height = height, preferLowLatency = false)
+        // Prefer direct linear NV12 SemiPlanar first (single bulk memcpy on Qualcomm c2.qti.* HW encoders!)
         val preferredColorFormats = intArrayOf(
-            MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible,
             MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420SemiPlanar,
+            MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible,
             MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Planar
         )
 
@@ -1385,7 +1577,8 @@ class MediaCodecVaServer(private val context: Context) {
             for (cf in preferredColorFormats) {
                 var enc: MediaCodec? = null
                 val ok = runCatching {
-                    enc = MediaCodec.createByCodecName(entry.name)
+                    val codec = MediaCodec.createByCodecName(entry.name)
+                    enc = codec
                     val fmt = MediaFormat.createVideoFormat(mime, width, height).apply {
                         setInteger(MediaFormat.KEY_COLOR_FORMAT, cf)
                         setInteger(MediaFormat.KEY_BIT_RATE, bitrate)
@@ -1399,14 +1592,25 @@ class MediaCodecVaServer(private val context: Context) {
                         )
                         if (maxSpeed) setInteger(MediaFormat.KEY_OPERATING_RATE, Short.MAX_VALUE.toInt())
                     }
-                    enc!!.configure(fmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-                    OpenedCodec(enc!!, entry.name, entry.isHardware, cf)
+                    codec.configure(fmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                    OpenedCodec(codec, entry.name, entry.isHardware, cf)
                 }.getOrNull()
                 if (ok != null) return ok
                 runCatching { enc?.release() }
             }
         }
         return null
+    }
+
+    private fun queryEncoderInputLayout(codec: MediaCodec, width: Int, height: Int): Pair<Int, Int> {
+        val inFmt = runCatching { codec.inputFormat }.getOrNull()
+        val stride = if (inFmt != null && inFmt.containsKey(MediaFormat.KEY_STRIDE)) {
+            inFmt.getInteger(MediaFormat.KEY_STRIDE).coerceAtLeast(width)
+        } else width
+        val slice = if (inFmt != null && inFmt.containsKey(MediaFormat.KEY_SLICE_HEIGHT)) {
+            inFmt.getInteger(MediaFormat.KEY_SLICE_HEIGHT).coerceAtLeast(height)
+        } else height
+        return Pair(stride, slice)
     }
 
     private fun openAudioDecoder(mime: String, sampleRate: Int, channels: Int, csd: ByteArray?): OpenedCodec? {
@@ -1552,13 +1756,21 @@ class MediaCodecVaServer(private val context: Context) {
         val yRowStride = planes[0].rowStride
         val yPixStride = planes[0].pixelStride
         if (yPixStride == 1) {
-            for (row in 0 until height) {
-                val off = (cropTop + row) * yRowStride + cropLeft
-                if (off + width > yBuf.limit()) break
+            if (cropLeft == 0 && yRowStride == width && (cropTop * yRowStride + width * height) <= yBuf.limit()) {
+                val off = cropTop * yRowStride
                 yBuf.position(off)
-                yBuf.limit(off + width)
+                yBuf.limit(off + width * height)
                 dst.put(yBuf)
                 yBuf.limit(yBuf.capacity())
+            } else {
+                for (row in 0 until height) {
+                    val off = (cropTop + row) * yRowStride + cropLeft
+                    if (off + width > yBuf.limit()) break
+                    yBuf.position(off)
+                    yBuf.limit(off + width)
+                    dst.put(yBuf)
+                    yBuf.limit(yBuf.capacity())
+                }
             }
         } else {
             for (row in 0 until height) {
@@ -1694,7 +1906,9 @@ class MediaCodecVaServer(private val context: Context) {
         srcLen: Int,
         width: Int,
         height: Int,
-        srcIsI420: Boolean
+        srcIsI420: Boolean,
+        encStride: Int = width,
+        encSliceHeight: Int = height
     ): Int {
         val expected = (width * height * 3) / 2
         if (srcLen < expected) return 0
@@ -1715,12 +1929,20 @@ class MediaCodecVaServer(private val context: Context) {
                         // Y plane
                         val yDst = planes[0].buffer
                         val yRowStride = planes[0].rowStride
-                        for (row in 0 until height) {
-                            s.position(sBase + row * width)
-                            s.limit(sBase + row * width + width)
-                            yDst.position(row * yRowStride)
+                        if (yRowStride == width && yDst.capacity() >= ySize) {
+                            s.position(sBase)
+                            s.limit(sBase + ySize)
+                            yDst.position(0)
                             yDst.put(s)
                             s.limit(s.capacity())
+                        } else {
+                            for (row in 0 until height) {
+                                s.position(sBase + row * width)
+                                s.limit(sBase + row * width + width)
+                                yDst.position(row * yRowStride)
+                                yDst.put(s)
+                                s.limit(s.capacity())
+                            }
                         }
 
                         // U and V planes
@@ -1731,29 +1953,69 @@ class MediaCodecVaServer(private val context: Context) {
                         val uPixStride = planes[1].pixelStride
                         val vPixStride = planes[2].pixelStride
 
-                        if (srcIsI420) {
+                        if (uPixStride == 1 && vPixStride == 1) {
+                            // Planar destination (I420 / YV12): bulk row copies (zero per-byte JNI)
+                            if (srcIsI420) {
+                                val uOff = sBase + ySize
+                                val vOff = uOff + uvW * uvH
+                                for (row in 0 until uvH) {
+                                    s.position(uOff + row * uvW)
+                                    s.limit(uOff + row * uvW + uvW)
+                                    uDst.position(row * uRowStride)
+                                    uDst.put(s)
+                                    s.limit(s.capacity())
+
+                                    s.position(vOff + row * uvW)
+                                    s.limit(vOff + row * uvW + uvW)
+                                    vDst.position(row * vRowStride)
+                                    vDst.put(s)
+                                    s.limit(s.capacity())
+                                }
+                            } else {
+                                val uvOff = sBase + ySize
+                                val srcRow = ByteArray(width)
+                                val uRow = ByteArray(uvW)
+                                val vRow = ByteArray(uvW)
+                                for (row in 0 until uvH) {
+                                    s.position(uvOff + row * width)
+                                    s.get(srcRow, 0, width)
+                                    for (col in 0 until uvW) {
+                                        uRow[col] = srcRow[col * 2]
+                                        vRow[col] = srcRow[col * 2 + 1]
+                                    }
+                                    uDst.position(row * uRowStride)
+                                    uDst.put(uRow, 0, uvW)
+                                    vDst.position(row * vRowStride)
+                                    vDst.put(vRow, 0, uvW)
+                                }
+                            }
+                        } else if (srcIsI420) {
                             val uOff = sBase + ySize
                             val vOff = uOff + uvW * uvH
+                            val uRow = ByteArray(uvW)
+                            val vRow = ByteArray(uvW)
                             for (row in 0 until uvH) {
-                                val uRowSrc = uOff + row * uvW
-                                val vRowSrc = vOff + row * uvW
+                                s.position(uOff + row * uvW); s.get(uRow, 0, uvW)
+                                s.position(vOff + row * uvW); s.get(vRow, 0, uvW)
                                 val uRowDst = row * uRowStride
                                 val vRowDst = row * vRowStride
                                 for (col in 0 until uvW) {
-                                    uDst.put(uRowDst + col * uPixStride, s.get(uRowSrc + col))
-                                    vDst.put(vRowDst + col * vPixStride, s.get(vRowSrc + col))
+                                    uDst.put(uRowDst + col * uPixStride, uRow[col])
+                                    vDst.put(vRowDst + col * vPixStride, vRow[col])
                                 }
                             }
                         } else {
                             // Source is NV12 (interleaved UV)
                             val uvOff = sBase + ySize
+                            val srcRow = ByteArray(width)
                             for (row in 0 until uvH) {
-                                val srcRow = uvOff + row * width
+                                s.position(uvOff + row * width)
+                                s.get(srcRow, 0, width)
                                 val uRowDst = row * uRowStride
                                 val vRowDst = row * vRowStride
                                 for (col in 0 until uvW) {
-                                    uDst.put(uRowDst + col * uPixStride, s.get(srcRow + col * 2))
-                                    vDst.put(vRowDst + col * vPixStride, s.get(srcRow + col * 2 + 1))
+                                    uDst.put(uRowDst + col * uPixStride, srcRow[col * 2])
+                                    vDst.put(vRowDst + col * vPixStride, srcRow[col * 2 + 1])
                                 }
                             }
                         }
@@ -1765,7 +2027,7 @@ class MediaCodecVaServer(private val context: Context) {
             }
         }
 
-        // Direct ByteBuffer fallback for explicit SemiPlanar / Planar encoders
+        // Direct ByteBuffer fast path for explicit SemiPlanar (NV12) / Planar (I420) encoders
         val dst = codec.getInputBuffer(inIndex) ?: return 0
         dst.clear()
         val s = srcBuf.duplicate()
@@ -1775,60 +2037,140 @@ class MediaCodecVaServer(private val context: Context) {
         val uvH = height / 2
         val wantPlanar = (encoderColorFormat == MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Planar)
 
-        if (srcIsI420 == wantPlanar) {
+        var effStride = encStride.coerceAtLeast(width)
+        var effSlice = encSliceHeight.coerceAtLeast(height)
+        val paddedTotal = if (!wantPlanar) {
+            effStride * effSlice + effStride * uvH
+        } else {
+            val uvStride = effStride / 2
+            effStride * effSlice + uvStride * (effSlice / 2) + uvStride * uvH
+        }
+        if (paddedTotal > dst.capacity()) {
+            effStride = width
+            effSlice = height
+        }
+
+        if (srcIsI420 == wantPlanar && effStride == width && effSlice == height) {
             val copyLen = minOf(expected, dst.capacity())
             s.limit(sBase + copyLen)
             dst.put(s)
             return copyLen
         }
 
-        // Convert between NV12 <-> I420 directly into encoder input ByteBuffer
-        s.limit(sBase + ySize)
-        dst.put(s)
-        s.limit(s.capacity())
-        if (!wantPlanar) {
-            // I420 -> NV12
-            val uOff = sBase + ySize
-            val vOff = uOff + uvW * uvH
-            for (i in 0 until uvW * uvH) {
-                dst.put(s.get(uOff + i))
-                dst.put(s.get(vOff + i))
-            }
+        // Copy Y plane (packed or stride-padded)
+        if (effStride == width) {
+            s.position(sBase)
+            s.limit(sBase + ySize)
+            dst.put(s)
+            s.limit(s.capacity())
         } else {
-            // NV12 -> I420
-            val uvOff = sBase + ySize
-            for (i in 0 until uvW * uvH) dst.put(s.get(uvOff + i * 2))
-            for (i in 0 until uvW * uvH) dst.put(s.get(uvOff + i * 2 + 1))
+            for (row in 0 until height) {
+                s.position(sBase + row * width)
+                s.limit(sBase + row * width + width)
+                dst.position(row * effStride)
+                dst.put(s)
+                s.limit(s.capacity())
+            }
         }
-        return expected
+
+        val uvDstBase = effStride * effSlice
+        if (!wantPlanar) {
+            if (!srcIsI420) {
+                val uvSrcBase = sBase + ySize
+                if (effStride == width) {
+                    dst.position(uvDstBase)
+                    s.position(uvSrcBase)
+                    s.limit(uvSrcBase + width * uvH)
+                    dst.put(s)
+                    s.limit(s.capacity())
+                } else {
+                    for (row in 0 until uvH) {
+                        s.position(uvSrcBase + row * width)
+                        s.limit(uvSrcBase + row * width + width)
+                        dst.position(uvDstBase + row * effStride)
+                        dst.put(s)
+                        s.limit(s.capacity())
+                    }
+                }
+            } else {
+                // I420 -> NV12 via row-level bulk ByteArray (zero per-byte JNI)
+                val uOff = sBase + ySize
+                val vOff = uOff + uvW * uvH
+                val uRow = ByteArray(uvW)
+                val vRow = ByteArray(uvW)
+                val uvRow = ByteArray(width)
+                for (row in 0 until uvH) {
+                    s.position(uOff + row * uvW); s.get(uRow, 0, uvW)
+                    s.position(vOff + row * uvW); s.get(vRow, 0, uvW)
+                    for (col in 0 until uvW) {
+                        uvRow[col * 2] = uRow[col]
+                        uvRow[col * 2 + 1] = vRow[col]
+                    }
+                    dst.position(uvDstBase + row * effStride)
+                    dst.put(uvRow, 0, width)
+                }
+            }
+            return minOf(uvDstBase + effStride * uvH, dst.capacity())
+        } else {
+            val uvStride = effStride / 2
+            val vDstBase = uvDstBase + uvStride * (effSlice / 2)
+            if (srcIsI420) {
+                val uOff = sBase + ySize
+                val vOff = uOff + uvW * uvH
+                for (row in 0 until uvH) {
+                    s.position(uOff + row * uvW); s.limit(uOff + row * uvW + uvW)
+                    dst.position(uvDstBase + row * uvStride); dst.put(s)
+                    s.limit(s.capacity())
+
+                    s.position(vOff + row * uvW); s.limit(vOff + row * uvW + uvW)
+                    dst.position(vDstBase + row * uvStride); dst.put(s)
+                    s.limit(s.capacity())
+                }
+            } else {
+                // NV12 -> I420 via row-level bulk ByteArray (zero per-byte JNI)
+                val uvOff = sBase + ySize
+                val srcRow = ByteArray(width)
+                val uRow = ByteArray(uvW)
+                val vRow = ByteArray(uvW)
+                for (row in 0 until uvH) {
+                    s.position(uvOff + row * width); s.get(srcRow, 0, width)
+                    for (col in 0 until uvW) {
+                        uRow[col] = srcRow[col * 2]
+                        vRow[col] = srcRow[col * 2 + 1]
+                    }
+                    dst.position(uvDstBase + row * uvStride); dst.put(uRow, 0, uvW)
+                    dst.position(vDstBase + row * uvStride); dst.put(vRow, 0, uvW)
+                }
+            }
+            return minOf(vDstBase + uvStride * uvH, dst.capacity())
+        }
     }
 
     private fun scaleNv12Nearest(
         src: ByteArray, srcW: Int, srcH: Int,
-        dst: ByteArray, dstW: Int, dstH: Int
+        dst: ByteArray, dstW: Int, dstH: Int,
+        xLut: IntArray, uvXLut: IntArray
     ) {
         val srcY = srcW * srcH
         val dstY = dstW * dstH
         for (y in 0 until dstH) {
-            val sy = (y * srcH) / dstH
-            val sRow = sy * srcW
+            val sRow = ((y * srcH) / dstH) * srcW
             val dRow = y * dstW
             for (x in 0 until dstW) {
-                dst[dRow + x] = src[sRow + (x * srcW) / dstW]
+                dst[dRow + x] = src[sRow + xLut[x]]
             }
         }
         val dUvH = dstH / 2
         val dUvW = dstW / 2
         val sUvH = srcH / 2
-        val sUvW = srcW / 2
         for (y in 0 until dUvH) {
-            val sy = (y * sUvH) / dUvH
-            val sRow = srcY + sy * srcW
+            val sRow = srcY + ((y * sUvH) / dUvH) * srcW
             val dRow = dstY + y * dstW
             for (x in 0 until dUvW) {
-                val sx = (x * sUvW) / dUvW
-                dst[dRow + x * 2] = src[sRow + sx * 2]
-                dst[dRow + x * 2 + 1] = src[sRow + sx * 2 + 1]
+                val sOff = sRow + uvXLut[x]
+                val dOff = dRow + (x shl 1)
+                dst[dOff] = src[sOff]
+                dst[dOff + 1] = src[sOff + 1]
             }
         }
     }

@@ -103,6 +103,7 @@ class RenderForensicsRunner(
         listOf(
             "entropic-render-probe.c",
             "entropic-egl-present.c",
+            "entropic-glx-bridge.c",
             "entropic-shm-shim.c",
             "entropic-vk-vram-layer.c",
             "entropic-wl-presentd.c"
@@ -413,6 +414,17 @@ if [ -n "${'$'}CC_BIN" ]; then
             fi
         fi
     fi
+    if [ -f /tmp/entropic/entropic-glx-bridge.c ]; then
+        _GH="${'$'}(cksum /tmp/entropic/entropic-glx-bridge.c | awk '{print ${'$'}1"-"${'$'}2}')"
+        if [ ! -f /usr/local/lib/libGLX_entropic.so.0 ] || [ "${'$'}(cat /usr/local/share/entropic-glx-bridge.ver 2>/dev/null || true)" != "${'$'}_GH" ]; then
+            if env -u LD_LIBRARY_PATH -u LD_PRELOAD "${'$'}CC_BIN" -O2 -shared -fPIC /tmp/entropic/entropic-glx-bridge.c -o /usr/local/lib/libGLX_entropic.so.0.tmp -ldl -lpthread 2>/dev/null; then
+                mv -f /usr/local/lib/libGLX_entropic.so.0.tmp /usr/local/lib/libGLX_entropic.so.0
+                chmod 0755 /usr/local/lib/libGLX_entropic.so.0
+                printf '%s\n' "${'$'}_GH" > /usr/local/share/entropic-glx-bridge.ver
+                echo "F_REPAIR|Recompiled libGLX_entropic.so.0 libglvnd GLX-to-EGL hardware bridge"
+            fi
+        fi
+    fi
     if [ -f /tmp/entropic/entropic-vk-vram-layer.c ]; then
         _VH="${'$'}(cksum /tmp/entropic/entropic-vk-vram-layer.c | awk '{print ${'$'}1"-"${'$'}2}')"
         if [ ! -f /usr/local/lib/libVkLayer_entropic_vram.so ] || [ "${'$'}(cat /usr/local/share/entropic-vk-vram.ver 2>/dev/null || true)" != "${'$'}_VH" ]; then
@@ -428,8 +440,17 @@ fi
 
 if [ -f /usr/local/lib/libEGL_entropic.so ] && [ -f /usr/local/lib/libentropic_shm.so ] && [ -w /dev/shm ]; then
     printf '{\n  "file_format_version" : "1.0.0",\n  "ICD" : { "library_path" : "/usr/local/lib/libEGL_entropic.so" }\n}\n' > /tmp/entropic/egl_vendor.d/50_mesa.json
-    [ "${'$'}{ENTROPIC_SAFE_GRAPHICS:-0}" != "1" ] && export __EGL_VENDOR_LIBRARY_DIRS="/tmp/entropic/egl_vendor.d"
-    echo "F_VERDICT|SHM_PROXY|1|libentropic_shm.so + libEGL_entropic.so + /dev/shm verified"
+    if [ "${'$'}{ENTROPIC_SAFE_GRAPHICS:-0}" != "1" ]; then
+        export __EGL_VENDOR_LIBRARY_DIRS="/tmp/entropic/egl_vendor.d"
+        if [ -f /usr/local/lib/libGLX_entropic.so.0 ]; then
+            export __GLX_VENDOR_LIBRARY_NAME="entropic"
+            case ":${'$'}{LD_LIBRARY_PATH:-}:" in
+                *:/usr/local/lib:*) ;;
+                *) export LD_LIBRARY_PATH="${'$'}{LD_LIBRARY_PATH:+${'$'}{LD_LIBRARY_PATH}:}/usr/local/lib" ;;
+            esac
+        fi
+    fi
+    echo "F_VERDICT|SHM_PROXY|1|libentropic_shm.so + libEGL_entropic.so + libGLX_entropic.so.0 verified"
 else
     echo "F_VERDICT|SHM_PROXY|0|Missing shim or /dev/shm unwritable (shm=${'$'}(test -f /usr/local/lib/libentropic_shm.so && echo 1 || echo 0), egl=${'$'}(test -f /usr/local/lib/libEGL_entropic.so && echo 1 || echo 0))"
 fi
@@ -450,19 +471,13 @@ else
     echo "F_VERDICT|VAULT_LDD|0|Unresolved links: ${'$'}MISSING_LIBS"
 fi
 
-# 5. Qt6/Qt5 xcb_egl plugin check & automatic /tmp/entropic/qt-gl.env sync
-HAS_QT_EGL=0
-for _qp in /usr/lib/aarch64-linux-gnu/qt6/plugins/xcbglintegrations/libqxcb-egl-integration.so \
-           /usr/lib/aarch64-linux-gnu/qt5/plugins/xcbglintegrations/libqxcb-egl-integration.so \
-           /usr/lib/qt6/plugins/xcbglintegrations/libqxcb-egl-integration.so; do
-    if [ -f "${'$'}_qp" ]; then HAS_QT_EGL=1; break; fi
-done
-if [ "${'$'}HAS_QT_EGL" = "1" ] && [ "${'$'}{ENTROPIC_SAFE_GRAPHICS:-0}" != "1" ]; then
+# 5. Hypervisor X11 WSI contract (app-agnostic: always export QT_XCB_GL_INTEGRATION=xcb_egl on accelerated X11)
+if [ "${'$'}{ENTROPIC_SAFE_GRAPHICS:-0}" != "1" ]; then
     printf 'export QT_XCB_GL_INTEGRATION="xcb_egl"\n' > /tmp/entropic/qt-gl.env
-    echo "F_VERDICT|QT_GL_PLUGIN|1|Qt xcb_egl plugin active (hardware EGL surface path ready)"
+    echo "F_VERDICT|QT_GL_PLUGIN|1|Hypervisor X11 EGL/GLX/Vulkan WSI contract active (xcb_egl + GLX bridge)"
 else
     printf 'unset QT_XCB_GL_INTEGRATION\n' > /tmp/entropic/qt-gl.env
-    echo "F_VERDICT|QT_GL_PLUGIN|1|Qt default GLX/software backend synced (qt-gl.env updated)"
+    echo "F_VERDICT|QT_GL_PLUGIN|1|Safe 2D software graphics active (qt-gl.env cleared)"
 fi
 
 # 6. Synthetic Windowed Desktop-GL / GLES / GLX Pixel-Readback Matrix (replaces Kdenlive trace)

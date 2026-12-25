@@ -657,6 +657,67 @@ static int find_start_code(const uint8_t *buf, size_t len, size_t from, size_t *
     return -1;
 }
 
+static int is_hevc_codec_name(const char *name) {
+    if (!name) return 0;
+    return strcasecmp(name, "hevc") == 0 || strcasecmp(name, "h265") == 0 ||
+           strcasecmp(name, "x265") == 0 || strcasecmp(name, "hvc1") == 0 ||
+           strcasecmp(name, "hev1") == 0 || strcasecmp(name, "video/hevc") == 0;
+}
+
+static int is_h264_codec_name(const char *name) {
+    if (!name) return 0;
+    return strcasecmp(name, "h264") == 0 || strcasecmp(name, "avc") == 0 ||
+           strcasecmp(name, "x264") == 0 || strcasecmp(name, "avc1") == 0 ||
+           strcasecmp(name, "video/avc") == 0;
+}
+
+static void classify_annexb_nal(
+    int codec_kind, /* 1 = H.264, 2 = HEVC, 0 = other */
+    const uint8_t *nal,
+    size_t nal_len,
+    int *is_vcl,
+    int *is_first_slice,
+    int *is_au_prefix,
+    int *is_csd
+) {
+    *is_vcl = 0;
+    *is_first_slice = 0;
+    *is_au_prefix = 0;
+    *is_csd = 0;
+    if (nal_len == 0) return;
+
+    if (codec_kind == 2) {
+        /* ITU-T H.265: 2-byte NAL header, first_slice_segment_in_pic_flag is MSB of byte 2 */
+        uint8_t t = (uint8_t)((nal[0] >> 1) & 0x3Fu);
+        if (t <= 31u) {
+            *is_vcl = 1;
+            if (nal_len >= 3 && (nal[2] & 0x80u) != 0) *is_first_slice = 1;
+        } else if (t == 32u || t == 33u || t == 34u) {
+            *is_csd = 1;
+            *is_au_prefix = 1;
+        } else if (t == 35u || t == 39u || (t >= 41u && t <= 44u) || (t >= 48u && t <= 55u)) {
+            *is_au_prefix = 1;
+        }
+    } else if (codec_kind == 1) {
+        /* ITU-T H.264: 1-byte NAL header, first_mb_in_slice==0 iff MSB of byte 1 is 1 (ue(0)='1') */
+        uint8_t t = (uint8_t)(nal[0] & 0x1Fu);
+        if (t >= 1u && t <= 5u) {
+            *is_vcl = 1;
+            if ((t == 1u || t == 2u || t == 5u) && nal_len >= 2 && (nal[1] & 0x80u) != 0) {
+                *is_first_slice = 1;
+            }
+        } else if (t == 7u || t == 8u) {
+            *is_csd = 1;
+            *is_au_prefix = 1;
+        } else if (t == 6u || t == 9u || (t >= 14u && t <= 18u)) {
+            *is_au_prefix = 1;
+        }
+    } else {
+        *is_vcl = 1;
+        *is_first_slice = 1;
+    }
+}
+
 static int cmd_decode(int argc, char **argv) {
     const char *codec = "h264";
     uint32_t width = 1920, height = 1080, fps = 30;
@@ -719,15 +780,31 @@ static int cmd_decode(int argc, char **argv) {
             pkt_idx++;
         }
     } else {
-        /* Smart Annex-B NAL framer: splits cleanly at start codes for H.264 / HEVC */
+        /*
+         * Smart Annex-B Access Unit framer: groups multi-slice pictures (e.g. Qualcomm
+         * 2-slice HEVC frames) into 1 complete Access Unit per queueInputBuffer(), and
+         * coalesces initial VPS+SPS+PPS parameter sets into 1 CODEC_CONFIG packet.
+         */
+        int codec_kind = is_hevc_codec_name(codec) ? 2 : (is_h264_codec_name(codec) ? 1 : 0);
         size_t cap = 2 * 1024 * 1024;
         uint8_t *buf = (uint8_t *)malloc(cap);
-        if (!buf) { close_eva4_session(&sess, 1); return 1; }
+        uint8_t *au_buf = (uint8_t *)malloc(sess.info.in_slot_bytes);
+        if (!buf || !au_buf) {
+            free(buf);
+            free(au_buf);
+            close_eva4_session(&sess, 1);
+            return 1;
+        }
         size_t filled = 0;
+        size_t au_len = 0;
+        int au_has_vcl = 0;
+        int au_only_csd = 1;
+        int sent_initial_csd = 0;
         int eof = 0;
+        int need_more = 0;
 
         while (!eof || filled > 0) {
-            if (!eof && filled < cap / 2) {
+            if (!eof && (filled < cap / 2 || need_more)) {
                 ssize_t n = read(STDIN_FILENO, buf + filled, cap - filled);
                 if (n < 0) {
                     if (errno == EINTR) continue;
@@ -735,6 +812,7 @@ static int cmd_decode(int argc, char **argv) {
                 }
                 if (n == 0) eof = 1;
                 else filled += (size_t)n;
+                need_more = 0;
             }
 
             size_t sc1_len = 0;
@@ -742,6 +820,7 @@ static int cmd_decode(int argc, char **argv) {
             if (pos1 < 0) {
                 if (eof) break;
                 filled = 0;
+                need_more = 1;
                 continue;
             }
             if (pos1 > 0) {
@@ -763,24 +842,79 @@ static int cmd_decode(int argc, char **argv) {
                         buf = nb;
                         cap = ncap;
                     }
+                    need_more = 1;
                     continue;
                 }
                 pos2 = (int)filled;
             }
 
             size_t nal_bytes = (size_t)pos2;
-            if (nal_bytes > sess.info.in_slot_bytes) nal_bytes = sess.info.in_slot_bytes;
-            memcpy(in_slot_ptr(&sess, in_slot), buf, nal_bytes);
-            int64_t pts_us = (pkt_idx * 1000000LL) / (int64_t)(fps > 0 ? fps : 30);
-            if (submit_and_drain_loop(&sess, in_slot, (uint32_t)nal_bytes, 0, pts_us, STDOUT_FILENO) != 0) {
-                rc = 1; break;
+            const uint8_t *nal_hdr = (nal_bytes > sc1_len) ? (buf + sc1_len) : NULL;
+            size_t nal_pay_len = (nal_bytes > sc1_len) ? (nal_bytes - sc1_len) : 0;
+
+            int is_vcl = 0, is_first_slice = 0, is_au_prefix = 0, is_csd = 0;
+            if (nal_hdr) {
+                classify_annexb_nal(codec_kind, nal_hdr, nal_pay_len,
+                                    &is_vcl, &is_first_slice, &is_au_prefix, &is_csd);
             }
-            in_slot = (in_slot + 1u) % sess.info.in_slots;
-            pkt_idx++;
+
+            /* Flush completed Access Unit when a new picture or AU-prefix NAL arrives */
+            int flush_now = 0;
+            uint32_t flush_flags = 0;
+            if (au_len > 0 && au_has_vcl && (is_au_prefix || is_first_slice)) {
+                flush_now = 1;
+            } else if (au_len > 0 && !au_has_vcl && au_only_csd && !sent_initial_csd && is_vcl) {
+                flush_now = 1;
+                flush_flags = CMD_FLAG_CODEC_CONFIG;
+            } else if (au_len > 0 && au_len + nal_bytes > sess.info.in_slot_bytes) {
+                flush_now = 1;
+            }
+
+            if (flush_now) {
+                memcpy(in_slot_ptr(&sess, in_slot), au_buf, au_len);
+                int64_t pts_us = (flush_flags & CMD_FLAG_CODEC_CONFIG)
+                    ? 0LL
+                    : (pkt_idx * 1000000LL) / (int64_t)(fps > 0 ? fps : 30);
+                if (submit_and_drain_loop(&sess, in_slot, (uint32_t)au_len, flush_flags, pts_us, STDOUT_FILENO) != 0) {
+                    rc = 1; break;
+                }
+                in_slot = (in_slot + 1u) % sess.info.in_slots;
+                if (flush_flags & CMD_FLAG_CODEC_CONFIG) sent_initial_csd = 1;
+                else pkt_idx++;
+                au_len = 0;
+                au_has_vcl = 0;
+                au_only_csd = 1;
+            }
+
+            size_t append_bytes = nal_bytes;
+            if (au_len + append_bytes > sess.info.in_slot_bytes) {
+                append_bytes = sess.info.in_slot_bytes - au_len;
+            }
+            if (append_bytes > 0) {
+                memcpy(au_buf + au_len, buf, append_bytes);
+                au_len += append_bytes;
+                if (is_vcl) au_has_vcl = 1;
+                if (!is_csd) au_only_csd = 0;
+            }
 
             memmove(buf, buf + pos2, filled - (size_t)pos2);
             filled -= (size_t)pos2;
         }
+
+        /* Flush trailing Access Unit at EOF */
+        if (rc == 0 && au_len > 0) {
+            uint32_t flush_flags = (!au_has_vcl && au_only_csd) ? CMD_FLAG_CODEC_CONFIG : 0u;
+            memcpy(in_slot_ptr(&sess, in_slot), au_buf, au_len);
+            int64_t pts_us = (flush_flags & CMD_FLAG_CODEC_CONFIG)
+                ? 0LL
+                : (pkt_idx * 1000000LL) / (int64_t)(fps > 0 ? fps : 30);
+            if (submit_and_drain_loop(&sess, in_slot, (uint32_t)au_len, flush_flags, pts_us, STDOUT_FILENO) != 0) {
+                rc = 1;
+            } else if (!(flush_flags & CMD_FLAG_CODEC_CONFIG)) {
+                pkt_idx++;
+            }
+        }
+        free(au_buf);
         free(buf);
     }
 

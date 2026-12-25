@@ -370,7 +370,7 @@ class SynthProcGenerator(private val context: Context) {
                 // Guarantee clean-chrome desktop panels (run_clean_gui_proc) never leak software flags into user terminals/apps
                 appendLine("unset LIBGL_ALWAYS_SOFTWARE QT_QUICK_BACKEND GDK_GL GSK_RENDERER")
                 if (resolvedDriver.isWayland) {
-                    appendLine("unset LIBGL_DRI3_DISABLE QT_XCB_GL_INTEGRATION")
+                    appendLine("unset LIBGL_DRI3_DISABLE QT_XCB_GL_INTEGRATION __GLX_VENDOR_LIBRARY_NAME SDL_VIDEO_X11_FORCE_EGL")
                     appendLine("export XDG_RUNTIME_DIR=\"/tmp/entropic\"")
                     appendLine("export WAYLAND_DISPLAY=\"wayland-0\"")
                     appendLine("export XDG_SESSION_TYPE=\"wayland\"")
@@ -380,10 +380,12 @@ class SynthProcGenerator(private val context: Context) {
                 } else {
                     appendLine("export LIBGL_DRI3_DISABLE=\"1\"")
                     appendLine("export QT_XCB_GL_INTEGRATION=\"xcb_egl\"")
+                    appendLine("export SDL_VIDEO_X11_FORCE_EGL=\"1\"")
+                    appendLine("export MESA_VK_WSI_DEBUG=\"sw\"")
                 }
             } else {
                 // Strict Safe 2D isolation: strip all GPU vault and hardware driver overrides cleanly
-                appendLine("unset LD_LIBRARY_PATH LIBGL_DRIVERS_PATH __EGL_VENDOR_LIBRARY_DIRS VK_ICD_FILENAMES VK_DRIVER_FILES ENABLE_ENTROPIC_VRAM MESA_LOADER_DRIVER_OVERRIDE TU_DEBUG FD_DEV_FEATURES ZINK_DESCRIPTORS QT_XCB_GL_INTEGRATION")
+                appendLine("unset LD_LIBRARY_PATH LIBGL_DRIVERS_PATH __EGL_VENDOR_LIBRARY_DIRS __GLX_VENDOR_LIBRARY_NAME VK_ICD_FILENAMES VK_DRIVER_FILES VK_ADD_LAYER_PATH ENABLE_ENTROPIC_VRAM MESA_LOADER_DRIVER_OVERRIDE MESA_VK_WSI_DEBUG TU_DEBUG FD_DEV_FEATURES ZINK_DESCRIPTORS QT_XCB_GL_INTEGRATION SDL_VIDEO_X11_FORCE_EGL")
             }
             pipeEnv.forEach { (k, v) ->
                 appendLine("export $k=\"$v\"")
@@ -401,7 +403,7 @@ class SynthProcGenerator(private val context: Context) {
             // Re-assert active DisplayDriver WSI contract AFTER sealedAdapter so switching X11 <-> Wayland
             // works seamlessly even before rebuilding the adapter.
             if (resolvedDriver.isWayland) {
-                appendLine("unset LIBGL_DRI3_DISABLE QT_XCB_GL_INTEGRATION")
+                appendLine("unset LIBGL_DRI3_DISABLE QT_XCB_GL_INTEGRATION __GLX_VENDOR_LIBRARY_NAME SDL_VIDEO_X11_FORCE_EGL")
                 appendLine("export XDG_RUNTIME_DIR=\"/tmp/entropic\"")
                 appendLine("export WAYLAND_DISPLAY=\"wayland-0\"")
                 appendLine("export XDG_SESSION_TYPE=\"wayland\"")
@@ -419,6 +421,8 @@ class SynthProcGenerator(private val context: Context) {
                 appendLine("export QT_QPA_PLATFORM=\"xcb\"")
                 appendLine("export LIBGL_DRI3_DISABLE=\"1\"")
                 appendLine("export QT_XCB_GL_INTEGRATION=\"xcb_egl\"")
+                appendLine("export SDL_VIDEO_X11_FORCE_EGL=\"1\"")
+                appendLine("export MESA_VK_WSI_DEBUG=\"sw\"")
             }
         }
     }

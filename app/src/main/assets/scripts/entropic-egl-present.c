@@ -102,9 +102,22 @@ typedef void *GLsync;
 #define GL_ALREADY_SIGNALED              0x911Au
 #define GL_CONDITION_SATISFIED           0x911Cu
 
-/* Verified against NVIDIA/libglvnd include/glvnd/libeglabi.h (ABI v0.2) */
+/* Verified against NVIDIA/libglvnd include/glvnd/libeglabi.h & src/EGL/libeglvendor.c */
 typedef struct __EGLvendorInfoRec __EGLvendorInfo;
-typedef struct __EGLapiExportsRec __EGLapiExports;
+typedef struct __EGLapiExportsRec {
+    void             (*threadInit)(void);
+    EGLenum          (*getCurrentApi)(void);
+    __EGLvendorInfo *(*getCurrentVendor)(void);
+    EGLContext       (*getCurrentContext)(void);
+    EGLDisplay       (*getCurrentDisplay)(void);
+    EGLSurface       (*getCurrentSurface)(EGLint readdraw);
+    void *           (*fetchDispatchEntry)(__EGLvendorInfo *vendor, int index);
+    void             (*setEGLError)(EGLint error);
+    void             (*setLastVendor)(__EGLvendorInfo *vendor);
+    __EGLvendorInfo *(*getVendorFromDisplay)(EGLDisplay dpy);
+    __EGLvendorInfo *(*getVendorFromDevice)(void *dev);
+    EGLBoolean       (*setVendorForDevice)(void *dev, __EGLvendorInfo *vendor);
+} __EGLapiExports;
 typedef struct __EGLapiImportsRec {
     EGLDisplay   (*getPlatformDisplay)(EGLenum platform, void *nativeDisplay, const EGLAttrib *attrib_list);
     EGLBoolean   (*getSupportsAPI)(EGLenum api);
@@ -1436,41 +1449,149 @@ static void *open_real_mesa_egl(void) {
     return NULL;
 }
 
+static const __EGLapiExports *g_real_libegl_exports = NULL;
+static __EGLvendorInfo       *g_real_libegl_vendor  = NULL;
+static int                    g_mesa_initialized    = 0;
+static __EGLapiImports        g_cached_imports;
+static __EGLvendorInfo *const g_stub_vendor_tag     = (__EGLvendorInfo *)(uintptr_t)0x454E5452u;
+
+static void proxy_threadInit(void) {
+    if (g_real_libegl_exports && g_real_libegl_exports->threadInit) g_real_libegl_exports->threadInit();
+}
+static EGLenum proxy_getCurrentApi(void) {
+    if (g_real_libegl_exports && g_real_libegl_exports->getCurrentApi) return g_real_libegl_exports->getCurrentApi();
+    return EGL_OPENGL_API;
+}
+static __EGLvendorInfo *proxy_getCurrentVendor(void) {
+    if (g_real_libegl_exports && g_real_libegl_exports->getCurrentVendor) return g_real_libegl_exports->getCurrentVendor();
+    return g_real_libegl_vendor ? g_real_libegl_vendor : g_stub_vendor_tag;
+}
+static EGLContext proxy_getCurrentContext(void) {
+    if (g_real_libegl_exports && g_real_libegl_exports->getCurrentContext) return g_real_libegl_exports->getCurrentContext();
+    return EGL_NO_CONTEXT;
+}
+static EGLDisplay proxy_getCurrentDisplay(void) {
+    if (g_real_libegl_exports && g_real_libegl_exports->getCurrentDisplay) return g_real_libegl_exports->getCurrentDisplay();
+    return EGL_NO_DISPLAY;
+}
+static EGLSurface proxy_getCurrentSurface(EGLint readdraw) {
+    if (g_real_libegl_exports && g_real_libegl_exports->getCurrentSurface) return g_real_libegl_exports->getCurrentSurface(readdraw);
+    return EGL_NO_SURFACE;
+}
+static void *proxy_fetchDispatchEntry(__EGLvendorInfo *vendor, int index) {
+    if (g_real_libegl_exports && g_real_libegl_exports->fetchDispatchEntry) {
+        return g_real_libegl_exports->fetchDispatchEntry(g_real_libegl_vendor ? g_real_libegl_vendor : vendor, index);
+    }
+    return NULL;
+}
+static void proxy_setEGLError(EGLint error) {
+    if (g_real_libegl_exports && g_real_libegl_exports->setEGLError) g_real_libegl_exports->setEGLError(error);
+}
+static void proxy_setLastVendor(__EGLvendorInfo *vendor) {
+    if (g_real_libegl_exports && g_real_libegl_exports->setLastVendor) {
+        g_real_libegl_exports->setLastVendor(g_real_libegl_vendor ? g_real_libegl_vendor : vendor);
+    }
+}
+static __EGLvendorInfo *proxy_getVendorFromDisplay(EGLDisplay dpy) {
+    if (g_real_libegl_exports && g_real_libegl_exports->getVendorFromDisplay) {
+        return g_real_libegl_exports->getVendorFromDisplay(dpy);
+    }
+    return g_real_libegl_vendor ? g_real_libegl_vendor : g_stub_vendor_tag;
+}
+static __EGLvendorInfo *proxy_getVendorFromDevice(void *dev) {
+    if (g_real_libegl_exports && g_real_libegl_exports->getVendorFromDevice) {
+        return g_real_libegl_exports->getVendorFromDevice(dev);
+    }
+    return g_real_libegl_vendor ? g_real_libegl_vendor : g_stub_vendor_tag;
+}
+static EGLBoolean proxy_setVendorForDevice(void *dev, __EGLvendorInfo *vendor) {
+    if (g_real_libegl_exports && g_real_libegl_exports->setVendorForDevice) {
+        return g_real_libegl_exports->setVendorForDevice(dev, g_real_libegl_vendor ? g_real_libegl_vendor : vendor);
+    }
+    return EGL_TRUE;
+}
+
+static const __EGLapiExports g_proxy_egl_exports = {
+    proxy_threadInit,
+    proxy_getCurrentApi,
+    proxy_getCurrentVendor,
+    proxy_getCurrentContext,
+    proxy_getCurrentDisplay,
+    proxy_getCurrentSurface,
+    proxy_fetchDispatchEntry,
+    proxy_setEGLError,
+    proxy_setLastVendor,
+    proxy_getVendorFromDisplay,
+    proxy_getVendorFromDevice,
+    proxy_setVendorForDevice
+};
+
+static EGLBoolean init_mesa_egl_locked(uint32_t version, __EGLvendorInfo *vendor) {
+    if (g_mesa_initialized) return EGL_TRUE;
+
+    void *h = open_real_mesa_egl();
+    if (!h) return EGL_FALSE;
+
+    PFN_egl_Main real_main = (PFN_egl_Main)dlsym(h, "__egl_Main");
+    if (!real_main) return EGL_FALSE;
+
+    memset(&g_cached_imports, 0, sizeof(g_cached_imports));
+    if (!real_main(version, &g_proxy_egl_exports, vendor, &g_cached_imports)) {
+        return EGL_FALSE;
+    }
+
+    if (env_force_mode() != 0) {
+        g_mesa_getPlatformDisplay = g_cached_imports.getPlatformDisplay;
+        g_mesa_getProcAddress     = g_cached_imports.getProcAddress;
+
+        if (g_mesa_getProcAddress) {
+            g_real_querySurf  = (PFN_eglQuerySurface)g_mesa_getProcAddress("eglQuerySurface");
+            g_real_queryCtx   = (PFN_eglQueryContext)g_mesa_getProcAddress("eglQueryContext");
+            g_real_getCurSurf = (PFN_eglGetCurrentSurface)g_mesa_getProcAddress("eglGetCurrentSurface");
+            g_real_getCurCtx  = (PFN_eglGetCurrentContext)g_mesa_getProcAddress("eglGetCurrentContext");
+        }
+
+        g_cached_imports.getPlatformDisplay = wrap_getPlatformDisplay;
+        g_cached_imports.getProcAddress     = wrap_getProcAddress;
+    }
+
+    g_mesa_initialized = 1;
+    return EGL_TRUE;
+}
+
 __attribute__((visibility("default")))
 EGLBoolean __egl_Main(uint32_t version, const __EGLapiExports *exports,
                       __EGLvendorInfo *vendor, __EGLapiImports *imports) {
     pthread_once(&g_atfork_once, register_atfork_once);
     pthread_mutex_lock(&g_mtx);
 
-    void *h = open_real_mesa_egl();
-    if (!h) { pthread_mutex_unlock(&g_mtx); return EGL_FALSE; }
+    g_real_libegl_exports = exports;
+    g_real_libegl_vendor  = vendor;
 
-    PFN_egl_Main real_main = (PFN_egl_Main)dlsym(h, "__egl_Main");
-    if (!real_main) { pthread_mutex_unlock(&g_mtx); return EGL_FALSE; }
-
-    if (!real_main(version, exports, vendor, imports)) {
+    if (!init_mesa_egl_locked(version, vendor)) {
         pthread_mutex_unlock(&g_mtx);
         return EGL_FALSE;
     }
 
-    /* Instant kill switch: zero hooks installed when ENTROPIC_EGL_PRESENT=0 */
-    if (env_force_mode() == 0) {
-        pthread_mutex_unlock(&g_mtx);
-        return EGL_TRUE;
-    }
-
-    g_mesa_getPlatformDisplay = imports->getPlatformDisplay;
-    g_mesa_getProcAddress     = imports->getProcAddress;
-
-    if (g_mesa_getProcAddress) {
-        g_real_querySurf  = (PFN_eglQuerySurface)g_mesa_getProcAddress("eglQuerySurface");
-        g_real_queryCtx   = (PFN_eglQueryContext)g_mesa_getProcAddress("eglQueryContext");
-        g_real_getCurSurf = (PFN_eglGetCurrentSurface)g_mesa_getProcAddress("eglGetCurrentSurface");
-        g_real_getCurCtx  = (PFN_eglGetCurrentContext)g_mesa_getProcAddress("eglGetCurrentContext");
-    }
-
-    imports->getPlatformDisplay = wrap_getPlatformDisplay;
-    imports->getProcAddress     = wrap_getProcAddress;
+    *imports = g_cached_imports;
     pthread_mutex_unlock(&g_mtx);
     return EGL_TRUE;
+}
+
+/* Direct vendor acquisition for libGLX_entropic.so.0 (bypasses libEGL.so.1 to prevent libGLdispatch TLS collision) */
+__attribute__((visibility("default")))
+int entropic_egl_bridge_acquire(__EGLapiImports *out_imports) {
+    if (!out_imports) return 0;
+    pthread_once(&g_atfork_once, register_atfork_once);
+    pthread_mutex_lock(&g_mtx);
+
+    /* EGL vendor ABI v0.1 (0x00000001u) is accepted by all Mesa 19..27 libEGL_mesa builds */
+    if (!init_mesa_egl_locked(0x00000001u, g_real_libegl_vendor ? g_real_libegl_vendor : g_stub_vendor_tag)) {
+        pthread_mutex_unlock(&g_mtx);
+        return 0;
+    }
+
+    *out_imports = g_cached_imports;
+    pthread_mutex_unlock(&g_mtx);
+    return 1;
 }

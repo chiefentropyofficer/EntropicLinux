@@ -322,6 +322,12 @@ class ContainerSupervisor(private val context: Context) {
                 eglPresentSrc.outputStream().use { output -> input.copyTo(output) }
             }
         }
+        val glxBridgeSrc = File(nodeRuntime, "entropic-glx-bridge.c")
+        runCatching {
+            context.assets.open("scripts/entropic-glx-bridge.c").use { input ->
+                glxBridgeSrc.outputStream().use { output -> input.copyTo(output) }
+            }
+        }
         val codecClientSrc = File(nodeRuntime, "entropic-codec.c")
         runCatching {
             context.assets.open("scripts/entropic-codec.c").use { input ->
@@ -391,6 +397,7 @@ class ContainerSupervisor(private val context: Context) {
         )
         if (effectivePipe != GpuPipe.SOFTWARE && !config.displayDriver.isWayland) {
             env["QT_XCB_GL_INTEGRATION"] = "xcb_egl"
+            env["SDL_VIDEO_X11_FORCE_EGL"] = "1"
         }
 
         val pb = buildContainerProcess(
