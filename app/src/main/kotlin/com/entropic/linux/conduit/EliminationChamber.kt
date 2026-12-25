@@ -157,11 +157,15 @@ object EliminationChamberStore {
     fun blueprintFile(context: Context): File =
         File(EntropicContracts.conduitRepoDir(context), EntropicContracts.FILE_ELIMINATION_CHAMBER)
 
-    fun load(context: Context, distroId: String): EliminationChamberReport? {
+    fun load(context: Context, distroId: String, expectedHwSig: String? = null): EliminationChamberReport? {
         val f = distroFile(context, distroId)
         if (!f.isFile || f.length() < 16L) return null
         return runCatching {
-            EliminationChamberReport.fromJson(JSONObject(f.readText(Charsets.UTF_8)))
+            val rep = EliminationChamberReport.fromJson(JSONObject(f.readText(Charsets.UTF_8))) ?: return@runCatching null
+            if (!expectedHwSig.isNullOrBlank() && rep.hardwareSignature.isNotBlank() && rep.hardwareSignature != expectedHwSig) {
+                return@runCatching null
+            }
+            rep
         }.getOrNull()
     }
 
@@ -189,6 +193,9 @@ object EliminationChamberStore {
             val bpTmp = File(bp.parentFile, "${bp.name}.tmp")
             bpTmp.writeText(report.toJson().toString(2), Charsets.UTF_8)
             bpTmp.renameTo(bp)
+        }
+        if (ok) {
+            com.entropic.linux.runtime.EntropicUiCompanion.notifyProviderChanged(context)
         }
         ok
     }.getOrDefault(false)

@@ -100,6 +100,7 @@ typedef void *GLsync;
 #define GL_SYNC_GPU_COMMANDS_COMPLETE    0x9117u
 #define GL_SYNC_FLUSH_COMMANDS_BIT       0x00000001u
 #define GL_ALREADY_SIGNALED              0x911Au
+#define GL_TIMEOUT_EXPIRED               0x911Bu
 #define GL_CONDITION_SATISFIED           0x911Cu
 
 /* Verified against NVIDIA/libglvnd include/glvnd/libeglabi.h & src/EGL/libeglvendor.c */
@@ -195,7 +196,7 @@ typedef Bool     (*PFN_XShmPutImage)(Display *, Drawable, GC, XImage *, int, int
 #define MAX_SURFACES  64
 #define SHM_SLOTS     3
 #define PBO_CTX_SLOTS 4
-#define PBO_RING      2
+#define PBO_RING      3
 
 typedef struct {
     EGLContext ctx;
@@ -1024,7 +1025,7 @@ static void present_surface_before_swap(EGLDisplay edpy, EGLSurface surf,
     int allow_async = !(async_env && async_env[0] == '0');
     int stream_mode = (allow_async && ts->frame_seq >= 4ull && dt_ns <= 75000000ull &&
                        surf_w == ts->win_w && surf_h == ts->win_h &&
-                       (int64_t)rw * (int64_t)rh >= ((int64_t)surf_w * (int64_t)surf_h) / 4 &&
+                       (int64_t)rw * (int64_t)rh >= ((int64_t)surf_w * (int64_t)surf_h) / 16 &&
                        g_glFlush != NULL && g_glFenceSync != NULL &&
                        g_glClientWaitSync != NULL && g_glDeleteSync != NULL);
 
@@ -1049,80 +1050,120 @@ static void present_surface_before_swap(EGLDisplay edpy, EGLSurface surf,
         if (ps) {
             size_t full_bytes = (size_t)surf_w * (size_t)surf_h * 4u;
             int w_i = ps->write_idx % PBO_RING;
-            int r_i = (w_i + 1) % PBO_RING;
             if (ps->id[w_i] == 0) {
                 g_glGenBuffers(1, &ps->id[w_i]);
                 ps->bytes[w_i] = 0;
             }
             if (ps->id[w_i] != 0) {
                 if (stream_mode) {
-                    /* Async ping-pong: kick frame N readback into w_i while presenting finished N-1 from r_i */
-                    if (ps->fence[w_i]) {
-                        g_glClientWaitSync(ps->fence[w_i], GL_SYNC_FLUSH_COMMANDS_BIT, 100000000ull);
-                        g_glDeleteSync(ps->fence[w_i]);
-                        ps->fence[w_i] = NULL;
-                    }
-                    ps->pending[w_i] = 0;
-
-                    g_glBindBuffer(GL_PIXEL_PACK_BUFFER, ps->id[w_i]);
-                    if (ps->bytes[w_i] != full_bytes) {
-                        g_glBufferData(GL_PIXEL_PACK_BUFFER, (GLsizeiptr)full_bytes, NULL, GL_STREAM_READ);
-                        ps->bytes[w_i] = full_bytes;
-                    }
-                    g_glReadPixels(rx, ry_gl, rw, rh, read_fmt, GL_UNSIGNED_BYTE, (void *)0);
-                    ps->fence[w_i]   = g_glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
-                    if (ps->fence[w_i] != NULL) {
-                        g_glFlush();
-                        ps->pending[w_i] = 1;
-                        ps->rx[w_i]      = rx;
-                        ps->ry_x11[w_i]  = ry_x11;
-                        ps->rw[w_i]      = rw;
-                        ps->rh[w_i]      = rh;
-                        ps->rb_swap[w_i] = rb_swap;
-                        ps->surf_w[w_i]  = surf_w;
-                        ps->surf_h[w_i]  = surf_h;
-                        ps->write_idx    = r_i;
-                        pbo_handled      = 1;
-                    }
-
-                    if (ps->pending[r_i] && ps->id[r_i] != 0 &&
-                        ps->surf_w[r_i] == surf_w && ps->surf_h[r_i] == surf_h) {
-                        int fence_ready = 0;
-                        if (ps->fence[r_i]) {
-                            GLenum wr = g_glClientWaitSync(ps->fence[r_i], GL_SYNC_FLUSH_COMMANDS_BIT, 250000000ull);
-                            g_glDeleteSync(ps->fence[r_i]);
-                            ps->fence[r_i] = NULL;
+                    /* 1. Drain oldest ready frame first with zero-stall non-blocking fence poll */
+                    for (int step = 1; step < PBO_RING; step++) {
+                        int cand = (w_i + step) % PBO_RING;
+                        if (!ps->pending[cand] || ps->id[cand] == 0) continue;
+                        if (ps->surf_w[cand] != surf_w || ps->surf_h[cand] != surf_h) {
+                            if (ps->fence[cand]) {
+                                g_glDeleteSync(ps->fence[cand]);
+                                ps->fence[cand] = NULL;
+                            }
+                            ps->pending[cand] = 0;
+                            continue;
+                        }
+                        int ready = 1;
+                        if (ps->fence[cand]) {
+                            GLenum wr = g_glClientWaitSync(ps->fence[cand], 0, 0ull);
                             if (wr == GL_ALREADY_SIGNALED || wr == GL_CONDITION_SATISFIED) {
-                                fence_ready = 1;
+                                g_glDeleteSync(ps->fence[cand]);
+                                ps->fence[cand] = NULL;
+                                ready = 1;
+                            } else if (wr == GL_TIMEOUT_EXPIRED) {
+                                ready = 0;
+                            } else {
+                                g_glDeleteSync(ps->fence[cand]);
+                                ps->fence[cand] = NULL;
+                                ps->pending[cand] = 0;
+                                ready = 0;
                             }
                         }
-                        ps->pending[r_i] = 0;
-                        if (!fence_ready && g_glFinish) {
-                            g_glFinish();
-                            fence_ready = 1;
-                        }
-                        size_t r_tight = (size_t)ps->rw[r_i] * (size_t)ps->rh[r_i] * 4u;
-                        if (fence_ready && ps->bytes[r_i] >= r_tight && r_tight > 0u) {
-                            g_glBindBuffer(GL_PIXEL_PACK_BUFFER, ps->id[r_i]);
+                        if (!ready) continue;
+                        ps->pending[cand] = 0;
+                        size_t r_tight = (size_t)ps->rw[cand] * (size_t)ps->rh[cand] * 4u;
+                        if (ps->bytes[cand] >= r_tight && r_tight > 0u) {
+                            g_glBindBuffer(GL_PIXEL_PACK_BUFFER, ps->id[cand]);
                             const uint8_t *mapped = (const uint8_t *)g_glMapBufferRange(
                                 GL_PIXEL_PACK_BUFFER, 0, (GLsizeiptr)r_tight, GL_MAP_READ_BIT);
                             if (mapped) {
-                                out_rx     = ps->rx[r_i];
-                                out_ry_x11 = ps->ry_x11[r_i];
-                                out_rw     = ps->rw[r_i];
-                                out_rh     = ps->rh[r_i];
+                                out_rx     = ps->rx[cand];
+                                out_ry_x11 = ps->ry_x11[cand];
+                                out_rw     = ps->rw[cand];
+                                out_rh     = ps->rh[cand];
                                 yflip_copy_rect(dst_base, dst_stride, mapped,
-                                                out_rx, out_ry_x11, out_rw, out_rh, ps->rb_swap[r_i]);
+                                                out_rx, out_ry_x11, out_rw, out_rh, ps->rb_swap[cand]);
                                 g_glUnmapBuffer(GL_PIXEL_PACK_BUFFER);
                                 copied = 1;
+                                break;
                             }
                         }
-                    } else if (ps->pending[r_i]) {
-                        if (ps->fence[r_i]) {
-                            g_glDeleteSync(ps->fence[r_i]);
-                            ps->fence[r_i] = NULL;
+                    }
+
+                    /* 2. Reclaim w_i only if already finished (or within a short 8ms budget, never 250ms/glFinish) */
+                    int can_issue = 1;
+                    if (ps->pending[w_i] && ps->fence[w_i]) {
+                        GLenum wr = g_glClientWaitSync(ps->fence[w_i], GL_SYNC_FLUSH_COMMANDS_BIT, 8000000ull);
+                        if (wr == GL_ALREADY_SIGNALED || wr == GL_CONDITION_SATISFIED) {
+                            g_glDeleteSync(ps->fence[w_i]);
+                            ps->fence[w_i] = NULL;
+                            if (!copied && ps->surf_w[w_i] == surf_w && ps->surf_h[w_i] == surf_h) {
+                                size_t r_tight = (size_t)ps->rw[w_i] * (size_t)ps->rh[w_i] * 4u;
+                                if (ps->bytes[w_i] >= r_tight && r_tight > 0u) {
+                                    g_glBindBuffer(GL_PIXEL_PACK_BUFFER, ps->id[w_i]);
+                                    const uint8_t *mapped = (const uint8_t *)g_glMapBufferRange(
+                                        GL_PIXEL_PACK_BUFFER, 0, (GLsizeiptr)r_tight, GL_MAP_READ_BIT);
+                                    if (mapped) {
+                                        out_rx     = ps->rx[w_i];
+                                        out_ry_x11 = ps->ry_x11[w_i];
+                                        out_rw     = ps->rw[w_i];
+                                        out_rh     = ps->rh[w_i];
+                                        yflip_copy_rect(dst_base, dst_stride, mapped,
+                                                        out_rx, out_ry_x11, out_rw, out_rh, ps->rb_swap[w_i]);
+                                        g_glUnmapBuffer(GL_PIXEL_PACK_BUFFER);
+                                        copied = 1;
+                                    }
+                                }
+                            }
+                            ps->pending[w_i] = 0;
+                        } else if (wr == GL_TIMEOUT_EXPIRED) {
+                            /* GPU still draining 3 frames back; skip overwriting w_i to keep UI/app stall-free */
+                            can_issue = 0;
+                            pbo_handled = 1;
+                        } else {
+                            g_glDeleteSync(ps->fence[w_i]);
+                            ps->fence[w_i] = NULL;
+                            ps->pending[w_i] = 0;
                         }
-                        ps->pending[r_i] = 0;
+                    }
+
+                    /* 3. Issue frame N async readback into w_i without waiting on it */
+                    if (can_issue) {
+                        g_glBindBuffer(GL_PIXEL_PACK_BUFFER, ps->id[w_i]);
+                        if (ps->bytes[w_i] != full_bytes) {
+                            g_glBufferData(GL_PIXEL_PACK_BUFFER, (GLsizeiptr)full_bytes, NULL, GL_STREAM_READ);
+                            ps->bytes[w_i] = full_bytes;
+                        }
+                        g_glReadPixels(rx, ry_gl, rw, rh, read_fmt, GL_UNSIGNED_BYTE, (void *)0);
+                        ps->fence[w_i] = g_glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+                        if (ps->fence[w_i] != NULL) {
+                            g_glFlush();
+                            ps->pending[w_i] = 1;
+                            ps->rx[w_i]      = rx;
+                            ps->ry_x11[w_i]  = ry_x11;
+                            ps->rw[w_i]      = rw;
+                            ps->rh[w_i]      = rh;
+                            ps->rb_swap[w_i] = rb_swap;
+                            ps->surf_w[w_i]  = surf_w;
+                            ps->surf_h[w_i]  = surf_h;
+                            ps->write_idx    = (w_i + 1) % PBO_RING;
+                            pbo_handled      = 1;
+                        }
                     }
                 } else {
                     /* Idle / single-frame UI / resize / first 4 frames: zero-latency synchronous readback */

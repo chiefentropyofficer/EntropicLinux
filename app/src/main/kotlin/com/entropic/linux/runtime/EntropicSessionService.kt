@@ -799,7 +799,12 @@ class EntropicSessionService : Service() {
                 cfg = prefs.clearPipeDemotions(def.id, fingerprint, def.defaultDe)
             }
 
-            val chamber = com.entropic.linux.conduit.EliminationChamberStore.load(this@EntropicSessionService, def.id)
+            val chamberHwSig = com.entropic.linux.conduit.ConduitAdapterStore.computeHardwareSignature(caps)
+            val chamberFile = com.entropic.linux.conduit.EliminationChamberStore.distroFile(this@EntropicSessionService, def.id)
+            val chamber = com.entropic.linux.conduit.EliminationChamberStore.load(this@EntropicSessionService, def.id, expectedHwSig = chamberHwSig)
+            if (chamber == null && chamberFile.isFile && chamberFile.length() >= 16L) {
+                logLine("[CHAMBER:STALE] Skipped Elimination Chamber report for ${def.id} due to OS/hardware signature drift (hwSig=$chamberHwSig).")
+            }
             var resolvedDriver = if (cfg.displayDriver != com.entropic.linux.data.DisplayDriver.AUTO) {
                 cfg.displayDriver
             } else {
@@ -1703,6 +1708,7 @@ class EntropicSessionService : Service() {
         runCatching { File(rt, ".egl-present-build.lock").deleteTreeSafely() }
         runCatching { File(rt, ".glx-bridge-build.lock").deleteTreeSafely() }
         runCatching { File(rt, ".codec-build.lock").deleteTreeSafely() }
+        runCatching { File(rt, ".codec-shim-build.lock").deleteTreeSafely() }
         runCatching { File(rt, ".vk-vram-build.lock").deleteTreeSafely() }
         runCatching { File(shm, ".entropic_sysv_v2").delete() }
         runCatching { File(shm, ".entropic_sysv_v3").delete() }

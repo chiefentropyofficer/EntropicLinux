@@ -180,6 +180,7 @@ class ConduitCubeCompiler(
                     Thread.sleep(15_000L)
                     if (!probeDone.get()) {
                         runCatching { probeProc.destroyForcibly() }
+                        runCatching { probeProc.inputStream.close() }
                     }
                 } catch (_: InterruptedException) {
                     // Normal completion before timeout
@@ -325,6 +326,7 @@ class ConduitCubeCompiler(
                 Thread.sleep(25_500L)
                 if (!readyDone.get()) {
                     runCatching { proc.destroyForcibly() }
+                    runCatching { proc.inputStream.close() }
                 }
             } catch (_: InterruptedException) {
                 // Worker became ready before timeout
@@ -407,6 +409,7 @@ class ConduitCubeCompiler(
                     Thread.sleep(5_500L)
                     if (!stepDone.get()) {
                         runCatching { proc.destroyForcibly() }
+                        runCatching { proc.inputStream.close() }
                     }
                 } catch (_: InterruptedException) {
                     // Step returned cleanly before timeout

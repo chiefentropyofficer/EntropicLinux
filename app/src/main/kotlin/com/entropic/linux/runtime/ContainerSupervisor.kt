@@ -365,6 +365,12 @@ class ContainerSupervisor(private val context: Context) {
                 codecClientSrc.outputStream().use { output -> input.copyTo(output) }
             }
         }
+        val codecShimSrc = File(nodeRuntime, "entropic-codec-shim.c")
+        runCatching {
+            context.assets.open("scripts/entropic-codec-shim.c").use { input ->
+                codecShimSrc.outputStream().use { output -> input.copyTo(output) }
+            }
+        }
         val cubeBenchSrc = File(nodeRuntime, "entropic-cube-bench.c")
         runCatching {
             context.assets.open("scripts/entropic-cube-bench.c").use { input ->

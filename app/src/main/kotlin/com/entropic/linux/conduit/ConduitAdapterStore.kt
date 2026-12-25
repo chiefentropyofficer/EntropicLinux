@@ -269,7 +269,11 @@ object ConduitAdapterStore {
         }
         val tmp = File(primary.parentFile, "${primary.name}.tmp")
         tmp.writeText(adapter.toJson().toString(2), Charsets.UTF_8)
-        tmp.renameTo(primary)
+        val ok = tmp.renameTo(primary)
+        if (ok) {
+            com.entropic.linux.runtime.EntropicUiCompanion.notifyProviderChanged(context)
+        }
+        ok
     }.getOrDefault(false)
 
     fun rollbackToPrevious(context: Context, distroId: String): ResolvedConduitAdapter? {
@@ -279,10 +283,13 @@ object ConduitAdapterStore {
         val restored = runCatching {
             ResolvedConduitAdapter.fromJson(JSONObject(prev.readText(Charsets.UTF_8)))
         }.getOrNull() ?: return null
-        runCatching {
+        val ok = runCatching {
             val tmp = File(primary.parentFile, "${primary.name}.tmp")
             prev.copyTo(tmp, overwrite = true)
             tmp.renameTo(primary)
+        }.getOrDefault(false)
+        if (ok) {
+            com.entropic.linux.runtime.EntropicUiCompanion.notifyProviderChanged(context)
         }
         return restored
     }

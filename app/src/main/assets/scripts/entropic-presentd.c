@@ -61,8 +61,8 @@
 #define PKT_CURSOR_SHAPE    13u
 
 #define MAX_DAMAGE_TILES    8u
-#define MAX_IN_FLIGHT       2u
-#define ACK_WATCHDOG_NS     36000000ull /* 36 ms safety release if host surface backgrounded */
+#define MAX_IN_FLIGHT       3u
+#define ACK_WATCHDOG_NS     25000000ull /* 25 ms safety release if host surface backgrounded */
 
 #define IN_MOUSE_MOVE       1u
 #define IN_MOUSE_BUTTON     2u
@@ -1095,7 +1095,11 @@ int main(int argc, char **argv) {
                         publish_state_snapshot(hdr);
                     }
                     tiles_reset(&pending);
-                    last_emit_ns = t_now;
+                    if (last_emit_ns > 0ull && t_now >= last_emit_ns && (t_now - last_emit_ns) < (frame_interval_ns * 2ull)) {
+                        last_emit_ns += frame_interval_ns;
+                    } else {
+                        last_emit_ns = t_now;
+                    }
                 } else if (errno != EAGAIN && errno != EWOULDBLOCK) {
                     tlog("CLIENT_DROP on commit errno=%d(%s)", errno, strerror(errno));
                     close(client_fd);

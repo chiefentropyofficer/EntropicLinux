@@ -90,8 +90,8 @@ struct wl_dma_buf_sync {
 #define PKT_CURSOR_SHAPE    13u
 
 #define MAX_DAMAGE_TILES    8u
-#define MAX_IN_FLIGHT       2u
-#define ACK_WATCHDOG_NS     40000000ull
+#define MAX_IN_FLIGHT       3u
+#define ACK_WATCHDOG_NS     25000000ull
 
 #define IN_MOUSE_MOVE       1u
 #define IN_MOUSE_BUTTON     2u

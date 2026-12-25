@@ -194,8 +194,10 @@ if [ "$_ent_has_va" = "1" ]; then
     export LIBVA_DRIVER_NAME=termuxva
     export TERMUX_VA_BRIDGE=1
     export TERMUX_VA_SOCKET=/tmp/entropic/termux-va.sock
+    export GST_VAAPI_ALL_DRIVERS=1
+    export GST_PLUGIN_FEATURE_RANK="vah264dec:MAX,vahevcdec:MAX,vavp9dec:MAX,vah264enc:MAX,vahevcenc:MAX,vaapidecodebin:MAX"
 else
-    unset LIBVA_DRIVER_NAME TERMUX_VA_BRIDGE
+    unset LIBVA_DRIVER_NAME TERMUX_VA_BRIDGE GST_VAAPI_ALL_DRIVERS GST_PLUGIN_FEATURE_RANK
 fi
 
 export SDL_AUDIODRIVER=alsa
@@ -456,6 +458,23 @@ if [ "${ENTROPIC_DISPLAY_DRIVER:-}" = "wayland_dmabuf" ] || [ "${ENTROPIC_DISPLA
                 rmdir "/tmp/entropic/.codec-build.lock" 2>/dev/null || true
             fi
         fi
+        if [ -f /tmp/entropic/entropic-codec-shim.c ]; then
+            _WL_CSHIM_H="$(cksum /tmp/entropic/entropic-codec-shim.c | awk '{print $1"-"$2}')-${_WL_ABI}"
+            if [ ! -f /usr/local/lib/libentropic_codec.so ] || [ "$(cat /usr/local/share/entropic-codec-shim.ver 2>/dev/null || true)" != "$_WL_CSHIM_H" ]; then
+                entropic_lock_acquire "/tmp/entropic/.codec-shim-build.lock" 100
+                if [ ! -f /usr/local/lib/libentropic_codec.so ] || [ "$(cat /usr/local/share/entropic-codec-shim.ver 2>/dev/null || true)" != "$_WL_CSHIM_H" ]; then
+                    mkdir -p /usr/local/lib /usr/local/share
+                    env -u LD_LIBRARY_PATH -u LD_PRELOAD "$_WL_CC" -O2 -shared -fPIC /tmp/entropic/entropic-codec-shim.c \
+                        -o /usr/local/lib/libentropic_codec.so.tmp.$$ -ldl -pthread 2>/dev/null \
+                        && mv -f /usr/local/lib/libentropic_codec.so.tmp.$$ /usr/local/lib/libentropic_codec.so \
+                        && chmod 0755 /usr/local/lib/libentropic_codec.so \
+                        && printf '%s\n' "$_WL_CSHIM_H" > /usr/local/share/entropic-codec-shim.ver \
+                        || rm -f /usr/local/lib/libentropic_codec.so.tmp.$$ 2>/dev/null || true
+                fi
+                rmdir "/tmp/entropic/.codec-shim-build.lock" 2>/dev/null || true
+            fi
+        fi
+        [ -f /usr/local/lib/libentropic_codec.so ] && export ENTROPIC_CODEC_SHIM=/usr/local/lib/libentropic_codec.so
     fi
 
     if [ ! -x "$WL_COMP_BIN" ]; then
@@ -836,6 +855,132 @@ if [ -f "$CODEC_CLI_SRC" ]; then
     fi
 fi
 
+# Auto-compile App-Agnostic libavcodec VA-API interposer (/usr/local/lib/libentropic_codec.so)
+CODEC_SHIM_SRC="/tmp/entropic/entropic-codec-shim.c"
+CODEC_SHIM_SO="/usr/local/lib/libentropic_codec.so"
+CODEC_SHIM_VER="/usr/local/share/entropic-codec-shim.ver"
+if [ -f "$CODEC_SHIM_SRC" ]; then
+    CODEC_SCC=""
+    for _cc in gcc clang cc; do
+        if command -v "$_cc" >/dev/null 2>&1; then CODEC_SCC="$_cc"; break; fi
+    done
+    if [ -n "$CODEC_SCC" ]; then
+        CODEC_SHASH="$(cksum "$CODEC_SHIM_SRC" | awk '{print $1"-"$2}')-$(entropic_cc_abi_sig "$CODEC_SCC")"
+        if [ ! -f "$CODEC_SHIM_SO" ] || [ "$(cat "$CODEC_SHIM_VER" 2>/dev/null || true)" != "$CODEC_SHASH" ]; then
+            CSLOCK="/tmp/entropic/.codec-shim-build.lock"
+            entropic_lock_acquire "$CSLOCK" 100
+            if [ ! -f "$CODEC_SHIM_SO" ] || [ "$(cat "$CODEC_SHIM_VER" 2>/dev/null || true)" != "$CODEC_SHASH" ]; then
+                mkdir -p /usr/local/lib /usr/local/share
+                if env -u LD_LIBRARY_PATH -u LD_PRELOAD "$CODEC_SCC" -O2 -Wall -Wextra -shared -fPIC "$CODEC_SHIM_SRC" -o "${CODEC_SHIM_SO}.tmp.$$" -ldl -pthread 2>/tmp/entropic/codec-shim-build.log; then
+                    mv -f "${CODEC_SHIM_SO}.tmp.$$" "$CODEC_SHIM_SO"
+                    chmod 0755 "$CODEC_SHIM_SO"
+                    printf '%s\n' "$CODEC_SHASH" > "$CODEC_SHIM_VER"
+                    printf '[ENTROPIC:CODEC] Compiled %s cleanly (hash=%s)\n' "$CODEC_SHIM_SO" "$CODEC_SHASH"
+                else
+                    rm -f "${CODEC_SHIM_SO}.tmp.$$" 2>/dev/null || true
+                fi
+            fi
+            rmdir "$CSLOCK" 2>/dev/null || true
+        fi
+    fi
+fi
+if [ -f "$CODEC_SHIM_SO" ]; then
+    export ENTROPIC_CODEC_SHIM="$CODEC_SHIM_SO"
+    mkdir -p /usr/local/bin 2>/dev/null || true
+    cat << 'ECRUNEOF' > /usr/local/bin/entropic-codec-run 2>/dev/null || true
+#!/bin/sh
+if [ $# -eq 0 ]; then
+    printf 'Usage: entropic-codec-run <app> [args...]\n' >&2
+    exit 2
+fi
+_cs="/usr/local/lib/libentropic_codec.so"
+if [ "${ENTROPIC_CODEC_AUTO:-1}" != "0" ] && [ -f "$_cs" ]; then
+    case ":${LD_PRELOAD:-}:" in
+        *:"$_cs":*) ;;
+        *) LD_PRELOAD="${_cs}${LD_PRELOAD:+:${LD_PRELOAD}}" ; export LD_PRELOAD ;;
+    esac
+fi
+exec "$@"
+ECRUNEOF
+    chmod 0755 /usr/local/bin/entropic-codec-run 2>/dev/null || true
+fi
+
+# Install transparent POSIX sh wrapper at /usr/local/bin/ffmpeg (preserving real /usr/bin/ffmpeg)
+if [ -x /usr/bin/ffmpeg ]; then
+    if [ ! -e /usr/local/bin/ffmpeg ] || grep -qs '^# ENTROPIC_FFMPEG_WRAPPER$' /usr/local/bin/ffmpeg 2>/dev/null; then
+        mkdir -p /usr/local/bin 2>/dev/null || true
+        cat << 'EFFMPEGEOF' > /usr/local/bin/ffmpeg 2>/dev/null || true
+#!/bin/sh
+# ENTROPIC_FFMPEG_WRAPPER
+REAL_FFMPEG="/usr/bin/ffmpeg"
+[ -x "$REAL_FFMPEG" ] || { printf 'entropic-ffmpeg: missing %s\n' "$REAL_FFMPEG" >&2; exit 127; }
+
+if [ "${ENTROPIC_FFMPEG_NO_HW:-0}" = "1" ] || [ "${ENTROPIC_CODEC_AUTO:-1}" = "0" ] || [ ! -S /tmp/entropic/termux-va.sock ] || [ ! -r /tmp/entropic/codecs.json ]; then
+    exec "$REAL_FFMPEG" "$@"
+fi
+
+_skip=0
+_has_input=0
+_prev_i=0
+for _arg in "$@"; do
+    if [ "$_prev_i" = "1" ]; then
+        _prev_i=0
+        case "$_arg" in
+            -|pipe:*|/dev/fd/*)
+                _skip=1
+                break
+                ;;
+        esac
+    fi
+    case "$_arg" in
+        -hwaccel|-hwaccel_device|-vaapi_device|-init_hw_device|-filter_hw_device|-filter_complex|-vf|-lavfi|-version|-codecs|-encoders|-decoders|-formats|-filters|-h|-help|--help|-L|-buildconf)
+            _skip=1
+            break
+            ;;
+        -i)
+            _has_input=1
+            _prev_i=1
+            ;;
+    esac
+done
+
+if [ "$_skip" = "1" ] || [ "$_has_input" = "0" ]; then
+    exec "$REAL_FFMPEG" "$@"
+fi
+
+_hw_dec_ok=0
+if awk '
+    BEGIN { in_obj=0; hw=0; enc=-1; v=0; found=0 }
+    /\{/ { in_obj=1; hw=0; enc=-1; v=0 }
+    in_obj && /"hardware"[[:space:]]*:[[:space:]]*true/ { hw=1 }
+    in_obj && /"encoder"[[:space:]]*:[[:space:]]*false/ { enc=0 }
+    in_obj && /"encoder"[[:space:]]*:[[:space:]]*true/ { enc=1 }
+    in_obj && (/video\/avc/ || /video\\\/avc/ || /video\/hevc/ || /video\\\/hevc/ || /video\/x-vnd\.on2\.vp9/ || /video\\\/x-vnd\.on2\.vp9/) { v=1 }
+    /\}/ { if (in_obj && hw && enc == 0 && v) found=1; in_obj=0 }
+    END { exit (found ? 0 : 1) }
+' /tmp/entropic/codecs.json 2>/dev/null; then
+    _hw_dec_ok=1
+fi
+
+if [ "$_hw_dec_ok" != "1" ]; then
+    exec "$REAL_FFMPEG" "$@"
+fi
+
+if [ -e /dev/dri/renderD128 ]; then
+    "$REAL_FFMPEG" -hwaccel vaapi -hwaccel_device /dev/dri/renderD128 "$@"
+else
+    "$REAL_FFMPEG" -hwaccel vaapi "$@"
+fi
+_rc=$?
+if [ "$_rc" -ne 0 ]; then
+    exec "$REAL_FFMPEG" "$@"
+fi
+exit 0
+EFFMPEGEOF
+        chmod 0755 /usr/local/bin/ffmpeg 2>/dev/null || true
+    fi
+fi
+
 # Auto-seed Kdenlive Android Hardware VA-API export presets for both user & root (non-destructive)
 for _khome in "${HOME}" /root; do
     [ -d "$_khome" ] || continue
@@ -1170,7 +1315,7 @@ rm -f "/tmp/.X${DISP_NUM}-lock" "/tmp/.X11-unix/X${DISP_NUM}" \
       /tmp/entropic/session.pids /tmp/entropic/shutdown.flag \
       /dev/shm/.entropic_sysv_v2 /dev/shm/.entropic_sysv_v3 /dev/shm/entropic_seg_* 2>/dev/null || true
 rmdir /tmp/entropic/.presentd-build.lock /tmp/entropic/.wl-presentd-build.lock /tmp/entropic/.shm-build.lock /tmp/entropic/.v4l2-build.lock \
-      /tmp/entropic/.egl-present-build.lock /tmp/entropic/.glx-bridge-build.lock /tmp/entropic/.codec-build.lock /tmp/entropic/.vk-vram-build.lock 2>/dev/null || true
+      /tmp/entropic/.egl-present-build.lock /tmp/entropic/.glx-bridge-build.lock /tmp/entropic/.codec-build.lock /tmp/entropic/.codec-shim-build.lock /tmp/entropic/.vk-vram-build.lock 2>/dev/null || true
 
 FB_DIR="/dev/shm"
 if [ ! -d "$FB_DIR" ] || [ ! -w "$FB_DIR" ]; then
