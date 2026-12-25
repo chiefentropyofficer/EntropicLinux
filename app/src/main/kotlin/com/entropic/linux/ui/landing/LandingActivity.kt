@@ -36,6 +36,7 @@ import com.entropic.linux.conduit.ConduitAdapterStore
 import com.entropic.linux.conduit.ConduitCubeCompiler
 import com.entropic.linux.data.DistroCatalog
 import com.entropic.linux.data.DistroDefinition
+import com.entropic.linux.data.GuiTier
 import com.entropic.linux.data.LaunchMode
 import com.entropic.linux.data.PrefsStore
 import com.entropic.linux.deploy.AliasManager
@@ -258,26 +259,30 @@ class LandingActivity : AppCompatActivity() {
     private fun buildShell() {
         rootLayout = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setBackgroundColor(Color.parseColor("#080C12"))
+            setBackgroundColor(Color.parseColor("#070B11"))
         }
 
+        // Slim Desktop OS Top Status Bar (feels like a workstation hypervisor, never a mobile header)
         val header = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(20), dp(14), dp(20), dp(10))
+            setBackgroundColor(Color.parseColor("#0C121B"))
+            setPadding(dp(20), dp(10), dp(20), dp(10))
         }
-        val titleCol = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-        }
-        titleCol.addView(TextView(this).apply {
-            text = "ENTROPIC LINUX"
-            textSize = 18f
-            setTypeface(null, Typeface.BOLD)
+        header.addView(TextView(this).apply {
+            text = "ENTROPIC WORKSTATION"
+            textSize = 13f
+            typeface = Typeface.MONOSPACE
+            setTypeface(Typeface.MONOSPACE, Typeface.BOLD)
+            letterSpacing = 0.08f
             setTextColor(Color.parseColor("#F8FAFC"))
         })
+        header.addView(View(this).apply {
+            layoutParams = LinearLayout.LayoutParams(0, 1, 1f)
+        })
         tvTelemetry = TextView(this).apply {
-            textSize = 12f
+            textSize = 11.5f
+            typeface = Typeface.MONOSPACE
             setTextColor(Color.parseColor("#00E5FF"))
             setOnClickListener {
                 if (isPhantomCapUnlocked()) {
@@ -301,47 +306,44 @@ class LandingActivity : AppCompatActivity() {
                 }
             }
         }
-        titleCol.addView(tvTelemetry)
-        header.addView(titleCol)
-
-        // Temporary Review Dump pill for final pre-release check (stripped in final build)
-        header.addView(TextView(this).apply {
-            text = "Review Dump"
-            textSize = 11f
-            setTypeface(null, Typeface.BOLD)
-            setTextColor(Color.parseColor("#94A3B8"))
-            background = cardDrawable("#121A26", "#24354D", 14)
-            setPadding(dp(10), dp(6), dp(10), dp(6))
-            setOnClickListener { exportReviewDump() }
-        })
+        header.addView(tvTelemetry)
         rootLayout.addView(header)
+        rootLayout.addView(View(this).apply {
+            setBackgroundColor(Color.parseColor("#1B2838"))
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(1))
+        })
 
         sessionBarHost = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(20), 0, dp(20), dp(6))
+            gravity = Gravity.CENTER_HORIZONTAL
         }
-        rootLayout.addView(sessionBarHost)
 
         bodyHost = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
-            setPadding(dp(20), dp(8), dp(20), dp(24))
+        }
+        val stageWrapper = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            addView(sessionBarHost, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+            addView(bodyHost, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
         }
         val scroll = ScrollView(this).apply {
             isFillViewport = true
-            addView(bodyHost)
+            addView(stageWrapper)
         }
         rootLayout.addView(scroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
 
-        // Pin utility navigation tabs OUTSIDE ScrollView so all 4 tabs are ALWAYS visible in Portrait & Landscape
+        // Floating Desktop Taskbar Dock centered at bottom (breathing room on casting/external monitors)
         rootLayout.addView(View(this).apply {
-            setBackgroundColor(Color.parseColor("#1E293B"))
+            setBackgroundColor(Color.parseColor("#182434"))
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(1))
         })
         utilityBarHost = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setBackgroundColor(Color.parseColor("#0B1018"))
-            setPadding(dp(12), dp(8), dp(12), dp(8))
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            setBackgroundColor(Color.parseColor("#0A0F17"))
+            setPadding(dp(16), dp(8), dp(16), dp(8))
             addView(buildFlatUtilityBar())
         }
         rootLayout.addView(utilityBarHost, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
@@ -352,6 +354,18 @@ class LandingActivity : AppCompatActivity() {
             insets
         }
         setContentView(rootLayout)
+    }
+
+    private fun applyDesktopStagePadding() {
+        val screenDp = resources.configuration.screenWidthDp
+        val desktopWide = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE || screenDp >= 600
+        val maxMeasureDp = 1080
+        val extraSideDp = ((screenDp - maxMeasureDp) / 2).coerceAtLeast(0)
+        val padH = dp((if (desktopWide) 32 else 18) + extraSideDp)
+        sessionBarHost.setPadding(padH, dp(if (desktopWide) 18 else 12), padH, dp(4))
+        bodyHost.setPadding(padH, dp(if (desktopWide) 12 else 8), padH, dp(28))
+        utilityBarHost.removeAllViews()
+        utilityBarHost.addView(buildFlatUtilityBar())
     }
 
     private data class LiveHydrantInfo(
@@ -432,9 +446,11 @@ class LandingActivity : AppCompatActivity() {
             phase == EntropicSessionService.PHASE_STOPPING -> "Stopping"
             else -> "Running"
         }
-        val capTag = if (isPhantomCapUnlocked()) "Cap:96" else "Cap:24 (Tap)"
-        tvTelemetry.text = "$stateWord • $gpuTag • $capTag • ${readTempC()}"
+        val capTag = if (isPhantomCapUnlocked()) "Cap:96" else "Cap:24"
+        val natProf = hardwareProbe.queryNativeDisplayProfile()
+        tvTelemetry.text = "$stateWord • $gpuTag • ${natProf.safeWidth}×${natProf.safeHeight} • $capTag • ${readTempC()}"
 
+        applyDesktopStagePadding()
         renderLiveSessionBar(liveHydrants)
 
         bodyHost.removeAllViews()
@@ -458,30 +474,77 @@ class LandingActivity : AppCompatActivity() {
 
     private fun renderLiveSessionBar(liveHydrants: List<LiveHydrantInfo>) {
         sessionBarHost.removeAllViews()
-        if (liveHydrants.size < 2) return
+        if (liveHydrants.isEmpty()) return
 
-        val bar = LinearLayout(this).apply {
+        val primary = liveHydrants.firstOrNull { it.attached && it.phase != EntropicSessionService.PHASE_PAUSED }
+            ?: liveHydrants.first()
+        val isPaused = primary.phase == EntropicSessionService.PHASE_PAUSED
+        val def = catalog.findById(primary.distroId)
+        val cfg = def?.let { prefs.getDistroConfig(it.id, it.defaultDe) }
+
+        // Desktop Casting / Active Session Viewport Card
+        val card = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            background = cardDrawable("#111720", "#233042", 8)
-            setPadding(dp(12), dp(7), dp(10), dp(7))
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+            background = cardDrawable("#101824", if (isPaused) "#F59E0B" else "#00E5FF", 10)
+            setPadding(dp(16), dp(12), dp(14), dp(12))
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = dp(8)
+            }
         }
+        val infoCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        val resTag = if (cfg != null) "${cfg.displayWidth}×${cfg.displayHeight}" else ""
+        val badge = if (isPaused) "SUSPENDED DESKTOP" else "LIVE DESKTOP VIEWPORT"
+        infoCol.addView(TextView(this).apply {
+            text = "$badge  •  ${primary.distroName} (${primary.display})"
+            textSize = 12.5f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Color.parseColor(if (isPaused) "#F59E0B" else "#00E5FF"))
+        })
         val totalPids = liveHydrants.sumOf { it.pidCount }
         val totalMb = liveHydrants.sumOf { it.rssMb }
-        val statsText = if (totalPids > 0) " • ${totalPids}p / ${totalMb}MB" else ""
-        bar.addView(TextView(this).apply {
-            text = "${liveHydrants.size} LIVE NODES$statsText"
+        val statsPart = if (totalPids > 0) " • ${totalPids} procs / ${totalMb} MB" else ""
+        val rendPart = primary.renderer.takeIf { it.isNotBlank() }?.let { " • ${it.take(36)}" }.orEmpty()
+        infoCol.addView(TextView(this).apply {
+            text = "$resTag$rendPart$statsPart" + if (liveHydrants.size > 1) " • ${liveHydrants.size} nodes active" else ""
             textSize = 11f
-            setTypeface(Typeface.MONOSPACE, Typeface.BOLD)
-            setTextColor(Color.parseColor("#8B9BB0"))
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            typeface = Typeface.MONOSPACE
+            setTextColor(Color.parseColor("#94A3B8"))
+            setPadding(0, dp(3), 0, 0)
         })
-        bar.addView(miniBtn("Stop All", "#2A1218", "#EF4444") {
-            startService(Intent(this, EntropicSessionService::class.java).apply {
-                action = EntropicContracts.ACTION_SHUTDOWN_ALL
+        card.addView(infoCol)
+
+        if (def != null) {
+            card.addView(miniBtn(if (isPaused) "Resume" else "Open Display", "#00E5FF", "#071018") {
+                launchDistroDirect(def)
             })
-            Toast.makeText(this, "Stopping all Linux nodes safely...", Toast.LENGTH_SHORT).show()
+        }
+        if (!isPaused) {
+            card.addView(miniBtn("Suspend", "#182436", "#F59E0B") {
+                startService(Intent(this, EntropicSessionService::class.java).apply {
+                    action = EntropicContracts.ACTION_SUSPEND_NODE
+                    putExtra(EntropicContracts.EXTRA_DISTRO_ID, primary.distroId)
+                    putExtra(EntropicSessionService.EXTRA_EXPLICIT_SUSPEND, true)
+                })
+                lifecycleScope.launch(Dispatchers.IO) {
+                    kotlinx.coroutines.delay(450L)
+                    DistroStateHub.refreshNow(this@LandingActivity)
+                }
+            })
+        }
+        card.addView(miniBtn(if (liveHydrants.size > 1) "Stop All" else "Stop", "#2A1218", "#EF4444") {
+            startService(Intent(this, EntropicSessionService::class.java).apply {
+                if (liveHydrants.size > 1) {
+                    action = EntropicContracts.ACTION_SHUTDOWN_ALL
+                } else {
+                    action = EntropicContracts.ACTION_GRACEFUL_SHUTDOWN
+                    putExtra(EntropicContracts.EXTRA_DISTRO_ID, primary.distroId)
+                }
+            })
+            Toast.makeText(this, "Stopping desktop session safely...", Toast.LENGTH_SHORT).show()
             lifecycleScope.launch(Dispatchers.IO) {
                 kotlinx.coroutines.delay(450L)
                 DistroStateHub.refreshNow(this@LandingActivity)
@@ -489,7 +552,7 @@ class LandingActivity : AppCompatActivity() {
                 DistroStateHub.refreshNow(this@LandingActivity)
             }
         })
-        sessionBarHost.addView(bar)
+        sessionBarHost.addView(card)
     }
 
     private fun buildInstalledDistrosSection(liveHydrants: List<LiveHydrantInfo>): LinearLayout {
@@ -555,7 +618,12 @@ class LandingActivity : AppCompatActivity() {
         }
 
         val hydrantMap = liveHydrants.associateBy { it.distroId }
-        val cols = if (resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE) 3 else 2
+        val screenDp = resources.configuration.screenWidthDp
+        val cols = when {
+            screenDp >= 1060 -> 4
+            resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE || screenDp >= 640 -> 3
+            else -> 2
+        }
         var i = 0
         while (i < installed.size) {
             val row = LinearLayout(this).apply {
@@ -625,21 +693,27 @@ class LandingActivity : AppCompatActivity() {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
             })
         }
+        if (def.supportsFatGui) {
+            if (cfg.guiTier == GuiTier.FAT) {
+                items += "Rebuild / Apply Full Fat GUI" to {
+                    openApplyGuiTierInConsole(def.id, "fat")
+                }
+                items += "Switch to Thin GUI (Fast Floor)" to {
+                    openApplyGuiTierInConsole(def.id, "thin")
+                }
+            } else {
+                items += "Switch to Fat GUI (Full Native Desktop)" to {
+                    openApplyGuiTierInConsole(def.id, "fat")
+                }
+            }
+        }
         items += "Build Hardware Adapter (Quick)" to {
             openAdapterBuilderInConsole(def.id, "quick")
         }
         items += "Advanced Adapter Workbench" to {
             openAdapterBuilderInConsole(def.id, "advanced")
         }
-        items += "Render Forensics (GPU/Kdenlive)" to {
-            prefs.updateGlobalSettings { it.copy(activeDistroId = def.id) }
-            startActivity(Intent(this, ConsoleActivity::class.java).apply {
-                putExtra(EntropicContracts.EXTRA_DISTRO_ID, def.id)
-                putExtra(EntropicContracts.EXTRA_START_TAB, "SHELL")
-                putExtra(ConsoleActivity.EXTRA_RUN_FORENSICS_DISTRO, def.id)
-            })
-        }
-        items += "Open in Shell" to {
+        items += "Open in Terminal" to {
             prefs.updateGlobalSettings { it.copy(activeDistroId = def.id) }
             openConsole("SHELL")
         }
@@ -713,17 +787,18 @@ class LandingActivity : AppCompatActivity() {
             maxLines = 1
         })
         val savedAdapter = ConduitAdapterStore.loadPrimary(this, def.id)
+        val guiLabel = cfg.guiTier.wireValue.uppercase()
         val metaText = when {
             isUninstalling -> "UNINSTALLING…"
             hydrant != null && hydrant.pidCount > 0 ->
-                "${if (isRunning) "ACT" else "SUS"} ${hydrant.display} • ${hydrant.pidCount}p/${hydrant.rssMb}M"
-            isRunning -> "ACTIVE ${hydrant?.display.orEmpty()}"
+                "${if (isRunning) "LIVE" else "SUSP"} ${hydrant.display} • ${hydrant.pidCount}p/${hydrant.rssMb}M"
+            isRunning -> "LIVE ${hydrant?.display.orEmpty()} • $guiLabel"
             isPaused -> "SUSPENDED ${hydrant?.display.orEmpty()}"
             savedAdapter != null -> {
                 val gbTag = if (savedAdapter.gloveboxEntries.isNotEmpty() || savedAdapter.gloveboxGlobalMask != 0) " ⛨" else ""
-                "CUBE ${savedAdapter.scorecard.percentage}%$gbTag • ${cfg.deFlavor.wireValue.uppercase()}"
+                "CUBE ${savedAdapter.scorecard.percentage}%$gbTag • $guiLabel • ${cfg.displayWidth}×${cfg.displayHeight}"
             }
-            else -> "NO ADAPTER • ${cfg.deFlavor.wireValue.uppercase()}"
+            else -> "$guiLabel • ${cfg.deFlavor.wireValue.uppercase()} • ${cfg.displayWidth}×${cfg.displayHeight}"
         }
         titleCol.addView(TextView(this).apply {
             text = metaText
@@ -748,20 +823,12 @@ class LandingActivity : AppCompatActivity() {
         })
         content.addView(topRow)
 
-        val actions = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.END
-            setPadding(0, dp(8), 0, 0)
-        }
-        actions.addView(miniBtn("Forensics", "#10222E", "#00E5FF") {
-            prefs.updateGlobalSettings { it.copy(activeDistroId = def.id) }
-            startActivity(Intent(this, ConsoleActivity::class.java).apply {
-                putExtra(EntropicContracts.EXTRA_DISTRO_ID, def.id)
-                putExtra(EntropicContracts.EXTRA_START_TAB, "SHELL")
-                putExtra(ConsoleActivity.EXTRA_RUN_FORENSICS_DISTRO, def.id)
-            })
-        })
         if (hydrant != null && !isUninstalling) {
+            val actions = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.END
+                setPadding(0, dp(8), 0, 0)
+            }
             if (isRunning) {
                 actions.addView(miniBtn("Suspend", "#18212E", "#F59E0B") {
                     startService(Intent(this, EntropicSessionService::class.java).apply {
@@ -788,36 +855,42 @@ class LandingActivity : AppCompatActivity() {
                     DistroStateHub.refreshNow(this@LandingActivity)
                 }
             })
+            content.addView(actions)
         }
-        content.addView(actions)
 
         outer.addView(content)
         return outer
     }
 
     private fun buildFlatUtilityBar(): LinearLayout {
+        val screenDp = resources.configuration.screenWidthDp
+        val wideDock = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE || screenDp >= 600
         val bar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            background = cardDrawable("#111720", "#233042", 8)
-            setPadding(dp(4), dp(4), dp(4), dp(4))
+            background = cardDrawable("#111824", "#24354C", 10)
+            setPadding(dp(6), dp(5), dp(6), dp(5))
+            layoutParams = LinearLayout.LayoutParams(
+                if (wideDock) dp(520) else ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
         }
         val tabs = listOf(
             "Systems" to "DISTROS",
-            "Shell" to "SHELL",
+            "Terminal" to "SHELL",
             "Health" to "HARDWARE",
             "Settings" to "SETTINGS"
         )
         tabs.forEachIndexed { idx, (title, target) ->
             bar.addView(TextView(this).apply {
                 text = title
-                textSize = 12.5f
+                textSize = 12f
                 setTypeface(null, Typeface.BOLD)
-                setTextColor(Color.parseColor("#F1F5F9"))
+                setTextColor(Color.parseColor("#E2E8F0"))
                 gravity = Gravity.CENTER
-                background = cardDrawable("#18212E", "#233042", 6)
-                setPadding(dp(6), dp(10), dp(6), dp(10))
+                background = cardDrawable("#182231", "#25364C", 7)
+                setPadding(dp(8), dp(9), dp(8), dp(9))
                 layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
-                    if (idx < tabs.lastIndex) marginEnd = dp(4)
+                    if (idx < tabs.lastIndex) marginEnd = dp(6)
                 }
                 setOnClickListener { openConsole(target) }
             })
@@ -953,86 +1026,21 @@ class LandingActivity : AppCompatActivity() {
         })
     }
 
+    private fun openApplyGuiTierInConsole(distroId: String, tierWire: String) {
+        prefs.updateGlobalSettings { it.copy(activeDistroId = distroId) }
+        startActivity(Intent(this, ConsoleActivity::class.java).apply {
+            putExtra(EntropicContracts.EXTRA_DISTRO_ID, distroId)
+            putExtra(EntropicContracts.EXTRA_START_TAB, "SHELL")
+            putExtra(ConsoleActivity.EXTRA_APPLY_GUI_TIER, tierWire)
+            addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP)
+        })
+    }
+
     private fun openConsole(startTab: String) {
         startActivity(Intent(this, ConsoleActivity::class.java).apply {
             putExtra(EntropicContracts.EXTRA_START_TAB, startTab)
             addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP)
         })
-    }
-
-    private fun exportReviewDump() {
-        val out = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "entropic-final-review.txt")
-        val g = prefs.getGlobalSettings()
-        val inter = InteractionStore.load(this)
-        val sessionLog = File(EntropicContracts.logsDir(this), EntropicContracts.FILE_SESSION_LOG)
-        val globalRtDir = EntropicContracts.entropicRuntimeDir(this)
-        val nodesFile = File(globalRtDir, EntropicContracts.FILE_NODES_STATE)
-        val targetDistro = readActiveSessionJson()?.optString("distro_id")?.takeIf { it.isNotBlank() }
-            ?: g.activeDistroId
-        val hydrantRtDir = EntropicContracts.nodeRuntimeDir(this, targetDistro)
-        val rtDir = if (hydrantRtDir.listFiles()?.isNotEmpty() == true) hydrantRtDir else globalRtDir
-        val hydrantShmDir = EntropicContracts.nodeShmDir(this, targetDistro)
-        val shmDir = if (hydrantShmDir.exists()) hydrantShmDir else File(filesDir, "runtime_shm")
-        val hwcTrace = File(rtDir, "hwc-trace.log")
-        val presentdLog = File(rtDir, "presentd.log")
-        val xvfbLog = File(rtDir, "xvfb.log")
-        val desktopLog = File(rtDir, "desktop.log")
-        val dbusLog = File(rtDir, "dbus.log")
-        val wmRescueLog = File(rtDir, "wm-rescue.log")
-        val panelRescueLog = File(rtDir, "panel-rescue.log")
-        val text = buildString {
-            appendLine("=== ENTROPIC LINUX — PRE-FINAL REVIEW DUMP ===")
-            appendLine("OnboardingComplete=${g.onboardingComplete} | SaveLogs=${g.saveLogsEnabled} | LogPath=${g.logFolderPath}")
-            appendLine("Hardware=${g.hardwareBaselineSummary}")
-            appendLine("Interaction=${inter.touchMode.wire} speed=${inter.trackpadSensitivity} 4f=${inter.fourFingerKeyboard} cam=${inter.cameraLens}")
-            appendLine("SessionLive=${EntropicContracts.isSessionLive(this@LandingActivity)} | SessionProc=${EntropicContracts.isSessionProcessRunning(this@LandingActivity)} | DisplayRunning=${EntropicContracts.isDisplayProcessRunning(this@LandingActivity)} | Phase=${EntropicContracts.readSessionPhase(this@LandingActivity)}")
-            appendLine("ActiveHydrant=$targetDistro (${EntropicContracts.nodeDisplayString(targetDistro)})")
-            if (nodesFile.isFile) {
-                appendLine("--- Live Hydrants (nodes_state.json) ---")
-                runCatching { appendLine(nodesFile.readText().trim()) }
-            }
-            appendLine("--- Hydrant Runtime Dir (${rtDir.absolutePath}) ---")
-            rtDir.listFiles()?.sortedBy { it.name }?.forEach { f ->
-                appendLine("  ${f.name} (${f.length()}B)")
-            } ?: appendLine("  (empty)")
-            appendLine("--- Hydrant SHM Dir (${shmDir.absolutePath}) ---")
-            shmDir.listFiles()?.sortedBy { it.name }?.forEach { f ->
-                appendLine("  ${f.name} (${f.length()}B)")
-            } ?: appendLine("  (empty)")
-            appendLine("--- HWC Trace (hwc-trace.log) ---")
-            if (hwcTrace.isFile) runCatching { hwcTrace.readLines().takeLast(50).forEach { appendLine(it) } } else appendLine("(none)")
-            appendLine("--- Presentd Log (presentd.log) ---")
-            if (presentdLog.isFile) runCatching { presentdLog.readLines().takeLast(45).forEach { appendLine(it) } } else appendLine("(none)")
-            appendLine("--- Xvfb Log (xvfb.log) ---")
-            if (xvfbLog.isFile) runCatching { xvfbLog.readLines().takeLast(30).forEach { appendLine(it) } } else appendLine("(none)")
-            appendLine("--- Desktop Log (desktop.log) ---")
-            if (desktopLog.isFile) runCatching { desktopLog.readLines().takeLast(45).forEach { appendLine(it) } } else appendLine("(none)")
-            if (dbusLog.isFile && dbusLog.length() > 0L) {
-                appendLine("--- D-Bus Log (dbus.log) ---")
-                runCatching { dbusLog.readLines().takeLast(20).forEach { appendLine(it) } }
-            }
-            if (wmRescueLog.isFile && wmRescueLog.length() > 0L) {
-                appendLine("--- WM Rescue Log ---")
-                runCatching { wmRescueLog.readLines().takeLast(20).forEach { appendLine(it) } }
-            }
-            if (panelRescueLog.isFile && panelRescueLog.length() > 0L) {
-                appendLine("--- Panel Rescue Log ---")
-                runCatching { panelRescueLog.readLines().takeLast(20).forEach { appendLine(it) } }
-            }
-            val cajaRescueLog = File(rtDir, "caja-rescue.log")
-            if (cajaRescueLog.isFile && cajaRescueLog.length() > 0L) {
-                appendLine("--- Caja Rescue Log ---")
-                runCatching { cajaRescueLog.readLines().takeLast(20).forEach { appendLine(it) } }
-            }
-            appendLine("--- Session Log Tail ---")
-            if (sessionLog.isFile) sessionLog.readLines().takeLast(80).forEach { appendLine(it) } else appendLine("(none)")
-        }
-        runCatching {
-            out.writeText(text)
-            Toast.makeText(this, "Saved Downloads/entropic-final-review.txt", Toast.LENGTH_LONG).show()
-        }.onFailure {
-            Toast.makeText(this, "Dump failed: ${it.message}", Toast.LENGTH_LONG).show()
-        }
     }
 
     private fun readActiveSessionJson(): JSONObject? {

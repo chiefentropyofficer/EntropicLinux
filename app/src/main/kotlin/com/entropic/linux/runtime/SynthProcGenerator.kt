@@ -113,9 +113,20 @@ class SynthProcGenerator(private val context: Context) {
         val isLowSpec2D = effectivePipe == GpuPipe.SOFTWARE && !config.forceNativeResOnSoftware
         val baseW = if (isLowSpec2D) 1280 else config.displayWidth
         val baseH = if (isLowSpec2D) 720 else config.displayHeight
-        val dpi = if (isLowSpec2D) 96 else config.displayDpi
-        val hi = maxOf(baseW, baseH)
-        val lo = minOf(baseW, baseH)
+        val dpi = (if (isLowSpec2D) 96 else config.displayDpi).coerceIn(96, 168)
+        val rawHi = maxOf(baseW, baseH).coerceAtLeast(640)
+        val rawLo = minOf(baseW, baseH).coerceAtLeast(480)
+        // Enforce aspect-preserving HWC single-SSPP ceiling (2560px long edge) + 8px SIMD/Xvfb alignment
+        // so native phone panels (e.g. 2664x1200 -> 2560x1152, 2340x1080 -> 2336x1080) always launch cleanly.
+        val maxLong = 2560
+        val (cappedHi, cappedLo) = if (rawHi > maxLong) {
+            val scale = maxLong.toDouble() / rawHi.toDouble()
+            maxLong to (rawLo * scale).toInt()
+        } else {
+            rawHi to rawLo
+        }
+        val hi = ((cappedHi / 8) * 8).coerceIn(640, maxLong)
+        val lo = ((cappedLo / 8) * 8).coerceIn(480, 1600)
         return if (config.displayOrientation == "portrait") {
             Triple(lo, hi, dpi)
         } else {
@@ -221,12 +232,13 @@ class SynthProcGenerator(private val context: Context) {
         val dispStr = ":$dispNum"
 
         val qtScale = when {
-            dpi >= 192 -> "2.0"
-            dpi >= 144 -> "1.5"
-            dpi >= 120 -> "1.25"
+            dpi >= 168 -> "1.5"
+            dpi >= 144 -> "1.25"
+            dpi >= 120 -> "1.1"
             else -> "1.0"
         }
-        val gdkScale = if (dpi >= 168) "2" else "1"
+        // Keep GDK_SCALE=1 so GTK3/MATE/XFCE scale cleanly via Xft.dpi without 2x * 1.75x panel blowup
+        val gdkScale = "1"
 
         val sealedAdapter = distroId?.takeIf { it.isNotBlank() }?.let {
             com.entropic.linux.conduit.ConduitAdapterStore.loadPrimary(context, it)
@@ -312,7 +324,8 @@ class SynthProcGenerator(private val context: Context) {
         }
 
         val shaderCacheMb = (vramPlan.resolvedVramMb / 4).coerceIn(64, 1024)
-        val shmMaxMb = (vramPlan.resolvedVramMb / 2).coerceIn(64, 1024)
+        val minShmMb = if (w * h > 2_100_000) 128 else 64
+        val shmMaxMb = (vramPlan.resolvedVramMb / 2).coerceIn(minShmMb, 1024)
         val enableVkLayer = config.vramEnforcement == com.entropic.linux.data.VramEnforcement.STRICT &&
             effectivePipe != GpuPipe.SOFTWARE
         val compactProcs = if (!isPhantomMonitorDisabled()) 1 else 0

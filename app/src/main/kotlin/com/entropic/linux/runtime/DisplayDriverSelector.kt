@@ -64,20 +64,32 @@ object DisplayDriverSelector {
         val probeMs = ((System.nanoTime() - t0) / 1_000_000.0).coerceAtLeast(0.1)
         val speedFactor = (16.6 / (probeMs + 6.0)).coerceIn(0.4, 1.0)
 
-        // If user explicitly locked a non-AUTO driver, respect it directly via unified libentropic_hwc.so
+        val chamber = com.entropic.linux.conduit.EliminationChamberStore.load(context, distro.id)
+
+        // If user explicitly locked a non-AUTO driver, respect it unless eliminated by the on-device chamber
         if (cfg.displayDriver != DisplayDriver.AUTO) {
-            val forced = if (cfg.displayDriver.isWayland && !hwcLoaded) DisplayDriver.WEBVIEW_FLOOR else cfg.displayDriver
-            val msg = "Manual lock: ${forced.displayLabel} (hwcLoaded=$hwcLoaded, dmabufExport=$hasHostDmabuf)"
+            val chamberBlocked = chamber != null && !chamber.isDriverSupported(cfg.displayDriver)
+            val forced = when {
+                chamberBlocked -> chamber!!.bestSurvivingDriver(preferX11ForDesktop = true)
+                cfg.displayDriver.isWayland && !hwcLoaded -> DisplayDriver.WEBVIEW_FLOOR
+                else -> cfg.displayDriver
+            }
+            val msg = if (chamberBlocked) {
+                "Elimination Chamber stepped ${cfg.displayDriver.displayLabel} -> ${forced.displayLabel}"
+            } else {
+                "Manual lock: ${forced.displayLabel} (hwcLoaded=$hwcLoaded, dmabufExport=$hasHostDmabuf)"
+            }
             onLog("[DRIVER:PROBE] $msg")
             return DisplayDriverScorecard(forced, 1.0, vkCaps, hasGuestWayland, hasGuestXwayland, hasGuestXvfb, msg)
         }
 
         val candidates = mutableListOf<Pair<DisplayDriver, Double>>()
+        fun chamberAllows(d: DisplayDriver): Boolean = chamber == null || chamber.isDriverSupported(d)
 
         // Hard Reliability Gate: in AUTO mode, keep X11-native desktops (XFCE/MATE/LXQt) on X11_ZINK_HWC
         // unless a native Wayland compositor/DE is installed; explicit Wayland picks are honored above.
         // 1. Native Wayland + DMA-BUF Zero-Copy (guest entropic-wl-presentd -> Host Vulkan PKT_DMABUF_COMMIT)
-        if (hwcLoaded && hasAsurface && hasHostDmabuf && hasGuestWayland && hasNativeWaylandDe && effectivePipe != GpuPipe.SOFTWARE) {
+        if (chamberAllows(DisplayDriver.WAYLAND_DMABUF) && hwcLoaded && hasAsurface && hasHostDmabuf && hasGuestWayland && hasNativeWaylandDe && effectivePipe != GpuPipe.SOFTWARE) {
             val rStab = 0.98
             val sSpd = 1.0
             val eZero = 1.0
@@ -85,7 +97,7 @@ object DisplayDriverSelector {
         }
 
         // 2. Native Wayland + wl_shm NEON HWC (guest entropic-wl-presentd -> libentropic_hwc.so)
-        if (hwcLoaded && hasAsurface && hasGuestWayland && hasNativeWaylandDe) {
+        if (chamberAllows(DisplayDriver.WAYLAND_SHM) && hwcLoaded && hasAsurface && hasGuestWayland && hasNativeWaylandDe) {
             val rStab = 0.96
             val sSpd = 0.88 * speedFactor + 0.12
             val eZero = 0.50
@@ -93,7 +105,7 @@ object DisplayDriverSelector {
         }
 
         // 3. X11 Turnip/Zink + HWC (native match for XFCE/MATE/LXQt-Openbox)
-        if (caps.canRunGui && effectivePipe != GpuPipe.SOFTWARE) {
+        if (chamberAllows(DisplayDriver.X11_ZINK_HWC) && caps.canRunGui && effectivePipe != GpuPipe.SOFTWARE) {
             val nativeX11De = cfg.deFlavor in setOf(DesktopFlavor.XFCE, DesktopFlavor.MATE, DesktopFlavor.LXQT)
             val rStab = if (nativeX11De) 0.98 else 0.90
             val sSpd = 0.86
@@ -102,7 +114,7 @@ object DisplayDriverSelector {
         }
 
         // 4. X11 Safe 2D + HWC (universal reliable floor)
-        if (caps.canRunGui) {
+        if (chamberAllows(DisplayDriver.X11_SW_HWC) && caps.canRunGui) {
             val rStab = 0.95
             val sSpd = 0.72
             val eZero = 0.20

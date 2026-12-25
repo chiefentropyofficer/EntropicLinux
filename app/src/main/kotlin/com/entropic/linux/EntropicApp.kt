@@ -64,6 +64,7 @@ object EntropicContracts {
     const val FILE_CONDUIT_ADAPTER = "conduit-adapter.json"
     const val FILE_CONDUIT_PREV = "conduit-adapter.prev.json"
     const val FILE_SILICON_BLUEPRINT = "silicon-blueprint.json"
+    const val FILE_ELIMINATION_CHAMBER = "elimination-chamber.json"
     const val FILE_GLOVEBOX_SHM = "cube_glovebox.shm"
     const val DISPLAY_NUMBER = ":0"
 

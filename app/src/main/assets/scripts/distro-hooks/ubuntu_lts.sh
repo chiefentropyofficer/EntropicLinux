@@ -1,7 +1,10 @@
 #!/bin/sh
-# Bespoke runtime hook: Ubuntu 24.04 LTS Noble (MATE 1.26)
-# Supports both Thin GUI (lightweight classic top+bottom bars) and Fat GUI
-# (Yaru-dark + Yaru/Papirus icons + Ubuntu typography + Ubuntu/Aubergine wallpaper + sleek dark top bar + Plank dock).
+# Bespoke runtime hook: Ubuntu 24.04 LTS Noble (Full Native Ubuntu Desktop Experience in FatGUI; fast MATE in ThinGUI)
+# FatGUI mirrors genuine Ubuntu 24.04 Desktop:
+#   - Full-height LEFT-edge dark vertical Ubuntu Dock (Plank Ubuntu-Dark, #E95420 orange active indicator)
+#   - Sleek dark Top Bar with searchable Brisk App Menu ("Activities") + window strip + systray + workspace switcher + clock
+#   - Authentic Yaru-dark GTK3/GTK4 + custom Ubuntu top-bar CSS + Entropic-Yaru window chrome with circular Ubuntu orange close button
+#   - Real ubuntu-wallpapers-noble artwork + full Ubuntu desktop suite (Settings, System Monitor, Synaptic, Archive/PDF/Image/Calc)
 
 entropic_ensure_ubuntu_universe() {
     if [ -f /etc/apt/sources.list.d/ubuntu.sources ]; then
@@ -27,59 +30,69 @@ EPNGEOF
     fi
 }
 
-entropic_ensure_dark_marco_theme() {
-    if [ ! -f /usr/share/themes/Entropic/metacity-1/metacity-theme-1.xml ]; then
-        mkdir -p /usr/share/themes/Entropic/metacity-1
-        cat << 'EMETAEOF' > /usr/share/themes/Entropic/metacity-1/metacity-theme-1.xml
+entropic_ensure_ubuntu_yaru_chrome() {
+    # 1. Authentic Ubuntu 24.04 Yaru Dark Marco window frame (dark #2C2C2C header + Ubuntu #E95420 close button)
+    mkdir -p /usr/share/themes/Entropic-Yaru/metacity-1 2>/dev/null || true
+    cat << 'EMETAEOF' > /usr/share/themes/Entropic-Yaru/metacity-1/metacity-theme-1.xml
 <?xml version="1.0"?>
 <metacity_theme>
 <info>
-  <name>Entropic</name>
+  <name>Entropic-Yaru</name>
   <author>EntropicLinux</author>
   <date>2026</date>
-  <description>Dark Ubuntu-accented window frame for MATE Fat GUI</description>
+  <description>Ubuntu 24.04 Yaru Dark window frame with Ubuntu Orange close button</description>
 </info>
 <frame_geometry name="normal" rounded_top_left="false" rounded_top_right="false" rounded_bottom_left="false" rounded_bottom_right="false">
-  <distance name="left_width" value="2"/>
-  <distance name="right_width" value="2"/>
-  <distance name="bottom_height" value="2"/>
-  <distance name="left_titlebar_edge" value="6"/>
-  <distance name="right_titlebar_edge" value="6"/>
-  <distance name="button_width" value="20"/>
-  <distance name="button_height" value="20"/>
-  <distance name="title_vertical_pad" value="5"/>
-  <border name="title_border" left="4" right="4" top="2" bottom="2"/>
-  <border name="button_border" left="2" right="2" top="2" bottom="2"/>
+  <distance name="left_width" value="1"/>
+  <distance name="right_width" value="1"/>
+  <distance name="bottom_height" value="1"/>
+  <distance name="left_titlebar_edge" value="8"/>
+  <distance name="right_titlebar_edge" value="8"/>
+  <distance name="button_width" value="22"/>
+  <distance name="button_height" value="22"/>
+  <distance name="title_vertical_pad" value="6"/>
+  <border name="title_border" left="4" right="4" top="3" bottom="3"/>
+  <border name="button_border" left="3" right="3" top="3" bottom="3"/>
 </frame_geometry>
 <draw_ops name="title_bg_focused">
-  <rectangle color="#1F1A24" x="0" y="0" width="width" height="height" filled="true"/>
-  <line color="#E95420" x1="0" y1="height - 1" x2="width" y2="height - 1"/>
+  <rectangle color="#2B2830" x="0" y="0" width="width" height="height" filled="true"/>
+  <line color="#3E3946" x1="0" y1="0" x2="width" y2="0"/>
+  <line color="#1A181F" x1="0" y1="height - 1" x2="width" y2="height - 1"/>
 </draw_ops>
 <draw_ops name="title_bg_unfocused">
-  <rectangle color="#15131A" x="0" y="0" width="width" height="height" filled="true"/>
+  <rectangle color="#222026" x="0" y="0" width="width" height="height" filled="true"/>
+  <line color="#17151B" x1="0" y1="height - 1" x2="width" y2="height - 1"/>
 </draw_ops>
 <draw_ops name="title_text_focused">
-  <title color="#F8FAFC" x="4" y="(height - title_height) / 2"/>
+  <title color="#F7F7F7" x="(width - title_width) / 2" y="(height - title_height) / 2"/>
 </draw_ops>
 <draw_ops name="title_text_unfocused">
-  <title color="#94A3B8" x="4" y="(height - title_height) / 2"/>
+  <title color="#9B97A4" x="(width - title_width) / 2" y="(height - title_height) / 2"/>
 </draw_ops>
-<draw_ops name="btn_close">
-  <line color="#FB7185" x1="5" y1="5" x2="width - 5" y2="height - 5" width="2"/>
-  <line color="#FB7185" x1="width - 5" y1="5" x2="5" y2="height - 5" width="2"/>
+<draw_ops name="btn_close_focused">
+  <rectangle color="#E95420" x="2" y="2" width="width - 4" height="height - 4" filled="true"/>
+  <line color="#FFFFFF" x1="7" y1="7" x2="width - 7" y2="height - 7" width="2"/>
+  <line color="#FFFFFF" x1="width - 7" y1="7" x2="7" y2="height - 7" width="2"/>
+</draw_ops>
+<draw_ops name="btn_close_unfocused">
+  <rectangle color="#3A3642" x="2" y="2" width="width - 4" height="height - 4" filled="true"/>
+  <line color="#B0ACB8" x1="7" y1="7" x2="width - 7" y2="height - 7" width="1"/>
+  <line color="#B0ACB8" x1="width - 7" y1="7" x2="7" y2="height - 7" width="1"/>
 </draw_ops>
 <draw_ops name="btn_max">
-  <rectangle color="#CBD5E1" x="5" y="5" width="width - 10" height="height - 10" filled="false"/>
+  <rectangle color="#3A3642" x="2" y="2" width="width - 4" height="height - 4" filled="true"/>
+  <rectangle color="#E4E2E8" x="7" y="7" width="width - 14" height="height - 14" filled="false"/>
 </draw_ops>
 <draw_ops name="btn_min">
-  <line color="#CBD5E1" x1="5" y1="height - 6" x2="width - 5" y2="height - 6" width="2"/>
+  <rectangle color="#3A3642" x="2" y="2" width="width - 4" height="height - 4" filled="true"/>
+  <line color="#E4E2E8" x1="7" y1="height - 8" x2="width - 7" y2="height - 8" width="2"/>
 </draw_ops>
 <draw_ops name="blank"/>
 <frame_style name="focused" geometry="normal">
   <piece position="entire_background" draw_ops="title_bg_focused"/>
   <piece position="title" draw_ops="title_text_focused"/>
-  <button function="close" state="normal" draw_ops="btn_close"/>
-  <button function="close" state="pressed" draw_ops="btn_close"/>
+  <button function="close" state="normal" draw_ops="btn_close_focused"/>
+  <button function="close" state="pressed" draw_ops="btn_close_focused"/>
   <button function="maximize" state="normal" draw_ops="btn_max"/>
   <button function="maximize" state="pressed" draw_ops="btn_max"/>
   <button function="minimize" state="normal" draw_ops="btn_min"/>
@@ -90,8 +103,8 @@ entropic_ensure_dark_marco_theme() {
 <frame_style name="unfocused" geometry="normal">
   <piece position="entire_background" draw_ops="title_bg_unfocused"/>
   <piece position="title" draw_ops="title_text_unfocused"/>
-  <button function="close" state="normal" draw_ops="btn_close"/>
-  <button function="close" state="pressed" draw_ops="btn_close"/>
+  <button function="close" state="normal" draw_ops="btn_close_unfocused"/>
+  <button function="close" state="pressed" draw_ops="btn_close_unfocused"/>
   <button function="maximize" state="normal" draw_ops="btn_max"/>
   <button function="maximize" state="pressed" draw_ops="btn_max"/>
   <button function="minimize" state="normal" draw_ops="btn_min"/>
@@ -117,21 +130,98 @@ entropic_ensure_dark_marco_theme() {
 <window type="border" style_set="normal_set"/>
 </metacity_theme>
 EMETAEOF
+
+    # 2. Opaque Ubuntu-Dark Plank vertical dock theme (zero uncomposited black box)
+    mkdir -p /usr/share/plank/themes/Ubuntu-Dark 2>/dev/null || true
+    cat << 'EUPLANK' > /usr/share/plank/themes/Ubuntu-Dark/dock.theme
+[PlankTheme]
+TopRoundness=0
+BottomRoundness=0
+LineWidth=1
+OuterStrokeColor=56;;50;;64;;255
+FillStartColor=26;;24;;31;;255
+FillEndColor=20;;18;;25;;255
+InnerStrokeColor=42;;37;;49;;255
+
+[PlankDockTheme]
+HorizPadding=2
+TopPadding=3
+BottomPadding=3
+ItemPadding=4
+IndicatorSize=5
+IconShadowSize=0
+UrgentBounceHeight=1.2
+LaunchBounceHeight=0.4
+FadeOpacity=1
+ClickTime=200
+UrgentBounceTime=500
+LaunchBounceTime=400
+ActiveTime=200
+SlideTime=200
+FadeTime=200
+HideTime=200
+GlowSize=24
+GlowTime=6000
+GlowPulseTime=1800
+UrgentHueShift=150
+ItemMoveTime=300
+CascadeHide=true
+BadgeColor=233;;84;;32;;255
+EUPLANK
+}
+
+entropic_find_ubuntu_wallpaper() {
+    _best=""
+    for _cand in \
+        /usr/share/backgrounds/warty-final-ubuntu.png \
+        /usr/share/backgrounds/ubuntu-default-greyscale-wallpaper.png; do
+        if [ -s "$_cand" ]; then
+            printf '%s' "$_cand"
+            return 0
+        fi
+    done
+    if [ -d /usr/share/backgrounds ]; then
+        _best="$(find /usr/share/backgrounds \( -type f -o -type l \) \( -iname '*numbat*.png' -o -iname '*numbat*.jpg' -o -iname '*noble*.png' -o -iname '*noble*.jpg' -o -iname '*ubuntu*.png' -o -iname '*ubuntu*.jpg' \) ! -name 'entropic-*' 2>/dev/null | head -n 1 || true)"
+        if [ -z "$_best" ]; then
+            _best="$(find /usr/share/backgrounds \( -type f -o -type l \) \( -iname '*.png' -o -iname '*.jpg' -o -iname '*.webp' \) ! -name 'entropic-*' 2>/dev/null | head -n 1 || true)"
+        fi
     fi
+    if [ -n "$_best" ] && [ -s "$_best" ]; then
+        printf '%s' "$_best"
+    else
+        printf '/usr/share/backgrounds/entropic-ubuntu-fat.png'
+    fi
+}
+
+entropic_detect_brisk_iid() {
+    _bf="$(ls /usr/share/mate-panel/applets/*brisk*.mate-panel-applet 2>/dev/null | head -n 1 || true)"
+    if [ -f "$_bf" ]; then
+        _fac="$(awk -F= '/^Id=/{print $2; exit}' "$_bf" 2>/dev/null || true)"
+        _app="$(awk '/^\[/{gsub(/[\[\]]/,""); if($0!="Applet Factory"){print $0; exit}}' "$_bf" 2>/dev/null || true)"
+        if [ -n "$_fac" ] && [ -n "$_app" ]; then
+            printf '%s::%s' "$_fac" "$_app"
+            return 0
+        fi
+    fi
+    printf ''
 }
 
 distro_post_deploy_beautify() {
     [ "${ENTROPIC_GUI_TIER:-thin}" = "fat" ] || return 0
-    printf '[FATGUI:ubuntu_lts] Installing Ubuntu 24.04 Fat GUI stack (Yaru-dark + Ubuntu fonts + wallpapers + Plank dock)...\n'
+    printf '[FATGUI:ubuntu_lts] Installing Full Native Ubuntu 24.04 Desktop Suite (Yaru-dark + Brisk Menu + Ubuntu Wallpapers + Utilities + Left Dock)...\n'
     export DEBIAN_FRONTEND=noninteractive
     entropic_ensure_ubuntu_universe
     entropic_write_ubuntu_fat_wallpaper
-    entropic_ensure_dark_marco_theme
+    entropic_ensure_ubuntu_yaru_chrome
 
     apt-get update -y || printf '[FATGUI:WARN] apt-get update returned non-zero\n'
-    for _pkg in librsvg2-common yaru-theme-gtk yaru-theme-icon fonts-ubuntu ubuntu-wallpapers papirus-icon-theme plank; do
+    for _pkg in \
+        librsvg2-common yaru-theme-gtk yaru-theme-icon fonts-ubuntu fonts-ubuntu-console \
+        ubuntu-wallpapers ubuntu-wallpapers-noble gtk2-engines-murrine \
+        mate-applet-brisk-menu mate-control-center mate-system-monitor mate-utils \
+        engrampa atril eom galculator synaptic papirus-icon-theme plank; do
         if ! apt-get -o Dpkg::Options::=--force-unsafe-io install -y --no-install-recommends "$_pkg"; then
-            printf '[FATGUI:WARN] Package %s failed to install (continuing with remaining Fat GUI assets)\n' "$_pkg"
+            printf '[FATGUI:WARN] Package %s unavailable or failed (continuing)\n' "$_pkg"
         fi
     done
 
@@ -152,32 +242,138 @@ gtk-application-prefer-dark-theme=1
 EGTKEOF
     done
     chown -R "${ENTROPIC_USER:-entropic}:${ENTROPIC_USER:-entropic}" "${_uhome}/.config" 2>/dev/null || true
-    printf '[FATGUI:OK] Ubuntu 24.04 Fat GUI ready (gtk=%s icons=%s plank=%s)\n' \
-        "$_gtk_t" "$_ico_t" "$(command -v plank || echo missing)"
+    printf '[FATGUI:OK] Ubuntu 24.04 Full Desktop ready (gtk=%s icons=%s wall=%s brisk=%s plank=%s)\n' \
+        "$_gtk_t" "$_ico_t" "$(entropic_find_ubuntu_wallpaper)" "$(entropic_detect_brisk_iid || echo fallback)" "$(command -v plank || echo missing)"
+}
+
+entropic_write_noble_gtk_css() {
+    mkdir -p "${HOME}/.config/gtk-3.0" 2>/dev/null || true
+    if [ "${ENTROPIC_GUI_TIER:-thin}" = "fat" ]; then
+        cat << 'ECSS' > "${HOME}/.config/gtk-3.0/gtk.css"
+/* Authentic Ubuntu 24.04 Top Bar & Brisk Launcher styling */
+.mate-panel-menu-bar,
+PanelToplevel {
+    background-color: #16141B;
+    color: #F2F2F2;
+    border-bottom: 1px solid #2A2533;
+    font-family: "Ubuntu", sans-serif;
+    font-weight: 500;
+}
+.mate-panel-menu-bar button,
+PanelToplevel button {
+    background-color: transparent;
+    color: #F2F2F2;
+    border: none;
+    border-radius: 4px;
+    padding: 2px 8px;
+}
+.mate-panel-menu-bar button:hover,
+.mate-panel-menu-bar button:checked,
+PanelToplevel button:hover,
+PanelToplevel button:checked {
+    background-color: #E95420;
+    color: #FFFFFF;
+}
+#brisk-menu-window {
+    background-color: #1D1A23;
+    color: #F2F2F2;
+    border: 1px solid #3A3347;
+    border-radius: 8px;
+}
+ECSS
+    else
+        rm -f "${HOME}/.config/gtk-3.0/gtk.css" 2>/dev/null || true
+    fi
 }
 
 entropic_write_noble_panel_dconf() {
     _tier="${ENTROPIC_GUI_TIER:-thin}"
     if command -v dconf >/dev/null 2>&1; then
         if [ "$_tier" = "fat" ]; then
-            run_clean_display_proc env DISPLAY="$DISPLAY" DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-}" \
-                HOME="$HOME" XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" \
-                dconf load /org/mate/panel/ << 'EOF' 2>/dev/null || true
+            _brisk_iid="$(entropic_detect_brisk_iid)"
+            if [ -n "$_brisk_iid" ]; then
+                run_clean_display_proc env DISPLAY="$DISPLAY" DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-}" \
+                    HOME="$HOME" XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" \
+                    dconf load /org/mate/panel/ << EOF 2>/dev/null || true
 [general]
 default-layout='entropic-noble-fat'
 toplevel-id-list=['top']
-object-id-list=['menu-bar', 'window-list', 'workspace-switcher', 'clock']
+object-id-list=['brisk-menu', 'window-list', 'notification-area', 'workspace-switcher', 'clock']
 
 [toplevels/top]
 orientation='top'
 expand=true
-size=30
+size=28
 screen=0
 monitor=0
 
 [toplevels/top/background]
 type='color'
-color='#18141E'
+color='#16141B'
+
+[objects/brisk-menu]
+object-type='applet'
+applet-iid='${_brisk_iid}'
+toplevel-id='top'
+position=0
+locked=true
+
+[objects/window-list]
+object-type='applet'
+applet-iid='WnckletFactory::WindowListApplet'
+toplevel-id='top'
+position=120
+locked=true
+
+[objects/notification-area]
+object-type='applet'
+applet-iid='NotificationAreaAppletFactory::NotificationAreaApplet'
+toplevel-id='top'
+position=140
+panel-right-stick=true
+locked=true
+
+[objects/workspace-switcher]
+object-type='applet'
+applet-iid='WnckletFactory::WorkspaceSwitcherApplet'
+toplevel-id='top'
+position=85
+panel-right-stick=true
+locked=true
+
+[objects/clock]
+object-type='applet'
+applet-iid='ClockAppletFactory::ClockApplet'
+toplevel-id='top'
+position=0
+panel-right-stick=true
+locked=true
+EOF
+                run_clean_display_proc env DISPLAY="$DISPLAY" DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-}" \
+                    HOME="$HOME" XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" \
+                    gsettings set com.solus-project.brisk-menu label-text 'Activities' 2>/dev/null || true
+                run_clean_display_proc env DISPLAY="$DISPLAY" DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-}" \
+                    HOME="$HOME" XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" \
+                    gsettings set com.solus-project.brisk-menu window-type 'classic' 2>/dev/null || true
+            else
+                run_clean_display_proc env DISPLAY="$DISPLAY" DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-}" \
+                    HOME="$HOME" XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" \
+                    dconf load /org/mate/panel/ << 'EOF' 2>/dev/null || true
+[general]
+default-layout='entropic-noble-fat'
+toplevel-id-list=['top']
+object-id-list=['menu-bar', 'window-list', 'notification-area', 'workspace-switcher', 'clock']
+
+[toplevels/top]
+orientation='top'
+expand=true
+size=28
+screen=0
+monitor=0
+
+[toplevels/top/background]
+type='color'
+color='#16141B'
 
 [objects/menu-bar]
 object-type='menu-bar'
@@ -192,11 +388,19 @@ toplevel-id='top'
 position=180
 locked=true
 
+[objects/notification-area]
+object-type='applet'
+applet-iid='NotificationAreaAppletFactory::NotificationAreaApplet'
+toplevel-id='top'
+position=140
+panel-right-stick=true
+locked=true
+
 [objects/workspace-switcher]
 object-type='applet'
 applet-iid='WnckletFactory::WorkspaceSwitcherApplet'
 toplevel-id='top'
-position=110
+position=85
 panel-right-stick=true
 locked=true
 
@@ -208,6 +412,7 @@ position=0
 panel-right-stick=true
 locked=true
 EOF
+            fi
         else
             run_clean_display_proc env DISPLAY="$DISPLAY" DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-}" \
                 HOME="$HOME" XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" \
@@ -264,6 +469,52 @@ EOF
     fi
 }
 
+entropic_seed_ubuntu_left_dock() {
+    command -v plank >/dev/null 2>&1 || return 0
+    export ENTROPIC_FAT_DOCK="plank"
+    export ENTROPIC_PLANK_CUSTOM="1"
+    _pdir="${HOME}/.config/plank/dock1/launchers"
+    mkdir -p "$_pdir" 2>/dev/null || true
+    if [ -z "$(ls -A "$_pdir" 2>/dev/null || true)" ]; then
+        _idx=1
+        for _df in \
+            /usr/share/applications/caja-browser.desktop \
+            /usr/share/applications/mate-terminal.desktop \
+            /usr/share/applications/firefox.desktop \
+            /usr/share/applications/firefox-esr.desktop \
+            /usr/share/applications/chromium.desktop \
+            /usr/share/applications/org.kde.kdenlive.desktop \
+            /usr/share/applications/synaptic.desktop \
+            /usr/share/applications/mate-system-monitor.desktop \
+            /usr/share/applications/mate-control-center.desktop \
+            /usr/share/applications/pluma.desktop \
+            /usr/share/applications/galculator.desktop; do
+            if [ -f "$_df" ]; then
+                _bn="$(basename "$_df" .desktop)"
+                printf '[PlankDockItemPreferences]\nLauncher=file://%s\n' "$_df" > "${_pdir}/0${_idx}-${_bn}.dockitem"
+                _idx=$((_idx + 1))
+            fi
+        done
+    fi
+    if command -v dconf >/dev/null 2>&1; then
+        _dock_theme="Ubuntu-Dark"
+        [ -d /usr/share/plank/themes/Ubuntu-Dark ] || _dock_theme="Gtk+"
+        run_clean_display_proc env DISPLAY="$DISPLAY" DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-}" \
+            HOME="$HOME" XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" \
+            dconf load /net/launchpad/plank/docks/dock1/ << EOF 2>/dev/null || true
+[/]
+theme='${_dock_theme}'
+icon-size=44
+position='left'
+hide-mode='none'
+alignment='fill'
+items-alignment='start'
+pin-only=false
+show-dock-item=false
+EOF
+    fi
+}
+
 entropic_distro_prepare() {
     export XDG_SESSION_TYPE="x11"
     export XDG_CURRENT_DESKTOP="MATE"
@@ -288,89 +539,11 @@ entropic_distro_prepare() {
         cp -f /etc/machine-id /var/lib/dbus/machine-id 2>/dev/null || true
     fi
 
-    # 2. Core-only in-process MATE panel layout (Fat: sleek dark single top bar + Plank dock; Thin: classic top+bottom bars)
-    if [ -d /usr/share/mate-panel/layouts ]; then
-        cat << 'EOF' > /usr/share/mate-panel/layouts/entropic-noble.layout
-[Toplevel top]
-orientation=top
-expand=true
-size=28
-
-[Toplevel bottom]
-orientation=bottom
-expand=true
-size=26
-
-[Object menu-bar]
-object-type=menu-bar
-toplevel-id=top
-position=0
-locked=true
-
-[Object clock]
-object-type=applet
-applet-iid=ClockAppletFactory::ClockApplet
-toplevel-id=top
-position=0
-panel-right-stick=true
-locked=true
-
-[Object window-list]
-object-type=applet
-applet-iid=WnckletFactory::WindowListApplet
-toplevel-id=bottom
-position=0
-locked=true
-
-[Object workspace-switcher]
-object-type=applet
-applet-iid=WnckletFactory::WorkspaceSwitcherApplet
-toplevel-id=bottom
-position=0
-panel-right-stick=true
-locked=true
-EOF
-        cat << 'EOF' > /usr/share/mate-panel/layouts/entropic-noble-fat.layout
-[Toplevel top]
-orientation=top
-expand=true
-size=30
-
-[Object menu-bar]
-object-type=menu-bar
-toplevel-id=top
-position=0
-locked=true
-
-[Object window-list]
-object-type=applet
-applet-iid=WnckletFactory::WindowListApplet
-toplevel-id=top
-position=180
-locked=true
-
-[Object workspace-switcher]
-object-type=applet
-applet-iid=WnckletFactory::WorkspaceSwitcherApplet
-toplevel-id=top
-position=110
-panel-right-stick=true
-locked=true
-
-[Object clock]
-object-type=applet
-applet-iid=ClockAppletFactory::ClockApplet
-toplevel-id=top
-position=0
-panel-right-stick=true
-locked=true
-EOF
-    fi
-
     entropic_write_ubuntu_fat_wallpaper
-    entropic_ensure_dark_marco_theme
+    entropic_ensure_ubuntu_yaru_chrome
+    entropic_write_noble_gtk_css
 
-    # 3. Pre-configure Marco, screensaver, desktop icons, theme, wallpaper, and panel tree BEFORE mate-session starts
+    # 2. Pre-configure Marco, screensaver, desktop icons, theme, wallpaper, left Ubuntu Dock, and top bar BEFORE mate-session starts
     mkdir -p "${HOME}/.config/dconf" "${HOME}/.config/autostart"
     if command -v gsettings >/dev/null 2>&1; then
         _gset() {
@@ -391,39 +564,37 @@ EOF
             _ico_t="Adwaita"
             [ -d /usr/share/icons/Papirus-Dark ] && _ico_t="Papirus-Dark"
             [ -d /usr/share/icons/Yaru ] && _ico_t="Yaru"
-            _wall="/usr/share/backgrounds/entropic-ubuntu-fat.png"
-            for _cand in /usr/share/backgrounds/warty-final-ubuntu.png /usr/share/backgrounds/*Noble*.jpg /usr/share/backgrounds/*Noble*.png /usr/share/backgrounds/*ubuntu*.jpg /usr/share/backgrounds/*ubuntu*.png; do
-                if [ -s "$_cand" ] && [ "$_cand" != "/usr/share/backgrounds/entropic-ubuntu-fat.png" ]; then
-                    _wall="$_cand"
-                    break
-                fi
-            done
+            _wall="$(entropic_find_ubuntu_wallpaper)"
             _gset org.mate.interface gtk-theme "$_gtk_t"
             _gset org.mate.interface icon-theme "$_ico_t"
             _gset org.mate.interface font-name 'Ubuntu 11'
             _gset org.mate.interface document-font-name 'Ubuntu 11'
             _gset org.mate.interface monospace-font-name 'Ubuntu Mono 11'
-            _gset org.mate.Marco.general theme 'Entropic'
+            _gset org.mate.Marco.general theme 'Entropic-Yaru'
+            _gset org.mate.Marco.general titlebar-font 'Ubuntu Bold 10'
+            _gset org.mate.Marco.general button-layout ':minimize,maximize,close'
             _gset org.mate.background color-shading-type 'vertical-gradient'
             _gset org.mate.background primary-color '#300A24'
-            _gset org.mate.background secondary-color '#12081B'
+            _gset org.mate.background secondary-color '#14091B'
             _gset org.mate.background picture-filename "$_wall"
             _gset org.mate.background picture-options 'zoom'
-            if command -v plank >/dev/null 2>&1; then
-                export ENTROPIC_FAT_DOCK="plank"
-            fi
-            printf '[ENTROPIC:HOOK:ubuntu_lts] Fat GUI active (gtk=%s icons=%s wall=%s dock=%s)\n' \
+            _gset org.mate.caja.desktop home-icon-visible true
+            _gset org.mate.caja.desktop trash-icon-visible true
+            _gset org.mate.caja.desktop computer-icon-visible false
+            entropic_seed_ubuntu_left_dock
+            printf '[ENTROPIC:HOOK:ubuntu_lts] Full Ubuntu 24.04 Fat GUI active (gtk=%s icons=%s wall=%s dock=left:%s)\n' \
                 "$_gtk_t" "$_ico_t" "$_wall" "${ENTROPIC_FAT_DOCK:-none}"
         else
             _gset org.mate.interface gtk-theme 'Adwaita'
             _gset org.mate.interface icon-theme 'Adwaita'
+            _gset org.mate.Marco.general theme 'Menta'
             _gset org.mate.background color-shading-type 'solid'
             _gset org.mate.background primary-color '#16202C'
             _gset org.mate.background picture-filename ''
-            unset ENTROPIC_FAT_DOCK
+            unset ENTROPIC_FAT_DOCK ENTROPIC_PLANK_CUSTOM
         fi
 
-        _stamp="${HOME}/.config/.entropic-noble-mate-${_gui_tier}-v5"
+        _stamp="${HOME}/.config/.entropic-noble-mate-${_gui_tier}-v6"
         _top_list="$(run_clean_display_proc env DISPLAY="$DISPLAY" DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-}" \
             HOME="$HOME" XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" \
             gsettings get org.mate.panel toplevel-id-list 2>/dev/null || true)"
@@ -439,13 +610,13 @@ EOF
             [ "$_gui_tier" = "fat" ] && _layout="entropic-noble-fat"
             _gset org.mate.panel default-layout "$_layout"
             touch "$_stamp" 2>/dev/null || true
-            printf '[ENTROPIC:HOOK:ubuntu_lts] Seeded populated MATE panel tree -> %s\n' "$_layout"
+            printf '[ENTROPIC:HOOK:ubuntu_lts] Seeded Ubuntu 24.04 panel tree -> %s\n' "$_layout"
         fi
     fi
 
     if command -v xsetroot >/dev/null 2>&1; then
         if [ "$_gui_tier" = "fat" ]; then
-            xsetroot -solid "#300A24" 2>/dev/null || true
+            xsetroot -solid "#2C0A24" 2>/dev/null || true
         else
             xsetroot -solid "#16202C" 2>/dev/null || true
         fi
@@ -457,7 +628,7 @@ EOF
             printf '[ENTROPIC:HOOK:ubuntu_lts] mate-panel ABI mismatch under GPU vault; isolating shell binaries\n'
         fi
     fi
-    printf '[ENTROPIC:HOOK:ubuntu_lts] Ubuntu 24.04 Noble MATE profile ready (tier=%s)\n' "$_gui_tier"
+    printf '[ENTROPIC:HOOK:ubuntu_lts] Ubuntu 24.04 Noble profile ready (tier=%s)\n' "$_gui_tier"
 }
 
 entropic_distro_watchdog() {

@@ -32,6 +32,15 @@ enum class RamTier(val label: String) {
     HEADROOM_PRO("High Memory (Full Speed)")
 }
 
+data class NativeDisplayProfile(
+    val physicalWidth: Int,
+    val physicalHeight: Int,
+    val safeWidth: Int,
+    val safeHeight: Int,
+    val recommendedDpi: Int,
+    val refreshHz: Int
+)
+
 data class GpuPipeGate(
     val pipe: GpuPipe,
     val unlocked: Boolean,
@@ -298,6 +307,50 @@ class HardwareProbe(private val context: Context) {
         val hz = dm?.getDisplay(Display.DEFAULT_DISPLAY)?.mode?.refreshRate ?: 60f
         hz.toInt().coerceIn(30, 240)
     }.getOrDefault(60)
+
+    /**
+     * Queries the device's real physical display panel dimensions and computes an exact-aspect,
+     * 8px-aligned, Qualcomm single-SSPP HWC-safe native framebuffer geometry (capped at 2560px
+     * long edge so ASurfaceControl/AHardwareBuffer overlay allocation and Xvfb never fail).
+     */
+    fun queryNativeDisplayProfile(): NativeDisplayProfile {
+        val hz = queryNativeRefreshHz()
+        val rawPair = runCatching {
+            val dm = context.getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager
+            val mode = dm?.getDisplay(Display.DEFAULT_DISPLAY)?.mode
+            if (mode != null && mode.physicalWidth > 0 && mode.physicalHeight > 0) {
+                mode.physicalWidth to mode.physicalHeight
+            } else {
+                val m = context.resources.displayMetrics
+                m.widthPixels to m.heightPixels
+            }
+        }.getOrElse { 1920 to 1080 }
+
+        val physHi = maxOf(rawPair.first, rawPair.second).coerceAtLeast(800)
+        val physLo = minOf(rawPair.first, rawPair.second).coerceAtLeast(480)
+        val maxSafeLong = 2560
+        val (scaledW, scaledH) = if (physHi > maxSafeLong) {
+            val scale = maxSafeLong.toDouble() / physHi.toDouble()
+            maxSafeLong to (physLo * scale).toInt()
+        } else {
+            physHi to physLo
+        }
+        val safeW = ((scaledW / 8) * 8).coerceIn(640, maxSafeLong)
+        val safeH = ((scaledH / 8) * 8).coerceIn(480, 1600)
+        val recDpi = when {
+            safeW >= 2200 -> 144
+            safeW >= 1600 -> 120
+            else -> 96
+        }
+        return NativeDisplayProfile(
+            physicalWidth = physHi,
+            physicalHeight = physLo,
+            safeWidth = safeW,
+            safeHeight = safeH,
+            recommendedDpi = recDpi,
+            refreshHz = hz
+        )
+    }
 
     private fun probeSocViaGpud(uprootBin: File): JSONObject? = runCatching {
         val proc = ProcessBuilder(uprootBin.absolutePath, "--probe-soc", "--json")

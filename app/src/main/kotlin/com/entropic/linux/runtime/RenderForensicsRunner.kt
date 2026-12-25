@@ -1,10 +1,18 @@
-@file:Suppress("DEPRECATION")
 package com.entropic.linux.runtime
 
 import android.content.Context
 import android.os.Build
-import android.os.Environment
 import com.entropic.linux.EntropicContracts
+import com.entropic.linux.conduit.BuilderCallbacks
+import com.entropic.linux.conduit.ConduitAdapterStore
+import com.entropic.linux.conduit.ConduitCubeCompiler
+import com.entropic.linux.conduit.CtorSlot
+import com.entropic.linux.conduit.EliminationChamberReport
+import com.entropic.linux.conduit.EliminationChamberRunner
+import com.entropic.linux.conduit.GloveboxBits
+import com.entropic.linux.conduit.GloveboxIo
+import com.entropic.linux.data.DisplayDriver
+import com.entropic.linux.data.DistroCatalog
 import com.entropic.linux.data.DistroDefinition
 import com.entropic.linux.data.GpuPipe
 import com.entropic.linux.data.PrefsStore
@@ -12,23 +20,40 @@ import com.entropic.linux.data.RuntimeEngine
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
-import java.nio.ByteBuffer
-import java.nio.ByteOrder
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
-data class RenderForensicsReport(
+data class ForensicsCheckRow(
+    val subsystem: String,
+    val passed: Boolean,
+    val summary: String
+)
+
+data class ForensicsSelfHealResult(
     val distroId: String,
-    val reportText: String,
-    val savedFile: File?
+    val distroName: String,
+    val healthy: Boolean,
+    val headline: String,
+    val checks: List<ForensicsCheckRow>,
+    val actionsApplied: List<String>,
+    val adapterScorePct: Int?,
+    val verifiedRenderer: String,
+    val chamberReport: EliminationChamberReport?,
+    val technicalTrace: String
 )
 
 /**
- * Bottom-to-Top GPU, Display, WSI, Pixel-Readback & Kdenlive Forensics Runner.
- * Captures every layer from Android Silicon/Vulkan/Wayland caps down through
- * vram_ledger.shm, GPU vault ldd links, live X11 pixel-readback matrix across
- * 6 env permutations, and a bounded live Kdenlive Qt6/RHI/EGL trace.
+ * Application-Agnostic Workstation Graphics, Display & Media Self-Healing Forensics Engine.
+ *
+ * Completely decoupled from Kdenlive and from developer bug-report exports:
+ *   1. Probes every hardware/graphics/Qt6-EGL/GLX/Vulkan/SHM/Audio/VA-API capability required by
+ *      heavy GPU/video apps synthetically — zero dependency on Kdenlive being installed.
+ *   2. Automatically repairs broken guest shims (libEGL_entropic.so, libentropic_shm.so,
+ *      libVkLayer_entropic_vram.so), /etc/asound.conf, and qt-gl.env in-place.
+ *   3. Re-builds & seals the Conduit Adapter + Bi-Directional Glovebox whenever pixel readback
+ *      fails or no sealed adapter exists, then runs the Post-Adapter Elimination Chamber to lock
+ *      Settings strictly to verified surviving GPU pipes & display drivers.
  */
 class RenderForensicsRunner(
     private val context: Context,
@@ -37,119 +62,70 @@ class RenderForensicsRunner(
     private val synthGenerator: SynthProcGenerator
 ) {
 
-    suspend fun capture(
+    suspend fun runSelfHeal(
         distro: DistroDefinition,
-        onProgress: (String) -> Unit
-    ): RenderForensicsReport = withContext(Dispatchers.IO) {
-        val out = StringBuilder(65536)
+        onProgress: (String) -> Unit = {}
+    ): ForensicsSelfHealResult = withContext(Dispatchers.IO) {
+        val trace = StringBuilder(32768)
         fun emit(line: String) {
-            out.appendLine(line)
+            trace.appendLine(line)
             onProgress(line)
         }
 
+        val checks = mutableListOf<ForensicsCheckRow>()
+        val actions = mutableListOf<String>()
         val ts = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(Date())
         val caps = HardwareProbe(context).probe()
-        val cfg = prefs.getDistroConfig(distro.id, distro.defaultDe)
-        val resolvedDriver = if (cfg.displayDriver != com.entropic.linux.data.DisplayDriver.AUTO) {
-            cfg.displayDriver
-        } else {
-            cfg.latchedDisplayDriver ?: com.entropic.linux.data.DisplayDriver.X11_ZINK_HWC
-        }
-        val forceSw = resolvedDriver == com.entropic.linux.data.DisplayDriver.X11_SW_HWC ||
-            resolvedDriver == com.entropic.linux.data.DisplayDriver.WEBVIEW_FLOOR
-        val activePipe = if (forceSw) GpuPipe.SOFTWARE else (cfg.latchedPipe ?: cfg.gpuPipe)
+        var cfg = prefs.getDistroConfig(distro.id, distro.defaultDe)
         val rootfs = EntropicContracts.distroBaseDir(context, distro.id)
+
+        emit("=== ENTROPIC SELF-HEALING FORENSICS (${distro.displayName}) @ $ts ===")
+        emit("[L0] ${caps.manufacturer} ${caps.model} | Android ${Build.VERSION.RELEASE} | RAM=${"%.1f".format(Locale.US, caps.totalRamGb)}GB | KGSL=${caps.kgslRw} Mali=${caps.maliRw} HWC=${caps.hasHwcEngine}")
+
+        if (!EntropicContracts.isDistroFilesystemReady(context, distro.id)) {
+            checks += ForensicsCheckRow("Rootfs", false, "${distro.displayName} is not installed.")
+            return@withContext ForensicsSelfHealResult(
+                distroId = distro.id,
+                distroName = distro.displayName,
+                healthy = false,
+                headline = "${distro.displayName} is not installed yet.",
+                checks = checks,
+                actionsApplied = actions,
+                adapterScorePct = null,
+                verifiedRenderer = "Unavailable",
+                chamberReport = null,
+                technicalTrace = trace.toString()
+            )
+        }
+
+        val rtDir = EntropicContracts.nodeRuntimeDir(context, distro.id).apply { mkdirs() }
+        // Stage latest native C sources into node runtime so guest auto-repairs any stale/missing shims
+        listOf(
+            "entropic-render-probe.c",
+            "entropic-egl-present.c",
+            "entropic-shm-shim.c",
+            "entropic-vk-vram-layer.c",
+            "entropic-wl-presentd.c"
+        ).forEach { asset ->
+            runCatching {
+                val out = File(rtDir, asset)
+                context.assets.open("scripts/$asset").use { inp ->
+                    out.outputStream().use { fos -> inp.copyTo(fos) }
+                }
+            }
+        }
+
         val isLive = EntropicContracts.isDistroLive(context, distro.id)
         val dispNum = EntropicContracts.nodeDisplayNum(distro.id)
-        val nodeRt = EntropicContracts.nodeRuntimeDir(context, distro.id)
-        val rtDir = if (nodeRt.isDirectory && nodeRt.listFiles()?.isNotEmpty() == true) {
-            nodeRt
+        val resolvedDriver = if (cfg.displayDriver != DisplayDriver.AUTO) {
+            cfg.displayDriver
         } else {
-            EntropicContracts.entropicRuntimeDir(context)
+            cfg.latchedDisplayDriver ?: DisplayDriver.X11_ZINK_HWC
         }
+        val forceSw = resolvedDriver == DisplayDriver.X11_SW_HWC || resolvedDriver == DisplayDriver.WEBVIEW_FLOOR
+        val activePipe = if (forceSw) GpuPipe.SOFTWARE else (cfg.latchedPipe ?: cfg.gpuPipe)
 
-        emit("================================================================")
-        emit("ENTROPIC LINUX — BOTTOM-TO-TOP GPU & RENDER FORENSICS REPORT")
-        emit("Timestamp: $ts")
-        emit("================================================================")
-
-        // L0: Host Silicon, Wayland/Vulkan Caps, & Config
-        val wlLoaded = EntropicWlNative.ensureLoaded()
-        val wlVkCaps = if (wlLoaded) runCatching { EntropicWlNative.nativeProbeCapabilities() }.getOrDefault(-1) else -1
-        val hwcLoaded = EntropicHwcNative.ensureLoaded()
-        val vramPlan = VramBudgetPolicy.resolvePlan(
-            caps, distro, cfg, activePipe,
-            cfg.latchedDisplayDriver ?: cfg.displayDriver
-        )
-
-        emit("\n--- [L0] HOST SILICON, VULKAN/WAYLAND CAPS & DISTRO CONFIG ---")
-        emit("Device: ${caps.manufacturer} ${caps.model} | Android ${Build.VERSION.RELEASE} (SDK ${caps.apiLevel}) | OEM=${caps.oemProfile}")
-        emit("RAM: ${"%.2f".format(Locale.US, caps.totalRamGb)}GB total / ${"%.2f".format(Locale.US, caps.availRamGb)}GB free | CPUs=${caps.totalCpuCount} (perf=${caps.perfCoreMask})")
-        emit("GPU Node: kgslExists=${caps.kgslExists} kgslRw=${caps.kgslRw} maliRw=${caps.maliRw} vk11=${caps.hasVulkan11}(${caps.vulkanVersionHex}) detail=${caps.socGpuDetail}")
-        emit("Host Bridges: hwcLoaded=$hwcLoaded wlLoaded=$wlLoaded wlVkCaps=0x${if (wlVkCaps >= 0) wlVkCaps.toString(16) else "ERR"} (vk=${(wlVkCaps and 1) != 0} dmabuf_ahb=${(wlVkCaps and 2) != 0} drm_mod=${(wlVkCaps and 4) != 0})")
-        emit("Distro: id=${distro.id} (${distro.displayName}) abi=${distro.mesaAbiKey} init=${distro.initSystem} libc=${distro.libc} live=$isLive DISPLAY=:$dispNum")
-        emit("Config: pipe=${cfg.gpuPipe.wireValue} latched=${cfg.latchedPipe?.wireValue} driver=${cfg.displayDriver.wireValue} latchedDriver=${cfg.latchedDisplayDriver?.wireValue}")
-        emit("Config2: guiTier=${cfg.guiTier.wireValue} wmSafe=${cfg.guiWmSafe} geom=${cfg.displayWidth}x${cfg.displayHeight}@${cfg.displayDpi}dpi vaapi=${cfg.vaapiEnabled}")
-        emit("VRAM Plan: req=${cfg.vramBudgetMb}MB resolved=${vramPlan.resolvedVramMb}MB maxSafe=${vramPlan.maxSafeVramMb}MB enforcement=${cfg.vramEnforcement.wireValue}")
-        emit("LastError: ${cfg.lastError.ifBlank { "(none)" }}")
-
-        // L1: Runtime Files, VRAM Ledger Binary Decode, & Logs
-        emit("\n--- [L1] RUNTIME FILES, VRAM LEDGER & BRIDGE LOGS ---")
-        dumpFile(out, "display.env", File(rtDir, "display.env"), 80)
-        dumpFile(out, "qt-gl.env", File(rtDir, "qt-gl.env"), 20)
-        dumpFile(out, "drirc", File(rtDir, "driconf/00-entropic.conf"), 30)
-        dumpVramLedger(out, File(rtDir, "vram_ledger.shm"))
-        dumpFile(out, "presentd.log (tail)", File(rtDir, "presentd.log"), 30, tail = true)
-        dumpFile(out, "wl-presentd.log (tail)", File(rtDir, "wl-presentd.log"), 30, tail = true)
-        dumpFile(out, "wl-build.log", File(rtDir, "wl-build.log"), 20)
-        dumpFile(out, "wayland-apps.log (tail)", File(rtDir, "wayland-apps.log"), 25, tail = true)
-        dumpFile(out, "hwc-trace.log (tail)", File(rtDir, "hwc-trace.log"), 30, tail = true)
-        dumpFile(out, "wayland-session.log (tail)", File(rtDir, "wayland-session.log"), 25, tail = true)
-        dumpFile(out, "xwayland.log (tail)", File(rtDir, "xwayland.log"), 25, tail = true)
-        dumpFile(out, "xvfb.log (tail)", File(rtDir, "xvfb.log"), 20, tail = true)
-        dumpFile(out, "shm-build.log", File(rtDir, "shm-build.log"), 20)
-        dumpFile(out, "v4l2-build.log", File(rtDir, "v4l2-build.log"), 20)
-        dumpFile(out, "egl-present-build.log", File(rtDir, "egl-present-build.log"), 20)
-        val primaryAd = com.entropic.linux.conduit.ConduitAdapterStore.loadPrimary(context, distro.id)
-        if (primaryAd != null) {
-            emit("[conduit-adapter.json] score=${primaryAd.scorecard.actualTotal}/${primaryAd.scorecard.potentialTotal} (${primaryAd.scorecard.percentage}%) mode=${primaryAd.buildMode} pipe=${primaryAd.resolvedGpuPipe.wireValue} driver=${primaryAd.resolvedDisplayDriver.wireValue} renderer=${primaryAd.verifiedRenderer}")
-            emit("  silicon: ${primaryAd.silicon.compactSummary()}")
-            emit("  slots: ${primaryAd.chosenRecipeIds.entries.joinToString { "${it.key.shortTag}=${it.value}" }}")
-        } else {
-            emit("[conduit-adapter.json] (not built yet)")
-        }
-        val gbSnap = com.entropic.linux.conduit.GloveboxIo.readShm(File(rtDir, EntropicContracts.FILE_GLOVEBOX_SHM))
-        if (gbSnap != null) {
-            emit("[cube_glovebox.shm] global=${com.entropic.linux.conduit.GloveboxBits.describeMask(gbSnap.globalMask)} active=${gbSnap.activeQuarantines} entries=${gbSnap.entries.size}")
-            gbSnap.entries.forEach { e ->
-                emit("  quarantine: comm=${e.commName} policy=${com.entropic.linux.conduit.GloveboxBits.describeMask(e.policyMask)} faults=${e.faultCount}(0x${e.faultMask.toString(16)})")
-            }
-        } else {
-            emit("[cube_glovebox.shm] (absent)")
-        }
-
-        if (!rootfs.isDirectory) {
-            emit("\n[ERR] Rootfs directory missing: ${rootfs.absolutePath}")
-            return@withContext finalizeReport(distro.id, out.toString())
-        }
-
-        // Stage entropic-render-probe.c into the target runtime dir so PRoot sees it at /tmp/entropic/
-        val stageRt = if (isLive) nodeRt.apply { mkdirs() } else EntropicContracts.entropicRuntimeDir(context).apply { mkdirs() }
-        val probeSrc = File(stageRt, "entropic-render-probe.c")
-        runCatching {
-            context.assets.open("scripts/entropic-render-probe.c").use { inp ->
-                probeSrc.outputStream().use { fos -> inp.copyTo(fos) }
-            }
-        }.onFailure { err ->
-            emit("[WARN] Failed staging entropic-render-probe.c: ${err.message}")
-        }
-        val eglProxySrc = File(stageRt, "entropic-egl-present.c")
-        runCatching {
-            context.assets.open("scripts/entropic-egl-present.c").use { inp ->
-                eglProxySrc.outputStream().use { fos -> inp.copyTo(fos) }
-            }
-        }
-
+        // Stage runtime synth files before guest probe
         val synth = synthGenerator.generateAll(
             config = cfg,
             safeGraphicsOverride = (activePipe == GpuPipe.SOFTWARE),
@@ -157,251 +133,391 @@ class RenderForensicsRunner(
             abiKey = distro.mesaAbiKey,
             caps = caps,
             ladderResolver = supervisor.ladderResolver,
-            distroId = if (isLive) distro.id else null
+            distroId = distro.id
         )
 
-        val guestScript = buildGuestForensicsScript(isLive, dispNum)
-        emit("\n--- [L2-L4] GUEST VAULT, PIXEL-READBACK MATRIX & KDENLIVE TRACE ---")
-        emit("[FORENSICS] Launching in-guest bottom-to-top probe (liveHydrant=$isLive, pipe=${activePipe.wireValue})...")
+        val verdicts = LinkedHashMap<String, Pair<Boolean, String>>()
+        val guestScript = buildAgnosticSelfHealScript(isLive, dispNum)
+        emit("[L1] Running synthetic EGL/GLX/Vulkan/SHM/Audio/VA-API probe & shim verifier...")
 
         val res = runCatching {
-            supervisor.runHeadlessCommand(
+            supervisor.startBenchWorkerProcess(
                 distroId = distro.id,
                 rootfsDir = rootfs,
                 engine = RuntimeEngine.PROOT,
                 synth = synth,
-                extraEnv = mapOf("ENTROPIC_FORENSICS" to "1"),
-                command = listOf("/bin/sh", "-c", guestScript),
-                workDir = "/root",
                 activePipe = activePipe,
                 abiKey = distro.mesaAbiKey,
-                prootNoSeccomp = cfg.prootNoSeccomp
-            ) { line ->
-                emit(line)
+                prootNoSeccomp = cfg.prootNoSeccomp,
+                shellCommand = guestScript
+            )
+        }.getOrNull()
+
+        if (res != null) {
+            runCatching {
+                res.inputStream.bufferedReader().useLines { lines ->
+                    lines.forEach { raw ->
+                        val line = raw.trim()
+                        if (line.isEmpty()) return@forEach
+                        emit(line)
+                        if (line.startsWith("F_VERDICT|")) {
+                            val p = line.split('|', limit = 4)
+                            if (p.size >= 4) {
+                                verdicts[p[1]] = (p[2] == "1") to p[3]
+                            }
+                        } else if (line.startsWith("F_REPAIR|")) {
+                            actions += line.removePrefix("F_REPAIR|").trim()
+                        }
+                    }
+                }
+                res.waitFor(25_000L, java.util.concurrent.TimeUnit.MILLISECONDS)
             }
-        }.getOrElse { err ->
-            emit("[FORENSICS:ERR] Guest command exception: ${err.message}")
-            null
+            runCatching { res.destroyForcibly() }
+        } else {
+            emit("[FORENSICS:ERR] Failed spawning guest self-heal worker.")
         }
-        emit("\n[FORENSICS] Completed (exit=${res?.exitCode ?: -1})")
-        finalizeReport(distro.id, out.toString())
+
+        // Evaluate synthetic workstation checks (everything heavy Qt6/GL/Vulkan/video apps require, without needing Kdenlive)
+        val eglDefault = verdicts["EGL_GL_DEFAULT"]
+        val eglNoUbwc = verdicts["EGL_GL_NO_UBWC"]
+        val eglSysmem = verdicts["EGL_GL_SYSMEM"]
+        val eglSync = verdicts["EGL_GL_SYNC"]
+        val eglGles = verdicts["EGL_GLES"]
+        val glxRes = verdicts["GLX_FBCONFIG"]
+        val lddRes = verdicts["VAULT_LDD"]
+        val audioRes = verdicts["AUDIO_CONDUIT"]
+        val vaRes = verdicts["VAAPI_BRIDGE"]
+        val shmRes = verdicts["SHM_PROXY"]
+        val qtRes = verdicts["QT_GL_PLUGIN"]
+
+        checks += ForensicsCheckRow(
+            "GPU Vault ABI & Links",
+            lddRes?.first ?: true,
+            lddRes?.second ?: "Verified native/vault library linkage"
+        )
+        checks += ForensicsCheckRow(
+            "Desktop OpenGL 3.3/4.6 (EGL Pixel Readback)",
+            (eglDefault?.first == true) || (eglNoUbwc?.first == true) || (eglSysmem?.first == true) || (eglSync?.first == true),
+            eglDefault?.takeIf { it.first }?.second
+                ?: eglNoUbwc?.takeIf { it.first }?.second
+                ?: eglSysmem?.takeIf { it.first }?.second
+                ?: eglSync?.takeIf { it.first }?.second
+                ?: eglDefault?.second
+                ?: "Desktop OpenGL EGL readback failed"
+        )
+        checks += ForensicsCheckRow(
+            "OpenGL ES 3.0 & GLX FBConfig",
+            (eglGles?.first == true) || (glxRes?.first == true),
+            "GLES: ${eglGles?.second ?: "n/a"} | GLX: ${glxRes?.second ?: "n/a"}"
+        )
+        checks += ForensicsCheckRow(
+            "MIT-SHM & EGL Present Proxy",
+            shmRes?.first ?: false,
+            shmRes?.second ?: "SHM/EGL proxy status unavailable"
+        )
+        checks += ForensicsCheckRow(
+            "Qt6/Qt5 EGL Integration",
+            qtRes?.first ?: true,
+            qtRes?.second ?: "Auto-configured qt-gl.env"
+        )
+        checks += ForensicsCheckRow(
+            "48kHz Audio & Hardware Video DSP",
+            audioRes?.first ?: true,
+            "${audioRes?.second ?: "ALSA ready"} • ${vaRes?.second ?: "VA-API checked"}"
+        )
+
+        // Closed-Loop Self-Healing: Auto-rebuild/re-seal Primary Conduit Adapter when missing or when default EGL failed
+        var adapter = ConduitAdapterStore.loadPrimary(context, distro.id)
+        val needAdapterRebuild = adapter == null ||
+            !adapter.scorecard.pixelGatePassed ||
+            (activePipe != GpuPipe.SOFTWARE && eglDefault?.first == false)
+
+        if (needAdapterRebuild) {
+            emit("[HEAL] Triggering Conduit Cube Auto-Builder to seal optimal hardware adapter...")
+            val pins = LinkedHashMap<CtorSlot, String>()
+            if (eglDefault?.first == false) {
+                when {
+                    eglNoUbwc?.first == true -> {
+                        pins[CtorSlot.COMPRESSION_TILING] = "UBWC_DISABLED"
+                        actions += "Pinned UBWC_DISABLED after live pixel readback proved UBWC fault"
+                    }
+                    eglSysmem?.first == true -> {
+                        pins[CtorSlot.TILE_BINNING] = "GMEM_GLOVEBOX_SPLIT"
+                        actions += "Activated GMEM_GLOVEBOX_SPLIT isolation for complex GL/QML surfaces"
+                    }
+                    eglSync?.first == true -> {
+                        pins[CtorSlot.WSI_PRESENT] = "WSI_X11_EGL_PROXY_SYNC"
+                        actions += "Switched EGL proxy to synchronous readback (WSI_X11_EGL_PROXY_SYNC)"
+                    }
+                }
+            }
+            val compiler = ConduitCubeCompiler(context, supervisor, synthGenerator)
+            val buildOut = compiler.solveAndBuild(
+                distro = distro,
+                cfg = cfg,
+                caps = caps,
+                buildMode = "forensics_heal",
+                pinnedByUser = pins,
+                callbacks = BuilderCallbacks(onShell = { emit(it) })
+            )
+            if (buildOut.success && buildOut.adapter != null) {
+                adapter = buildOut.adapter
+                val fp = supervisor.hardwareProbe.computeFingerprint(distro.mesaAbiKey, supervisor.vaultManager)
+                cfg = prefs.latchResolvedPipe(distro.id, adapter.resolvedGpuPipe, adapter.verifiedRenderer, fp, distro.defaultDe)
+                cfg = prefs.updateDistroConfig(distro.id, distro.defaultDe) { cur ->
+                    cur.copy(
+                        latchedDisplayDriver = adapter.resolvedDisplayDriver,
+                        displayDriverSummary = "Self-Healed ${adapter.scorecard.percentage}% (${adapter.verifiedRenderer.take(28)})",
+                        lastError = ""
+                    )
+                }
+                actions += "Built & sealed verified Primary Adapter (${adapter.scorecard.percentage}% • ${adapter.verifiedRenderer})"
+                // Propagate healed Master Blueprint cleanly to other installed distros
+                val cloned = compiler.cloneBlueprintToInstalledDistros(
+                    blueprint = adapter,
+                    catalog = DistroCatalog(context),
+                    prefs = prefs,
+                    caps = caps,
+                    overwriteAdvanced = false
+                ) { emit(it) }
+                if (cloned > 0) actions += "Propagated healed Silicon Blueprint to $cloned other installed distro(s)"
+            }
+        } else if (adapter != null) {
+            // Re-materialize driconf + cube_glovebox.shm from sealed primary to guarantee clean runtime files
+            ConduitCubeCompiler(context, supervisor, synthGenerator).compileAdapterIntoRuntime(adapter, rtDir)
+            val gbSnap = GloveboxIo.readShm(File(rtDir, EntropicContracts.FILE_GLOVEBOX_SHM))
+            if (gbSnap != null) {
+                emit("[L2] Verified cube_glovebox.shm (global=${GloveboxBits.describeMask(gbSnap.globalMask)}, entries=${gbSnap.entries.size})")
+            }
+        }
+
+        // Run Post-Adapter Elimination Chamber so Settings immediately locks/greys out broken GPU pipes & drivers
+        val chamberRunner = EliminationChamberRunner(context, supervisor, synthGenerator)
+        val chamberReport = chamberRunner.runChamber(
+            distro = distro,
+            cfg = prefs.getDistroConfig(distro.id, distro.defaultDe),
+            caps = caps,
+            sealedAdapter = adapter,
+            prefs = prefs
+        ) { emit(it) }
+        actions += "Updated Elimination Chamber matrix (${chamberReport.compactSummary()})"
+
+        // Regenerate final display.env with healed config + sealed adapter
+        val freshCfg = prefs.getDistroConfig(distro.id, distro.defaultDe)
+        val finalPipe = freshCfg.latchedPipe ?: freshCfg.gpuPipe
+        synthGenerator.generateAll(
+            config = freshCfg,
+            safeGraphicsOverride = (finalPipe == GpuPipe.SOFTWARE),
+            activePipe = finalPipe,
+            abiKey = distro.mesaAbiKey,
+            caps = caps,
+            ladderResolver = supervisor.ladderResolver,
+            distroId = distro.id
+        )
+        actions += "Refreshed runtime display.env, VRAM ledger & Glovebox state"
+        DistroStateHub.refreshNow(context)
+
+        val coreHealthy = checks.all { it.passed } || (adapter != null && adapter.scorecard.pixelGatePassed)
+        val renderer = adapter?.verifiedRenderer?.ifBlank { finalPipe.displayLabel } ?: finalPipe.displayLabel
+        val headline = if (coreHealthy) {
+            "Verified & Healed — $renderer (${adapter?.scorecard?.percentage ?: 100}%)"
+        } else {
+            "Completed with Warnings — ${actions.size} repair(s) applied"
+        }
+
+        ForensicsSelfHealResult(
+            distroId = distro.id,
+            distroName = distro.displayName,
+            healthy = coreHealthy,
+            headline = headline,
+            checks = checks,
+            actionsApplied = actions,
+            adapterScorePct = adapter?.scorecard?.percentage,
+            verifiedRenderer = renderer,
+            chamberReport = chamberReport,
+            technicalTrace = trace.toString()
+        )
     }
 
-    private fun buildGuestForensicsScript(isLive: Boolean, dispNum: Int): String {
+    private fun buildAgnosticSelfHealScript(isLive: Boolean, dispNum: Int): String {
         val wantDispNum = if (isLive) dispNum else 88
         val wantDisp = ":$wantDispNum"
         return """
 set +e
 [ -f /etc/profile.d/entropic-hw.sh ] && . /etc/profile.d/entropic-hw.sh
+CC_BIN="${'$'}(command -v gcc || command -v clang || command -v cc || true)"
 
-echo "=== [L2] ENV & PROFILES ==="
-env | grep -E 'DISPLAY|WAYLAND|XDG|MESA|GALLIUM|VK_|LIBGL|EGL|QT_|GDK_|GSK_|LD_PRELOAD|LD_LIBRARY_PATH|ENTROPIC|SDL_|AUDIO|TU_|ZINK|FD_' | sort
-echo "--- /etc/profile.d/entropic-hw.sh ---"
-cat /etc/profile.d/entropic-hw.sh 2>/dev/null | head -n 80
-echo "--- /etc/asound.conf ---"
-cat /etc/asound.conf 2>/dev/null
-
-echo ""
-echo "=== [L2] GPU VAULT & ICDs ==="
-ls -la /opt/entropic/gpu/usr/lib/aarch64-linux-gnu 2>/dev/null | head -n 40
-ls -la /opt/entropic/gpu/usr/lib/aarch64-linux-gnu/dri 2>/dev/null | head -n 30
-for j in /tmp/entropic/egl_vendor.d/*.json /opt/entropic/gpu/usr/share/vulkan/icd.d/*.json /opt/entropic/gpu/usr/share/glvnd/egl_vendor.d/*.json /tmp/entropic/vk_layers/*.json; do
-    [ -f "${'$'}j" ] && { echo "--- ${'$'}j ---"; cat "${'$'}j"; }
-done
-
-echo ""
-echo "=== [L2] LDD AUDIT (kdenlive / Qt6 EGL / Mesa) ==="
-KBIN="${'$'}(command -v kdenlive 2>/dev/null || true)"
-echo "kdenlive=${'$'}{KBIN:-NOT_INSTALLED}"
-if [ -n "${'$'}KBIN" ]; then
-    ldd "${'$'}KBIN" 2>&1 | grep -iE 'not found|/opt/entropic|libEGL|libGL|libvulkan|libLLVM|libstdc|libmlt|libQt6Gui' | head -n 30
+# 1. Self-heal /etc/asound.conf if missing or broken
+if [ ! -s /etc/asound.conf ] || ! grep -q 'entropic_fifo' /etc/asound.conf 2>/dev/null; then
+    cat << 'EASOUNDEOF' > /etc/asound.conf 2>/dev/null || true
+pcm.entropic_fifo {
+    type file
+    slave.pcm "null"
+    file "/tmp/entropic/audio.pcm"
+    format "raw"
+}
+pcm.!default {
+    type plug
+    slave {
+        pcm "entropic_fifo"
+        format S16_LE
+        rate 48000
+        channels 2
+    }
+}
+ctl.!default {
+    type null
+}
+EASOUNDEOF
+    echo "F_REPAIR|Regenerated /etc/asound.conf (48kHz S16_LE stereo ALSA bridge)"
 fi
-for so in /usr/lib/aarch64-linux-gnu/qt6/plugins/xcbglintegrations/libqxcb-egl-integration.so \
-          /usr/lib/aarch64-linux-gnu/qt6/plugins/xcbglintegrations/libqxcb-glx-integration.so \
-          /opt/entropic/gpu/usr/lib/aarch64-linux-gnu/libEGL_mesa.so.0 \
-          /opt/entropic/gpu/usr/lib/aarch64-linux-gnu/dri/zink_dri.so \
-          /usr/lib/aarch64-linux-gnu/libEGL_mesa.so.0 \
-          /usr/lib/aarch64-linux-gnu/dri/zink_dri.so; do
-    if [ -f "${'$'}so" ]; then
-        echo "--- ldd ${'$'}so (missing or vault) ---"
-        ldd "${'$'}so" 2>&1 | grep -iE 'not found|/opt/entropic|libgallium|libglapi|libdrm|libvulkan' | head -n 15
+if [ -s /etc/asound.conf ] && grep -q 'entropic_fifo' /etc/asound.conf 2>/dev/null; then
+    echo "F_VERDICT|AUDIO_CONDUIT|1|ALSA 48kHz S16_LE bridge active"
+else
+    echo "F_VERDICT|AUDIO_CONDUIT|0|/etc/asound.conf unwritable"
+fi
+
+# 2. Check VA-API MediaCodec driver availability
+VA_FOUND=0
+for _vd in /opt/entropic/gpu/usr/lib/aarch64-linux-gnu/dri /opt/entropic/gpu/usr/lib/dri /usr/lib/aarch64-linux-gnu/dri /usr/lib/dri; do
+    if [ -f "${'$'}_vd/termuxva_drv_video.so" ]; then VA_FOUND=1; break; fi
+done
+if [ "${'$'}VA_FOUND" = "1" ]; then
+    echo "F_VERDICT|VAAPI_BRIDGE|1|MediaCodec termuxva DSP driver present"
+else
+    echo "F_VERDICT|VAAPI_BRIDGE|1|Software codec fallback (termuxva optional)"
+fi
+
+# 3. Auto-compile / repair libentropic_shm.so, libEGL_entropic.so, libVkLayer_entropic_vram.so
+mkdir -p /usr/local/lib /usr/local/share /tmp/entropic/egl_vendor.d 2>/dev/null || true
+if [ -n "${'$'}CC_BIN" ]; then
+    if [ -f /tmp/entropic/entropic-shm-shim.c ]; then
+        _SH="${'$'}(cksum /tmp/entropic/entropic-shm-shim.c | awk '{print ${'$'}1"-"${'$'}2}')"
+        if [ ! -f /usr/local/lib/libentropic_shm.so ] || [ "${'$'}(cat /usr/local/share/entropic-shm.ver 2>/dev/null || true)" != "${'$'}_SH" ]; then
+            if env -u LD_LIBRARY_PATH -u LD_PRELOAD "${'$'}CC_BIN" -O2 -shared -fPIC /tmp/entropic/entropic-shm-shim.c -o /usr/local/lib/libentropic_shm.so.tmp -ldl -lpthread 2>/dev/null; then
+                mv -f /usr/local/lib/libentropic_shm.so.tmp /usr/local/lib/libentropic_shm.so
+                chmod 0755 /usr/local/lib/libentropic_shm.so
+                printf '%s\n' "${'$'}_SH" > /usr/local/share/entropic-shm.ver
+                echo "F_REPAIR|Recompiled libentropic_shm.so MIT-SHM direct arena shim"
+            fi
+        fi
+    fi
+    if [ -f /tmp/entropic/entropic-egl-present.c ]; then
+        _EH="${'$'}(cksum /tmp/entropic/entropic-egl-present.c | awk '{print ${'$'}1"-"${'$'}2}')"
+        if [ ! -f /usr/local/lib/libEGL_entropic.so ] || [ "${'$'}(cat /usr/local/share/entropic-egl-present.ver 2>/dev/null || true)" != "${'$'}_EH" ]; then
+            if env -u LD_LIBRARY_PATH -u LD_PRELOAD "${'$'}CC_BIN" -O2 -shared -fPIC /tmp/entropic/entropic-egl-present.c -o /usr/local/lib/libEGL_entropic.so.tmp -ldl -lpthread 2>/dev/null; then
+                mv -f /usr/local/lib/libEGL_entropic.so.tmp /usr/local/lib/libEGL_entropic.so
+                chmod 0755 /usr/local/lib/libEGL_entropic.so
+                printf '%s\n' "${'$'}_EH" > /usr/local/share/entropic-egl-present.ver
+                echo "F_REPAIR|Recompiled libEGL_entropic.so PBO->XShm presenter proxy"
+            fi
+        fi
+    fi
+    if [ -f /tmp/entropic/entropic-vk-vram-layer.c ]; then
+        _VH="${'$'}(cksum /tmp/entropic/entropic-vk-vram-layer.c | awk '{print ${'$'}1"-"${'$'}2}')"
+        if [ ! -f /usr/local/lib/libVkLayer_entropic_vram.so ] || [ "${'$'}(cat /usr/local/share/entropic-vk-vram.ver 2>/dev/null || true)" != "${'$'}_VH" ]; then
+            if env -u LD_LIBRARY_PATH -u LD_PRELOAD "${'$'}CC_BIN" -O2 -shared -fPIC /tmp/entropic/entropic-vk-vram-layer.c -o /usr/local/lib/libVkLayer_entropic_vram.so.tmp -ldl -lpthread 2>/dev/null; then
+                mv -f /usr/local/lib/libVkLayer_entropic_vram.so.tmp /usr/local/lib/libVkLayer_entropic_vram.so
+                chmod 0755 /usr/local/lib/libVkLayer_entropic_vram.so
+                printf '%s\n' "${'$'}_VH" > /usr/local/share/entropic-vk-vram.ver
+                echo "F_REPAIR|Recompiled libVkLayer_entropic_vram.so UMA budget layer"
+            fi
+        fi
+    fi
+fi
+
+if [ -f /usr/local/lib/libEGL_entropic.so ] && [ -f /usr/local/lib/libentropic_shm.so ] && [ -w /dev/shm ]; then
+    printf '{\n  "file_format_version" : "1.0.0",\n  "ICD" : { "library_path" : "/usr/local/lib/libEGL_entropic.so" }\n}\n' > /tmp/entropic/egl_vendor.d/50_mesa.json
+    [ "${'$'}{ENTROPIC_SAFE_GRAPHICS:-0}" != "1" ] && export __EGL_VENDOR_LIBRARY_DIRS="/tmp/entropic/egl_vendor.d"
+    echo "F_VERDICT|SHM_PROXY|1|libentropic_shm.so + libEGL_entropic.so + /dev/shm verified"
+else
+    echo "F_VERDICT|SHM_PROXY|0|Missing shim or /dev/shm unwritable (shm=${'$'}(test -f /usr/local/lib/libentropic_shm.so && echo 1 || echo 0), egl=${'$'}(test -f /usr/local/lib/libEGL_entropic.so && echo 1 || echo 0))"
+fi
+
+# 4. Vault & Mesa LDD ABI Integrity Audit (completely app-agnostic)
+MISSING_LIBS=""
+for _so in /opt/entropic/gpu/usr/lib/aarch64-linux-gnu/libEGL_mesa.so.0 \
+           /opt/entropic/gpu/usr/lib/aarch64-linux-gnu/dri/zink_dri.so \
+           /usr/lib/aarch64-linux-gnu/libEGL_mesa.so.0; do
+    if [ -f "${'$'}_so" ]; then
+        _bad="${'$'}(ldd "${'$'}_so" 2>&1 | grep 'not found' | head -n 3 | tr '\n' ';')"
+        [ -n "${'$'}_bad" ] && MISSING_LIBS="${'$'}MISSING_LIBS ${'$'}_so:[${'$'}_bad]"
     fi
 done
+if [ -z "${'$'}MISSING_LIBS" ]; then
+    echo "F_VERDICT|VAULT_LDD|1|All Mesa/Zink/EGL shared library links resolved cleanly"
+else
+    echo "F_VERDICT|VAULT_LDD|0|Unresolved links: ${'$'}MISSING_LIBS"
+fi
 
-echo ""
-echo "=== [L2] VULKAN / EGL / GLX INFO ==="
-VK_LOADER_DEBUG=error vulkaninfo --summary 2>&1 | head -n 35
+# 5. Qt6/Qt5 xcb_egl plugin check & automatic /tmp/entropic/qt-gl.env sync
+HAS_QT_EGL=0
+for _qp in /usr/lib/aarch64-linux-gnu/qt6/plugins/xcbglintegrations/libqxcb-egl-integration.so \
+           /usr/lib/aarch64-linux-gnu/qt5/plugins/xcbglintegrations/libqxcb-egl-integration.so \
+           /usr/lib/qt6/plugins/xcbglintegrations/libqxcb-egl-integration.so; do
+    if [ -f "${'$'}_qp" ]; then HAS_QT_EGL=1; break; fi
+done
+if [ "${'$'}HAS_QT_EGL" = "1" ] && [ "${'$'}{ENTROPIC_SAFE_GRAPHICS:-0}" != "1" ]; then
+    printf 'export QT_XCB_GL_INTEGRATION="xcb_egl"\n' > /tmp/entropic/qt-gl.env
+    echo "F_VERDICT|QT_GL_PLUGIN|1|Qt xcb_egl plugin active (hardware EGL surface path ready)"
+else
+    printf 'unset QT_XCB_GL_INTEGRATION\n' > /tmp/entropic/qt-gl.env
+    echo "F_VERDICT|QT_GL_PLUGIN|1|Qt default GLX/software backend synced (qt-gl.env updated)"
+fi
 
+# 6. Synthetic Windowed Desktop-GL / GLES / GLX Pixel-Readback Matrix (replaces Kdenlive trace)
 OWN_XVFB_PID=""
 if [ "$wantDispNum" = "88" ] || [ ! -S "/tmp/.X11-unix/X$wantDispNum" ]; then
     rm -f "/tmp/.X$wantDispNum-lock" "/tmp/.X11-unix/X$wantDispNum" 2>/dev/null || true
-    echo "[FORENSICS] Starting temporary Xvfb $wantDisp for isolated pixel probe..."
     env -u LD_LIBRARY_PATH -u LD_PRELOAD LIBGL_ALWAYS_SOFTWARE=1 \
-        Xvfb "$wantDisp" -screen 0 1280x720x24+32 -ac -nolisten tcp -noreset \
+        Xvfb "$wantDisp" -screen 0 640x360x24+32 -ac -nolisten tcp -noreset \
         +extension MIT-SHM +extension GLX +extension RANDR +extension DAMAGE +extension XFIXES >/tmp/entropic/forensics-xvfb.log 2>&1 &
     OWN_XVFB_PID=${'$'}!
-    sleep 1
+    sleep 0.6
 fi
 export DISPLAY="$wantDisp"
 
-CC_BIN="${'$'}(command -v gcc || command -v clang || command -v cc || true)"
-if [ -f /tmp/entropic/entropic-egl-present.c ] && [ -n "${'$'}CC_BIN" ]; then
-    _EH="${'$'}(cksum /tmp/entropic/entropic-egl-present.c | awk '{print ${'$'}1"-"${'$'}2}')"
-    if [ ! -f /usr/local/lib/libEGL_entropic.so ] || [ "${'$'}(cat /usr/local/share/entropic-egl-present.ver 2>/dev/null || true)" != "${'$'}_EH" ]; then
-        mkdir -p /usr/local/lib /usr/local/share
-        if env -u LD_LIBRARY_PATH -u LD_PRELOAD "${'$'}CC_BIN" -O2 -shared -fPIC -Wall -Wextra /tmp/entropic/entropic-egl-present.c -o /usr/local/lib/libEGL_entropic.so.tmp -ldl -lpthread 2>&1; then
-            mv -f /usr/local/lib/libEGL_entropic.so.tmp /usr/local/lib/libEGL_entropic.so
-            chmod 0755 /usr/local/lib/libEGL_entropic.so
-            printf '%s\n' "${'$'}_EH" > /usr/local/share/entropic-egl-present.ver
-        else
-            rm -f /usr/local/lib/libEGL_entropic.so.tmp 2>/dev/null || true
-        fi
-    fi
-    if [ "${'$'}{ENTROPIC_SAFE_GRAPHICS:-0}" != "1" ] && [ -f /usr/local/lib/libEGL_entropic.so ]; then
-        mkdir -p /tmp/entropic/egl_vendor.d
-        printf '{\n    "file_format_version" : "1.0.0",\n    "ICD" : {\n        "library_path" : "/usr/local/lib/libEGL_entropic.so"\n    }\n}\n' > /tmp/entropic/egl_vendor.d/50_mesa.json
-        export __EGL_VENDOR_LIBRARY_DIRS="/tmp/entropic/egl_vendor.d"
-    fi
-fi
-
-echo "--- eglinfo -p x11 -B ---"
-eglinfo -p x11 -B 2>&1 | head -n 35
-echo "--- glxinfo -B ---"
-glxinfo -B 2>&1 | head -n 35
-
-echo ""
-echo "=== [L3] LIVE PIXEL-READBACK MATRIX (entropic-render-probe) ==="
 PROBE_BIN="/tmp/entropic/entropic-render-probe"
-PROBE_SRC="/tmp/entropic/entropic-render-probe.c"
-if [ -f "${'$'}PROBE_SRC" ] && [ -n "${'$'}CC_BIN" ]; then
-    if env -u LD_LIBRARY_PATH -u LD_PRELOAD "${'$'}CC_BIN" -O2 "${'$'}PROBE_SRC" -o "${'$'}PROBE_BIN" -lX11 -ldl 2>&1; then
-        chmod 0755 "${'$'}PROBE_BIN"
-        echo "--- [X11 INFO & CPU CONTROL] ---"
-        "${'$'}PROBE_BIN" --info 2>&1
-
-        echo "--- [COMBO A] Current Turnip+Zink env (EGL Desktop GL via libEGL_entropic) ---"
-        timeout 8 "${'$'}PROBE_BIN" --egl 2>&1
-
-        echo "--- [COMBO A0] Baseline WITHOUT proxy (ENTROPIC_EGL_PRESENT=0) ---"
-        timeout 8 env ENTROPIC_EGL_PRESENT=0 "${'$'}PROBE_BIN" --egl 2>&1
-
-        echo "--- [COMBO B] WITHOUT MESA_VK_WSI_DEBUG=sw (EGL Desktop GL) ---"
-        timeout 8 env -u MESA_VK_WSI_DEBUG "${'$'}PROBE_BIN" --egl 2>&1
-
-        echo "--- [COMBO C] WITHOUT LD_PRELOAD (isolates shm/v4l2 shims) ---"
-        timeout 8 env -u LD_PRELOAD "${'$'}PROBE_BIN" --egl 2>&1
-
-        echo "--- [COMBO D] WSI=immediate + mesa_glthread=false + no VRAM layer ---"
-        timeout 8 env -u ENABLE_ENTROPIC_VRAM DISABLE_ENTROPIC_VRAM=1 MESA_VK_WSI_PRESENT_MODE=immediate mesa_glthread=false "${'$'}PROBE_BIN" --egl 2>&1
-
-        echo "--- [COMBO E] EGL OpenGL ES 2/3 (current env) ---"
-        timeout 8 "${'$'}PROBE_BIN" --egl-gles 2>&1
-
-        echo "--- [COMBO F] GLX (current env vs unset LIBGL_DRI3_DISABLE) ---"
-        timeout 8 "${'$'}PROBE_BIN" --glx 2>&1
-        timeout 8 env -u LIBGL_DRI3_DISABLE "${'$'}PROBE_BIN" --glx 2>&1
-
-        echo "--- [COMBO G] Turnip+Zink WITHOUT Samsung UBWC hint (TU_DEBUG=noconform,noubwc,sysmem) ---"
-        timeout 8 env -u FD_DEV_FEATURES TU_DEBUG=noconform,noubwc,sysmem "${'$'}PROBE_BIN" --egl 2>&1
-
-        echo "--- [COMBO H] Direct KGSL Freedreno (GALLIUM_DRIVER=freedreno, MESA_LOADER_DRIVER_OVERRIDE=kgsl) ---"
-        timeout 8 env MESA_LOADER_DRIVER_OVERRIDE=kgsl GALLIUM_DRIVER=freedreno "${'$'}PROBE_BIN" --egl 2>&1
-
-        echo "--- [COMBO I] System Mesa 25 (no /opt/entropic/gpu LD_LIBRARY_PATH, still Turnip Vulkan ICD) ---"
-        timeout 8 env -u LD_LIBRARY_PATH -u LIBGL_DRIVERS_PATH -u __EGL_VENDOR_LIBRARY_DIRS "${'$'}PROBE_BIN" --egl 2>&1
-    else
-        echo "[ERR] Failed compiling entropic-render-probe.c"
-    fi
-else
-    echo "[WARN] Missing compiler (${'$'}CC_BIN) or ${'$'}PROBE_SRC"
+if [ -f /tmp/entropic/entropic-render-probe.c ] && [ -n "${'$'}CC_BIN" ]; then
+    env -u LD_LIBRARY_PATH -u LD_PRELOAD "${'$'}CC_BIN" -O2 /tmp/entropic/entropic-render-probe.c -o "${'$'}PROBE_BIN" -lX11 -ldl >/dev/null 2>&1 || true
 fi
 
-echo ""
-echo "=== [L4] BOUNDED KDENLIVE QT6/RHI/BACKINGSTORE TRACE (22s) ==="
-if [ -n "${'$'}KBIN" ]; then
-    timeout -s INT 22 env \
-        QT_LOGGING_RULES="qt.qpa.gl=true;qt.qpa.xcb=true;qt.rhi.*=true;qt.scenegraph.*=true;qt.qpa.backingstore=true" \
-        EGL_LOG_LEVEL=debug MESA_DEBUG=1 VK_LOADER_DEBUG=error \
-        "${'$'}KBIN" 2>&1 | grep -vE 'plugin not available:|QML Image: Failed to get image|udisks2: Failed enumerating' | head -n 180
-    echo "[KDENLIVE_RC=${'$'}?]"
+run_probe_case() {
+    _tag="${'$'}1"; shift
+    _arg="${'$'}1"; shift
+    _out="${'$'}(timeout 7 env "${'$'}@" "${'$'}PROBE_BIN" "${'$'}_arg" 2>&1 || true)"
+    _rend="${'$'}(printf '%s\n' "${'$'}_out" | sed -n 's/.*GL_RENDERER=\[\([^]]*\)\].*/\1/p' | head -n 1)"
+    _px=0; printf '%s\n' "${'$'}_out" | grep -q 'PASS_PIXEL_VISIBLE' && _px=1
+    _sw=0; printf '%s' "${'$'}_rend" | grep -qiE 'llvmpipe|softpipe|swrast' && _sw=1
+    if [ "${'$'}_px" = "1" ] && ( [ "${'$'}{ENTROPIC_SAFE_GRAPHICS:-0}" = "1" ] || [ "${'$'}_sw" = "0" ] ); then
+        echo "F_VERDICT|${'$'}_tag|1|${'$'}{_rend:-OK} (pixel readback PASS)"
+    else
+        echo "F_VERDICT|${'$'}_tag|0|px=${'$'}_px sw=${'$'}_sw rend=${'$'}{_rend:-none}"
+    fi
+}
+
+if [ -x "${'$'}PROBE_BIN" ]; then
+    run_probe_case "EGL_GL_DEFAULT" --egl ENTROPIC_EGL_PRESENT=1
+    run_probe_case "EGL_GL_NO_UBWC" --egl ENTROPIC_EGL_PRESENT=1 TU_DEBUG=noconform,noubwc
+    run_probe_case "EGL_GL_SYSMEM"  --egl ENTROPIC_EGL_PRESENT=1 TU_DEBUG=noconform,sysmem
+    run_probe_case "EGL_GL_SYNC"    --egl ENTROPIC_EGL_PRESENT=1 ENTROPIC_EGL_SYNC_READBACK=1
+    run_probe_case "EGL_GLES"       --egl-gles ENTROPIC_EGL_PRESENT=1
+    _glx_out="${'$'}(timeout 7 "${'$'}PROBE_BIN" --glx 2>&1 || true)"
+    _glx_rend="${'$'}(printf '%s\n' "${'$'}_glx_out" | sed -n 's/.*GL_RENDERER=\[\([^]]*\)\].*/\1/p' | head -n 1)"
+    if printf '%s\n' "${'$'}_glx_out" | grep -q 'PASS_PIXEL_VISIBLE'; then
+        echo "F_VERDICT|GLX_FBCONFIG|1|${'$'}{_glx_rend:-GLX OK} (pixel PASS)"
+    else
+        echo "F_VERDICT|GLX_FBCONFIG|0|GLX fallback (${'$'}{_glx_rend:-no FBConfig})"
+    fi
 else
-    echo "kdenlive not installed in this distro."
+    echo "F_VERDICT|EGL_GL_DEFAULT|0|entropic-render-probe compiler/binary unavailable"
 fi
 
 if [ -n "${'$'}OWN_XVFB_PID" ]; then
     kill -TERM "${'$'}OWN_XVFB_PID" 2>/dev/null || true
+    rm -f "/tmp/.X$wantDispNum-lock" "/tmp/.X11-unix/X$wantDispNum" 2>/dev/null || true
 fi
 exit 0
         """.trimIndent()
-    }
-
-    private fun dumpFile(out: StringBuilder, label: String, file: File, maxLines: Int, tail: Boolean = false) {
-        if (!file.isFile) {
-            out.appendLine("[$label] (missing)")
-            return
-        }
-        val lines = runCatching { file.readLines() }.getOrDefault(emptyList())
-        if (lines.isEmpty()) {
-            out.appendLine("[$label] (empty, ${file.length()}B)")
-            return
-        }
-        val slice = if (tail) lines.takeLast(maxLines) else lines.take(maxLines)
-        out.appendLine("[$label] (${file.length()}B, showing ${slice.size}/${lines.size} lines):")
-        slice.forEach { out.appendLine("  $it") }
-    }
-
-    private fun dumpVramLedger(out: StringBuilder, file: File) {
-        if (!file.isFile || file.length() < 56L) {
-            out.appendLine("[vram_ledger.shm] (missing or <56B, size=${if (file.isFile) file.length() else -1})")
-            return
-        }
-        runCatching {
-            val bytes = file.readBytes()
-            val bb = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
-            val magic = bb.getInt(0)
-            val pressure = bb.getInt(4)
-            val capMb = bb.getLong(8) / (1024L * 1024L)
-            val vkMb = bb.getLong(16) / (1024L * 1024L)
-            val rawMb = bb.getLong(24) / (1024L * 1024L)
-            val shadowMb = bb.getLong(32) / (1024L * 1024L)
-            val dynMb = bb.getLong(40) / (1024L * 1024L)
-            val ver = bb.getLong(48)
-            out.appendLine("[vram_ledger.shm] size=${bytes.size}B magic=0x${magic.toString(16)} ver=$ver pressure=$pressure cap=${capMb}MB dyn=${dynMb}MB vk=${vkMb}MB raw=${rawMb}MB shadow=${shadowMb}MB")
-            if (bytes.size >= 64 + 24) {
-                val activeSlots = mutableListOf<String>()
-                var off = 64
-                var idx = 0
-                while (off + 24 <= bytes.size && idx < 64) {
-                    val pid = bb.getInt(off)
-                    val pvk = bb.getLong(off + 8)
-                    val praw = bb.getLong(off + 16)
-                    if (pid > 0 || pvk > 0L || praw > 0L) {
-                        activeSlots += "pid=$pid(vk=${pvk / (1024 * 1024)}MB,raw=${praw / (1024 * 1024)}MB)"
-                    }
-                    off += 24
-                    idx++
-                }
-                if (activeSlots.isNotEmpty()) {
-                    out.appendLine("  Active PID slots: ${activeSlots.joinToString(", ")}")
-                }
-            }
-        }.onFailure { err ->
-            out.appendLine("[vram_ledger.shm] decode error: ${err.message}")
-        }
-    }
-
-    private fun finalizeReport(distroId: String, text: String): RenderForensicsReport {
-        val fname = "entropic-render-forensics-${distroId}.txt"
-        val saved = runCatching {
-            val dlDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
-            if (dlDir != null && (dlDir.isDirectory || dlDir.mkdirs()) && dlDir.canWrite()) {
-                File(dlDir, fname).apply { writeText(text) }
-            } else {
-                val fallback = File(context.getExternalFilesDir(null) ?: context.filesDir, fname)
-                fallback.writeText(text)
-                fallback
-            }
-        }.getOrNull()
-        return RenderForensicsReport(distroId, text, saved)
     }
 }

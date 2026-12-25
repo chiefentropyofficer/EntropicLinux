@@ -206,6 +206,28 @@ if [ -f /etc/profile.d/entropic-hw.sh ]; then
     [ -n "$_ENV_GUI_WM_SAFE" ] && export ENTROPIC_GUI_WM_SAFE="$_ENV_GUI_WM_SAFE"
 fi
 
+# Re-bind display geometry AFTER fresh display.env is sourced; enforce even 8px alignment & HWC-safe ceiling
+DISP_W="${ENTROPIC_DISPLAY_WIDTH:-1280}"
+DISP_H="${ENTROPIC_DISPLAY_HEIGHT:-720}"
+DISP_DPI="${ENTROPIC_DPI:-120}"
+TARGET_FPS="${ENTROPIC_TARGET_FPS:-60}"
+case "$DISP_W" in ''|*[!0-9]*) DISP_W=1280 ;; esac
+case "$DISP_H" in ''|*[!0-9]*) DISP_H=720 ;; esac
+[ "$DISP_W" -lt 640 ] && DISP_W=640
+[ "$DISP_H" -lt 480 ] && DISP_H=480
+if [ "$DISP_W" -gt 2560 ]; then
+    DISP_H=$(( (DISP_H * 2560) / DISP_W ))
+    DISP_W=2560
+fi
+if [ "$DISP_H" -gt 2560 ]; then
+    DISP_W=$(( (DISP_W * 2560) / DISP_H ))
+    DISP_H=2560
+fi
+DISP_W=$(( (DISP_W / 8) * 8 ))
+DISP_H=$(( (DISP_H / 8) * 8 ))
+export ENTROPIC_DISPLAY_WIDTH="$DISP_W"
+export ENTROPIC_DISPLAY_HEIGHT="$DISP_H"
+
 # 0a. Per-hydrant native-libc build of libVkLayer_entropic_vram.so (exact glibc/musl ABI parity)
 VK_LAYER_SO="/usr/local/lib/libVkLayer_entropic_vram.so"
 VK_LAYER_SRC="/tmp/entropic/entropic-vk-vram-layer.c"
@@ -1013,7 +1035,7 @@ start_xvfb_attempt() {
     XVFB_PID=$!
 
     WAIT_I=0
-    while [ "$WAIT_I" -lt 40 ]; do
+    while [ "$WAIT_I" -lt 80 ]; do
         if ! proc_is_alive "$XVFB_PID"; then
             return 1
         fi
@@ -1287,7 +1309,7 @@ if [ -f /tmp/entropic/distro-hook.sh ]; then
     fi
 fi
 
-# Universal FatGUI / ThinGUI runtime applicator (guarantees visible FatGUI parity on ALL 22 distros)
+# Universal FatGUI / ThinGUI runtime applicator (genuine full native desktop across ALL 22 distros)
 entropic_apply_universal_gui_tier() {
     _tier="${ENTROPIC_GUI_TIER:-thin}"
     mkdir -p "${HOME}/.config/gtk-3.0" "${HOME}/.config/gtk-4.0" /usr/share/backgrounds 2>/dev/null || true
@@ -1300,14 +1322,24 @@ EFATPNG
 
         _gtk_t="Adwaita-dark"
         [ -d /usr/share/themes/Arc-Dark ] && _gtk_t="Arc-Dark"
+        [ -d /usr/share/themes/Pop-dark ] && _gtk_t="Pop-dark"
+        [ -d /usr/share/themes/io.elementary.stylesheet.blueberry ] && _gtk_t="io.elementary.stylesheet.blueberry"
         [ -d /usr/share/themes/Kali-Dark ] && _gtk_t="Kali-Dark"
         [ -d /usr/share/themes/Yaru-dark ] && _gtk_t="Yaru-dark"
+
         _ico_t="Adwaita"
+        [ -d /usr/share/icons/breeze-dark ] && _ico_t="breeze-dark"
+        [ -d /usr/share/icons/elementary ] && _ico_t="elementary"
+        [ -d /usr/share/icons/Pop ] && _ico_t="Pop"
         [ -d /usr/share/icons/Papirus ] && _ico_t="Papirus"
         [ -d /usr/share/icons/Papirus-Dark ] && _ico_t="Papirus-Dark"
         [ -d /usr/share/icons/Yaru ] && _ico_t="Yaru"
+
         _font_n="DejaVu Sans 10"
-        if fc-list : family 2>/dev/null | grep -qi '^Ubuntu$'; then _font_n="Ubuntu 11"; fi
+        if fc-list : family 2>/dev/null | grep -qi '^Ubuntu$'; then _font_n="Ubuntu 11"
+        elif fc-list : family 2>/dev/null | grep -qi '^Inter$'; then _font_n="Inter 10"
+        elif fc-list : family 2>/dev/null | grep -qi '^Noto Sans$'; then _font_n="Noto Sans 10"
+        fi
 
         for _gd in "${HOME}/.config/gtk-3.0" "${HOME}/.config/gtk-4.0"; do
             cat << EGTKEOF > "${_gd}/settings.ini" 2>/dev/null || true
@@ -1319,19 +1351,42 @@ gtk-application-prefer-dark-theme=1
 EGTKEOF
         done
 
+        # Recursive native distro wallpaper discovery (excludes 32px emergency fallbacks)
         _wall="/usr/share/backgrounds/entropic-fat-wallpaper.png"
         [ -s /usr/share/backgrounds/entropic-ubuntu-fat.png ] && _wall="/usr/share/backgrounds/entropic-ubuntu-fat.png"
-        for _wcand in /usr/share/backgrounds/warty-final-ubuntu.png /usr/share/backgrounds/*kali*.png /usr/share/backgrounds/*arch*.png /usr/share/backgrounds/*.jpg /usr/share/backgrounds/*.png; do
-            if [ -s "$_wcand" ] && [ "$_wcand" != "/usr/share/backgrounds/entropic-fat-wallpaper.png" ] && [ "$_wcand" != "/usr/share/backgrounds/entropic-ubuntu-fat.png" ]; then
-                _wall="$_wcand"
-                break
-            fi
+        _found_wall=""
+        for _wroot in /usr/share/backgrounds /usr/share/desktop-base /usr/share/wallpapers; do
+            [ -d "$_wroot" ] || continue
+            _found_wall="$(find "$_wroot" \( -type f -o -type l \) \( -iname '*warty*.png' -o -iname '*numbat*.png' -o -iname '*kali*.png' -o -iname '*kali*.jpg' -o -iname '*ceratopsian*.png' -o -iname '*emerald*.png' -o -iname '*debian*.png' -o -iname '*arch*.png' -o -iname '*arch*.jpg' -o -iname '*void*.png' -o -iname '*fedora*.png' -o -iname '*fedora*.jpg' -o -iname '*suse*.png' -o -iname '*suse*.jpg' -o -iname '*elementary*.jpg' -o -iname '*elementary*.png' \) ! -name 'entropic-*' 2>/dev/null | head -n 1 || true)"
+            [ -n "$_found_wall" ] && break
         done
+        if [ -z "$_found_wall" ] && [ -d /usr/share/backgrounds ]; then
+            _found_wall="$(find /usr/share/backgrounds \( -type f -o -type l \) \( -iname '*.jpg' -o -iname '*.png' \) ! -name 'entropic-*' 2>/dev/null | head -n 1 || true)"
+        fi
+        [ -n "$_found_wall" ] && [ -s "$_found_wall" ] && _wall="$_found_wall"
 
         case "$DE_FLAVOR" in
             xfce)
                 _xfd="${HOME}/.config/xfce4/xfconf/xfce-perchannel-xml"
                 mkdir -p "$_xfd" 2>/dev/null || true
+                _xfwm_t="Entropic-Dark"
+                [ -d /usr/share/themes/Arc-Dark/xfwm4 ] && _xfwm_t="Arc-Dark"
+                [ -d /usr/share/themes/Kali-Dark/xfwm4 ] && _xfwm_t="Kali-Dark"
+                [ -d "/usr/share/themes/${_xfwm_t}/xfwm4" ] || _xfwm_t="Default"
+
+                cat << EXFWMEOF > "${_xfd}/xfwm4.xml" 2>/dev/null || true
+<?xml version="1.0" encoding="UTF-8"?>
+<channel name="xfwm4" version="1.0">
+  <property name="general" type="empty">
+    <property name="use_compositing" type="bool" value="false"/>
+    <property name="vblank_mode" type="string" value="off"/>
+    <property name="theme" type="string" value="${_xfwm_t}"/>
+    <property name="title_font" type="string" value="${_font_n}"/>
+    <property name="button_layout" type="string" value="O|HMC"/>
+  </property>
+</channel>
+EXFWMEOF
+
                 cat << EXSETEOF > "${_xfd}/xsettings.xml" 2>/dev/null || true
 <?xml version="1.0" encoding="UTF-8"?>
 <channel name="xsettings" version="1.0">
@@ -1344,6 +1399,60 @@ EGTKEOF
   </property>
 </channel>
 EXSETEOF
+
+                # Sleek single dark 32px desktop top bar (Whisker Menu if installed, else applicationsmenu; removes clunky bottom panel)
+                _xf_menu="applicationsmenu"
+                if [ -f /usr/lib/aarch64-linux-gnu/xfce4/panel/plugins/libwhiskermenu.so ] || \
+                   [ -f /usr/lib/xfce4/panel/plugins/libwhiskermenu.so ] || \
+                   [ -f /usr/lib64/xfce4/panel/plugins/libwhiskermenu.so ]; then
+                    _xf_menu="whiskermenu"
+                fi
+                cat << EXPNLEOF > "${_xfd}/xfce4-panel.xml" 2>/dev/null || true
+<?xml version="1.0" encoding="UTF-8"?>
+<channel name="xfce4-panel" version="1.0">
+  <property name="configver" type="int" value="2"/>
+  <property name="panels" type="array">
+    <value type="int" value="1"/>
+    <property name="dark-mode" type="bool" value="true"/>
+    <property name="panel-1" type="empty">
+      <property name="position" type="string" value="p=6;x=0;y=0"/>
+      <property name="length" type="uint" value="100"/>
+      <property name="position-locked" type="bool" value="true"/>
+      <property name="size" type="uint" value="30"/>
+      <property name="background-style" type="uint" value="1"/>
+      <property name="background-rgba" type="array">
+        <value type="double" value="0.067"/>
+        <value type="double" value="0.098"/>
+        <value type="double" value="0.141"/>
+        <value type="double" value="1.0"/>
+      </property>
+      <property name="plugin-ids" type="array">
+        <value type="int" value="1"/>
+        <value type="int" value="2"/>
+        <value type="int" value="3"/>
+        <value type="int" value="4"/>
+        <value type="int" value="5"/>
+        <value type="int" value="6"/>
+      </property>
+    </property>
+  </property>
+  <property name="plugins" type="empty">
+    <property name="plugin-1" type="string" value="${_xf_menu}"/>
+    <property name="plugin-2" type="string" value="tasklist">
+      <property name="flat-buttons" type="bool" value="true"/>
+      <property name="show-handle" type="bool" value="false"/>
+    </property>
+    <property name="plugin-3" type="string" value="separator">
+      <property name="expand" type="bool" value="true"/>
+      <property name="style" type="uint" value="0"/>
+    </property>
+    <property name="plugin-4" type="string" value="pager"/>
+    <property name="plugin-5" type="string" value="systray"/>
+    <property name="plugin-6" type="string" value="clock"/>
+  </property>
+</channel>
+EXPNLEOF
+
                 cat << EXDTEOF > "${_xfd}/xfce4-desktop.xml" 2>/dev/null || true
 <?xml version="1.0" encoding="UTF-8"?>
 <channel name="xfce4-desktop" version="1.0">
@@ -1374,6 +1483,12 @@ EXSETEOF
   </property>
 </channel>
 EXDTEOF
+
+                cat << 'EXFCSS' > "${HOME}/.config/gtk-3.0/gtk.css" 2>/dev/null || true
+.xfce4-panel { background-color: #111924; color: #E2E8F0; border-bottom: 1px solid #1E2D40; }
+.xfce4-panel button { background: transparent; color: #E2E8F0; border: none; border-radius: 4px; padding: 2px 8px; }
+.xfce4-panel button:hover, .xfce4-panel button:checked { background-color: #1D3552; color: #00E5FF; }
+EXFCSS
                 ;;
             mate)
                 if [ "${ENTROPIC_DISTRO_ID:-}" != "ubuntu_lts" ] && [ "${ENTROPIC_DISTRO_ID:-}" != "ubuntu_rolling" ] && command -v gsettings >/dev/null 2>&1; then
@@ -1395,56 +1510,90 @@ EXDTEOF
                 fi
                 ;;
             lxqt)
-                mkdir -p "${HOME}/.config/lxqt" 2>/dev/null || true
+                mkdir -p "${HOME}/.config/lxqt" "${HOME}/.config/openbox" "${HOME}/.config/pcmanfm-qt/lxqt" 2>/dev/null || true
                 cat << ELXQTEOF > "${HOME}/.config/lxqt/lxqt.conf" 2>/dev/null || true
 [General]
 theme=dark
 icon_theme=${_ico_t}
+single_click_activate=false
+
+[Qt]
+style=Fusion
+font="${_font_n}"
 ELXQTEOF
+                cat << EPCMEOF > "${HOME}/.config/pcmanfm-qt/lxqt/settings.conf" 2>/dev/null || true
+[Desktop]
+BgColor=#0f1722
+FgColor=#f1f5f9
+ShadowColor=#000000
+Wallpaper=${_wall}
+WallpaperMode=zoom
+ShowDesktopIcons=true
+EPCMEOF
+                if [ -d /usr/share/themes/Entropic-Dark/openbox-3 ]; then
+                    if [ ! -f "${HOME}/.config/openbox/rc.xml" ] && [ -f /etc/xdg/openbox/rc.xml ]; then
+                        cp -f /etc/xdg/openbox/rc.xml "${HOME}/.config/openbox/rc.xml" 2>/dev/null || true
+                    fi
+                    if [ -f "${HOME}/.config/openbox/rc.xml" ]; then
+                        sed -i '/<theme>/,/<\/theme>/s|<name>[^<]*</name>|<name>Entropic-Dark</name>|' "${HOME}/.config/openbox/rc.xml" 2>/dev/null || true
+                    fi
+                fi
                 ;;
         esac
 
-        if command -v plank >/dev/null 2>&1; then
+        # Seed Plank dock unless distro hook already installed a custom dock (e.g. Ubuntu Left-edge Ubuntu-Dark Dock)
+        if command -v plank >/dev/null 2>&1 && [ "${ENTROPIC_PLANK_CUSTOM:-0}" != "1" ]; then
             export ENTROPIC_FAT_DOCK="plank"
-            # Seed Plank dock launchers & opaque Gtk+ theme (zero black-box artifacts under uncomposited X11)
             _pdir="${HOME}/.config/plank/dock1/launchers"
             mkdir -p "$_pdir" 2>/dev/null || true
             if [ -z "$(ls -A "$_pdir" 2>/dev/null || true)" ]; then
+                _idx=1
                 for _df in \
-                    /usr/share/applications/org.kde.kdenlive.desktop \
-                    /usr/share/applications/mate-terminal.desktop \
-                    /usr/share/applications/xfce4-terminal.desktop \
-                    /usr/share/applications/qterminal.desktop \
-                    /usr/share/applications/caja-browser.desktop \
                     /usr/share/applications/thunar.desktop \
                     /usr/share/applications/pcmanfm-qt.desktop \
+                    /usr/share/applications/caja-browser.desktop \
+                    /usr/share/applications/xfce4-terminal.desktop \
+                    /usr/share/applications/qterminal.desktop \
+                    /usr/share/applications/mate-terminal.desktop \
                     /usr/share/applications/firefox-esr.desktop \
                     /usr/share/applications/firefox.desktop \
+                    /usr/share/applications/chromium.desktop \
+                    /usr/share/applications/org.kde.kdenlive.desktop \
+                    /usr/share/applications/synaptic.desktop \
+                    /usr/share/applications/xfce4-taskmanager.desktop \
+                    /usr/share/applications/qps.desktop \
+                    /usr/share/applications/mousepad.desktop \
+                    /usr/share/applications/featherpad.desktop \
                     /usr/share/applications/pluma.desktop \
-                    /usr/share/applications/mousepad.desktop; do
+                    /usr/share/applications/galculator.desktop; do
                     if [ -f "$_df" ]; then
                         _bn="$(basename "$_df" .desktop)"
-                        printf '[PlankDockItemPreferences]\nLauncher=file://%s\n' "$_df" > "${_pdir}/${_bn}.dockitem"
+                        printf '[PlankDockItemPreferences]\nLauncher=file://%s\n' "$_df" > "${_pdir}/0${_idx}-${_bn}.dockitem"
+                        _idx=$((_idx + 1))
                     fi
                 done
             fi
             if command -v dconf >/dev/null 2>&1; then
+                _ptheme="Entropic-Dark"
+                [ -d /usr/share/plank/themes/Entropic-Dark ] || _ptheme="Gtk+"
                 run_clean_display_proc env DISPLAY="$DISPLAY" DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-}" \
                     HOME="$HOME" XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" \
-                    dconf load /net/launchpad/plank/docks/dock1/ << 'EPLANKEOF' 2>/dev/null || true
+                    dconf load /net/launchpad/plank/docks/dock1/ << EPLANKEOF 2>/dev/null || true
 [/]
-theme='Gtk+'
-icon-size=40
+theme='${_ptheme}'
+icon-size=42
 position='bottom'
 hide-mode='none'
 alignment='center'
+show-dock-item=false
 EPLANKEOF
             fi
         fi
-        printf '[ENTROPIC:GUI] tier=fat de=%s gtk=%s icons=%s wall=%s dock=%s\n' \
-            "$DE_FLAVOR" "$_gtk_t" "$_ico_t" "$_wall" "${ENTROPIC_FAT_DOCK:-none}"
+        printf '[ENTROPIC:GUI] tier=fat de=%s gtk=%s icons=%s wall=%s dock=%s(custom=%s)\n' \
+            "$DE_FLAVOR" "$_gtk_t" "$_ico_t" "$_wall" "${ENTROPIC_FAT_DOCK:-none}" "${ENTROPIC_PLANK_CUSTOM:-0}"
     else
-        unset ENTROPIC_FAT_DOCK
+        unset ENTROPIC_FAT_DOCK ENTROPIC_PLANK_CUSTOM
+        rm -f "${HOME}/.config/gtk-3.0/gtk.css" 2>/dev/null || true
         printf '[ENTROPIC:GUI] tier=thin de=%s\n' "$DE_FLAVOR"
     fi
 }

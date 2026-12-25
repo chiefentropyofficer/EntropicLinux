@@ -7,66 +7,87 @@
     android:background="@color/entropic_bg"
     android:orientation="vertical">
 
+    <!-- Desktop Workstation Top Titlebar -->
     <LinearLayout
         android:id="@+id/topTelemetryBar"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:background="@color/entropic_surface"
         android:gravity="center_vertical"
-        android:minHeight="52dp"
+        android:minHeight="44dp"
         android:orientation="horizontal"
-        android:paddingHorizontal="8dp"
-        android:paddingVertical="6dp">
+        android:paddingHorizontal="12dp"
+        android:paddingVertical="5dp">
 
         <ImageButton
             android:id="@+id/btnRailToggle"
-            android:layout_width="38dp"
-            android:layout_height="38dp"
+            android:layout_width="34dp"
+            android:layout_height="34dp"
             android:background="?attr/selectableItemBackgroundBorderless"
-            android:contentDescription="Open menu"
-            android:padding="8dp"
+            android:contentDescription="Back to Launchpad"
+            android:padding="7dp"
             android:scaleType="fitCenter"
             android:src="@android:drawable/ic_menu_revert" />
 
         <LinearLayout
             android:layout_width="0dp"
             android:layout_height="wrap_content"
-            android:layout_marginStart="6dp"
+            android:layout_marginStart="8dp"
             android:layout_weight="1"
+            android:gravity="center_vertical"
             android:orientation="vertical">
 
-            <TextView
-                android:id="@+id/tvBrandTitle"
+            <LinearLayout
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
-                android:fontFamily="sans-serif-medium"
-                android:text="Entropic Linux"
-                android:textColor="@color/entropic_cyan"
-                android:textSize="14sp"
-                android:textStyle="bold" />
+                android:gravity="center_vertical"
+                android:orientation="horizontal">
+
+                <TextView
+                    android:id="@+id/tvBrandTitle"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:fontFamily="monospace"
+                    android:letterSpacing="0.06"
+                    android:text="ENTROPIC"
+                    android:textColor="@color/entropic_cyan"
+                    android:textSize="12.5sp"
+                    android:textStyle="bold" />
+
+                <TextView
+                    android:id="@+id/tvActiveSection"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginStart="8dp"
+                    android:fontFamily="sans-serif-medium"
+                    android:text="/ Systems"
+                    android:textColor="@color/entropic_text_primary"
+                    android:textSize="12.5sp" />
+            </LinearLayout>
 
             <TextView
                 android:id="@+id/tvTelemetryStatus"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:ellipsize="end"
+                android:fontFamily="monospace"
                 android:maxLines="1"
-                android:text="Checking phone..."
+                android:text="Ready"
                 android:textColor="@color/entropic_text_secondary"
-                android:textSize="11.5sp" />
+                android:textSize="11sp" />
         </LinearLayout>
 
         <com.google.android.material.button.MaterialButton
             android:id="@+id/btnStopActiveSession"
             style="@style/Widget.Material3.Button.OutlinedButton"
             android:layout_width="wrap_content"
-            android:layout_height="34dp"
+            android:layout_height="32dp"
             android:layout_marginStart="6dp"
             android:insetTop="0dp"
             android:insetBottom="0dp"
             android:minWidth="0dp"
             android:paddingHorizontal="10dp"
-            android:text="Stop"
+            android:text="Shutdown"
             android:textColor="@color/entropic_amber"
             android:textSize="11.5sp"
             android:visibility="gone"
@@ -89,68 +110,176 @@
             android:layout_height="match_parent"
             android:orientation="horizontal">
 
+            <!-- Desktop Environment Labeled Sidebar (Landscape / External Cast Viewports) -->
             <LinearLayout
                 android:id="@+id/navIconRail"
-                android:layout_width="54dp"
+                android:layout_width="184dp"
                 android:layout_height="match_parent"
                 android:background="@color/entropic_surface"
-                android:gravity="center_horizontal"
                 android:orientation="vertical"
-                android:paddingVertical="10dp">
+                android:paddingHorizontal="10dp"
+                android:paddingVertical="12dp">
 
-                <ImageButton
+                <TextView
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:fontFamily="monospace"
+                    android:letterSpacing="0.08"
+                    android:paddingHorizontal="8dp"
+                    android:paddingBottom="8dp"
+                    android:text="WORKSTATION"
+                    android:textColor="@color/entropic_text_muted"
+                    android:textSize="10sp"
+                    android:textStyle="bold" />
+
+                <LinearLayout
                     android:id="@+id/btnRailPermissions"
-                    android:layout_width="42dp"
-                    android:layout_height="42dp"
-                    android:layout_marginBottom="8dp"
-                    android:background="@android:color/transparent"
-                    android:contentDescription="Setup"
-                    android:padding="10dp"
-                    android:scaleType="fitCenter"
-                    android:src="@drawable/ic_nav_permissions" />
+                    android:layout_width="match_parent"
+                    android:layout_height="38dp"
+                    android:layout_marginBottom="4dp"
+                    android:clickable="true"
+                    android:focusable="true"
+                    android:gravity="center_vertical"
+                    android:orientation="horizontal"
+                    android:paddingHorizontal="10dp">
 
-                <ImageButton
+                    <ImageView
+                        android:id="@+id/ivRailPermissions"
+                        android:layout_width="18dp"
+                        android:layout_height="18dp"
+                        android:contentDescription="Setup"
+                        android:src="@drawable/ic_nav_permissions" />
+
+                    <TextView
+                        android:id="@+id/tvRailPermissions"
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_marginStart="10dp"
+                        android:layout_weight="1"
+                        android:maxLines="1"
+                        android:text="Setup"
+                        android:textColor="@color/entropic_text_secondary"
+                        android:textSize="13sp" />
+                </LinearLayout>
+
+                <LinearLayout
                     android:id="@+id/btnRailDistros"
-                    android:layout_width="42dp"
-                    android:layout_height="42dp"
-                    android:layout_marginBottom="8dp"
-                    android:background="@android:color/transparent"
-                    android:contentDescription="Systems"
-                    android:padding="10dp"
-                    android:scaleType="fitCenter"
-                    android:src="@drawable/ic_nav_distros" />
+                    android:layout_width="match_parent"
+                    android:layout_height="38dp"
+                    android:layout_marginBottom="4dp"
+                    android:clickable="true"
+                    android:focusable="true"
+                    android:gravity="center_vertical"
+                    android:orientation="horizontal"
+                    android:paddingHorizontal="10dp">
 
-                <ImageButton
+                    <ImageView
+                        android:id="@+id/ivRailDistros"
+                        android:layout_width="18dp"
+                        android:layout_height="18dp"
+                        android:contentDescription="Systems"
+                        android:src="@drawable/ic_nav_distros" />
+
+                    <TextView
+                        android:id="@+id/tvRailDistros"
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_marginStart="10dp"
+                        android:layout_weight="1"
+                        android:maxLines="1"
+                        android:text="Systems"
+                        android:textColor="@color/entropic_text_secondary"
+                        android:textSize="13sp" />
+                </LinearLayout>
+
+                <LinearLayout
                     android:id="@+id/btnRailShell"
-                    android:layout_width="42dp"
-                    android:layout_height="42dp"
-                    android:layout_marginBottom="8dp"
-                    android:background="@android:color/transparent"
-                    android:contentDescription="Activity Log"
-                    android:padding="10dp"
-                    android:scaleType="fitCenter"
-                    android:src="@drawable/ic_nav_shell" />
+                    android:layout_width="match_parent"
+                    android:layout_height="38dp"
+                    android:layout_marginBottom="4dp"
+                    android:clickable="true"
+                    android:focusable="true"
+                    android:gravity="center_vertical"
+                    android:orientation="horizontal"
+                    android:paddingHorizontal="10dp">
 
-                <ImageButton
+                    <ImageView
+                        android:id="@+id/ivRailShell"
+                        android:layout_width="18dp"
+                        android:layout_height="18dp"
+                        android:contentDescription="Terminal"
+                        android:src="@drawable/ic_nav_shell" />
+
+                    <TextView
+                        android:id="@+id/tvRailShell"
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_marginStart="10dp"
+                        android:layout_weight="1"
+                        android:maxLines="1"
+                        android:text="Terminal"
+                        android:textColor="@color/entropic_text_secondary"
+                        android:textSize="13sp" />
+                </LinearLayout>
+
+                <LinearLayout
                     android:id="@+id/btnRailHardware"
-                    android:layout_width="42dp"
-                    android:layout_height="42dp"
-                    android:layout_marginBottom="8dp"
-                    android:background="@android:color/transparent"
-                    android:contentDescription="System Check"
-                    android:padding="10dp"
-                    android:scaleType="fitCenter"
-                    android:src="@drawable/ic_nav_hardware" />
+                    android:layout_width="match_parent"
+                    android:layout_height="38dp"
+                    android:layout_marginBottom="4dp"
+                    android:clickable="true"
+                    android:focusable="true"
+                    android:gravity="center_vertical"
+                    android:orientation="horizontal"
+                    android:paddingHorizontal="10dp">
 
-                <ImageButton
+                    <ImageView
+                        android:id="@+id/ivRailHardware"
+                        android:layout_width="18dp"
+                        android:layout_height="18dp"
+                        android:contentDescription="System Check"
+                        android:src="@drawable/ic_nav_hardware" />
+
+                    <TextView
+                        android:id="@+id/tvRailHardware"
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_marginStart="10dp"
+                        android:layout_weight="1"
+                        android:maxLines="1"
+                        android:text="System Check"
+                        android:textColor="@color/entropic_text_secondary"
+                        android:textSize="13sp" />
+                </LinearLayout>
+
+                <LinearLayout
                     android:id="@+id/btnRailSettings"
-                    android:layout_width="42dp"
-                    android:layout_height="42dp"
-                    android:background="@android:color/transparent"
-                    android:contentDescription="Settings"
-                    android:padding="10dp"
-                    android:scaleType="fitCenter"
-                    android:src="@drawable/ic_nav_settings" />
+                    android:layout_width="match_parent"
+                    android:layout_height="38dp"
+                    android:clickable="true"
+                    android:focusable="true"
+                    android:gravity="center_vertical"
+                    android:orientation="horizontal"
+                    android:paddingHorizontal="10dp">
+
+                    <ImageView
+                        android:id="@+id/ivRailSettings"
+                        android:layout_width="18dp"
+                        android:layout_height="18dp"
+                        android:contentDescription="Settings"
+                        android:src="@drawable/ic_nav_settings" />
+
+                    <TextView
+                        android:id="@+id/tvRailSettings"
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_marginStart="10dp"
+                        android:layout_weight="1"
+                        android:maxLines="1"
+                        android:text="Settings"
+                        android:textColor="@color/entropic_text_secondary"
+                        android:textSize="13sp" />
+                </LinearLayout>
 
                 <View
                     android:layout_width="match_parent"
@@ -158,21 +287,49 @@
                     android:layout_weight="1" />
 
                 <View
-                    android:id="@+id/viewGateLed"
-                    android:layout_width="10dp"
-                    android:layout_height="10dp"
-                    android:background="@drawable/bg_led_dot" />
+                    android:layout_width="match_parent"
+                    android:layout_height="1dp"
+                    android:layout_marginBottom="8dp"
+                    android:background="@color/entropic_border" />
 
-                <TextView
-                    android:id="@+id/tvGateMini"
-                    android:layout_width="wrap_content"
+                <LinearLayout
+                    android:layout_width="match_parent"
                     android:layout_height="wrap_content"
-                    android:layout_marginTop="4dp"
-                    android:fontFamily="monospace"
-                    android:text="CHK"
-                    android:textColor="@color/entropic_amber"
-                    android:textSize="9.5sp"
-                    android:textStyle="bold" />
+                    android:gravity="center_vertical"
+                    android:orientation="horizontal"
+                    android:paddingHorizontal="6dp">
+
+                    <View
+                        android:id="@+id/viewGateLed"
+                        android:layout_width="8dp"
+                        android:layout_height="8dp"
+                        android:background="@drawable/bg_led_dot" />
+
+                    <TextView
+                        android:id="@+id/tvGateMini"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:layout_marginStart="8dp"
+                        android:fontFamily="monospace"
+                        android:text="OK"
+                        android:textColor="@color/entropic_emerald"
+                        android:textSize="10.5sp"
+                        android:textStyle="bold" />
+
+                    <TextView
+                        android:id="@+id/tvSidebarAdapterMeta"
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_marginStart="6dp"
+                        android:layout_weight="1"
+                        android:ellipsize="end"
+                        android:fontFamily="monospace"
+                        android:gravity="end"
+                        android:maxLines="1"
+                        android:text=""
+                        android:textColor="@color/entropic_text_muted"
+                        android:textSize="10sp" />
+                </LinearLayout>
             </LinearLayout>
 
             <View
@@ -181,7 +338,9 @@
                 android:layout_height="match_parent"
                 android:background="@color/entropic_border" />
 
+            <!-- Spacious Centered Desktop Canvas Viewport -->
             <FrameLayout
+                android:id="@+id/workspaceViewport"
                 android:layout_width="0dp"
                 android:layout_height="match_parent"
                 android:layout_weight="1">
@@ -191,7 +350,7 @@
                     android:layout_width="match_parent"
                     android:layout_height="match_parent"
                     android:clipToPadding="false"
-                    android:padding="14dp"
+                    android:padding="18dp"
                     android:visibility="gone">
                     <LinearLayout
                         android:id="@+id/containerPermissions"
@@ -205,7 +364,7 @@
                     android:layout_width="match_parent"
                     android:layout_height="match_parent"
                     android:clipToPadding="false"
-                    android:padding="14dp">
+                    android:padding="18dp">
                     <LinearLayout
                         android:id="@+id/containerDistros"
                         android:layout_width="match_parent"
@@ -218,7 +377,7 @@
                     android:layout_width="match_parent"
                     android:layout_height="match_parent"
                     android:orientation="vertical"
-                    android:padding="10dp"
+                    android:padding="14dp"
                     android:visibility="gone">
 
                     <TextView
@@ -226,10 +385,11 @@
                         android:layout_width="match_parent"
                         android:layout_height="wrap_content"
                         android:ellipsize="end"
+                        android:fontFamily="monospace"
                         android:maxLines="2"
                         android:text="Ready"
                         android:textColor="@color/entropic_cyan"
-                        android:textSize="12.5sp"
+                        android:textSize="12sp"
                         android:textStyle="bold" />
 
                     <HorizontalScrollView
@@ -331,7 +491,7 @@
                         android:layout_height="0dp"
                         android:layout_weight="1"
                         android:background="@color/entropic_shell_bg"
-                        android:padding="6dp" />
+                        android:padding="8dp" />
 
                     <LinearLayout
                         android:id="@+id/shellInputBar"
@@ -348,10 +508,10 @@
                             android:layout_weight="1"
                             android:background="@color/entropic_surface_elevated"
                             android:fontFamily="monospace"
-                            android:hint="Run command (optional)"
+                            android:hint="Run command inside active Linux rootfs..."
                             android:imeOptions="actionSend"
                             android:inputType="textNoSuggestions"
-                            android:paddingHorizontal="10dp"
+                            android:paddingHorizontal="12dp"
                             android:singleLine="true"
                             android:textColor="@color/entropic_text_primary"
                             android:textColorHint="@color/entropic_text_muted"
@@ -365,7 +525,7 @@
                             android:insetTop="0dp"
                             android:insetBottom="0dp"
                             android:minWidth="0dp"
-                            android:paddingHorizontal="14dp"
+                            android:paddingHorizontal="16dp"
                             android:text="Run"
                             android:textSize="12sp"
                             app:cornerRadius="8dp" />
@@ -377,7 +537,7 @@
                     android:layout_width="match_parent"
                     android:layout_height="match_parent"
                     android:clipToPadding="false"
-                    android:padding="14dp"
+                    android:padding="18dp"
                     android:visibility="gone">
                     <LinearLayout
                         android:layout_width="match_parent"
@@ -398,14 +558,15 @@
                             android:layout_height="wrap_content"
                             android:layout_marginTop="10dp"
                             android:background="@drawable/bg_card_surface"
-                            android:padding="12dp"
+                            android:fontFamily="monospace"
+                            android:padding="14dp"
                             android:textColor="@color/entropic_text_primary"
-                            android:textSize="12.5sp" />
+                            android:textSize="12sp" />
 
                         <HorizontalScrollView
                             android:layout_width="match_parent"
                             android:layout_height="wrap_content"
-                            android:layout_marginTop="10dp"
+                            android:layout_marginTop="12dp"
                             android:scrollbars="none">
 
                             <LinearLayout
@@ -447,7 +608,7 @@
                     android:layout_width="match_parent"
                     android:layout_height="match_parent"
                     android:clipToPadding="false"
-                    android:padding="14dp"
+                    android:padding="18dp"
                     android:visibility="gone">
                     <LinearLayout
                         android:id="@+id/containerSettings"
@@ -489,9 +650,9 @@
                     android:layout_height="wrap_content"
                     android:layout_weight="1"
                     android:paddingStart="6dp"
-                    android:text="MENU"
+                    android:text="WORKSTATION"
                     android:textColor="@color/entropic_text_muted"
-                    android:textSize="11.5sp"
+                    android:textSize="11sp"
                     android:textStyle="bold" />
 
                 <ImageButton
@@ -509,7 +670,7 @@
                 android:id="@+id/btnDrawerPermissions"
                 style="@style/Widget.Material3.Button.TextButton"
                 android:layout_width="match_parent"
-                android:layout_height="42dp"
+                android:layout_height="40dp"
                 android:layout_marginBottom="4dp"
                 android:gravity="start|center_vertical"
                 android:insetTop="0dp"
@@ -528,7 +689,7 @@
                 android:id="@+id/btnDrawerDistros"
                 style="@style/Widget.Material3.Button.TextButton"
                 android:layout_width="match_parent"
-                android:layout_height="42dp"
+                android:layout_height="40dp"
                 android:layout_marginBottom="4dp"
                 android:gravity="start|center_vertical"
                 android:insetTop="0dp"
@@ -547,12 +708,12 @@
                 android:id="@+id/btnDrawerShell"
                 style="@style/Widget.Material3.Button.TextButton"
                 android:layout_width="match_parent"
-                android:layout_height="42dp"
+                android:layout_height="40dp"
                 android:layout_marginBottom="4dp"
                 android:gravity="start|center_vertical"
                 android:insetTop="0dp"
                 android:insetBottom="0dp"
-                android:text="Activity Log"
+                android:text="Terminal"
                 android:textColor="@color/entropic_text_primary"
                 android:textSize="13sp"
                 app:cornerRadius="10dp"
@@ -566,7 +727,7 @@
                 android:id="@+id/btnDrawerHardware"
                 style="@style/Widget.Material3.Button.TextButton"
                 android:layout_width="match_parent"
-                android:layout_height="42dp"
+                android:layout_height="40dp"
                 android:layout_marginBottom="4dp"
                 android:gravity="start|center_vertical"
                 android:insetTop="0dp"
@@ -585,7 +746,7 @@
                 android:id="@+id/btnDrawerSettings"
                 style="@style/Widget.Material3.Button.TextButton"
                 android:layout_width="match_parent"
-                android:layout_height="42dp"
+                android:layout_height="40dp"
                 android:gravity="start|center_vertical"
                 android:insetTop="0dp"
                 android:insetBottom="0dp"
@@ -622,14 +783,15 @@
         android:layout_height="1dp"
         android:background="@color/entropic_border" />
 
+    <!-- Docked Bottom Taskbar (Portrait compact mode only) -->
     <LinearLayout
         android:id="@+id/navBottomBar"
         android:layout_width="match_parent"
-        android:layout_height="56dp"
+        android:layout_height="54dp"
         android:background="@color/entropic_surface"
         android:gravity="center_vertical"
         android:orientation="horizontal"
-        android:paddingHorizontal="4dp"
+        android:paddingHorizontal="6dp"
         android:paddingVertical="4dp">
 
         <LinearLayout
@@ -645,8 +807,8 @@
 
             <ImageView
                 android:id="@+id/ivBottomPermissions"
-                android:layout_width="20dp"
-                android:layout_height="20dp"
+                android:layout_width="19dp"
+                android:layout_height="19dp"
                 android:contentDescription="Setup"
                 android:src="@drawable/ic_nav_permissions" />
 
@@ -674,8 +836,8 @@
 
             <ImageView
                 android:id="@+id/ivBottomDistros"
-                android:layout_width="20dp"
-                android:layout_height="20dp"
+                android:layout_width="19dp"
+                android:layout_height="19dp"
                 android:contentDescription="Systems"
                 android:src="@drawable/ic_nav_distros" />
 
@@ -703,9 +865,9 @@
 
             <ImageView
                 android:id="@+id/ivBottomShell"
-                android:layout_width="20dp"
-                android:layout_height="20dp"
-                android:contentDescription="Shell"
+                android:layout_width="19dp"
+                android:layout_height="19dp"
+                android:contentDescription="Terminal"
                 android:src="@drawable/ic_nav_shell" />
 
             <TextView
@@ -714,7 +876,7 @@
                 android:layout_height="wrap_content"
                 android:layout_marginTop="2dp"
                 android:maxLines="1"
-                android:text="Shell"
+                android:text="Terminal"
                 android:textColor="@color/entropic_text_secondary"
                 android:textSize="10sp" />
         </LinearLayout>
@@ -732,8 +894,8 @@
 
             <ImageView
                 android:id="@+id/ivBottomHardware"
-                android:layout_width="20dp"
-                android:layout_height="20dp"
+                android:layout_width="19dp"
+                android:layout_height="19dp"
                 android:contentDescription="Check"
                 android:src="@drawable/ic_nav_hardware" />
 
@@ -761,8 +923,8 @@
 
             <ImageView
                 android:id="@+id/ivBottomSettings"
-                android:layout_width="20dp"
-                android:layout_height="20dp"
+                android:layout_width="19dp"
+                android:layout_height="19dp"
                 android:contentDescription="Settings"
                 android:src="@drawable/ic_nav_settings" />
 

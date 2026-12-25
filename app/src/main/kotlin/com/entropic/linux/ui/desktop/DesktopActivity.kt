@@ -113,6 +113,7 @@ class DesktopActivity : AppCompatActivity() {
     private var displayListenerRegistered: Boolean = false
     private var btnHudInput: Button? = null
     private var btnHudCam: Button? = null
+    private var btnHudRes: Button? = null
     private var btnHudOrient: Button? = null
     private var btnHudKb: Button? = null
     private var btnHudNodes: Button? = null
@@ -1379,6 +1380,7 @@ class DesktopActivity : AppCompatActivity() {
         }
         val name = displayDistroName()
         btnHudDpiCycle.text = "DPI: ${cfg.displayDpi}"
+        btnHudRes?.text = "${cfg.displayWidth}×${cfg.displayHeight}"
         btnHudOrient?.text = if (cfg.displayOrientation == "portrait") "Port" else "Land"
         refreshHudNodeChips()
 
@@ -1695,16 +1697,21 @@ class DesktopActivity : AppCompatActivity() {
         }
         desktopHudPrimaryRow.addView(moreBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, (32 * d).toInt()))
 
-        // Tier 2: Secondary controls (Orient + Cam inserted before DPI; Shutdown isolated on the right)
+        // Tier 2: Secondary controls (Res + Orient + Cam inserted before DPI; Shutdown isolated on the right)
         val def0 = catalog.findById(distroId)
         val cfg0 = prefs.getDistroConfig(distroId, def0?.defaultDe ?: DesktopFlavor.XFCE)
+        val resBtn = makeHudBtn("${cfg0.displayWidth}×${cfg0.displayHeight}", "#00E5FF") {
+            promptResolutionPicker()
+        }
         val orientBtn = makeHudBtn(if (cfg0.displayOrientation == "portrait") "Port" else "Land", "#00E5FF") {
             promptOrientationToggle()
         }
         val camBtn = makeHudBtn(formatCamLabel(interaction.cameraLens), "#8B9BB0") { cycleCameraLens() }
         val dpiIdx = desktopHudSecondaryRow.indexOfChild(btnHudDpiCycle).coerceAtLeast(1)
-        desktopHudSecondaryRow.addView(orientBtn, dpiIdx, hudLp())
-        desktopHudSecondaryRow.addView(camBtn, dpiIdx + 1, hudLp())
+        desktopHudSecondaryRow.addView(resBtn, dpiIdx, hudLp())
+        desktopHudSecondaryRow.addView(orientBtn, dpiIdx + 1, hudLp())
+        desktopHudSecondaryRow.addView(camBtn, dpiIdx + 2, hudLp())
+        btnHudRes = resBtn
         btnHudOrient = orientBtn
         btnHudCam = camBtn
 
@@ -1765,6 +1772,59 @@ class DesktopActivity : AppCompatActivity() {
         }
         btnHudConsole.setOnClickListener { openManager() }
         btnHudShutdown.setOnClickListener { sendGracefulShutdown() }
+    }
+
+    private fun promptResolutionPicker() {
+        val def = catalog.findById(distroId)
+        val cfg = prefs.getDistroConfig(distroId, def?.defaultDe ?: DesktopFlavor.XFCE)
+        val nat = com.entropic.linux.runtime.HardwareProbe(this).queryNativeDisplayProfile()
+        val options = listOf(
+            Triple("720p Fast (1280×720 @ 96 DPI)", 1280 to 720, 96),
+            Triple("1080p Cast / Monitor (1920×1080 @ 120 DPI)", 1920 to 1080, 120),
+            Triple("Cast 16:10 Workstation (1920×1200 @ 120 DPI)", 1920 to 1200, 120),
+            Triple("Device Native HWC-Safe (${nat.safeWidth}×${nat.safeHeight} @ ${nat.recommendedDpi} DPI)", nat.safeWidth to nat.safeHeight, nat.recommendedDpi)
+        )
+        val labels = options.map { it.first }.toTypedArray()
+        val curIdx = options.indexOfFirst { it.second.first == cfg.displayWidth && it.second.second == cfg.displayHeight }.coerceAtLeast(0)
+        AlertDialog.Builder(this)
+            .setTitle("Desktop / Cast Viewport Resolution")
+            .setSingleChoiceItems(labels, curIdx) { dlg, which ->
+                val (_, wh, dpi) = options[which]
+                prefs.updateDistroConfig(distroId, def?.defaultDe ?: DesktopFlavor.XFCE) {
+                    it.copy(displayWidth = wh.first, displayHeight = wh.second, displayDpi = dpi)
+                }
+                refreshStatus()
+                dlg.dismiss()
+                AlertDialog.Builder(this)
+                    .setTitle("Resolution Set to ${wh.first}×${wh.second}")
+                    .setMessage("Restart this desktop display now to apply immediately, or keep until next launch?")
+                    .setPositiveButton("Apply & Restart Now") { _, _ ->
+                        toggleHud(forceHide = true)
+                        val now = android.os.SystemClock.elapsedRealtime()
+                        launchRequestedAtMs = now
+                        pendingAttachUntilMs = now + 4500L
+                        sawLivePhaseThisLaunch = false
+                        liveFramesReceived = false
+                        lastFrameSeq = 0L
+                        currentPhase = EntropicSessionService.PHASE_BOOTING
+                        desktopFallbackOverlay.visibility = View.VISIBLE
+                        startService(Intent(this, EntropicSessionService::class.java).apply {
+                            action = EntropicContracts.ACTION_UPDATE_DISPLAY
+                            putExtra(EntropicContracts.EXTRA_DISTRO_ID, distroId)
+                            putExtra(EntropicContracts.EXTRA_RESTART_NOW, true)
+                        })
+                        scheduleValveRefreshPulses()
+                    }
+                    .setNegativeButton("Next Launch") { _, _ ->
+                        startService(Intent(this, EntropicSessionService::class.java).apply {
+                            action = EntropicContracts.ACTION_UPDATE_DISPLAY
+                            putExtra(EntropicContracts.EXTRA_DISTRO_ID, distroId)
+                        })
+                    }
+                    .show()
+            }
+            .setNegativeButton("Close", null)
+            .show()
     }
 
     private fun toggleHud(forceHide: Boolean = false) {

@@ -44,12 +44,16 @@ import com.entropic.linux.EntropicContracts
 import com.entropic.linux.R
 import com.entropic.linux.conduit.ConduitAdapterStore
 import com.entropic.linux.conduit.ConduitCubeCompiler
+import com.entropic.linux.conduit.EliminationChamberRunner
+import com.entropic.linux.conduit.EliminationChamberStore
 import com.entropic.linux.conduit.GloveboxBits
 import com.entropic.linux.conduit.GloveboxIo
 import com.entropic.linux.data.DesktopFlavor
+import com.entropic.linux.data.DisplayDriver
 import com.entropic.linux.data.DistroCatalog
 import com.entropic.linux.data.DistroDefinition
 import com.entropic.linux.data.GpuPipe
+import com.entropic.linux.data.GuiTier
 import com.entropic.linux.data.LaunchMode
 import com.entropic.linux.data.PrefsStore
 import com.entropic.linux.data.RegistryResolver
@@ -66,6 +70,7 @@ import com.entropic.linux.runtime.DiagScope
 import com.entropic.linux.runtime.DistroStateHub
 import com.entropic.linux.runtime.AppUiSnapshot
 import com.entropic.linux.runtime.EntropicSessionService
+import com.entropic.linux.runtime.ForensicsSelfHealResult
 import com.entropic.linux.runtime.HardwareProbe
 import com.entropic.linux.runtime.HealAssessment
 import com.entropic.linux.runtime.HealVerdictType
@@ -117,13 +122,27 @@ class ConsoleActivity : AppCompatActivity() {
 
     private lateinit var navIconRail: LinearLayout
     private lateinit var navRailDivider: View
-    private lateinit var btnRailPermissions: ImageButton
-    private lateinit var btnRailDistros: ImageButton
-    private lateinit var btnRailShell: ImageButton
-    private lateinit var btnRailHardware: ImageButton
-    private lateinit var btnRailSettings: ImageButton
+    private lateinit var btnRailPermissions: LinearLayout
+    private lateinit var btnRailDistros: LinearLayout
+    private lateinit var btnRailShell: LinearLayout
+    private lateinit var btnRailHardware: LinearLayout
+    private lateinit var btnRailSettings: LinearLayout
+    private lateinit var ivRailPermissions: ImageView
+    private lateinit var ivRailDistros: ImageView
+    private lateinit var ivRailShell: ImageView
+    private lateinit var ivRailHardware: ImageView
+    private lateinit var ivRailSettings: ImageView
+    private lateinit var tvRailPermissions: TextView
+    private lateinit var tvRailDistros: TextView
+    private lateinit var tvRailShell: TextView
+    private lateinit var tvRailHardware: TextView
+    private lateinit var tvRailSettings: TextView
     private lateinit var viewGateLed: View
     private lateinit var tvGateMini: TextView
+    private lateinit var tvSidebarAdapterMeta: TextView
+    private lateinit var tvActiveSection: TextView
+    private var forensicsTargetDistroId: String? = null
+    private var chamberInProgress = false
 
     private lateinit var navBottomDivider: View
     private lateinit var navBottomBar: LinearLayout
@@ -296,7 +315,21 @@ class ConsoleActivity : AppCompatActivity() {
         if (!autoForensicsId.isNullOrBlank()) {
             src.removeExtra(EXTRA_RUN_FORENSICS_DISTRO)
             catalog.findById(autoForensicsId)?.let { def ->
-                rootConsole.post { runRenderForensics(def) }
+                forensicsTargetDistroId = def.id
+                rootConsole.post { runSelfHealForensics(def) }
+            }
+        }
+
+        val applyGuiTier = src.getStringExtra(EXTRA_APPLY_GUI_TIER)
+        if (!applyGuiTier.isNullOrBlank()) {
+            src.removeExtra(EXTRA_APPLY_GUI_TIER)
+            val targetId = src.getStringExtra(EntropicContracts.EXTRA_DISTRO_ID)
+                ?.takeIf { it.isNotBlank() }
+                ?: prefs.getGlobalSettings().activeDistroId
+            val targetDef = catalog.findById(targetId)
+            val tier = if (applyGuiTier.equals("fat", ignoreCase = true)) GuiTier.FAT else GuiTier.THIN
+            if (targetDef != null) {
+                rootConsole.post { applyGuiTierForDistro(targetDef, tier) }
             }
         }
 
@@ -340,8 +373,20 @@ class ConsoleActivity : AppCompatActivity() {
         btnRailShell = findViewById(R.id.btnRailShell)
         btnRailHardware = findViewById(R.id.btnRailHardware)
         btnRailSettings = findViewById(R.id.btnRailSettings)
+        ivRailPermissions = findViewById(R.id.ivRailPermissions)
+        ivRailDistros = findViewById(R.id.ivRailDistros)
+        ivRailShell = findViewById(R.id.ivRailShell)
+        ivRailHardware = findViewById(R.id.ivRailHardware)
+        ivRailSettings = findViewById(R.id.ivRailSettings)
+        tvRailPermissions = findViewById(R.id.tvRailPermissions)
+        tvRailDistros = findViewById(R.id.tvRailDistros)
+        tvRailShell = findViewById(R.id.tvRailShell)
+        tvRailHardware = findViewById(R.id.tvRailHardware)
+        tvRailSettings = findViewById(R.id.tvRailSettings)
         viewGateLed = findViewById(R.id.viewGateLed)
         tvGateMini = findViewById(R.id.tvGateMini)
+        tvSidebarAdapterMeta = findViewById(R.id.tvSidebarAdapterMeta)
+        tvActiveSection = findViewById(R.id.tvActiveSection)
 
         navBottomDivider = findViewById(R.id.navBottomDivider)
         navBottomBar = findViewById(R.id.navBottomBar)
@@ -461,22 +506,43 @@ class ConsoleActivity : AppCompatActivity() {
     }
 
     private fun isLandscape(): Boolean =
-        resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
+        resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE ||
+            resources.configuration.screenWidthDp >= 600
+
+    private fun desktopColumnCount(): Int {
+        val wDp = resources.configuration.screenWidthDp
+        return when {
+            wDp >= 1120 -> 3
+            isLandscape() -> 2
+            else -> 1
+        }
+    }
 
     private fun applyOrientationChrome() {
-        val land = isLandscape()
-        val brand = findViewById<TextView?>(R.id.tvBrandTitle)
-        brand?.visibility = if (land) View.GONE else View.VISIBLE
-        topTelemetryBar.minimumHeight = if (land) dp(38) else dp(52)
-        navIconRail.visibility = if (land) View.VISIBLE else View.GONE
-        navRailDivider.visibility = if (land) View.VISIBLE else View.GONE
-        navBottomBar.visibility = if (land) View.GONE else View.VISIBLE
-        navBottomDivider.visibility = if (land) View.GONE else View.VISIBLE
+        val desktopMode = isLandscape()
+        topTelemetryBar.minimumHeight = if (desktopMode) dp(42) else dp(48)
+        navIconRail.visibility = if (desktopMode) View.VISIBLE else View.GONE
+        navRailDivider.visibility = if (desktopMode) View.VISIBLE else View.GONE
+        navBottomBar.visibility = if (desktopMode) View.GONE else View.VISIBLE
+        navBottomDivider.visibility = if (desktopMode) View.GONE else View.VISIBLE
+
+        // Desktop Casting breathing room: center content inside a calm workstation measure (<=1080dp) on wide displays
+        val screenDp = resources.configuration.screenWidthDp
+        val contentAvailDp = if (desktopMode) (screenDp - 184).coerceAtLeast(360) else screenDp
+        val maxMeasureDp = 1080
+        val extraSideDp = ((contentAvailDp - maxMeasureDp) / 2).coerceAtLeast(0)
+        val padH = dp((if (desktopMode) 28 else 14) + extraSideDp)
+        val padV = dp(if (desktopMode) 20 else 14)
+        listOf(panePermissions, paneDistros, paneHardware, paneSettings).forEach { pane ->
+            pane.setPadding(padH, padV, padH, padV + dp(12))
+        }
+        paneShell.setPadding(dp(if (desktopMode) 22 else 10) + dp(extraSideDp), dp(12), dp(if (desktopMode) 22 else 10) + dp(extraSideDp), dp(10))
         ViewCompat.requestApplyInsets(rootConsole)
     }
 
     private fun addResponsiveCards(container: LinearLayout, cards: List<View>) {
-        if (!isLandscape() || cards.size <= 1) {
+        val cols = desktopColumnCount()
+        if (cols <= 1 || cards.size <= 1) {
             cards.forEach { container.addView(it) }
             return
         }
@@ -489,21 +555,23 @@ class ConsoleActivity : AppCompatActivity() {
                     LinearLayout.LayoutParams.WRAP_CONTENT
                 )
             }
-            for (c in 0 until 2) {
+            for (c in 0 until cols) {
                 val idx = i + c
                 if (idx < cards.size) {
                     val card = cards[idx]
                     val lp = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
-                        bottomMargin = dp(10)
-                        if (c == 0) marginEnd = dp(10)
+                        bottomMargin = dp(12)
+                        if (c < cols - 1) marginEnd = dp(12)
                     }
                     row.addView(card, lp)
                 } else {
-                    row.addView(View(this), LinearLayout.LayoutParams(0, 1, 1f))
+                    row.addView(View(this), LinearLayout.LayoutParams(0, 1, 1f).apply {
+                        if (c < cols - 1) marginEnd = dp(12)
+                    })
                 }
             }
             container.addView(row)
-            i += 2
+            i += cols
         }
     }
 
@@ -571,21 +639,32 @@ class ConsoleActivity : AppCompatActivity() {
     }
 
     private fun updateNavSelectionHighlight() {
-        val railPairs = listOf(
-            NavTab.PERMISSIONS to btnRailPermissions,
-            NavTab.DISTROS to btnRailDistros,
-            NavTab.SHELL to btnRailShell,
-            NavTab.HARDWARE to btnRailHardware,
-            NavTab.SETTINGS to btnRailSettings
+        val railTriples = listOf(
+            Triple(NavTab.PERMISSIONS, btnRailPermissions, ivRailPermissions to tvRailPermissions),
+            Triple(NavTab.DISTROS, btnRailDistros, ivRailDistros to tvRailDistros),
+            Triple(NavTab.SHELL, btnRailShell, ivRailShell to tvRailShell),
+            Triple(NavTab.HARDWARE, btnRailHardware, ivRailHardware to tvRailHardware),
+            Triple(NavTab.SETTINGS, btnRailSettings, ivRailSettings to tvRailSettings)
         )
         val cyan = ContextCompat.getColor(this, R.color.entropic_cyan)
         val muted = ContextCompat.getColor(this, R.color.entropic_text_secondary)
+        val primaryTxt = ContextCompat.getColor(this, R.color.entropic_text_primary)
         val cyanDim = ContextCompat.getColor(this, R.color.entropic_cyan_dim)
 
-        for ((tab, btn) in railPairs) {
+        tvActiveSection.text = when (activeTab) {
+            NavTab.PERMISSIONS -> "/ Setup"
+            NavTab.DISTROS -> "/ Systems"
+            NavTab.SHELL -> "/ Terminal"
+            NavTab.HARDWARE -> "/ System Check"
+            NavTab.SETTINGS -> "/ Settings"
+        }
+
+        for ((tab, row, iconAndLabel) in railTriples) {
             val selected = (tab == activeTab)
-            btn.setBackgroundResource(if (selected) R.drawable.bg_rail_active else 0)
-            btn.imageTintList = ColorStateList.valueOf(if (selected) cyan else muted)
+            row.setBackgroundResource(if (selected) R.drawable.bg_rail_active else 0)
+            iconAndLabel.first.imageTintList = ColorStateList.valueOf(if (selected) cyan else muted)
+            iconAndLabel.second.setTextColor(if (selected) cyan else primaryTxt)
+            iconAndLabel.second.setTypeface(null, if (selected) Typeface.BOLD else Typeface.NORMAL)
         }
 
         val drawerPairs = listOf(
@@ -720,6 +799,17 @@ class ConsoleActivity : AppCompatActivity() {
             else -> "Running"
         }
         tvTelemetryStatus.text = "$stateWord • $gpuBrief • ${readBatteryOrSocTempC()}"
+        val activeDefForMeta = activeDistroDef()
+        val adapterMeta = ConduitAdapterStore.loadPrimary(this, activeDefForMeta.id)
+        val chamberMeta = EliminationChamberStore.load(this, activeDefForMeta.id)
+        tvSidebarAdapterMeta.text = when {
+            adapterMeta != null && chamberMeta != null -> {
+                val okDrvs = DisplayDriver.entries.count { it != DisplayDriver.AUTO && chamberMeta.isDriverSupported(it) }
+                "CUBE ${adapterMeta.scorecard.percentage}% • ${okDrvs}D"
+            }
+            adapterMeta != null -> "CUBE ${adapterMeta.scorecard.percentage}%"
+            else -> ""
+        }
 
         when (activeTab) {
             NavTab.PERMISSIONS -> renderPermissionsPane()
@@ -1171,7 +1261,15 @@ class ConsoleActivity : AppCompatActivity() {
                 val openManage: () -> Unit = {
                     val hasSnap = rootfsManager.snapshotFileFor(def.id).isFile
                     val actions = mutableListOf<Pair<String, () -> Unit>>()
-                    actions += "Render Forensics (GPU/Kdenlive)" to { runRenderForensics(def) }
+                    if (def.supportsFatGui) {
+                        if (cfg.guiTier == GuiTier.FAT) {
+                            actions += "Rebuild / Apply Full Fat GUI" to { applyGuiTierForDistro(def, GuiTier.FAT) }
+                            actions += "Switch to Thin GUI (Fast Floor)" to { applyGuiTierForDistro(def, GuiTier.THIN) }
+                        } else {
+                            actions += "Switch to Fat GUI (Full Native Desktop)" to { applyGuiTierForDistro(def, GuiTier.FAT) }
+                        }
+                    }
+                    actions += "Build Hardware Adapter (Quick)" to { openQuickAdapterBuilder(def, buildMode = "quick") }
                     actions += "Check & Fix" to { if (!diagInProgress) runGuidedSystemCheck(def, DiagScope.FULL_ALL) }
                     actions += "Install Work Apps" to { if (!deployInProgress) confirmInstallWorkstationSuite(def) }
                     if (caps.canRunGui) {
@@ -1192,11 +1290,6 @@ class ConsoleActivity : AppCompatActivity() {
                 buttons += makeActionButton(primaryLabel, BtnTone.PRIMARY, enabled = gateReady && caps.canDeploy) {
                     launchDistro(def, safeGraphics = false, forceProot = false, mode = targetMode)
                 }
-                buttons += makeActionButton(
-                    if (forensicsInProgress) "Capturing..." else "Render Forensics",
-                    BtnTone.OUTLINED,
-                    enabled = !forensicsInProgress && !deployInProgress
-                ) { runRenderForensics(def) }
                 buttons += makeActionButton("Manage ▾", BtnTone.TONAL, enabled = !deployInProgress) { openManage() }
                 card.setAdaptiveMenuTrigger(openManage)
             } else {
@@ -1918,10 +2011,21 @@ class ConsoleActivity : AppCompatActivity() {
         addInteractionAndRadioCard(container, caps)
         addFolderMountsCard(container, activeDef, caps)
 
+        val chamber = EliminationChamberStore.load(this, activeDef.id)
+        val nativeProf = hardwareProbe.queryNativeDisplayProfile()
+
         val gpuCard = makeCardLayout()
         gpuCard.addView(sectionHeader("Graphics Mode (${activeDef.displayName})"))
+        if (chamber != null) {
+            gpuCard.addView(TextView(this).apply {
+                text = "Elimination Chamber: ${chamber.compactSummary()}"
+                setTextColor(ContextCompat.getColor(context, R.color.entropic_cyan))
+                textSize = 11.5f
+                setPadding(0, 0, 0, dp(4))
+            })
+        }
         gpuCard.addView(CheckBox(this).apply {
-            text = "Pick the fastest working graphics automatically"
+            text = "Pick the fastest verified graphics pipeline automatically"
             isChecked = activeCfg.gpuAutoSelect
             setTextColor(ContextCompat.getColor(context, R.color.entropic_text_primary))
             textSize = 13f
@@ -1932,6 +2036,10 @@ class ConsoleActivity : AppCompatActivity() {
         })
 
         for (gate in gates) {
+            val chEntry = chamber?.pipeEntry(gate.pipe)
+            val chamberEliminated = chEntry != null && !chEntry.supported
+            val chamberVerified = chEntry != null && chEntry.supported
+            val selectable = gate.unlocked && !chamberEliminated
             val isDemoted = gate.pipe in activeCfg.demotedPipes
             val isLatched = activeCfg.latchedPipe == gate.pipe
             val isSelected = activeCfg.gpuPipe == gate.pipe
@@ -1939,19 +2047,21 @@ class ConsoleActivity : AppCompatActivity() {
                 orientation = LinearLayout.VERTICAL
                 setBackgroundColor(ContextCompat.getColor(context, R.color.entropic_bg))
                 setPadding(dp(10), dp(8), dp(10), dp(8))
-                alpha = if (gate.unlocked) 1.0f else 0.45f
-                isEnabled = gate.unlocked
+                alpha = if (selectable) 1.0f else 0.38f
+                isEnabled = selectable
                 layoutParams = LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.MATCH_PARENT,
                     LinearLayout.LayoutParams.WRAP_CONTENT
                 ).apply { topMargin = dp(6) }
             }
             val badge = when {
+                chamberEliminated -> "ELIMINATED"
+                !gate.unlocked -> "Unavailable"
                 isLatched -> "Active"
                 isSelected && !activeCfg.gpuAutoSelect -> "Selected"
+                chamberVerified -> "Verified"
                 isDemoted -> "Skipped"
-                gate.unlocked -> "Available"
-                else -> "Unavailable"
+                else -> "Available"
             }
             pipeCard.addView(TextView(this).apply {
                 text = "${gate.pipe.displayLabel}  •  $badge"
@@ -1959,10 +2069,11 @@ class ConsoleActivity : AppCompatActivity() {
                     ContextCompat.getColor(
                         context,
                         when {
-                            isLatched || (isSelected && gate.unlocked) -> R.color.entropic_cyan
+                            chamberEliminated -> R.color.entropic_crimson
+                            !gate.unlocked -> R.color.entropic_text_muted
+                            isLatched || (isSelected && selectable) -> R.color.entropic_cyan
                             isDemoted -> R.color.entropic_amber
-                            gate.unlocked -> R.color.entropic_emerald
-                            else -> R.color.entropic_text_muted
+                            else -> R.color.entropic_emerald
                         }
                     )
                 )
@@ -1970,17 +2081,21 @@ class ConsoleActivity : AppCompatActivity() {
                 setTypeface(null, Typeface.BOLD)
             })
             val subText = when {
-                !gate.unlocked -> gate.blockerReason ?: "Not supported on this phone"
+                chamberEliminated -> "Eliminated on-device: ${chEntry?.reason.orEmpty()}"
+                !gate.unlocked -> gate.blockerReason ?: "Not supported on this device"
+                chamberVerified && !chEntry?.renderer.isNullOrBlank() ->
+                    "${chEntry!!.renderer}${if (chEntry.reason.isNotBlank()) " • ${chEntry.reason}" else ""}"
+                chamberVerified && !chEntry?.reason.isNullOrBlank() -> chEntry!!.reason
                 isLatched && activeCfg.lastProbeRenderer.isNotBlank() -> activeCfg.lastProbeRenderer
-                isDemoted -> "Had an issue earlier. Run Graphics Check to test again."
-                else -> "Tap to use this graphics mode."
+                isDemoted -> "Had an issue earlier. Re-run Elimination Chamber to re-test."
+                else -> "Tap to select this verified graphics pipeline."
             }
             pipeCard.addView(TextView(this).apply {
                 text = subText
                 setTextColor(ContextCompat.getColor(context, R.color.entropic_text_secondary))
                 textSize = 11.5f
             })
-            if (gate.unlocked) {
+            if (selectable) {
                 pipeCard.setOnClickListener {
                     prefs.updateDistroConfig(activeDef.id, activeDef.defaultDe) {
                         it.copy(gpuPipe = gate.pipe, gpuAutoSelect = false, latchedPipe = null)
@@ -1993,10 +2108,13 @@ class ConsoleActivity : AppCompatActivity() {
         }
 
         gpuCard.addView(makeScrollableButtonRow(listOf(
-            makeActionButton("Test Graphics", BtnTone.PRIMARY, enabled = !diagInProgress) {
+            makeActionButton(if (chamberInProgress) "Testing..." else "Re-run Chamber", BtnTone.PRIMARY, enabled = !chamberInProgress && !forensicsInProgress) {
+                runEliminationChamberStandalone(activeDef)
+            },
+            makeActionButton("Test Graphics", BtnTone.TONAL, enabled = !diagInProgress) {
                 runGuidedSystemCheck(activeDef, DiagScope.GPU)
             },
-            makeActionButton("Adreno Drivers", BtnTone.TONAL, enabled = !vaultPullInProgress) {
+            makeActionButton("Adreno Drivers", BtnTone.OUTLINED, enabled = !vaultPullInProgress) {
                 triggerVaultPull(activeDef, "kgsl")
             },
             makeActionButton("Mali Drivers", BtnTone.OUTLINED, enabled = !vaultPullInProgress) {
@@ -2006,7 +2124,14 @@ class ConsoleActivity : AppCompatActivity() {
         container.addView(gpuCard)
 
         val tuneCard = makeCardLayout()
-        tuneCard.addView(sectionHeader("Display & Performance"))
+        tuneCard.addView(sectionHeader("Display & Casting Viewport"))
+        tuneCard.addView(TextView(this).apply {
+            text = "Active: ${activeCfg.displayWidth}×${activeCfg.displayHeight} @ ${activeCfg.displayDpi} DPI  •  " +
+                "Device Panel: ${nativeProf.physicalWidth}×${nativeProf.physicalHeight} (HWC-Safe Native: ${nativeProf.safeWidth}×${nativeProf.safeHeight})"
+            setTextColor(ContextCompat.getColor(context, R.color.entropic_text_secondary))
+            textSize = 11.5f
+            setPadding(0, 0, 0, dp(6))
+        })
 
         tuneCard.addView(makeScrollableButtonRow(LaunchMode.entries.map { mode ->
             val allowed = mode != LaunchMode.DESKTOP || caps.canRunGui
@@ -2021,6 +2146,10 @@ class ConsoleActivity : AppCompatActivity() {
             }
         }))
 
+        val is720 = activeCfg.displayWidth == 1280 && activeCfg.displayHeight == 720
+        val is1080 = activeCfg.displayWidth == 1920 && activeCfg.displayHeight == 1080
+        val isCast1610 = activeCfg.displayWidth == 1920 && activeCfg.displayHeight == 1200
+        val isNative = activeCfg.displayWidth == nativeProf.safeWidth && activeCfg.displayHeight == nativeProf.safeHeight
         tuneCard.addView(makeScrollableButtonRow(listOf(
             makeActionButton("Desktop: ${activeCfg.deFlavor.wireValue.uppercase()}", BtnTone.TONAL) {
                 val values = DesktopFlavor.entries
@@ -2028,23 +2157,37 @@ class ConsoleActivity : AppCompatActivity() {
                 prefs.updateDistroConfig(activeDef.id, activeDef.defaultDe) { it.copy(deFlavor = next) }
                 renderSettingsPane(caps)
             },
-            makeActionButton("720p (Sharp & Fast)", BtnTone.OUTLINED) {
+            makeActionButton("720p (1280×720)", if (is720) BtnTone.PRIMARY else BtnTone.OUTLINED) {
                 prefs.updateDistroConfig(activeDef.id, activeDef.defaultDe) {
                     it.copy(displayWidth = 1280, displayHeight = 720, displayDpi = 96)
                 }
-                Toast.makeText(this, "Screen set to 1280x720", Toast.LENGTH_SHORT).show()
+                Toast.makeText(this, "Resolution set to 1280×720 @ 96 DPI", Toast.LENGTH_SHORT).show()
+                renderSettingsPane(caps)
             },
-            makeActionButton("1080p (TV / Monitor)", BtnTone.OUTLINED) {
+            makeActionButton("1080p (1920×1080)", if (is1080) BtnTone.PRIMARY else BtnTone.OUTLINED) {
                 prefs.updateDistroConfig(activeDef.id, activeDef.defaultDe) {
                     it.copy(displayWidth = 1920, displayHeight = 1080, displayDpi = 120)
                 }
-                Toast.makeText(this, "Screen set to 1920x1080", Toast.LENGTH_SHORT).show()
+                Toast.makeText(this, "Resolution set to 1920×1080 @ 120 DPI", Toast.LENGTH_SHORT).show()
+                renderSettingsPane(caps)
             },
-            makeActionButton("Phone Native", BtnTone.OUTLINED) {
+            makeActionButton("Cast 16:10 (1920×1200)", if (isCast1610) BtnTone.PRIMARY else BtnTone.OUTLINED) {
                 prefs.updateDistroConfig(activeDef.id, activeDef.defaultDe) {
-                    it.copy(displayWidth = 2664, displayHeight = 1200, displayDpi = 168)
+                    it.copy(displayWidth = 1920, displayHeight = 1200, displayDpi = 120)
                 }
-                Toast.makeText(this, "Screen set to 2664x1200", Toast.LENGTH_SHORT).show()
+                Toast.makeText(this, "Cast resolution set to 1920×1200 @ 120 DPI", Toast.LENGTH_SHORT).show()
+                renderSettingsPane(caps)
+            },
+            makeActionButton("Native (${nativeProf.safeWidth}×${nativeProf.safeHeight})", if (isNative) BtnTone.PRIMARY else BtnTone.OUTLINED) {
+                prefs.updateDistroConfig(activeDef.id, activeDef.defaultDe) {
+                    it.copy(
+                        displayWidth = nativeProf.safeWidth,
+                        displayHeight = nativeProf.safeHeight,
+                        displayDpi = nativeProf.recommendedDpi
+                    )
+                }
+                Toast.makeText(this, "Native HWC-safe resolution set: ${nativeProf.safeWidth}×${nativeProf.safeHeight} @ ${nativeProf.recommendedDpi} DPI", Toast.LENGTH_SHORT).show()
+                renderSettingsPane(caps)
             }
         )))
 
@@ -2220,51 +2363,113 @@ class ConsoleActivity : AppCompatActivity() {
         container.addView(adapterCard)
 
         val driverCard = makeCardLayout()
-        driverCard.addView(sectionHeader("Display Driver (Wayland / X11)"))
+        driverCard.addView(sectionHeader("Display Driver & Elimination Chamber"))
+        val activeDrv = if (activeCfg.displayDriver != DisplayDriver.AUTO) {
+            activeCfg.displayDriver
+        } else {
+            activeCfg.latchedDisplayDriver ?: DisplayDriver.X11_ZINK_HWC
+        }
         driverCard.addView(TextView(this).apply {
-            val activeDrv = if (activeCfg.displayDriver != com.entropic.linux.data.DisplayDriver.AUTO) {
-                activeCfg.displayDriver
+            val chamberLine = if (chamber != null) {
+                "Chamber Verified: ${chamber.compactSummary()}"
             } else {
-                activeCfg.latchedDisplayDriver ?: com.entropic.linux.data.DisplayDriver.X11_ZINK_HWC
+                "Run Adapter Build or Elimination Chamber to test & filter unsupported drivers on this device."
             }
-            val summaryLine = activeCfg.displayDriverSummary.ifBlank { "Not probed yet" }
-            text = "Policy: ${activeCfg.displayDriver.displayLabel}\nActive: ${activeDrv.displayLabel}\nProbe: $summaryLine"
+            text = "Policy: ${activeCfg.displayDriver.displayLabel}  •  Active: ${activeDrv.displayLabel}\n$chamberLine"
             setTextColor(ContextCompat.getColor(context, R.color.entropic_text_secondary))
-            textSize = 12f
-            setPadding(0, dp(2), 0, dp(8))
+            textSize = 11.5f
+            setPadding(0, dp(2), 0, dp(6))
         })
-        val drvBtns = mutableListOf<View>()
-        drvBtns += makeActionButton("Pick Driver", BtnTone.TONAL) {
-            val allDrivers = com.entropic.linux.data.DisplayDriver.entries.toTypedArray()
-            val labels = allDrivers.map { it.displayLabel }.toTypedArray()
-            AlertDialog.Builder(this)
-                .setTitle("Display Driver (${activeDef.displayName})")
-                .setSingleChoiceItems(labels, allDrivers.indexOf(activeCfg.displayDriver)) { dlg, idx ->
-                    val chosen = allDrivers[idx]
+
+        for (drv in DisplayDriver.entries) {
+            val chEntry = if (drv == DisplayDriver.AUTO) null else chamber?.driverEntry(drv)
+            val eliminated = chEntry != null && !chEntry.supported
+            val verified = chEntry != null && chEntry.supported
+            val isPolicySelected = activeCfg.displayDriver == drv
+            val isActiveDriver = activeDrv == drv && activeCfg.displayDriver == DisplayDriver.AUTO
+            val rowCard = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                setBackgroundColor(ContextCompat.getColor(context, R.color.entropic_bg))
+                setPadding(dp(10), dp(8), dp(10), dp(8))
+                alpha = if (eliminated) 0.38f else 1.0f
+                isEnabled = !eliminated
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { topMargin = dp(5) }
+            }
+            val badge = when {
+                eliminated -> "ELIMINATED"
+                isPolicySelected -> "SELECTED"
+                isActiveDriver -> "ACTIVE (AUTO)"
+                verified -> "VERIFIED"
+                drv == DisplayDriver.AUTO -> "RECOMMENDED"
+                else -> "UNTESTED"
+            }
+            rowCard.addView(TextView(this).apply {
+                text = "${drv.displayLabel}  •  $badge"
+                textSize = 12f
+                setTypeface(null, Typeface.BOLD)
+                setTextColor(
+                    ContextCompat.getColor(
+                        context,
+                        when {
+                            eliminated -> R.color.entropic_crimson
+                            isPolicySelected || isActiveDriver -> R.color.entropic_cyan
+                            verified || drv == DisplayDriver.AUTO -> R.color.entropic_emerald
+                            else -> R.color.entropic_text_secondary
+                        }
+                    )
+                )
+            })
+            val subLine = when {
+                eliminated -> "Blocked by on-device test: ${chEntry?.reason.orEmpty()}"
+                verified && !chEntry?.renderer.isNullOrBlank() ->
+                    "${chEntry!!.renderer}${if (chEntry.reason.isNotBlank()) " • ${chEntry.reason}" else ""}"
+                verified && !chEntry?.reason.isNullOrBlank() -> chEntry!!.reason
+                drv == DisplayDriver.AUTO -> "Automatically chooses the highest-ranked surviving driver."
+                else -> "Tap to force this display transport."
+            }
+            rowCard.addView(TextView(this).apply {
+                text = subLine
+                textSize = 11f
+                setTextColor(ContextCompat.getColor(context, R.color.entropic_text_secondary))
+            })
+            if (!eliminated) {
+                rowCard.setOnClickListener {
                     prefs.updateDistroConfig(activeDef.id, activeDef.defaultDe) {
                         it.copy(
-                            displayDriver = chosen,
-                            latchedDisplayDriver = if (chosen == com.entropic.linux.data.DisplayDriver.AUTO) it.latchedDisplayDriver else chosen
+                            displayDriver = drv,
+                            latchedDisplayDriver = if (drv == DisplayDriver.AUTO) it.latchedDisplayDriver else drv
                         )
                     }
-                    dlg.dismiss()
-                    refreshAllUi()
+                    Toast.makeText(this, "Display Driver: ${drv.displayLabel}", Toast.LENGTH_SHORT).show()
+                    renderSettingsPane(caps)
                 }
-                .setNegativeButton("Close", null)
-                .show()
+            }
+            driverCard.addView(rowCard)
         }
-        drvBtns += makeActionButton("Run Staging Probe", BtnTone.PRIMARY) {
+
+        val drvBtns = mutableListOf<View>()
+        drvBtns += makeActionButton(
+            if (chamberInProgress) "Testing Chamber..." else "Run Elimination Chamber",
+            BtnTone.PRIMARY,
+            enabled = isDistroInstalled && !chamberInProgress && !forensicsInProgress
+        ) {
+            runEliminationChamberStandalone(activeDef)
+        }
+        drvBtns += makeActionButton("Run Staging Probe", BtnTone.TONAL) {
             val sc = com.entropic.linux.runtime.DisplayDriverSelector.probeAndSelect(
                 context = this,
                 distro = activeDef,
-                cfg = activeCfg.copy(displayDriver = com.entropic.linux.data.DisplayDriver.AUTO),
+                cfg = activeCfg.copy(displayDriver = DisplayDriver.AUTO),
                 caps = caps,
                 effectivePipe = activeCfg.latchedPipe ?: activeCfg.gpuPipe,
                 onLog = { appendShellLine(it) }
             )
             prefs.updateDistroConfig(activeDef.id, activeDef.defaultDe) {
                 it.copy(
-                    displayDriver = com.entropic.linux.data.DisplayDriver.AUTO,
+                    displayDriver = DisplayDriver.AUTO,
                     latchedDisplayDriver = sc.selected,
                     displayDriverSummary = sc.summary
                 )
@@ -2274,6 +2479,57 @@ class ConsoleActivity : AppCompatActivity() {
         }
         driverCard.addView(makeScrollableButtonRow(drvBtns))
         container.addView(driverCard)
+
+        // Dedicated Forensics & Self-Healing Engine tucked cleanly inside Settings (targetable per distro, Kdenlive-agnostic)
+        val installedDistros = catalog.allDistros().filter { def ->
+            val c = prefs.getDistroConfig(def.id, def.defaultDe)
+            c.isDeployed && EntropicContracts.isDistroFilesystemReady(this, def.id)
+        }
+        val forensicsTarget = installedDistros.firstOrNull { it.id == forensicsTargetDistroId }
+            ?: installedDistros.firstOrNull { it.id == activeDef.id }
+            ?: installedDistros.firstOrNull()
+            ?: activeDef
+        forensicsTargetDistroId = forensicsTarget.id
+
+        val forensicsCard = makeCardLayout()
+        forensicsCard.addView(sectionHeader("Diagnostics, Forensics & Self-Healing"))
+        forensicsCard.addView(TextView(this).apply {
+            text = "Target System: ${forensicsTarget.displayName}\n" +
+                "Kdenlive-agnostic full-stack self-healer: synthetically tests Audio ALSA, VA-API, SHM, EGL Proxy, " +
+                "Vulkan VRAM Layer, Qt6/OpenGL XCB/EGL, Pixel Readback, Primary Adapter & Elimination Chamber, " +
+                "automatically repairing faults in-place."
+            setTextColor(ContextCompat.getColor(context, R.color.entropic_text_secondary))
+            textSize = 11.5f
+            setPadding(0, dp(2), 0, dp(8))
+        })
+        val forensicsBtns = mutableListOf<View>()
+        forensicsBtns += makeActionButton(
+            if (forensicsInProgress) "Self-Healing..." else "Run Self-Healing Forensics",
+            BtnTone.PRIMARY,
+            enabled = installedDistros.isNotEmpty() && !forensicsInProgress && !chamberInProgress && !deployInProgress
+        ) {
+            runSelfHealForensics(forensicsTarget)
+        }
+        if (installedDistros.size > 1) {
+            forensicsBtns += makeActionButton("Target: ${forensicsTarget.displayName}", BtnTone.TONAL) {
+                val names = installedDistros.map { it.displayName }.toTypedArray()
+                val curIdx = installedDistros.indexOfFirst { it.id == forensicsTarget.id }.coerceAtLeast(0)
+                AlertDialog.Builder(this)
+                    .setTitle("Select Forensics Target System")
+                    .setSingleChoiceItems(names, curIdx) { dlg, which ->
+                        forensicsTargetDistroId = installedDistros[which].id
+                        dlg.dismiss()
+                        renderSettingsPane(caps)
+                    }
+                    .setNegativeButton("Close", null)
+                    .show()
+            }
+        }
+        forensicsBtns += makeActionButton("Export Session Snapshot", BtnTone.OUTLINED) {
+            exportSessionSnapshot(forensicsTarget)
+        }
+        forensicsCard.addView(makeScrollableButtonRow(forensicsBtns))
+        container.addView(forensicsCard)
 
         val vramCard = makeCardLayout()
         vramCard.addView(sectionHeader("Graphics Memory (VRAM) & GUI Skin"))
@@ -2351,80 +2607,19 @@ class ConsoleActivity : AppCompatActivity() {
             refreshAllUi()
         }
         if (activeDef.supportsFatGui) {
-            val runGuiTierAction: (com.entropic.linux.data.GuiTier) -> Unit = { targetTier ->
-                if (deployInProgress) {
-                    Toast.makeText(this, "Wait for the current operation to finish first.", Toast.LENGTH_SHORT).show()
-                } else {
-                    val elig = com.entropic.linux.runtime.GuiTierSelector.evaluate(caps, activeDef)
-                    if (targetTier == com.entropic.linux.data.GuiTier.FAT && !elig.fatClassAEligible) {
-                        Toast.makeText(this, elig.autoThinReason, Toast.LENGTH_LONG).show()
-                    } else if (activeCfg.isDeployed && EntropicContracts.isDistroFilesystemReady(this, activeDef.id)) {
-                        if (EntropicContracts.isDistroLive(this, activeDef.id)) {
-                            showVerboseSystemPopup(
-                                title = "Stop ${activeDef.displayName} First",
-                                message = "Stop ${activeDef.displayName} before applying ${targetTier.displayLabel} in-place.",
-                                actionTaken = "Other suspended distros can stay running; all files in /home/entropic remain untouched."
-                            )
-                        } else {
-                            deployInProgress = true
-                            switchTab(NavTab.SHELL)
-                            shellAdapter.clear()
-                            appendShellLine("[GUI] Applying ${targetTier.displayLabel} to ${activeDef.displayName} in-place...")
-                            lifecycleScope.launch {
-                                val outcome = rootfsManager.applyGuiTierInPlace(
-                                    distro = activeDef,
-                                    targetTier = targetTier,
-                                    onLog = { line -> runOnUiThread { appendShellLine(line) } },
-                                    onStageProgress = { cur, total, label ->
-                                        runOnUiThread {
-                                            pbDeployStage.max = total
-                                            pbDeployStage.progress = cur
-                                            tvShellStage.text = "GUI Skin $cur/$total — $label"
-                                        }
-                                    }
-                                )
-                                deployInProgress = false
-                                tvShellStage.text = outcome.summary
-                                Toast.makeText(this@ConsoleActivity, outcome.summary, Toast.LENGTH_LONG).show()
-                                if (!outcome.success) {
-                                    showVerboseSystemPopup(
-                                        title = "GUI Skin Switch Warning",
-                                        message = outcome.summary,
-                                        actionTaken = "Your existing rootfs and /home/entropic were preserved cleanly."
-                                    )
-                                }
-                                refreshAllUi()
-                            }
-                        }
-                    } else {
-                        prefs.updateDistroConfig(activeDef.id, activeDef.defaultDe) {
-                            it.copy(
-                                guiTier = targetTier,
-                                guiWmSafe = (targetTier == com.entropic.linux.data.GuiTier.THIN) || !elig.fatClassBEligible
-                            )
-                        }
-                        Toast.makeText(this, "GUI Skin set to ${targetTier.displayLabel} (will apply on deploy).", Toast.LENGTH_LONG).show()
-                        refreshAllUi()
-                    }
-                }
-            }
             vramBtns += makeActionButton(
-                if (activeCfg.guiTier == com.entropic.linux.data.GuiTier.FAT) "Switch to Thin GUI" else "Switch to Fat GUI",
+                if (activeCfg.guiTier == GuiTier.FAT) "Switch to Thin GUI" else "Switch to Fat GUI",
                 BtnTone.OUTLINED
             ) {
-                val nextTier = if (activeCfg.guiTier == com.entropic.linux.data.GuiTier.FAT) {
-                    com.entropic.linux.data.GuiTier.THIN
-                } else {
-                    com.entropic.linux.data.GuiTier.FAT
-                }
-                runGuiTierAction(nextTier)
+                val nextTier = if (activeCfg.guiTier == GuiTier.FAT) GuiTier.THIN else GuiTier.FAT
+                applyGuiTierForDistro(activeDef, nextTier)
             }
-            if (activeCfg.guiTier == com.entropic.linux.data.GuiTier.FAT &&
+            if (activeCfg.guiTier == GuiTier.FAT &&
                 activeCfg.isDeployed &&
                 EntropicContracts.isDistroFilesystemReady(this, activeDef.id)
             ) {
-                vramBtns += makeActionButton("Repair / Re-apply Fat GUI", BtnTone.TONAL) {
-                    runGuiTierAction(com.entropic.linux.data.GuiTier.FAT)
+                vramBtns += makeActionButton("Rebuild Full Fat GUI", BtnTone.TONAL) {
+                    applyGuiTierForDistro(activeDef, GuiTier.FAT)
                 }
             }
         }
@@ -2999,33 +3194,131 @@ class ConsoleActivity : AppCompatActivity() {
         container.addView(bar)
     }
 
-    private fun runRenderForensics(def: DistroDefinition) {
+    private fun applyGuiTierForDistro(def: DistroDefinition, targetTier: GuiTier) {
+        if (deployInProgress) {
+            Toast.makeText(this, "Wait for the current operation to finish first.", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val caps = hardwareProbe.probe()
+        val cfg = prefs.getDistroConfig(def.id, def.defaultDe)
+        val elig = com.entropic.linux.runtime.GuiTierSelector.evaluate(caps, def)
+        if (targetTier == GuiTier.FAT && !elig.fatClassAEligible) {
+            Toast.makeText(this, elig.autoThinReason, Toast.LENGTH_LONG).show()
+            return
+        }
+        prefs.updateGlobalSettings { it.copy(activeDistroId = def.id) }
+        if (cfg.isDeployed && EntropicContracts.isDistroFilesystemReady(this, def.id)) {
+            if (EntropicContracts.isDistroLive(this, def.id)) {
+                showVerboseSystemPopup(
+                    title = "Stop ${def.displayName} First",
+                    message = "Stop ${def.displayName} before applying ${targetTier.displayLabel} in-place.",
+                    actionTaken = "Other suspended distros can stay running; all files in /home/entropic remain untouched."
+                )
+                return
+            }
+            deployInProgress = true
+            switchTab(NavTab.SHELL)
+            shellAdapter.clear()
+            appendShellLine("[GUI] Applying ${targetTier.displayLabel} to ${def.displayName} in-place...")
+            lifecycleScope.launch {
+                val outcome = rootfsManager.applyGuiTierInPlace(
+                    distro = def,
+                    targetTier = targetTier,
+                    onLog = { line -> runOnUiThread { appendShellLine(line) } },
+                    onStageProgress = { cur, total, label ->
+                        runOnUiThread {
+                            pbDeployStage.max = total
+                            pbDeployStage.progress = cur
+                            tvShellStage.text = "GUI Skin $cur/$total — $label"
+                        }
+                    }
+                )
+                deployInProgress = false
+                tvShellStage.text = outcome.summary
+                Toast.makeText(this@ConsoleActivity, outcome.summary, Toast.LENGTH_LONG).show()
+                if (!outcome.success) {
+                    showVerboseSystemPopup(
+                        title = "GUI Skin Switch Warning",
+                        message = outcome.summary,
+                        actionTaken = "Your existing rootfs and /home/entropic were preserved cleanly."
+                    )
+                }
+                refreshAllUi()
+            }
+        } else {
+            prefs.updateDistroConfig(def.id, def.defaultDe) {
+                it.copy(
+                    guiTier = targetTier,
+                    guiWmSafe = (targetTier == GuiTier.THIN) || !elig.fatClassBEligible
+                )
+            }
+            Toast.makeText(this, "GUI Skin set to ${targetTier.displayLabel} (will apply on deploy).", Toast.LENGTH_LONG).show()
+            refreshAllUi()
+        }
+    }
+
+    private fun runEliminationChamberStandalone(def: DistroDefinition) {
+        if (chamberInProgress || forensicsInProgress) return
+        val cfg = prefs.getDistroConfig(def.id, def.defaultDe)
+        if (!cfg.isDeployed || !EntropicContracts.isDistroFilesystemReady(this, def.id)) {
+            Toast.makeText(this, "Install ${def.displayName} first before running the Elimination Chamber.", Toast.LENGTH_LONG).show()
+            return
+        }
+        chamberInProgress = true
+        prefs.updateGlobalSettings { it.copy(activeDistroId = def.id) }
+        switchTab(NavTab.SHELL)
+        appendShellLine("[CHAMBER] Running on-device compatibility Elimination Chamber for ${def.displayName}...")
+        refreshAllUi()
+        lifecycleScope.launch {
+            try {
+                val caps = hardwareProbe.probe()
+                val sealedAd = ConduitAdapterStore.loadPrimary(this@ConsoleActivity, def.id)
+                val runner = EliminationChamberRunner(this@ConsoleActivity, supervisor, synthGenerator)
+                val report = runner.runChamber(
+                    distro = def,
+                    cfg = cfg,
+                    caps = caps,
+                    sealedAdapter = sealedAd,
+                    prefs = prefs
+                ) { line -> runOnUiThread { appendShellLine(line) } }
+                DistroStateHub.refreshNow(this@ConsoleActivity)
+                Toast.makeText(
+                    this@ConsoleActivity,
+                    "Chamber complete: ${report.compactSummary()}",
+                    Toast.LENGTH_LONG
+                ).show()
+                switchTab(NavTab.SETTINGS)
+            } catch (err: Throwable) {
+                appendShellLine("[CHAMBER:ERR] ${err.message}")
+                Toast.makeText(this@ConsoleActivity, "Chamber failed: ${err.message}", Toast.LENGTH_LONG).show()
+            } finally {
+                chamberInProgress = false
+                refreshAllUi()
+            }
+        }
+    }
+
+    private fun runSelfHealForensics(def: DistroDefinition) {
         if (forensicsInProgress) {
-            Toast.makeText(this, "Render forensics capture already running...", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, "Self-healing forensics already running...", Toast.LENGTH_SHORT).show()
             return
         }
         forensicsInProgress = true
         prefs.updateGlobalSettings { it.copy(activeDistroId = def.id) }
         switchTab(NavTab.SHELL)
-        appendShellLine("[FORENSICS] Starting bottom-to-top GPU/Render forensics for ${def.displayName}...")
+        appendShellLine("[FORENSICS] Starting Kdenlive-agnostic full-stack diagnostics & self-healing for ${def.displayName}...")
         refreshAllUi()
 
         lifecycleScope.launch {
             try {
-                val report = forensicsRunner.capture(def) { line ->
+                val result = forensicsRunner.runSelfHeal(def) { line ->
                     runOnUiThread { appendShellLine(line) }
                 }
-                val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                runCatching {
-                    cm?.setPrimaryClip(ClipData.newPlainText("Entropic Render Forensics", report.reportText))
-                }
-                val savedMsg = report.savedFile?.absolutePath ?: "(clipboard only)"
-                appendShellLine("[FORENSICS] Saved report -> $savedMsg (also copied to clipboard)")
-                Toast.makeText(this@ConsoleActivity, "Forensics copied & saved to $savedMsg", Toast.LENGTH_LONG).show()
-                showForensicsDialog(def, report.reportText, savedMsg)
+                Toast.makeText(this@ConsoleActivity, result.headline, Toast.LENGTH_LONG).show()
+                showSelfHealOutcomeDialog(def, result)
             } catch (err: Throwable) {
                 appendShellLine("[FORENSICS:ERR] ${err.message}")
-                Toast.makeText(this@ConsoleActivity, "Forensics failed: ${err.message}", Toast.LENGTH_LONG).show()
+                Toast.makeText(this@ConsoleActivity, "Self-healing failed: ${err.message}", Toast.LENGTH_LONG).show()
             } finally {
                 forensicsInProgress = false
                 refreshAllUi()
@@ -3033,39 +3326,122 @@ class ConsoleActivity : AppCompatActivity() {
         }
     }
 
-    private fun showForensicsDialog(def: DistroDefinition, reportText: String, savedPath: String) {
+    private fun showSelfHealOutcomeDialog(def: DistroDefinition, result: ForensicsSelfHealResult) {
         if (isFinishing || isDestroyed) return
         val scroll = ScrollView(this).apply {
-            setPadding(dp(14), dp(10), dp(14), dp(10))
+            setPadding(dp(16), dp(12), dp(16), dp(12))
         }
-        val tv = TextView(this).apply {
-            text = "Saved: $savedPath\n(Already copied to clipboard)\n\n$reportText"
+        val body = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        body.addView(TextView(this).apply {
+            text = result.headline
+            textSize = 14f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(
+                ContextCompat.getColor(
+                    context,
+                    if (result.healthy) R.color.entropic_emerald else R.color.entropic_amber
+                )
+            )
+        })
+        if (result.verifiedRenderer.isNotBlank()) {
+            body.addView(TextView(this).apply {
+                text = "Renderer: ${result.verifiedRenderer}"
+                typeface = Typeface.MONOSPACE
+                textSize = 11.5f
+                setTextColor(ContextCompat.getColor(context, R.color.entropic_cyan))
+                setPadding(0, dp(4), 0, dp(8))
+            })
+        }
+        if (result.actionsApplied.isNotEmpty()) {
+            body.addView(TextView(this).apply {
+                text = "AUTOMATIC REPAIRS APPLIED"
+                typeface = Typeface.MONOSPACE
+                textSize = 11f
+                setTypeface(Typeface.MONOSPACE, Typeface.BOLD)
+                setTextColor(ContextCompat.getColor(context, R.color.entropic_emerald))
+                setPadding(0, dp(6), 0, dp(4))
+            })
+            body.addView(TextView(this).apply {
+                text = result.actionsApplied.joinToString("\n") { "✓ $it" }
+                textSize = 12f
+                setTextColor(ContextCompat.getColor(context, R.color.entropic_text_primary))
+            })
+        }
+        body.addView(TextView(this).apply {
+            text = "SUBSYSTEM VERIFICATION"
             typeface = Typeface.MONOSPACE
-            textSize = 10.5f
-            setTextIsSelectable(true)
-            setTextColor(ContextCompat.getColor(context, R.color.entropic_text_primary))
+            textSize = 11f
+            setTypeface(Typeface.MONOSPACE, Typeface.BOLD)
+            setTextColor(ContextCompat.getColor(context, R.color.entropic_text_muted))
+            setPadding(0, dp(10), 0, dp(4))
+        })
+        for (chk in result.checks) {
+            val mark = if (chk.passed) "✓" else "✗"
+            body.addView(TextView(this).apply {
+                text = "$mark ${chk.subsystem} — ${chk.summary}"
+                textSize = 11.5f
+                setTextColor(
+                    ContextCompat.getColor(
+                        context,
+                        if (chk.passed) R.color.entropic_text_primary else R.color.entropic_crimson
+                    )
+                )
+                setPadding(0, dp(2), 0, dp(2))
+            })
         }
-        scroll.addView(tv)
+        result.chamberReport?.let { ch ->
+            body.addView(TextView(this).apply {
+                text = "Elimination Chamber: ${ch.compactSummary()}"
+                typeface = Typeface.MONOSPACE
+                textSize = 11f
+                setTextColor(ContextCompat.getColor(context, R.color.entropic_cyan))
+                setPadding(0, dp(10), 0, 0)
+            })
+        }
+        scroll.addView(body)
         AlertDialog.Builder(this)
-            .setTitle("Render Forensics — ${def.displayName}")
+            .setTitle("Self-Healing Forensics — ${def.displayName}")
             .setView(scroll)
-            .setPositiveButton("Copy Report") { _, _ ->
+            .setPositiveButton("Done") { _, _ -> switchTab(NavTab.SETTINGS) }
+            .setNeutralButton("Copy Trace") { _, _ ->
                 val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
                 runCatching {
-                    cm?.setPrimaryClip(ClipData.newPlainText("Entropic Render Forensics", reportText))
-                    Toast.makeText(this, "Copied full report to clipboard.", Toast.LENGTH_SHORT).show()
+                    cm?.setPrimaryClip(ClipData.newPlainText("Entropic Self-Heal Trace", result.technicalTrace))
+                    Toast.makeText(this, "Copied diagnostic trace to clipboard.", Toast.LENGTH_SHORT).show()
                 }
             }
-            .setNeutralButton("Share") { _, _ ->
-                val share = Intent(Intent.ACTION_SEND).apply {
-                    type = "text/plain"
-                    putExtra(Intent.EXTRA_SUBJECT, "Entropic Render Forensics (${def.id})")
-                    putExtra(Intent.EXTRA_TEXT, reportText)
-                }
-                runCatching { startActivity(Intent.createChooser(share, "Share Render Forensics")) }
-            }
-            .setNegativeButton("Close", null)
             .show()
+    }
+
+    private fun exportSessionSnapshot(def: DistroDefinition) {
+        val out = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "entropic-session-${def.id}.txt")
+        val rtDir = EntropicContracts.nodeRuntimeDir(this, def.id)
+        val sessionLog = File(EntropicContracts.logsDir(this), EntropicContracts.FILE_SESSION_LOG)
+        val text = buildString {
+            appendLine("=== ENTROPIC SESSION SNAPSHOT (${def.displayName}) ===")
+            appendLine("Phase=${EntropicContracts.readSessionPhase(this@ConsoleActivity)} Live=${EntropicContracts.isDistroLive(this@ConsoleActivity, def.id)}")
+            for (name in listOf("hwc-trace.log", "presentd.log", "xvfb.log", "desktop.log", "wl-presentd.log", "panel-rescue.log")) {
+                val f = File(rtDir, name)
+                if (f.isFile && f.length() > 0L) {
+                    appendLine("--- $name ---")
+                    runCatching { f.readLines().takeLast(35).forEach { appendLine(it) } }
+                }
+            }
+            if (sessionLog.isFile) {
+                appendLine("--- session.log ---")
+                runCatching { sessionLog.readLines().takeLast(60).forEach { appendLine(it) } }
+            }
+        }
+        runCatching {
+            out.writeText(text)
+            Toast.makeText(this, "Saved Downloads/${out.name}", Toast.LENGTH_LONG).show()
+        }.onFailure {
+            val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+            runCatching { cm?.setPrimaryClip(ClipData.newPlainText("Entropic Snapshot", text)) }
+            Toast.makeText(this, "Copied snapshot to clipboard.", Toast.LENGTH_SHORT).show()
+        }
     }
 
     private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
@@ -3197,6 +3573,7 @@ class ConsoleActivity : AppCompatActivity() {
     companion object {
         const val EXTRA_RUN_FORENSICS_DISTRO = "com.entropic.linux.EXTRA_RUN_FORENSICS_DISTRO"
         const val EXTRA_OPEN_ADAPTER_BUILDER = "com.entropic.linux.EXTRA_OPEN_ADAPTER_BUILDER"
+        const val EXTRA_APPLY_GUI_TIER = "com.entropic.linux.EXTRA_APPLY_GUI_TIER"
         @Volatile
         private var firstLaunchAdapterPrompted: Boolean = false
     }

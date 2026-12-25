@@ -700,6 +700,15 @@ class ConduitCubeCompiler(
         if (!saved) return null
         compileAdapterIntoRuntime(clone, EntropicContracts.nodeRuntimeDir(context, targetDistro.id))
 
+        // Project device Elimination Chamber onto cloned distro so Settings immediately greys out unsupported modes
+        runCatching {
+            val hwSig = ConduitAdapterStore.computeHardwareSignature(caps)
+            val bpChamber = EliminationChamberStore.loadBlueprint(context, hwSig)
+            if (bpChamber != null) {
+                EliminationChamberStore.projectFromBlueprint(context, bpChamber, targetDistro, caps, supervisor.vaultManager)
+            }
+        }
+
         if (prefs != null) {
             val probeFp = supervisor.hardwareProbe.computeFingerprint(targetDistro.mesaAbiKey, supervisor.vaultManager)
             prefs.latchResolvedPipe(targetDistro.id, clone.resolvedGpuPipe, clone.verifiedRenderer, probeFp, targetDistro.defaultDe)

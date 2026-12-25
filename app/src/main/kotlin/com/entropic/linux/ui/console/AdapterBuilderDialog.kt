@@ -29,6 +29,8 @@ import com.entropic.linux.conduit.ConduitCubeCompiler
 import com.entropic.linux.conduit.ConduitRecipeRegistry
 import com.entropic.linux.conduit.CtorRecipe
 import com.entropic.linux.conduit.CtorSlot
+import com.entropic.linux.conduit.EliminationChamberReport
+import com.entropic.linux.conduit.EliminationChamberRunner
 import com.entropic.linux.conduit.GloveboxBits
 import com.entropic.linux.conduit.GloveboxEntryRecord
 import com.entropic.linux.conduit.GloveboxIo
@@ -328,7 +330,29 @@ object AdapterBuilderDialog {
                             displayDriverSummary = "Adapter ${ad.scorecard.percentage}% (${ad.verifiedRenderer.take(32)})"
                         )
                     }
-                    // Clone the Master Blueprint automatically into any other installed distros on this device
+                    // Phase 3: Automatically run Post-Adapter Elimination Chamber to verify surviving pipes/drivers/native-res
+                    badgeTv.text = "CHAMBER"
+                    badgeTv.background = pill(activity, "#F59E0B", "#F59E0B", 6)
+                    val chamberReport: EliminationChamberReport? = runCatching {
+                        val runner = EliminationChamberRunner(activity, supervisor, synthGenerator)
+                        runner.runChamber(
+                            distro = distro,
+                            cfg = prefs.getDistroConfig(distro.id, distro.defaultDe),
+                            caps = caps,
+                            sealedAdapter = ad,
+                            prefs = prefs
+                        ) { line ->
+                            activity.runOnUiThread {
+                                if (activity.isFinishing || activity.isDestroyed || !dlg.isShowing) return@runOnUiThread
+                                shellBuf.append(line).append('\n')
+                                tvShell.text = shellBuf.toString()
+                                shellScroll.post { shellScroll.fullScroll(View.FOCUS_DOWN) }
+                            }
+                        }
+                    }.getOrNull()
+                    fullLogText = shellBuf.toString()
+
+                    // Clone the Master Blueprint + Elimination Chamber automatically into any other installed distros
                     val clonedCount = withContext(Dispatchers.IO) {
                         compiler.cloneBlueprintToInstalledDistros(
                             blueprint = ad,
@@ -355,9 +379,12 @@ object AdapterBuilderDialog {
                                 appendLine("  ⛨ ${g.commName}: ${GloveboxBits.describeMask(g.policyMask)}")
                             }
                         }
+                        if (chamberReport != null) {
+                            appendLine("Chamber: ${chamberReport.compactSummary()}")
+                        }
                         appendLine("Blueprint: Master saved" + if (clonedCount > 0) " • cloned to $clonedCount other distro(s)" else " • auto-clones on future distro deploys")
                     }.trimEnd()
-                    posBtn.text = "Done (Blueprint Saved)"
+                    posBtn.text = "Done (Blueprint + Chamber Saved)"
                     posBtn.isEnabled = true
                 } else {
                     badgeTv.text = "FAILED"

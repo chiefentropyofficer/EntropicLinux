@@ -1,14 +1,7 @@
 #!/bin/sh
-# Bespoke runtime hook: Ubuntu Rolling 26.04 Resolute (MATE 1.28 + rolling GTK3/GTK4/glibc ABI)
-# Fixes:
-#   1. Empty /etc/machine-id in Ubuntu Resolute LXC breaking D-Bus + dconf.
-#   2. GTK3 GLX / GTK4 GSK Vulkan crashes under Xvfb causing blank backdrop + cursor only.
-#   3. Turnip GPU vault LD_LIBRARY_PATH ABI skew against Ubuntu 26.04's newer glibc/libstdc++/Mesa
-#      silently crashing mate-session / marco / mate-panel / caja.
-#   4. Empty /org/mate/panel/ toplevel-id-list after dconf reset (MATE 1.28 does not auto-apply
-#      default-layout without explicit --reset --layout or populated dconf keys).
-#   5. Watchdog verifying mapped panel window geometry (not a 1x1 hidden window) and rescuing
-#      marco, mate-panel, and caja with clean Cairo/X11 wrappers.
+# Bespoke runtime hook: Ubuntu Rolling 26.04 Resolute (Full Native Ubuntu Desktop Experience in FatGUI; fast MATE in ThinGUI)
+# Isolates rolling MATE 1.28 shell binaries (marco, mate-panel, caja, plank) from GPU vault ABI skew while
+# keeping Turnip+Zink full acceleration for all user apps and delivering authentic Ubuntu Left Dock + Brisk Top Bar + Yaru Dark.
 
 entropic_ensure_resolute_universe() {
     if [ -f /etc/apt/sources.list.d/ubuntu.sources ]; then
@@ -33,16 +26,186 @@ EPNGEOF
     fi
 }
 
+entropic_ensure_resolute_yaru_chrome() {
+    mkdir -p /usr/share/themes/Entropic-Yaru/metacity-1 /usr/share/plank/themes/Ubuntu-Dark 2>/dev/null || true
+    cat << 'EMETAEOF' > /usr/share/themes/Entropic-Yaru/metacity-1/metacity-theme-1.xml
+<?xml version="1.0"?>
+<metacity_theme>
+<info>
+  <name>Entropic-Yaru</name>
+  <author>EntropicLinux</author>
+  <date>2026</date>
+  <description>Ubuntu Yaru Dark window frame with Ubuntu Orange close button</description>
+</info>
+<frame_geometry name="normal" rounded_top_left="false" rounded_top_right="false" rounded_bottom_left="false" rounded_bottom_right="false">
+  <distance name="left_width" value="1"/>
+  <distance name="right_width" value="1"/>
+  <distance name="bottom_height" value="1"/>
+  <distance name="left_titlebar_edge" value="8"/>
+  <distance name="right_titlebar_edge" value="8"/>
+  <distance name="button_width" value="22"/>
+  <distance name="button_height" value="22"/>
+  <distance name="title_vertical_pad" value="6"/>
+  <border name="title_border" left="4" right="4" top="3" bottom="3"/>
+  <border name="button_border" left="3" right="3" top="3" bottom="3"/>
+</frame_geometry>
+<draw_ops name="title_bg_focused">
+  <rectangle color="#2B2830" x="0" y="0" width="width" height="height" filled="true"/>
+  <line color="#3E3946" x1="0" y1="0" x2="width" y2="0"/>
+  <line color="#1A181F" x1="0" y1="height - 1" x2="width" y2="height - 1"/>
+</draw_ops>
+<draw_ops name="title_bg_unfocused">
+  <rectangle color="#222026" x="0" y="0" width="width" height="height" filled="true"/>
+  <line color="#17151B" x1="0" y1="height - 1" x2="width" y2="height - 1"/>
+</draw_ops>
+<draw_ops name="title_text_focused">
+  <title color="#F7F7F7" x="(width - title_width) / 2" y="(height - title_height) / 2"/>
+</draw_ops>
+<draw_ops name="title_text_unfocused">
+  <title color="#9B97A4" x="(width - title_width) / 2" y="(height - title_height) / 2"/>
+</draw_ops>
+<draw_ops name="btn_close_focused">
+  <rectangle color="#E95420" x="2" y="2" width="width - 4" height="height - 4" filled="true"/>
+  <line color="#FFFFFF" x1="7" y1="7" x2="width - 7" y2="height - 7" width="2"/>
+  <line color="#FFFFFF" x1="width - 7" y1="7" x2="7" y2="height - 7" width="2"/>
+</draw_ops>
+<draw_ops name="btn_close_unfocused">
+  <rectangle color="#3A3642" x="2" y="2" width="width - 4" height="height - 4" filled="true"/>
+  <line color="#B0ACB8" x1="7" y1="7" x2="width - 7" y2="height - 7" width="1"/>
+  <line color="#B0ACB8" x1="width - 7" y1="7" x2="7" y2="height - 7" width="1"/>
+</draw_ops>
+<draw_ops name="btn_max">
+  <rectangle color="#3A3642" x="2" y="2" width="width - 4" height="height - 4" filled="true"/>
+  <rectangle color="#E4E2E8" x="7" y="7" width="width - 14" height="height - 14" filled="false"/>
+</draw_ops>
+<draw_ops name="btn_min">
+  <rectangle color="#3A3642" x="2" y="2" width="width - 4" height="height - 4" filled="true"/>
+  <line color="#E4E2E8" x1="7" y1="height - 8" x2="width - 7" y2="height - 8" width="2"/>
+</draw_ops>
+<draw_ops name="blank"/>
+<frame_style name="focused" geometry="normal">
+  <piece position="entire_background" draw_ops="title_bg_focused"/>
+  <piece position="title" draw_ops="title_text_focused"/>
+  <button function="close" state="normal" draw_ops="btn_close_focused"/>
+  <button function="close" state="pressed" draw_ops="btn_close_focused"/>
+  <button function="maximize" state="normal" draw_ops="btn_max"/>
+  <button function="maximize" state="pressed" draw_ops="btn_max"/>
+  <button function="minimize" state="normal" draw_ops="btn_min"/>
+  <button function="minimize" state="pressed" draw_ops="btn_min"/>
+  <button function="menu" state="normal" draw_ops="blank"/>
+  <button function="menu" state="pressed" draw_ops="blank"/>
+</frame_style>
+<frame_style name="unfocused" geometry="normal">
+  <piece position="entire_background" draw_ops="title_bg_unfocused"/>
+  <piece position="title" draw_ops="title_text_unfocused"/>
+  <button function="close" state="normal" draw_ops="btn_close_unfocused"/>
+  <button function="close" state="pressed" draw_ops="btn_close_unfocused"/>
+  <button function="maximize" state="normal" draw_ops="btn_max"/>
+  <button function="maximize" state="pressed" draw_ops="btn_max"/>
+  <button function="minimize" state="normal" draw_ops="btn_min"/>
+  <button function="minimize" state="pressed" draw_ops="btn_min"/>
+  <button function="menu" state="normal" draw_ops="blank"/>
+  <button function="menu" state="pressed" draw_ops="blank"/>
+</frame_style>
+<frame_style_set name="normal_set">
+  <frame focus="yes" state="normal" resize="both" style="focused"/>
+  <frame focus="no" state="normal" resize="both" style="unfocused"/>
+  <frame focus="yes" state="maximized" style="focused"/>
+  <frame focus="no" state="maximized" style="unfocused"/>
+  <frame focus="yes" state="shaded" style="focused"/>
+  <frame focus="no" state="shaded" style="unfocused"/>
+  <frame focus="yes" state="maximized_and_shaded" style="focused"/>
+  <frame focus="no" state="maximized_and_shaded" style="unfocused"/>
+</frame_style_set>
+<window type="normal" style_set="normal_set"/>
+<window type="dialog" style_set="normal_set"/>
+<window type="modal_dialog" style_set="normal_set"/>
+<window type="menu" style_set="normal_set"/>
+<window type="utility" style_set="normal_set"/>
+<window type="border" style_set="normal_set"/>
+</metacity_theme>
+EMETAEOF
+
+    cat << 'EUPLANK' > /usr/share/plank/themes/Ubuntu-Dark/dock.theme
+[PlankTheme]
+TopRoundness=0
+BottomRoundness=0
+LineWidth=1
+OuterStrokeColor=56;;50;;64;;255
+FillStartColor=26;;24;;31;;255
+FillEndColor=20;;18;;25;;255
+InnerStrokeColor=42;;37;;49;;255
+
+[PlankDockTheme]
+HorizPadding=2
+TopPadding=3
+BottomPadding=3
+ItemPadding=4
+IndicatorSize=5
+IconShadowSize=0
+UrgentBounceHeight=1.2
+LaunchBounceHeight=0.4
+FadeOpacity=1
+ClickTime=200
+UrgentBounceTime=500
+LaunchBounceTime=400
+ActiveTime=200
+SlideTime=200
+FadeTime=200
+HideTime=200
+GlowSize=24
+GlowTime=6000
+GlowPulseTime=1800
+UrgentHueShift=150
+ItemMoveTime=300
+CascadeHide=true
+BadgeColor=233;;84;;32;;255
+EUPLANK
+}
+
+entropic_find_resolute_wallpaper() {
+    for _cand in /usr/share/backgrounds/warty-final-ubuntu.png /usr/share/backgrounds/ubuntu-default-greyscale-wallpaper.png; do
+        [ -s "$_cand" ] && { printf '%s' "$_cand"; return 0; }
+    done
+    _best=""
+    if [ -d /usr/share/backgrounds ]; then
+        _best="$(find /usr/share/backgrounds \( -type f -o -type l \) \( -iname '*ubuntu*.png' -o -iname '*ubuntu*.jpg' -o -iname '*.png' -o -iname '*.jpg' \) ! -name 'entropic-*' 2>/dev/null | head -n 1 || true)"
+    fi
+    if [ -n "$_best" ] && [ -s "$_best" ]; then
+        printf '%s' "$_best"
+    else
+        printf '/usr/share/backgrounds/entropic-ubuntu-fat.png'
+    fi
+}
+
+entropic_detect_resolute_brisk_iid() {
+    _bf="$(ls /usr/share/mate-panel/applets/*brisk*.mate-panel-applet 2>/dev/null | head -n 1 || true)"
+    if [ -f "$_bf" ]; then
+        _fac="$(awk -F= '/^Id=/{print $2; exit}' "$_bf" 2>/dev/null || true)"
+        _app="$(awk '/^\[/{gsub(/[\[\]]/,""); if($0!="Applet Factory"){print $0; exit}}' "$_bf" 2>/dev/null || true)"
+        if [ -n "$_fac" ] && [ -n "$_app" ]; then
+            printf '%s::%s' "$_fac" "$_app"
+            return 0
+        fi
+    fi
+    printf ''
+}
+
 distro_post_deploy_beautify() {
     [ "${ENTROPIC_GUI_TIER:-thin}" = "fat" ] || return 0
-    printf '[FATGUI:ubuntu_rolling] Installing Ubuntu Rolling Fat GUI stack (Yaru-dark + Ubuntu fonts + wallpapers + Plank dock)...\n'
+    printf '[FATGUI:ubuntu_rolling] Installing Full Native Ubuntu Rolling Desktop Suite...\n'
     export DEBIAN_FRONTEND=noninteractive
     entropic_ensure_resolute_universe
     entropic_write_resolute_fat_wallpaper
+    entropic_ensure_resolute_yaru_chrome
     apt-get update -y || printf '[FATGUI:WARN] apt-get update returned non-zero\n'
-    for _pkg in librsvg2-common yaru-theme-gtk yaru-theme-icon fonts-ubuntu ubuntu-wallpapers papirus-icon-theme plank; do
+    for _pkg in \
+        librsvg2-common yaru-theme-gtk yaru-theme-icon fonts-ubuntu fonts-ubuntu-console \
+        ubuntu-wallpapers gtk2-engines-murrine \
+        mate-applet-brisk-menu mate-control-center mate-system-monitor mate-utils \
+        engrampa atril eom galculator synaptic papirus-icon-theme plank; do
         if ! apt-get -o Dpkg::Options::=--force-unsafe-io install -y --no-install-recommends "$_pkg"; then
-            printf '[FATGUI:WARN] Package %s failed to install (continuing)\n' "$_pkg"
+            printf '[FATGUI:WARN] Package %s unavailable or failed (continuing)\n' "$_pkg"
         fi
     done
     _uhome="/home/${ENTROPIC_USER:-entropic}"
@@ -62,7 +225,7 @@ gtk-application-prefer-dark-theme=1
 EGTKEOF
     done
     chown -R "${ENTROPIC_USER:-entropic}:${ENTROPIC_USER:-entropic}" "${_uhome}/.config" 2>/dev/null || true
-    printf '[FATGUI:OK] Ubuntu Rolling Fat GUI ready (gtk=%s icons=%s plank=%s)\n' \
+    printf '[FATGUI:OK] Ubuntu Rolling Full Desktop ready (gtk=%s icons=%s plank=%s)\n' \
         "$_gtk_t" "$_ico_t" "$(command -v plank || echo missing)"
 }
 
@@ -70,24 +233,87 @@ entropic_write_resolute_panel_dconf() {
     _tier="${ENTROPIC_GUI_TIER:-thin}"
     if command -v dconf >/dev/null 2>&1; then
         if [ "$_tier" = "fat" ]; then
-            run_clean_display_proc env DISPLAY="$DISPLAY" DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-}" \
-                HOME="$HOME" XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" \
-                dconf load /org/mate/panel/ << 'EOF' 2>/dev/null || true
+            _brisk_iid="$(entropic_detect_resolute_brisk_iid)"
+            if [ -n "$_brisk_iid" ]; then
+                run_clean_display_proc env DISPLAY="$DISPLAY" DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-}" \
+                    HOME="$HOME" XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" \
+                    dconf load /org/mate/panel/ << EOF 2>/dev/null || true
 [general]
 default-layout='entropic-resolute-fat'
 toplevel-id-list=['top']
-object-id-list=['menu-bar', 'window-list', 'workspace-switcher', 'clock']
+object-id-list=['brisk-menu', 'window-list', 'notification-area', 'workspace-switcher', 'clock']
 
 [toplevels/top]
 orientation='top'
 expand=true
-size=30
+size=28
 screen=0
 monitor=0
 
 [toplevels/top/background]
 type='color'
-color='#18141E'
+color='#16141B'
+
+[objects/brisk-menu]
+object-type='applet'
+applet-iid='${_brisk_iid}'
+toplevel-id='top'
+position=0
+locked=true
+
+[objects/window-list]
+object-type='applet'
+applet-iid='WnckletFactory::WindowListApplet'
+toplevel-id='top'
+position=120
+locked=true
+
+[objects/notification-area]
+object-type='applet'
+applet-iid='NotificationAreaAppletFactory::NotificationAreaApplet'
+toplevel-id='top'
+position=140
+panel-right-stick=true
+locked=true
+
+[objects/workspace-switcher]
+object-type='applet'
+applet-iid='WnckletFactory::WorkspaceSwitcherApplet'
+toplevel-id='top'
+position=85
+panel-right-stick=true
+locked=true
+
+[objects/clock]
+object-type='applet'
+applet-iid='ClockAppletFactory::ClockApplet'
+toplevel-id='top'
+position=0
+panel-right-stick=true
+locked=true
+EOF
+                run_clean_display_proc env DISPLAY="$DISPLAY" DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-}" \
+                    HOME="$HOME" XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" \
+                    gsettings set com.solus-project.brisk-menu label-text 'Activities' 2>/dev/null || true
+            else
+                run_clean_display_proc env DISPLAY="$DISPLAY" DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-}" \
+                    HOME="$HOME" XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" \
+                    dconf load /org/mate/panel/ << 'EOF' 2>/dev/null || true
+[general]
+default-layout='entropic-resolute-fat'
+toplevel-id-list=['top']
+object-id-list=['menu-bar', 'window-list', 'notification-area', 'workspace-switcher', 'clock']
+
+[toplevels/top]
+orientation='top'
+expand=true
+size=28
+screen=0
+monitor=0
+
+[toplevels/top/background]
+type='color'
+color='#16141B'
 
 [objects/menu-bar]
 object-type='menu-bar'
@@ -102,11 +328,19 @@ toplevel-id='top'
 position=180
 locked=true
 
+[objects/notification-area]
+object-type='applet'
+applet-iid='NotificationAreaAppletFactory::NotificationAreaApplet'
+toplevel-id='top'
+position=140
+panel-right-stick=true
+locked=true
+
 [objects/workspace-switcher]
 object-type='applet'
 applet-iid='WnckletFactory::WorkspaceSwitcherApplet'
 toplevel-id='top'
-position=110
+position=85
 panel-right-stick=true
 locked=true
 
@@ -118,6 +352,7 @@ position=0
 panel-right-stick=true
 locked=true
 EOF
+            fi
         else
             run_clean_display_proc env DISPLAY="$DISPLAY" DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-}" \
                 HOME="$HOME" XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" \
@@ -174,6 +409,52 @@ EOF
     fi
 }
 
+entropic_seed_resolute_left_dock() {
+    command -v plank >/dev/null 2>&1 || return 0
+    export ENTROPIC_FAT_DOCK="plank"
+    export ENTROPIC_PLANK_CUSTOM="1"
+    _pdir="${HOME}/.config/plank/dock1/launchers"
+    mkdir -p "$_pdir" 2>/dev/null || true
+    if [ -z "$(ls -A "$_pdir" 2>/dev/null || true)" ]; then
+        _idx=1
+        for _df in \
+            /usr/share/applications/caja-browser.desktop \
+            /usr/share/applications/mate-terminal.desktop \
+            /usr/share/applications/firefox.desktop \
+            /usr/share/applications/firefox-esr.desktop \
+            /usr/share/applications/chromium.desktop \
+            /usr/share/applications/org.kde.kdenlive.desktop \
+            /usr/share/applications/synaptic.desktop \
+            /usr/share/applications/mate-system-monitor.desktop \
+            /usr/share/applications/mate-control-center.desktop \
+            /usr/share/applications/pluma.desktop \
+            /usr/share/applications/galculator.desktop; do
+            if [ -f "$_df" ]; then
+                _bn="$(basename "$_df" .desktop)"
+                printf '[PlankDockItemPreferences]\nLauncher=file://%s\n' "$_df" > "${_pdir}/0${_idx}-${_bn}.dockitem"
+                _idx=$((_idx + 1))
+            fi
+        done
+    fi
+    if command -v dconf >/dev/null 2>&1; then
+        _dock_theme="Ubuntu-Dark"
+        [ -d /usr/share/plank/themes/Ubuntu-Dark ] || _dock_theme="Gtk+"
+        run_clean_display_proc env DISPLAY="$DISPLAY" DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-}" \
+            HOME="$HOME" XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" \
+            dconf load /net/launchpad/plank/docks/dock1/ << EOF 2>/dev/null || true
+[/]
+theme='${_dock_theme}'
+icon-size=44
+position='left'
+hide-mode='none'
+alignment='fill'
+items-alignment='start'
+pin-only=false
+show-dock-item=false
+EOF
+    fi
+}
+
 entropic_distro_prepare() {
     export XDG_SESSION_TYPE="x11"
     export XDG_CURRENT_DESKTOP="MATE"
@@ -182,15 +463,9 @@ entropic_distro_prepare() {
     export GTK_OVERLAY_SCROLLING=0
     export NO_AT_BRIDGE=1
     export LIBGL_DRI3_DISABLE=1
-
-    # Isolate Ubuntu 26.04 Resolute's rolling MATE 1.28 shell binaries from the GPU vault
-    # LD_LIBRARY_PATH and LD_PRELOAD so glibc/Mesa skew never silently kills mate-panel or marco.
-    # Terminals and user apps still source /etc/profile.d/entropic-hw.sh for Turnip+Zink acceleration.
     export ENTROPIC_CLEAN_SESSION_SHELL=1
 
-    # Scope GDK_GL=disable / GSK_RENDERER=cairo strictly to the 3 MATE shell daemons via
-    # /usr/local/bin wrappers so the desktop chrome never aborts on Xvfb GLX visuals while
-    # user GTK3/GTK4/Vulkan apps launched from terminals/menus retain full GPU acceleration.
+    # Scope GDK_GL=disable / GSK_RENDERER=cairo strictly to MATE shell daemons
     mkdir -p /usr/local/bin
     if [ -x /usr/bin/marco ]; then
         cat << 'EOF' > /usr/local/bin/marco
@@ -206,22 +481,9 @@ exec /usr/bin/marco --no-composite "$@"
 EOF
         chmod 0755 /usr/local/bin/marco
     fi
-    if [ -x /usr/bin/mate-panel ]; then
-        cat << 'EOF' > /usr/local/bin/mate-panel
-#!/bin/sh
-export XDG_SESSION_TYPE=x11
-export XDG_CURRENT_DESKTOP=MATE
-export GDK_BACKEND=x11
-export GDK_GL=disable
-export GSK_RENDERER=cairo
-export LIBGL_DRI3_DISABLE=1
-export NO_AT_BRIDGE=1
-exec /usr/bin/mate-panel "$@"
-EOF
-        chmod 0755 /usr/local/bin/mate-panel
-    fi
-    if [ -x /usr/bin/caja ]; then
-        cat << 'EOF' > /usr/local/bin/caja
+    for _mbin in mate-panel caja plank; do
+        if [ -x "/usr/bin/${_mbin}" ]; then
+            cat << EOF > "/usr/local/bin/${_mbin}"
 #!/bin/sh
 export XDG_SESSION_TYPE=x11
 export XDG_CURRENT_DESKTOP=MATE
@@ -231,12 +493,12 @@ export GSK_RENDERER=cairo
 export LIBGL_DRI3_DISABLE=1
 export NO_AT_BRIDGE=1
 export GIO_USE_VFS=local
-exec /usr/bin/caja "$@"
+exec /usr/bin/${_mbin} "\$@"
 EOF
-        chmod 0755 /usr/local/bin/caja
-    fi
+            chmod 0755 "/usr/local/bin/${_mbin}"
+        fi
+    done
 
-    # 1. Populate /etc/machine-id + /var/lib/dbus/machine-id
     if [ ! -s /etc/machine-id ]; then
         if command -v dbus-uuidgen >/dev/null 2>&1; then
             dbus-uuidgen --ensure=/etc/machine-id 2>/dev/null || true
@@ -249,219 +511,36 @@ EOF
         cp -f /etc/machine-id /var/lib/dbus/machine-id 2>/dev/null || true
     fi
 
-    # 2. Core-only in-process MATE panel layout for Ubuntu Resolute
-    if [ -d /usr/share/mate-panel/layouts ]; then
-        cat << 'EOF' > /usr/share/mate-panel/layouts/entropic-resolute.layout
-[Toplevel top]
-orientation=top
-expand=true
-size=28
+    entropic_write_resolute_fat_wallpaper
+    entropic_ensure_resolute_yaru_chrome
 
-[Toplevel bottom]
-orientation=bottom
-expand=true
-size=26
-
-[Object menu-bar]
-object-type=menu-bar
-toplevel-id=top
-position=0
-locked=true
-
-[Object clock]
-object-type=applet
-applet-iid=ClockAppletFactory::ClockApplet
-toplevel-id=top
-position=0
-panel-right-stick=true
-locked=true
-
-[Object window-list]
-object-type=applet
-applet-iid=WnckletFactory::WindowListApplet
-toplevel-id=bottom
-position=0
-locked=true
-
-[Object workspace-switcher]
-object-type=applet
-applet-iid=WnckletFactory::WorkspaceSwitcherApplet
-toplevel-id=bottom
-position=0
-panel-right-stick=true
-locked=true
-EOF
-        cat << 'EOF' > /usr/share/mate-panel/layouts/entropic-resolute-fat.layout
-[Toplevel top]
-orientation=top
-expand=true
-size=30
-
-[Object menu-bar]
-object-type=menu-bar
-toplevel-id=top
-position=0
-locked=true
-
-[Object window-list]
-object-type=applet
-applet-iid=WnckletFactory::WindowListApplet
-toplevel-id=top
-position=180
-locked=true
-
-[Object workspace-switcher]
-object-type=applet
-applet-iid=WnckletFactory::WorkspaceSwitcherApplet
-toplevel-id=top
-position=110
-panel-right-stick=true
-locked=true
-
-[Object clock]
-object-type=applet
-applet-iid=ClockAppletFactory::ClockApplet
-toplevel-id=top
-position=0
-panel-right-stick=true
-locked=true
-EOF
+    _gui_tier="${ENTROPIC_GUI_TIER:-thin}"
+    mkdir -p "${HOME}/.config/gtk-3.0" "${HOME}/.config/dconf" "${HOME}/.config/autostart"
+    if [ "$_gui_tier" = "fat" ]; then
+        cat << 'ECSS' > "${HOME}/.config/gtk-3.0/gtk.css"
+.mate-panel-menu-bar, PanelToplevel { background-color: #16141B; color: #F2F2F2; border-bottom: 1px solid #2A2533; font-family: "Ubuntu", sans-serif; font-weight: 500; }
+.mate-panel-menu-bar button, PanelToplevel button { background-color: transparent; color: #F2F2F2; border: none; border-radius: 4px; padding: 2px 8px; }
+.mate-panel-menu-bar button:hover, .mate-panel-menu-bar button:checked, PanelToplevel button:hover, PanelToplevel button:checked { background-color: #E95420; color: #FFFFFF; }
+ECSS
+    else
+        rm -f "${HOME}/.config/gtk-3.0/gtk.css" 2>/dev/null || true
     fi
 
-    # 3. Guarantee a valid Metacity window border theme (Ubuntu 26.04 Yaru lacks <window type="normal">)
-    _marco_theme=""
-    for _cand in Menta TraditionalOk Clearlooks Raleigh Entropic; do
-        if [ -f "/usr/share/themes/${_cand}/metacity-1/metacity-theme-1.xml" ] || \
-           [ -f "/usr/share/themes/${_cand}/metacity-1/metacity-theme-2.xml" ] || \
-           [ -f "/usr/share/themes/${_cand}/metacity-1/metacity-theme-3.xml" ]; then
-            _marco_theme="$_cand"
-            break
-        fi
-    done
-    if [ -z "$_marco_theme" ]; then
-        mkdir -p /usr/share/themes/Entropic/metacity-1
-        cat << 'EMETAEOF' > /usr/share/themes/Entropic/metacity-1/metacity-theme-1.xml
-<?xml version="1.0"?>
-<metacity_theme>
-<info>
-  <name>Entropic</name>
-  <author>EntropicLinux</author>
-  <date>2026</date>
-  <description>Minimal dark fallback window frame for Ubuntu Rolling Marco</description>
-</info>
-<frame_geometry name="normal" rounded_top_left="false" rounded_top_right="false" rounded_bottom_left="false" rounded_bottom_right="false">
-  <distance name="left_width" value="2"/>
-  <distance name="right_width" value="2"/>
-  <distance name="bottom_height" value="2"/>
-  <distance name="left_titlebar_edge" value="6"/>
-  <distance name="right_titlebar_edge" value="6"/>
-  <distance name="button_width" value="20"/>
-  <distance name="button_height" value="20"/>
-  <distance name="title_vertical_pad" value="4"/>
-  <border name="title_border" left="4" right="4" top="2" bottom="2"/>
-  <border name="button_border" left="2" right="2" top="2" bottom="2"/>
-</frame_geometry>
-<draw_ops name="title_bg_focused">
-  <rectangle color="#182230" x="0" y="0" width="width" height="height" filled="true"/>
-  <line color="#00E5FF" x1="0" y1="height - 1" x2="width" y2="height - 1"/>
-</draw_ops>
-<draw_ops name="title_bg_unfocused">
-  <rectangle color="#111824" x="0" y="0" width="width" height="height" filled="true"/>
-</draw_ops>
-<draw_ops name="title_text_focused">
-  <title color="#F8FAFC" x="4" y="(height - title_height) / 2"/>
-</draw_ops>
-<draw_ops name="title_text_unfocused">
-  <title color="#94A3B8" x="4" y="(height - title_height) / 2"/>
-</draw_ops>
-<draw_ops name="btn_close">
-  <line color="#FB7185" x1="5" y1="5" x2="width - 5" y2="height - 5" width="2"/>
-  <line color="#FB7185" x1="width - 5" y1="5" x2="5" y2="height - 5" width="2"/>
-</draw_ops>
-<draw_ops name="btn_max">
-  <rectangle color="#94A3B8" x="5" y="5" width="width - 10" height="height - 10" filled="false"/>
-</draw_ops>
-<draw_ops name="btn_min">
-  <line color="#94A3B8" x1="5" y1="height - 6" x2="width - 5" y2="height - 6" width="2"/>
-</draw_ops>
-<draw_ops name="blank"/>
-<frame_style name="focused" geometry="normal">
-  <piece position="entire_background" draw_ops="title_bg_focused"/>
-  <piece position="title" draw_ops="title_text_focused"/>
-  <button function="close" state="normal" draw_ops="btn_close"/>
-  <button function="close" state="pressed" draw_ops="btn_close"/>
-  <button function="maximize" state="normal" draw_ops="btn_max"/>
-  <button function="maximize" state="pressed" draw_ops="btn_max"/>
-  <button function="minimize" state="normal" draw_ops="btn_min"/>
-  <button function="minimize" state="pressed" draw_ops="btn_min"/>
-  <button function="menu" state="normal" draw_ops="blank"/>
-  <button function="menu" state="pressed" draw_ops="blank"/>
-</frame_style>
-<frame_style name="unfocused" geometry="normal">
-  <piece position="entire_background" draw_ops="title_bg_unfocused"/>
-  <piece position="title" draw_ops="title_text_unfocused"/>
-  <button function="close" state="normal" draw_ops="btn_close"/>
-  <button function="close" state="pressed" draw_ops="btn_close"/>
-  <button function="maximize" state="normal" draw_ops="btn_max"/>
-  <button function="maximize" state="pressed" draw_ops="btn_max"/>
-  <button function="minimize" state="normal" draw_ops="btn_min"/>
-  <button function="minimize" state="pressed" draw_ops="btn_min"/>
-  <button function="menu" state="normal" draw_ops="blank"/>
-  <button function="menu" state="pressed" draw_ops="blank"/>
-</frame_style>
-<frame_style_set name="normal_set">
-  <frame focus="yes" state="normal" resize="both" style="focused"/>
-  <frame focus="no" state="normal" resize="both" style="unfocused"/>
-  <frame focus="yes" state="maximized" style="focused"/>
-  <frame focus="no" state="maximized" style="unfocused"/>
-  <frame focus="yes" state="shaded" style="focused"/>
-  <frame focus="no" state="shaded" style="unfocused"/>
-  <frame focus="yes" state="maximized_and_shaded" style="focused"/>
-  <frame focus="no" state="maximized_and_shaded" style="unfocused"/>
-</frame_style_set>
-<window type="normal" style_set="normal_set"/>
-<window type="dialog" style_set="normal_set"/>
-<window type="modal_dialog" style_set="normal_set"/>
-<window type="menu" style_set="normal_set"/>
-<window type="utility" style_set="normal_set"/>
-<window type="border" style_set="normal_set"/>
-</metacity_theme>
-EMETAEOF
-        _marco_theme="Entropic"
-    fi
-
-    # 4. Pre-configure Marco (no compositing + valid theme), required session components, desktop icons, and panel tree
-    mkdir -p "${HOME}/.config/dconf" "${HOME}/.config/autostart"
     if command -v gsettings >/dev/null 2>&1; then
-        run_clean_display_proc env DISPLAY="$DISPLAY" DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-}" \
-            HOME="$HOME" XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" \
-            gsettings set org.mate.session.required-components windowmanager 'marco' 2>/dev/null || true
-        run_clean_display_proc env DISPLAY="$DISPLAY" DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-}" \
-            HOME="$HOME" XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" \
-            gsettings set org.mate.session.required-components panel 'mate-panel' 2>/dev/null || true
-        run_clean_display_proc env DISPLAY="$DISPLAY" DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-}" \
-            HOME="$HOME" XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" \
-            gsettings set org.mate.session.required-components filemanager 'caja' 2>/dev/null || true
-        run_clean_display_proc env DISPLAY="$DISPLAY" DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-}" \
-            HOME="$HOME" XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" \
-            gsettings set org.mate.Marco.general compositing-manager false 2>/dev/null || true
-        run_clean_display_proc env DISPLAY="$DISPLAY" DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-}" \
-            HOME="$HOME" XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" \
-            gsettings set org.mate.Marco.general theme "$_marco_theme" 2>/dev/null || true
-        run_clean_display_proc env DISPLAY="$DISPLAY" DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-}" \
-            HOME="$HOME" XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" \
-            gsettings set org.mate.screensaver idle-activation-enabled false 2>/dev/null || true
-        run_clean_display_proc env DISPLAY="$DISPLAY" DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-}" \
-            HOME="$HOME" XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" \
-            gsettings set org.mate.screensaver lock-enabled false 2>/dev/null || true
-        run_clean_display_proc env DISPLAY="$DISPLAY" DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-}" \
-            HOME="$HOME" XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" \
-            gsettings set org.mate.background draw-background true 2>/dev/null || true
-        run_clean_display_proc env DISPLAY="$DISPLAY" DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-}" \
-            HOME="$HOME" XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" \
-            gsettings set org.mate.background show-desktop-icons true 2>/dev/null || true
-        _gui_tier="${ENTROPIC_GUI_TIER:-thin}"
-        entropic_write_resolute_fat_wallpaper
+        _gset() {
+            run_clean_display_proc env DISPLAY="$DISPLAY" DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-}" \
+                HOME="$HOME" XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" \
+                gsettings set "$@" 2>/dev/null || true
+        }
+        _gset org.mate.session.required-components windowmanager 'marco'
+        _gset org.mate.session.required-components panel 'mate-panel'
+        _gset org.mate.session.required-components filemanager 'caja'
+        _gset org.mate.Marco.general compositing-manager false
+        _gset org.mate.screensaver idle-activation-enabled false
+        _gset org.mate.screensaver lock-enabled false
+        _gset org.mate.background draw-background true
+        _gset org.mate.background show-desktop-icons true
+
         if [ "$_gui_tier" = "fat" ]; then
             _gtk_t="Adwaita-dark"
             [ -d /usr/share/themes/Arc-Dark ] && _gtk_t="Arc-Dark"
@@ -469,63 +548,34 @@ EMETAEOF
             _ico_t="Adwaita"
             [ -d /usr/share/icons/Papirus-Dark ] && _ico_t="Papirus-Dark"
             [ -d /usr/share/icons/Yaru ] && _ico_t="Yaru"
-            _wall="/usr/share/backgrounds/entropic-ubuntu-fat.png"
-            for _cand in /usr/share/backgrounds/warty-final-ubuntu.png /usr/share/backgrounds/*ubuntu*.jpg /usr/share/backgrounds/*ubuntu*.png; do
-                if [ -s "$_cand" ] && [ "$_cand" != "/usr/share/backgrounds/entropic-ubuntu-fat.png" ]; then
-                    _wall="$_cand"
-                    break
-                fi
-            done
-            run_clean_display_proc env DISPLAY="$DISPLAY" DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-}" \
-                HOME="$HOME" XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" \
-                gsettings set org.mate.interface gtk-theme "$_gtk_t" 2>/dev/null || true
-            run_clean_display_proc env DISPLAY="$DISPLAY" DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-}" \
-                HOME="$HOME" XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" \
-                gsettings set org.mate.interface icon-theme "$_ico_t" 2>/dev/null || true
-            run_clean_display_proc env DISPLAY="$DISPLAY" DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-}" \
-                HOME="$HOME" XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" \
-                gsettings set org.mate.interface font-name 'Ubuntu 11' 2>/dev/null || true
-            run_clean_display_proc env DISPLAY="$DISPLAY" DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-}" \
-                HOME="$HOME" XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" \
-                gsettings set org.mate.background color-shading-type 'vertical-gradient' 2>/dev/null || true
-            run_clean_display_proc env DISPLAY="$DISPLAY" DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-}" \
-                HOME="$HOME" XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" \
-                gsettings set org.mate.background primary-color '#300A24' 2>/dev/null || true
-            run_clean_display_proc env DISPLAY="$DISPLAY" DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-}" \
-                HOME="$HOME" XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" \
-                gsettings set org.mate.background secondary-color '#12081B' 2>/dev/null || true
-            run_clean_display_proc env DISPLAY="$DISPLAY" DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-}" \
-                HOME="$HOME" XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" \
-                gsettings set org.mate.background picture-filename "$_wall" 2>/dev/null || true
-            run_clean_display_proc env DISPLAY="$DISPLAY" DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-}" \
-                HOME="$HOME" XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" \
-                gsettings set org.mate.background picture-options 'zoom' 2>/dev/null || true
-            if command -v plank >/dev/null 2>&1; then
-                export ENTROPIC_FAT_DOCK="plank"
-            fi
+            _wall="$(entropic_find_resolute_wallpaper)"
+            _gset org.mate.interface gtk-theme "$_gtk_t"
+            _gset org.mate.interface icon-theme "$_ico_t"
+            _gset org.mate.interface font-name 'Ubuntu 11'
+            _gset org.mate.interface document-font-name 'Ubuntu 11'
+            _gset org.mate.interface monospace-font-name 'Ubuntu Mono 11'
+            _gset org.mate.Marco.general theme 'Entropic-Yaru'
+            _gset org.mate.Marco.general titlebar-font 'Ubuntu Bold 10'
+            _gset org.mate.Marco.general button-layout ':minimize,maximize,close'
+            _gset org.mate.background color-shading-type 'vertical-gradient'
+            _gset org.mate.background primary-color '#300A24'
+            _gset org.mate.background secondary-color '#14091B'
+            _gset org.mate.background picture-filename "$_wall"
+            _gset org.mate.background picture-options 'zoom'
+            _gset org.mate.caja.desktop home-icon-visible true
+            _gset org.mate.caja.desktop trash-icon-visible true
+            _gset org.mate.caja.desktop computer-icon-visible false
+            entropic_seed_resolute_left_dock
         else
-            run_clean_display_proc env DISPLAY="$DISPLAY" DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-}" \
-                HOME="$HOME" XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" \
-                gsettings set org.mate.interface gtk-theme 'Adwaita' 2>/dev/null || true
-            run_clean_display_proc env DISPLAY="$DISPLAY" DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-}" \
-                HOME="$HOME" XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" \
-                gsettings set org.mate.background color-shading-type 'solid' 2>/dev/null || true
-            run_clean_display_proc env DISPLAY="$DISPLAY" DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-}" \
-                HOME="$HOME" XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" \
-                gsettings set org.mate.background primary-color '#1A1F2B' 2>/dev/null || true
-            run_clean_display_proc env DISPLAY="$DISPLAY" DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-}" \
-                HOME="$HOME" XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" \
-                gsettings set org.mate.background picture-filename '' 2>/dev/null || true
-            unset ENTROPIC_FAT_DOCK
+            _gset org.mate.interface gtk-theme 'Adwaita'
+            _gset org.mate.Marco.general theme 'Entropic-Yaru'
+            _gset org.mate.background color-shading-type 'solid'
+            _gset org.mate.background primary-color '#1A1F2B'
+            _gset org.mate.background picture-filename ''
+            unset ENTROPIC_FAT_DOCK ENTROPIC_PLANK_CUSTOM
         fi
-        run_clean_display_proc env DISPLAY="$DISPLAY" DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-}" \
-            HOME="$HOME" XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" \
-            gsettings set org.mate.caja.desktop home-icon-visible true 2>/dev/null || true
-        run_clean_display_proc env DISPLAY="$DISPLAY" DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-}" \
-            HOME="$HOME" XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" \
-            gsettings set org.mate.caja.desktop computer-icon-visible true 2>/dev/null || true
 
-        _stamp="${HOME}/.config/.entropic-resolute-mate-${_gui_tier}-v5"
+        _stamp="${HOME}/.config/.entropic-resolute-mate-${_gui_tier}-v6"
         _top_list="$(run_clean_display_proc env DISPLAY="$DISPLAY" DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-}" \
             HOME="$HOME" XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" \
             gsettings get org.mate.panel toplevel-id-list 2>/dev/null || true)"
@@ -539,28 +589,21 @@ EMETAEOF
             entropic_write_resolute_panel_dconf
             _layout="entropic-resolute"
             [ "$_gui_tier" = "fat" ] && _layout="entropic-resolute-fat"
-            run_clean_display_proc env DISPLAY="$DISPLAY" DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-}" \
-                HOME="$HOME" XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" \
-                gsettings set org.mate.panel default-layout "$_layout" 2>/dev/null || true
+            _gset org.mate.panel default-layout "$_layout"
             touch "$_stamp" 2>/dev/null || true
-            printf '[ENTROPIC:HOOK:ubuntu_rolling] Seeded populated MATE panel dconf tree -> %s\n' "$_layout"
+            printf '[ENTROPIC:HOOK:ubuntu_rolling] Seeded Ubuntu Rolling panel tree -> %s\n' "$_layout"
         fi
     fi
 
-    # 4. Paint solid backdrop immediately so cursor-only black screen is impossible
     if command -v xsetroot >/dev/null 2>&1; then
-        if [ "${ENTROPIC_GUI_TIER:-thin}" = "fat" ]; then
-            xsetroot -solid "#300A24" 2>/dev/null || true
+        if [ "$_gui_tier" = "fat" ]; then
+            xsetroot -solid "#2C0A24" 2>/dev/null || true
         else
             xsetroot -solid "#1A1F2B" 2>/dev/null || true
         fi
     fi
 
-    printf '[ENTROPIC:HOOK:ubuntu_rolling] Ubuntu Rolling Resolute MATE profile ready (clean_shell=1, bins: ms=%s mc=%s mp=%s cj=%s)\n' \
-        "$(command -v mate-session || echo NONE)" \
-        "$(command -v /usr/bin/marco || echo NONE)" \
-        "$(command -v /usr/bin/mate-panel || echo NONE)" \
-        "$(command -v /usr/bin/caja || echo NONE)"
+    printf '[ENTROPIC:HOOK:ubuntu_rolling] Ubuntu Rolling profile ready (tier=%s clean_shell=1)\n' "$_gui_tier"
 }
 
 entropic_panel_geometry_mapped() {
@@ -570,12 +613,10 @@ entropic_panel_geometry_mapped() {
     if ! command -v xwininfo >/dev/null 2>&1; then
         return 0
     fi
-    # Require an actual wide visible panel bar (width >= 300px, height 16-69px), never a 1x1 hidden window
-    xwininfo -root -children 2>/dev/null | grep -iE '(Top Expanded Edge Panel|Bottom Expanded Edge Panel|Top Panel|Bottom Panel|mate-panel).*[0-9]{3,}x[1-6][0-9]' >/dev/null 2>&1
+    xwininfo -root -children 2>/dev/null | grep -iE '(Top Expanded Edge Panel|Bottom Expanded Edge Panel|Top Panel|Bottom Panel|mate-panel).*[0-9]{3,}x[1-9][0-9]' >/dev/null 2>&1
 }
 
 entropic_distro_watchdog() {
-    # Wait up to 6s (3 x 2s) for cold PRoot mate-session startup; verify visible mapped panel geometry
     _w=0
     while [ "$_w" -lt 3 ]; do
         sleep 2
@@ -591,32 +632,13 @@ entropic_distro_watchdog() {
         _w=$((_w + 1))
     done
 
-    {
-        printf '[WATCHDOG +6s] Visible MATE panel/WM not mapped. Diagnostics:\n'
-        printf '  bins: mate-session=%s marco=%s mate-panel=%s caja=%s mate-terminal=%s\n' \
-            "$(command -v mate-session || echo NONE)" \
-            "$(command -v /usr/bin/marco || echo NONE)" \
-            "$(command -v /usr/bin/mate-panel || echo NONE)" \
-            "$(command -v /usr/bin/caja || echo NONE)" \
-            "$(command -v mate-terminal || echo NONE)"
-        ps -ef 2>/dev/null | grep -E 'mate|marco|caja|dbus' | head -n 15 || true
-        if command -v xwininfo >/dev/null 2>&1; then
-            printf -- '--- xwininfo ---\n'
-            xwininfo -root -children 2>/dev/null | head -n 25 || true
-        fi
-        printf -- '--- desktop.log ---\n'
-        tail -n 20 /tmp/entropic/desktop.log 2>/dev/null || true
-    } > /tmp/entropic/panel-rescue.log 2>&1
-
     if ! hydrant_pgrep marco >/dev/null 2>&1 && [ -x /usr/bin/marco ]; then
-        printf '[ENTROPIC:HOOK:ubuntu_rolling] Launching clean marco --no-composite\n'
         run_clean_gui_proc env DISPLAY="$DISPLAY" DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-}" \
             HOME="$HOME" XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" XDG_SESSION_TYPE="x11" XDG_CURRENT_DESKTOP="MATE" \
             GDK_BACKEND=x11 GDK_GL=disable GSK_RENDERER=cairo LIBGL_DRI3_DISABLE=1 NO_AT_BRIDGE=1 \
             /usr/bin/marco --no-composite --replace >/tmp/entropic/wm-rescue.log 2>&1 &
         sleep 0.5
     fi
-
     if [ -x /usr/bin/mate-panel ]; then
         hydrant_pkill mate-panel
         sleep 0.2
@@ -624,14 +646,8 @@ entropic_distro_watchdog() {
         run_clean_gui_proc env DISPLAY="$DISPLAY" DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-}" \
             HOME="$HOME" XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" XDG_SESSION_TYPE="x11" XDG_CURRENT_DESKTOP="MATE" \
             GDK_BACKEND=x11 GDK_GL=disable GSK_RENDERER=cairo LIBGL_DRI3_DISABLE=1 NO_AT_BRIDGE=1 \
-            /usr/bin/mate-panel --replace >>/tmp/entropic/panel-rescue.log 2>&1 &
-    elif command -v mate-terminal >/dev/null 2>&1; then
-        printf '[ENTROPIC:HOOK:ubuntu_rolling] mate-panel missing; opening mate-terminal fallback\n'
-        run_clean_gui_proc env DISPLAY="$DISPLAY" DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-}" \
-            HOME="$HOME" XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" GDK_BACKEND=x11 GDK_GL=disable GSK_RENDERER=cairo NO_AT_BRIDGE=1 \
-            mate-terminal >>/tmp/entropic/panel-rescue.log 2>&1 &
+            /usr/bin/mate-panel --replace >/tmp/entropic/panel-rescue.log 2>&1 &
     fi
-
     if ! hydrant_pgrep caja >/dev/null 2>&1 && [ -x /usr/bin/caja ]; then
         run_clean_gui_proc env DISPLAY="$DISPLAY" DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-}" \
             HOME="$HOME" XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" XDG_SESSION_TYPE="x11" XDG_CURRENT_DESKTOP="MATE" \

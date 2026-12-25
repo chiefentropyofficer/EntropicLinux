@@ -240,6 +240,13 @@ class RootfsManager(
                 floorScript.outputStream().use { output -> input.copyTo(output) }
             }
             runCatching { Os.chmod(floorScript.absolutePath, 0x1ED) }
+            val fatGuiScript = File(runtimeDir, "entropic-fatgui-apply.sh")
+            runCatching {
+                context.assets.open("scripts/entropic-fatgui-apply.sh").use { input ->
+                    fatGuiScript.outputStream().use { output -> input.copyTo(output) }
+                }
+                Os.chmod(fatGuiScript.absolutePath, 0x1ED)
+            }
 
             val guiEligibility = com.entropic.linux.runtime.GuiTierSelector.evaluate(caps, distro)
             val effectiveFatClass = if (config.guiTier == com.entropic.linux.data.GuiTier.FAT) {
@@ -692,89 +699,19 @@ class RootfsManager(
             Os.chmod(hookOut.absolutePath, 0x1ED)
         }
 
-        val switcherScript = File(rtDir, "entropic-gui-switch.sh")
-        switcherScript.writeText(
-            """
-            #!/bin/sh
-            set -eu
-            UHOME="/home/${'$'}{ENTROPIC_USER:-entropic}"
-            TIER="${'$'}{ENTROPIC_GUI_TIER:-thin}"
-            if [ -f /etc/entropic/profile.conf ]; then
-                if grep -q '^ENTROPIC_GUI_TIER=' /etc/entropic/profile.conf 2>/dev/null; then
-                    sed -i "s|^ENTROPIC_GUI_TIER=.*|ENTROPIC_GUI_TIER=${'$'}{TIER}|" /etc/entropic/profile.conf || true
-                else
-                    printf 'ENTROPIC_GUI_TIER=%s\n' "${'$'}TIER" >> /etc/entropic/profile.conf
-                fi
-            fi
-            if [ "${'$'}TIER" = "fat" ]; then
-                printf '\n[ENTROPIC:STAGE 1/2] Applying Fat GUI beautification (%s, class=%s)\n' "${'$'}{ENTROPIC_DISTRO_ID:-unknown}" "${'$'}{ENTROPIC_FAT_CLASS:-A}"
-                if command -v apt-get >/dev/null 2>&1; then
-                    export DEBIAN_FRONTEND=noninteractive
-                    apt-get update -y 2>/dev/null || true
-                fi
-                if [ -f /tmp/entropic/distro-hook.sh ]; then
-                    . /tmp/entropic/distro-hook.sh || true
-                    if command -v distro_post_deploy_beautify >/dev/null 2>&1; then
-                        distro_post_deploy_beautify || printf '[FATGUI:WARN] Distro hook beautify reported warnings\n'
-                    fi
-                fi
-                if ! command -v distro_post_deploy_beautify >/dev/null 2>&1; then
-                    if command -v apt-get >/dev/null 2>&1; then
-                        export DEBIAN_FRONTEND=noninteractive
-                        apt-get update -y || printf '[FATGUI:WARN] apt-get update failed\n'
-                        case "${'$'}{ENTROPIC_DISTRO_ID:-}" in
-                            ubuntu_lts|ubuntu_rolling)
-                                for _p in librsvg2-common yaru-theme-gtk yaru-theme-icon ubuntu-wallpapers fonts-ubuntu papirus-icon-theme plank; do
-                                    apt-get -o Dpkg::Options::=--force-unsafe-io install -y --no-install-recommends "${'$'}_p" || printf '[FATGUI:WARN] pkg failed: %s\n' "${'$'}_p"
-                                done
-                                ;;
-                            *)
-                                for _p in librsvg2-common arc-theme papirus-icon-theme xfce4-whiskermenu-plugin plank; do
-                                    apt-get -o Dpkg::Options::=--force-unsafe-io install -y --no-install-recommends "${'$'}_p" || printf '[FATGUI:WARN] pkg failed: %s\n' "${'$'}_p"
-                                done
-                                ;;
-                        esac
-                        apt-get clean 2>/dev/null || true
-                    elif command -v apk >/dev/null 2>&1; then
-                        apk add --no-cache librsvg adwaita-icon-theme papirus-icon-theme plank || printf '[FATGUI:WARN] apk FatGUI partial\n'
-                    elif command -v xbps-install >/dev/null 2>&1; then
-                        xbps-install -Sy librsvg void-artwork arc-theme papirus-icon-theme plank || printf '[FATGUI:WARN] xbps FatGUI partial\n'
-                    elif command -v pacman >/dev/null 2>&1; then
-                        pacman -Sy --noconfirm --needed librsvg arc-gtk-theme papirus-icon-theme plank || printf '[FATGUI:WARN] pacman FatGUI partial\n'
-                    elif command -v dnf >/dev/null 2>&1; then
-                        dnf install -y --setopt=install_weak_deps=False librsvg2 adwaita-icon-theme plank || printf '[FATGUI:WARN] dnf FatGUI partial\n'
-                    elif command -v zypper >/dev/null 2>&1; then
-                        zypper --non-interactive install --no-recommends librsvg-2-2 papirus-icon-theme plank || printf '[FATGUI:WARN] zypper FatGUI partial\n'
-                    elif command -v emerge >/dev/null 2>&1; then
-                        emerge --getbinpkgonly --noreplace x11-themes/arc-theme x11-themes/papirus-icon-theme || printf '[FATGUI:WARN] portage FatGUI partial\n'
-                    elif command -v nix-env >/dev/null 2>&1; then
-                        NIX_REMOTE=local nix-env -iA nixpkgs.arc-theme nixpkgs.papirus-icon-theme || printf '[FATGUI:WARN] nix FatGUI partial\n'
-                    fi
-                fi
-                rm -f "${'$'}{UHOME}/.config/.entropic-"*-mate-* 2>/dev/null || true
-                printf '\n[ENTROPIC:STAGE 2/2] Refreshing icon & font caches (/home/entropic preserved)\n'
-                fc-cache -f >/dev/null 2>&1 || true
-            else
-                printf '\n[ENTROPIC:STAGE 1/2] Reverting to Lightweight Thin GUI (/home/entropic preserved)\n'
-                rm -f "${'$'}{UHOME}/.config/autostart/entropic-plank.desktop" "${'$'}{UHOME}/.config/.entropic-"*-mate-* 2>/dev/null || true
-                rm -f "${'$'}{UHOME}/.config/xfce4/xfconf/xfce-perchannel-xml/xsettings.xml" "${'$'}{UHOME}/.config/xfce4/xfconf/xfce-perchannel-xml/xfce4-desktop.xml" 2>/dev/null || true
-                mkdir -p "${'$'}{UHOME}/.config/gtk-3.0" "${'$'}{UHOME}/.config/gtk-4.0" 2>/dev/null || true
-                for _gd in "${'$'}{UHOME}/.config/gtk-3.0" "${'$'}{UHOME}/.config/gtk-4.0"; do
-                    cat << 'EOFTHIN' > "${'$'}{_gd}/settings.ini"
-[Settings]
-gtk-theme-name=Adwaita
-gtk-icon-theme-name=Adwaita
-gtk-application-prefer-dark-theme=0
-EOFTHIN
-                done
-                chown -R "${'$'}{ENTROPIC_USER:-entropic}:${'$'}{ENTROPIC_USER:-entropic}" "${'$'}{UHOME}/.config" 2>/dev/null || true
-                printf '\n[ENTROPIC:STAGE 2/2] Lightweight Thin GUI floor active\n'
-            fi
-            """.trimIndent() + "\n"
-        )
-        runCatching { Os.chmod(switcherScript.absolutePath, 0x1ED) }
+        val switcherScript = File(rtDir, "entropic-fatgui-apply.sh")
+        runCatching {
+            context.assets.open("scripts/entropic-fatgui-apply.sh").use { input ->
+                switcherScript.outputStream().use { output -> input.copyTo(output) }
+            }
+            Os.chmod(switcherScript.absolutePath, 0x1ED)
+        }.onFailure { err ->
+            val msg = "Failed staging entropic-fatgui-apply.sh: ${err.message}"
+            onLog("[GUI:ERR] $msg")
+            return@withContext DeployOutcome(false, distro.id, msg)
+        }
 
-        onStageProgress(1, 2, "Switching ${distro.displayName} to ${targetTier.displayLabel}")
+        onStageProgress(1, 2, "Applying ${targetTier.displayLabel} on ${distro.displayName}")
         val synth = synthGenerator.generateAll(
             config = cfg.copy(guiTier = targetTier, guiWmSafe = wmSafe),
             safeGraphicsOverride = true,
@@ -796,7 +733,7 @@ EOFTHIN
             engine = RuntimeEngine.PROOT,
             synth = synth,
             extraEnv = env,
-            command = listOf("/bin/sh", "/tmp/entropic/entropic-gui-switch.sh"),
+            command = listOf("/bin/sh", "/tmp/entropic/entropic-fatgui-apply.sh"),
             workDir = "/root"
         ) { line ->
             onLog(line)
