@@ -63,14 +63,17 @@ import com.entropic.linux.runtime.EntropicGlRenderer
 import com.entropic.linux.runtime.EntropicImeSinkView
 import com.entropic.linux.runtime.EntropicPointerEngine
 import com.entropic.linux.runtime.EntropicSessionService
+import com.entropic.linux.runtime.EntropicUiCompanion
 import com.entropic.linux.runtime.HardwareProbe
 import com.entropic.linux.runtime.HostRadioBridge
 import com.entropic.linux.runtime.InteractionSettings
 import com.entropic.linux.runtime.InteractionStore
+import com.entropic.linux.runtime.LiveHydrantSnapshot
 import com.entropic.linux.runtime.setAdaptiveMenuTrigger
 import com.entropic.linux.runtime.MouseMenuPolicy
 import com.entropic.linux.runtime.TouchControlMode
 import com.entropic.linux.runtime.X11KeyTranslator
+import com.entropic.linux.ui.SystemsQuickSwitcher
 import com.entropic.linux.ui.console.ConsoleActivity
 import org.json.JSONObject
 import java.io.File
@@ -527,12 +530,12 @@ class DesktopActivity : AppCompatActivity() {
         shuttingDownThisDistro = false
         val sessionLive = EntropicContracts.isSessionLive(this)
         val phase = EntropicContracts.readSessionPhase(this)
-        // Always seed BOOTING when starting fresh or superseding a stopping/stopped session
+        // Always seed BOOTING atomically when starting fresh or superseding a stopping/stopped session
         if (!sessionLive || phase == EntropicSessionService.PHASE_STOPPED || phase == EntropicSessionService.PHASE_STOPPING) {
-            runCatching {
-                File(EntropicContracts.entropicRuntimeDir(this), EntropicContracts.FILE_SESSION_PHASE)
-                    .writeText("${EntropicSessionService.PHASE_BOOTING}\n")
-            }
+            EntropicContracts.writeTextAtomic(
+                File(EntropicContracts.entropicRuntimeDir(this), EntropicContracts.FILE_SESSION_PHASE),
+                "${EntropicSessionService.PHASE_BOOTING}\n"
+            )
         }
         val def = catalog.findById(distroId)
         val cfg = prefs.getDistroConfig(distroId, def?.defaultDe ?: DesktopFlavor.XFCE)
@@ -701,6 +704,7 @@ class DesktopActivity : AppCompatActivity() {
     }
 
     override fun onPause() {
+        SystemsQuickSwitcher.dismiss()
         uiHandler.removeCallbacks(refreshTask)
         // Intentionally keep sessionStateReceiver registered until onDestroy() so a Shutdown
         // triggered from LandingActivity/Notification immediately closes & unbinds DesktopActivity.
@@ -721,18 +725,22 @@ class DesktopActivity : AppCompatActivity() {
         if (!isChangingConfigurations &&
             !shuttingDownThisDistro &&
             currentPhase != EntropicSessionService.PHASE_STOPPING &&
-            currentPhase != EntropicSessionService.PHASE_STOPPED
+            currentPhase != EntropicSessionService.PHASE_STOPPED &&
+            EntropicContracts.isSessionProcessRunning(this)
         ) {
             glRenderer.setPaused(true)
-            startService(Intent(this, EntropicSessionService::class.java).apply {
-                action = EntropicContracts.ACTION_SUSPEND_NODE
-                putExtra(EntropicContracts.EXTRA_DISTRO_ID, distroId)
-            })
+            runCatching {
+                startService(Intent(this, EntropicSessionService::class.java).apply {
+                    action = EntropicContracts.ACTION_SUSPEND_NODE
+                    putExtra(EntropicContracts.EXTRA_DISTRO_ID, distroId)
+                })
+            }
         }
     }
 
     override fun onDestroy() {
-        uiHandler.removeCallbacks(refreshTask)
+        SystemsQuickSwitcher.dismiss()
+        uiHandler.removeCallbacksAndMessages(null)
         if (stateReceiverRegistered) {
             runCatching { unregisterReceiver(sessionStateReceiver) }
             stateReceiverRegistered = false
@@ -991,6 +999,11 @@ class DesktopActivity : AppCompatActivity() {
             LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { marginEnd = (12 * d).toInt() })
         pBtns.addView(makeOverlayBtn("Manager", "#1E293B", "#E2E8F0") { openManager() },
             LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { marginEnd = (12 * d).toInt() })
+        if (EntropicUiCompanion.isInstalled(this)) {
+            pBtns.addView(makeOverlayBtn("EntropicUI", "#0F2922", "#34D399") {
+                EntropicUiCompanion.openEntropicUiDesktop(this)
+            }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { marginEnd = (12 * d).toInt() })
+        }
         pBtns.addView(makeOverlayBtn("Shutdown", "#3B151E", "#FB7185") { sendGracefulShutdown() })
         pOverlay.addView(pTitle)
         pOverlay.addView(pDetail)
@@ -1653,13 +1666,15 @@ class DesktopActivity : AppCompatActivity() {
             minWidth = 0
             minimumWidth = 0
             setTextColor(Color.parseColor(colorHex))
-            background = flatHudDrawable("#111720", strokeHex, 6)
+            val idleBg = flatHudDrawable("#111720", strokeHex, 6)
+            val hoverBg = flatHudDrawable("#1E2C3E", "#00E5FF", 6)
+            EntropicUiCompanion.attachDesktopHover(this, idleBg, hoverBg)
             setPadding((10 * d).toInt(), 0, (10 * d).toInt(), 0)
             setOnClickListener { onClick() }
         }
         val hudLp = { LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, (32 * d).toInt()).apply { marginEnd = (5 * d).toInt() } }
 
-        // Tier 1: Direct inline live hydrant chips + 1-tap hotkeys (KB, Pad/Touch, Smart Clip, Suspend, More)
+        // Tier 1: Direct inline live hydrant chips + 1-tap hotkeys (KB, Pad/Touch, Smart Clip, Suspend, Home*, More)
         desktopHudPrimaryRow.removeAllViews()
         val nodesStrip = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -1691,6 +1706,14 @@ class DesktopActivity : AppCompatActivity() {
         desktopHudPrimaryRow.addView(pauseBtn, hudLp())
         btnHudPause = pauseBtn
 
+        if (EntropicUiCompanion.isInstalled(this)) {
+            val homeBtn = makeHudBtn("Home", "#38BDF8", "#1D5C6B") {
+                toggleHud(forceHide = true)
+                EntropicUiCompanion.openEntropicUiDesktop(this)
+            }
+            desktopHudPrimaryRow.addView(homeBtn, hudLp())
+        }
+
         val moreBtn = makeHudBtn("⋯", "#8B9BB0") {
             desktopHudSecondaryScroll.visibility =
                 if (desktopHudSecondaryScroll.visibility == View.VISIBLE) View.GONE else View.VISIBLE
@@ -1719,13 +1742,71 @@ class DesktopActivity : AppCompatActivity() {
         hudTriggerZone.setOnClickListener {
             toggleHud()
         }
-        tvHudDistro.setOnClickListener {
-            if (activeLaunchMode == LaunchMode.HEADLESS_WEB) {
-                probeLocalWebEndpoints(forceReload = true)
-            } else {
-                displayBridge.requestFullRefresh()
+        tvHudDistro.setOnClickListener { anchor ->
+            val liveMap = readAllLiveNodes()
+            val liveSnaps = liveMap.values.mapNotNull { o ->
+                val id = o.optString("distro_id").orEmpty()
+                if (id.isBlank()) null else LiveHydrantSnapshot(
+                    distroId = id,
+                    distroName = o.optString("distro_name").ifBlank { id },
+                    phase = o.optString("phase", EntropicSessionService.PHASE_STOPPED),
+                    attached = o.optBoolean("attached", false),
+                    display = o.optString("display").ifBlank { EntropicContracts.nodeDisplayString(id) },
+                    renderer = o.optString("renderer").orEmpty(),
+                    pidCount = o.optInt("pid_count", 0),
+                    rssMb = o.optLong("rss_mb", 0L)
+                )
             }
-            refreshStatus()
+            SystemsQuickSwitcher.showDropdown(
+                activity = this,
+                anchor = anchor,
+                catalog = catalog,
+                prefs = prefs,
+                liveHydrants = liveSnaps,
+                currentDistroId = distroId,
+                onLaunch = { targetId, safe2d ->
+                    toggleHud(forceHide = true)
+                    if (targetId == distroId && !safe2d) {
+                        if (activeLaunchMode == LaunchMode.HEADLESS_WEB) {
+                            probeLocalWebEndpoints(forceReload = true)
+                        } else {
+                            displayBridge.requestFullRefresh()
+                        }
+                        refreshStatus()
+                    } else {
+                        startActivity(Intent(this, DesktopActivity::class.java).apply {
+                            putExtra(EntropicContracts.EXTRA_DISTRO_ID, targetId)
+                            putExtra(EntropicContracts.EXTRA_SAFE_GRAPHICS, safe2d)
+                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                        })
+                    }
+                },
+                onSuspend = { targetId ->
+                    if (targetId == distroId) {
+                        sendPause()
+                    } else {
+                        runCatching {
+                            startService(Intent(this, EntropicSessionService::class.java).apply {
+                                action = EntropicContracts.ACTION_PAUSE_SESSION
+                                putExtra(EntropicContracts.EXTRA_DISTRO_ID, targetId)
+                            })
+                        }
+                    }
+                },
+                onStop = { targetId ->
+                    if (targetId == distroId) {
+                        sendGracefulShutdown()
+                    } else {
+                        runCatching {
+                            startService(Intent(this, EntropicSessionService::class.java).apply {
+                                action = EntropicContracts.ACTION_GRACEFUL_SHUTDOWN
+                                putExtra(EntropicContracts.EXTRA_DISTRO_ID, targetId)
+                            })
+                        }
+                    }
+                },
+                onOpenManage = { openManager() }
+            )
         }
         btnHudDpiCycle.setOnClickListener {
             val def = catalog.findById(distroId)
@@ -1969,8 +2050,8 @@ class DesktopActivity : AppCompatActivity() {
     }
 
     private fun applyCameraLens(lens: String) {
-        runCatching { File(EntropicContracts.nodeRuntimeDir(this, distroId), "cam.cfg").writeText("$lens\n") }
-        runCatching { File(EntropicContracts.entropicRuntimeDir(this), "cam.cfg").writeText("$lens\n") }
+        EntropicContracts.writeTextAtomic(File(EntropicContracts.nodeRuntimeDir(this, distroId), "cam.cfg"), "$lens\n")
+        EntropicContracts.writeTextAtomic(File(EntropicContracts.entropicRuntimeDir(this), "cam.cfg"), "$lens\n")
         btnHudCam?.text = formatCamLabel(lens)
         ContextCompat.startForegroundService(this, Intent(this, EntropicSessionService::class.java).apply {
             action = EntropicContracts.ACTION_UPDATE_CAMERA

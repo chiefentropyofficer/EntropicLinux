@@ -414,7 +414,7 @@ class PrefsStore(private val context: Context) {
             put("timestamp_ms", System.currentTimeMillis())
             put("stderr_tail", stderrTail.takeLast(4000))
         }
-        runCatching { file.writeText(obj.toString(2)) }
+        EntropicContracts.writeTextAtomic(file, obj.toString(2))
     }
 
     fun consumeCrashTombstone(): JSONObject? {

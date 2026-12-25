@@ -134,9 +134,19 @@ object DistroStateHub {
         val sessionLive = EntropicContracts.isSessionLive(appCtx)
         if (!sessionLive) {
             val rtDir = EntropicContracts.entropicRuntimeDir(appCtx)
-            runCatching { File(rtDir, EntropicSessionService.ACTIVE_STATE_FILE).delete() }
-            runCatching { File(rtDir, EntropicContracts.FILE_NODES_STATE).delete() }
-            runCatching { File(rtDir, EntropicContracts.FILE_SESSION_PHASE).writeText("${EntropicSessionService.PHASE_STOPPED}\n") }
+            val phaseFile = File(rtDir, EntropicContracts.FILE_SESSION_PHASE)
+            // Guard against boot-window race: if Launch just wrote BOOTING within 3.5s while
+            // :session process is still spinning up, never clobber the state files mid-boot.
+            val phaseAgeMs = if (phaseFile.isFile) (System.currentTimeMillis() - phaseFile.lastModified()) else Long.MAX_VALUE
+            val currentPhaseRaw = if (phaseFile.isFile) runCatching { phaseFile.readText().trim().uppercase() }.getOrDefault("") else ""
+            val inBootGrace = currentPhaseRaw == EntropicSessionService.PHASE_BOOTING && phaseAgeMs in 0L..3_500L
+            if (!inBootGrace) {
+                runCatching { File(rtDir, EntropicSessionService.ACTIVE_STATE_FILE).delete() }
+                runCatching { File(rtDir, EntropicContracts.FILE_NODES_STATE).delete() }
+                if (currentPhaseRaw != EntropicSessionService.PHASE_STOPPED) {
+                    EntropicContracts.writeTextAtomic(phaseFile, "${EntropicSessionService.PHASE_STOPPED}\n")
+                }
+            }
         }
         val sessionPhase = if (sessionLive) EntropicContracts.readSessionPhase(appCtx) else EntropicSessionService.PHASE_STOPPED
         val liveHydrants = if (sessionLive) readLiveHydrants(appCtx) else emptyList()
@@ -194,6 +204,9 @@ object DistroStateHub {
         if (prev.revision == 0L || !prev.contentEquals(candidate)) {
             val updated = candidate.copy(revision = revGen.incrementAndGet())
             _state.value = updated
+            if (prev.revision > 0L) {
+                EntropicUiCompanion.notifyProviderChanged(appCtx)
+            }
             return updated
         }
         return prev

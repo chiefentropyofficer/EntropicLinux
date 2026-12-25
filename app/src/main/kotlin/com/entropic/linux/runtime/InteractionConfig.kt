@@ -225,6 +225,6 @@ object InteractionStore {
             put("camera_lens", settings.cameraLens)
             put("mouse_menu_policy", settings.mouseMenuPolicy.wire)
         }
-        runCatching { file(context).writeText(j.toString(2)) }
+        EntropicContracts.writeTextAtomic(file(context), j.toString(2))
     }
 }

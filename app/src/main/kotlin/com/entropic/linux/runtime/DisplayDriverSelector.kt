@@ -70,7 +70,7 @@ object DisplayDriverSelector {
         if (cfg.displayDriver != DisplayDriver.AUTO) {
             val chamberBlocked = chamber != null && !chamber.isDriverSupported(cfg.displayDriver)
             val forced = when {
-                chamberBlocked -> chamber!!.bestSurvivingDriver(preferX11ForDesktop = true)
+                chamberBlocked -> chamber?.bestSurvivingDriver(preferX11ForDesktop = true) ?: DisplayDriver.X11_ZINK_HWC
                 cfg.displayDriver.isWayland && !hwcLoaded -> DisplayDriver.WEBVIEW_FLOOR
                 else -> cfg.displayDriver
             }

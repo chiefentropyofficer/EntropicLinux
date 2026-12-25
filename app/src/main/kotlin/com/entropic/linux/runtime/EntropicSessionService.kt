@@ -615,7 +615,7 @@ class EntropicSessionService : Service() {
                 delay(80L)
             }
 
-            runCatching { File(node.runtimeDir, EntropicContracts.FILE_SHUTDOWN_FLAG).writeText("1\n") }
+            EntropicContracts.writeTextAtomic(File(node.runtimeDir, EntropicContracts.FILE_SHUTDOWN_FLAG), "1\n")
 
             // Phase 1: Signal user GUI applications FIRST while Xvfb & D-Bus remain alive so
             // editors/browsers/office apps flush recovery & autosave buffers instead of crashing on XIOError.
@@ -1274,7 +1274,7 @@ class EntropicSessionService : Service() {
 
     private fun writeGlobalPhase(phase: String) {
         val f = File(EntropicContracts.entropicRuntimeDir(this), EntropicContracts.FILE_SESSION_PHASE)
-        runCatching { f.writeText("$phase\n") }
+        EntropicContracts.writeTextAtomic(f, "$phase\n")
     }
 
     private fun broadcastState(phase: String, distroId: String) {
@@ -1284,6 +1284,7 @@ class EntropicSessionService : Service() {
                 .putExtra(EntropicContracts.EXTRA_SESSION_PHASE, phase)
                 .putExtra(EntropicContracts.EXTRA_DISTRO_ID, distroId)
         )
+        EntropicUiCompanion.notifyProviderChanged(this)
     }
 
     private fun broadcastSelfHealEvent(

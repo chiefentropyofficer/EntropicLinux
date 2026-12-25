@@ -4,6 +4,7 @@
 
 ### A Rootless Bare-Metal Hardware Conduit & Multi-Distro Execution Handler for Android ARM64
 
+[![Version](https://img.shields.io/badge/Release-v1.0.0-22C55E?style=flat-square)](https://github.com/chiefentropyofficer/entropiclinux)
 [![Platform](https://img.shields.io/badge/Platform-Android%2011%2B%20(API%2030--36)-00E5FF?style=flat-square&logo=android&logoColor=080C12)](https://developer.android.com)
 [![Architecture](https://img.shields.io/badge/ABI-ARM64--v8a-10B981?style=flat-square)](https://github.com/chiefentropyofficer/entropiclinux)
 [![Privilege](https://img.shields.io/badge/Privilege-100%25%20Rootless-F59E0B?style=flat-square)](https://github.com/chiefentropyofficer/entropiclinux)
@@ -190,6 +191,16 @@ EntropicLinux ships with bespoke runtime hooks, init adapters, and FatGUI/ThinGU
 | **Void Linux (musl)** | `runit` | `xbps` | `musl` | XFCE4 |
 | **Gentoo ARM64 (OpenRC)** | `openrc` | `portage` | `glibc` | XFCE4 (ARM64 binhost) |
 | **NixOS 26.05 ARM64** | `systemd` | `nix` | `glibc` | XFCE4 |
+
+---
+
+## EntropicUI Companion Coexistence (Optional)
+
+EntropicLinux runs **100% standalone** on any Android launcher, and automatically unlocks bidirectional desktop integration when paired with **[EntropicUI](https://github.com/chiefentropyofficer/EntropicUI)** (`com.entropic.ui`):
+
+- **Live Telemetry & Custom Icon Provider (`DistroContentProvider` v1.0.0):** Exposes deployed distributions, live Hydrant running/suspended status, GUI tier (`FatGUI`/`ThinGUI`), adapter score, RAM/PID metrics, and custom PNG icons via `openFile()` with real-time `ContentObserver` push updates (`notifyChange`) on every state delta.
+- **Authorized Companion Quick Controls:** `DistroLaunchTrampolineActivity` authorizes verified calls from `EntropicUI` for 1-click **Launch**, **Safe 2D**, **Suspend**, **Stop**, and **Open Console** directly from EntropicUI's bottom-right Start Menu / Ubuntu App Collection and Top-Bar Linux dropdown.
+- **In-App Quick Switcher & Desktop Home Return:** Both the EntropicLinux Launchpad/Cockpit titlebar and the fullscreen Desktop HUD expose a live **Systems Quick-Dropdown** (`Systems (N Live) ▾`) plus a 1-click **EntropicUI** return button that drops back to your desktop shell while keeping active Linux Hydrants running cleanly.
 
 ---
 

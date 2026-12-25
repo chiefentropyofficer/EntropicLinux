@@ -505,7 +505,10 @@ class RootfsManager(
         }
 
     fun snapshotFileFor(distroId: String): File {
-        val publicDir = File("/sdcard/Download/EntropicLinux")
+        val publicDir = File(
+            android.os.Environment.getExternalStoragePublicDirectory(android.os.Environment.DIRECTORY_DOWNLOADS),
+            "EntropicLinux"
+        )
         val targetDir = if (android.os.Environment.isExternalStorageManager()) {
             publicDir.apply { mkdirs() }
         } else {

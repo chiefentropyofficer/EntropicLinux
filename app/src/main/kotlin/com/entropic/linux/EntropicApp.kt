@@ -36,6 +36,13 @@ object EntropicContracts {
     const val EXTRA_FORCE_PROOT = "com.entropic.linux.FORCE_PROOT"
     const val EXTRA_OPEN_RECOVERY = "com.entropic.linux.OPEN_RECOVERY"
     const val EXTRA_START_TAB = "com.entropic.linux.START_TAB"
+    const val EXTRA_UI_ACTION = "com.entropic.linux.UI_ACTION"
+
+    const val UI_ACTION_LAUNCH = "LAUNCH"
+    const val UI_ACTION_SAFE_2D = "SAFE_2D"
+    const val UI_ACTION_SUSPEND = "SUSPEND"
+    const val UI_ACTION_STOP = "STOP"
+    const val UI_ACTION_OPEN_CONSOLE = "OPEN_CONSOLE"
 
     const val META_DISTRO_ID = "com.entropic.linux.DISTRO_ID"
     const val PROVIDER_AUTHORITY = "com.entropic.linux.provider"
@@ -166,23 +173,49 @@ object EntropicContracts {
         return phase != "STOPPED"
     }
 
+    /** Atomic cross-process text writer (temp file + rename) to prevent truncated reads across :session/:display/UI. */
+    fun writeTextAtomic(target: File, content: String) {
+        runCatching {
+            val parent = target.parentFile
+            if (parent != null && !parent.exists()) parent.mkdirs()
+            val tmp = File(parent, "${target.name}.tmp.${Process.myPid()}.${Thread.currentThread().id}")
+            tmp.writeText(content, Charsets.UTF_8)
+            if (!tmp.renameTo(target)) {
+                target.writeText(content, Charsets.UTF_8)
+                tmp.delete()
+            }
+        }
+    }
+
     /** Returns true only if the specific [distroId] hydrant is currently booting, running, or suspended. */
     fun isDistroLive(context: Context, distroId: String): Boolean {
         if (!isSessionLive(context)) return false
-        val nodesFile = File(entropicRuntimeDir(context), FILE_NODES_STATE)
-        if (!nodesFile.isFile) return true
-        return runCatching {
-            val root = org.json.JSONObject(nodesFile.readText())
-            val arr = root.optJSONArray("nodes") ?: return@runCatching false
-            for (i in 0 until arr.length()) {
-                val obj = arr.optJSONObject(i) ?: continue
-                if (obj.optString("distro_id") == distroId) {
-                    val ph = obj.optString("phase", "STOPPED").uppercase()
-                    return@runCatching ph != "STOPPED"
+        val rtDir = entropicRuntimeDir(context)
+        val nodesFile = File(rtDir, FILE_NODES_STATE)
+        if (nodesFile.isFile) {
+            val matched = runCatching {
+                val root = org.json.JSONObject(nodesFile.readText())
+                val arr = root.optJSONArray("nodes") ?: return@runCatching false
+                for (i in 0 until arr.length()) {
+                    val obj = arr.optJSONObject(i) ?: continue
+                    if (obj.optString("distro_id") == distroId) {
+                        val ph = obj.optString("phase", "STOPPED").uppercase()
+                        return@runCatching ph != "STOPPED"
+                    }
                 }
-            }
-            false
-        }.getOrDefault(true)
+                false
+            }.getOrNull()
+            if (matched != null) return matched
+        }
+        val activeFile = File(rtDir, "active_session.json")
+        if (activeFile.isFile) {
+            return runCatching {
+                val obj = org.json.JSONObject(activeFile.readText())
+                obj.optString("distro_id") == distroId &&
+                    obj.optString("session_phase", "STOPPED").uppercase() != "STOPPED"
+            }.getOrDefault(false)
+        }
+        return false
     }
 
     fun currentProcessName(context: Context): String {

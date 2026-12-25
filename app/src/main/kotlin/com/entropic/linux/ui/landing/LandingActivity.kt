@@ -44,11 +44,13 @@ import com.entropic.linux.runtime.AppUiSnapshot
 import com.entropic.linux.runtime.ContainerSupervisor
 import com.entropic.linux.runtime.DistroStateHub
 import com.entropic.linux.runtime.EntropicSessionService
+import com.entropic.linux.runtime.EntropicUiCompanion
 import com.entropic.linux.runtime.HardwareProbe
 import com.entropic.linux.runtime.InteractionStore
 import com.entropic.linux.runtime.PhantomProcessGate
 import com.entropic.linux.runtime.SynthProcGenerator
 import com.entropic.linux.runtime.setAdaptiveMenuTrigger
+import com.entropic.linux.ui.SystemsQuickSwitcher
 import com.entropic.linux.ui.console.ConsoleActivity
 import com.entropic.linux.ui.console.DistroIconCustomizer
 import com.entropic.linux.ui.desktop.DesktopActivity
@@ -68,6 +70,7 @@ class LandingActivity : AppCompatActivity() {
     private lateinit var rootLayout: LinearLayout
     private lateinit var bodyHost: LinearLayout
     private lateinit var tvTelemetry: TextView
+    private lateinit var headerQuickHost: LinearLayout
     private lateinit var sessionBarHost: LinearLayout
     private lateinit var utilityBarHost: LinearLayout
     private var latestSnapshot: AppUiSnapshot = AppUiSnapshot()
@@ -249,6 +252,7 @@ class LandingActivity : AppCompatActivity() {
     }
 
     override fun onPause() {
+        SystemsQuickSwitcher.dismiss()
         if (receiverRegistered) {
             runCatching { unregisterReceiver(sessionReceiver) }
             receiverRegistered = false
@@ -277,6 +281,14 @@ class LandingActivity : AppCompatActivity() {
             letterSpacing = 0.08f
             setTextColor(Color.parseColor("#F8FAFC"))
         })
+        headerQuickHost = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { marginStart = dp(12) }
+        }
+        header.addView(headerQuickHost)
         header.addView(View(this).apply {
             layoutParams = LinearLayout.LayoutParams(0, 1, 1f)
         })
@@ -427,17 +439,29 @@ class LandingActivity : AppCompatActivity() {
     private fun renderLaunchpad() {
         val caps = hardwareProbe.probe()
         val gpuTag = when { caps.kgslRw -> "Adreno GPU"; caps.maliRw -> "Mali GPU"; else -> "2D Mode" }
-        val sessionLive = EntropicContracts.isSessionLive(this)
-        if (!sessionLive) {
-            val rtDir = EntropicContracts.entropicRuntimeDir(this)
-            runCatching { File(rtDir, EntropicSessionService.ACTIVE_STATE_FILE).delete() }
-            runCatching { File(rtDir, EntropicContracts.FILE_NODES_STATE).delete() }
-            runCatching { File(rtDir, EntropicContracts.FILE_SESSION_PHASE).writeText("${EntropicSessionService.PHASE_STOPPED}\n") }
+        val snap = latestSnapshot
+        val sessionLive = if (snap.revision > 0L) snap.sessionLive else EntropicContracts.isSessionLive(this)
+        val liveHydrants = if (snap.revision > 0L) {
+            snap.liveHydrants.map { h ->
+                LiveHydrantInfo(
+                    distroId = h.distroId,
+                    distroName = h.distroName,
+                    phase = h.phase,
+                    attached = h.attached,
+                    display = h.display,
+                    renderer = h.renderer,
+                    pidCount = h.pidCount,
+                    rssMb = h.rssMb
+                )
+            }
+        } else {
+            readLiveHydrants()
         }
-        val liveHydrants = readLiveHydrants()
         val activeCount = liveHydrants.count { it.attached && it.phase != EntropicSessionService.PHASE_PAUSED }
         val suspendedCount = liveHydrants.count { it.phase == EntropicSessionService.PHASE_PAUSED }
-        val phase = if (sessionLive) EntropicContracts.readSessionPhase(this) else EntropicSessionService.PHASE_STOPPED
+        val phase = if (snap.revision > 0L) snap.sessionPhase else {
+            if (sessionLive) EntropicContracts.readSessionPhase(this) else EntropicSessionService.PHASE_STOPPED
+        }
         val stateWord = when {
             liveHydrants.isEmpty() || phase == EntropicSessionService.PHASE_STOPPED -> "Ready"
             activeCount > 0 && suspendedCount > 0 -> "Running (+$suspendedCount Suspended)"
@@ -450,6 +474,7 @@ class LandingActivity : AppCompatActivity() {
         val natProf = hardwareProbe.queryNativeDisplayProfile()
         tvTelemetry.text = "$stateWord • $gpuTag • ${natProf.safeWidth}×${natProf.safeHeight} • $capTag • ${readTempC()}"
 
+        renderHeaderQuickControls(snap, liveHydrants)
         applyDesktopStagePadding()
         renderLiveSessionBar(liveHydrants)
 
@@ -904,16 +929,88 @@ class LandingActivity : AppCompatActivity() {
         launchDistroDirect(def)
     }
 
-    private fun launchDistroDirect(def: DistroDefinition) {
-        prefs.updateGlobalSettings { it.copy(activeDistroId = def.id) }
-        // Seed BOOTING before starting DesktopActivity so :display never races against a stale STOPPED phase
-        runCatching {
-            File(EntropicContracts.entropicRuntimeDir(this), EntropicContracts.FILE_SESSION_PHASE)
-                .writeText("${EntropicSessionService.PHASE_BOOTING}\n")
+    private fun renderHeaderQuickControls(snap: AppUiSnapshot, liveHydrants: List<LiveHydrantInfo>) {
+        headerQuickHost.removeAllViews()
+        val installedCount = if (snap.revision > 0L) {
+            snap.installedIds.size
+        } else {
+            catalog.allDistros().count { def ->
+                val c = prefs.getDistroConfig(def.id, def.defaultDe)
+                c.isDeployed && EntropicContracts.isDistroFilesystemReady(this, def.id)
+            }
         }
+        val liveCount = liveHydrants.count {
+            it.phase != EntropicSessionService.PHASE_STOPPED && it.phase != EntropicSessionService.PHASE_PAUSED
+        }
+        val liveSnaps = liveHydrants.map { h ->
+            com.entropic.linux.runtime.LiveHydrantSnapshot(
+                distroId = h.distroId,
+                distroName = h.distroName,
+                phase = h.phase,
+                attached = h.attached,
+                display = h.display,
+                renderer = h.renderer,
+                pidCount = h.pidCount,
+                rssMb = h.rssMb
+            )
+        }
+        val sysChip = SystemsQuickSwitcher.createSystemsChip(this, installedCount, liveCount) { anchor ->
+            SystemsQuickSwitcher.showDropdown(
+                activity = this,
+                anchor = anchor,
+                catalog = catalog,
+                prefs = prefs,
+                liveHydrants = liveSnaps,
+                currentDistroId = prefs.getGlobalSettings().activeDistroId,
+                onLaunch = { id, safe2d ->
+                    catalog.findById(id)?.let { def -> launchDistroDirect(def, safe2d = safe2d) }
+                },
+                onSuspend = { id ->
+                    runCatching {
+                        startService(Intent(this, EntropicSessionService::class.java).apply {
+                            action = EntropicContracts.ACTION_PAUSE_SESSION
+                            putExtra(EntropicContracts.EXTRA_DISTRO_ID, id)
+                        })
+                    }
+                },
+                onStop = { id ->
+                    runCatching {
+                        startService(Intent(this, EntropicSessionService::class.java).apply {
+                            action = EntropicContracts.ACTION_GRACEFUL_SHUTDOWN
+                            putExtra(EntropicContracts.EXTRA_DISTRO_ID, id)
+                        })
+                    }
+                },
+                onOpenManage = { id -> openConsole("DISTROS", id) }
+            )
+        }
+        headerQuickHost.addView(sysChip)
+
+        if (EntropicUiCompanion.isInstalled(this)) {
+            val homeChip = SystemsQuickSwitcher.createEntropicHomeChip(this) {
+                if (!EntropicUiCompanion.openEntropicUiDesktop(this)) {
+                    Toast.makeText(this, "Unable to switch to EntropicUI", Toast.LENGTH_SHORT).show()
+                }
+            }.apply {
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { marginStart = dp(8) }
+            }
+            headerQuickHost.addView(homeChip)
+        }
+    }
+
+    private fun launchDistroDirect(def: DistroDefinition, safe2d: Boolean = false) {
+        prefs.updateGlobalSettings { it.copy(activeDistroId = def.id) }
+        // Seed BOOTING atomically before starting DesktopActivity so :display never races against a stale STOPPED phase
+        EntropicContracts.writeTextAtomic(
+            File(EntropicContracts.entropicRuntimeDir(this), EntropicContracts.FILE_SESSION_PHASE),
+            "${EntropicSessionService.PHASE_BOOTING}\n"
+        )
         ContextCompat.startForegroundService(this, Intent(this, EntropicSessionService::class.java).apply {
             action = EntropicContracts.ACTION_START_SESSION
             putExtra(EntropicContracts.EXTRA_DISTRO_ID, def.id)
+            putExtra(EntropicContracts.EXTRA_SAFE_GRAPHICS, safe2d)
             putExtra(EntropicSessionService.EXTRA_LAUNCH_MODE, LaunchMode.DESKTOP.wireValue)
         })
         openDesktopWindow(def.id)
