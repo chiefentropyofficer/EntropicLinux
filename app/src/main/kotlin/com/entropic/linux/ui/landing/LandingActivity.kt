@@ -968,18 +968,6 @@ class LandingActivity : AppCompatActivity() {
                 onSuspend = { id ->
                     runCatching {
                         startService(Intent(this, EntropicSessionService::class.java).apply {
-<<<<<<< HEAD
-                                action = EntropicContracts.ACTION_PAUSE_SESSION
-                                putExtra(EntropicContracts.EXTRA_DISTRO_ID, id)
-                        })
-                    }
-                },
-                onStop = { id ->
-                    runCatching {
-                        startService(Intent(this, EntropicSessionService::class.java).apply {
-                                action = EntropicContracts.ACTION_GRACEFUL_SHUTDOWN
-                                putExtra(EntropicContracts.EXTRA_DISTRO_ID, id)
-=======
                             action = EntropicContracts.ACTION_PAUSE_SESSION
                             putExtra(EntropicContracts.EXTRA_DISTRO_ID, id)
                         })
@@ -990,7 +978,6 @@ class LandingActivity : AppCompatActivity() {
                         startService(Intent(this, EntropicSessionService::class.java).apply {
                             action = EntropicContracts.ACTION_GRACEFUL_SHUTDOWN
                             putExtra(EntropicContracts.EXTRA_DISTRO_ID, id)
->>>>>>> branch 'main' of https://github.com/chiefentropyofficer/EntropicLinux.git
                         })
                     }
                 },
@@ -1021,17 +1008,10 @@ class LandingActivity : AppCompatActivity() {
             "${EntropicSessionService.PHASE_BOOTING}\n"
         )
         ContextCompat.startForegroundService(this, Intent(this, EntropicSessionService::class.java).apply {
-<<<<<<< HEAD
-                action = EntropicContracts.ACTION_START_SESSION
-                putExtra(EntropicContracts.EXTRA_DISTRO_ID, def.id)
-                putExtra(EntropicContracts.EXTRA_SAFE_GRAPHICS, safe2d)
-                putExtra(EntropicSessionService.EXTRA_LAUNCH_MODE, LaunchMode.DESKTOP.wireValue)
-=======
             action = EntropicContracts.ACTION_START_SESSION
             putExtra(EntropicContracts.EXTRA_DISTRO_ID, def.id)
             putExtra(EntropicContracts.EXTRA_SAFE_GRAPHICS, safe2d)
             putExtra(EntropicSessionService.EXTRA_LAUNCH_MODE, LaunchMode.DESKTOP.wireValue)
->>>>>>> branch 'main' of https://github.com/chiefentropyofficer/EntropicLinux.git
         })
         openDesktopWindow(def.id)
     }
