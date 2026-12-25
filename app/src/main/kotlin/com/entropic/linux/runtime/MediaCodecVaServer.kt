@@ -315,7 +315,7 @@ class MediaCodecVaServer(private val context: Context) {
             }
 
             val opened = if (mode == MODE_ENCODE) {
-                openVideoEncoder(mime, width, height, fps = 30, bitrate = 0, iFrameSec = 2, cbr = false, maxSpeed = false)
+                openVideoEncoder(mime, width, height, fps = 30, reqBitrate = 0, iFrameSec = 2, cbr = false, maxSpeed = false)
             } else {
                 openVideoDecoder(mime, width, height, lowLatency = true, maxSpeed = false, csd = null)
             }
