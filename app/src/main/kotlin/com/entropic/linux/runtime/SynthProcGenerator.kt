@@ -166,13 +166,8 @@ class SynthProcGenerator(private val context: Context) {
         }
     }
 
-    private fun isPhantomMonitorDisabled(): Boolean = runCatching {
-        val v = android.provider.Settings.Global.getString(
-            context.contentResolver,
-            "settings_enable_monitor_phantom_procs"
-        )
-        v != null && (v.equals("false", ignoreCase = true) || v == "0")
-    }.getOrDefault(false)
+    private fun isPhantomMonitorDisabled(): Boolean =
+        PhantomProcessGate.isUnlocked(context)
 
     private fun buildLiveResolvConf(): String {
         val dnsServers = linkedSetOf<String>()

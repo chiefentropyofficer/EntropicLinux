@@ -1,5 +1,11 @@
 package com.entropic.linux.data
 
+enum class InstallFilter(val label: String) {
+    ALL("All"),
+    INSTALLED("Installed"),
+    RUNNING("Running")
+}
+
 enum class InitFilter(val label: String) {
     ALL("All Init"),
     NO_SYSTEMD("No-systemd"),
@@ -42,6 +48,7 @@ enum class CatalogSortMode(val label: String) {
 }
 
 data class DistroCatalogFilterState(
+    val installFilter: InstallFilter = InstallFilter.ALL,
     val initFilter: InitFilter = InitFilter.ALL,
     val guiFilter: GuiFilter = GuiFilter.ALL,
     val familyFilter: FamilyFilter = FamilyFilter.ALL,
@@ -50,15 +57,26 @@ data class DistroCatalogFilterState(
     val sortMode: CatalogSortMode = CatalogSortMode.RECOMMENDED
 ) {
     val isDefault: Boolean
-        get() = initFilter == InitFilter.ALL &&
+        get() = installFilter == InstallFilter.ALL &&
+            initFilter == InitFilter.ALL &&
             guiFilter == GuiFilter.ALL &&
             familyFilter == FamilyFilter.ALL &&
             stabilityFilter == StabilityFilter.ALL &&
             !waylandOnly &&
             sortMode == CatalogSortMode.RECOMMENDED
 
-    fun apply(distros: List<DistroDefinition>, fatHardwareReady: Boolean): List<DistroDefinition> {
+    fun apply(
+        distros: List<DistroDefinition>,
+        fatHardwareReady: Boolean,
+        installedIds: Set<String> = emptySet(),
+        runningIds: Set<String> = emptySet()
+    ): List<DistroDefinition> {
         val filtered = distros.filter { d ->
+            val instOk = when (installFilter) {
+                InstallFilter.ALL -> true
+                InstallFilter.INSTALLED -> d.id in installedIds
+                InstallFilter.RUNNING -> d.id in runningIds
+            }
             val initOk = when (initFilter) {
                 InitFilter.ALL -> true
                 InitFilter.NO_SYSTEMD -> d.isSystemdFree
@@ -89,7 +107,7 @@ data class DistroCatalogFilterState(
                 StabilityFilter.EXPERIMENTAL -> !d.stabilityTier.equals("guaranteed", ignoreCase = true)
             }
             val wlOk = !waylandOnly || d.waylandReady
-            initOk && guiOk && famOk && stabOk && wlOk
+            instOk && initOk && guiOk && famOk && stabOk && wlOk
         }
 
         return when (sortMode) {

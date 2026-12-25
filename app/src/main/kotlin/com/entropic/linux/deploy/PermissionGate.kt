@@ -14,6 +14,7 @@ import androidx.core.content.ContextCompat
 import com.entropic.linux.data.PrefsStore
 import com.entropic.linux.runtime.HardwareProbe
 import com.entropic.linux.runtime.OemProfile
+import com.entropic.linux.runtime.PhantomProcessGate
 
 enum class PermissionGateId {
     ALL_FILES_STORAGE,
@@ -95,6 +96,16 @@ class PermissionGate(
         val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager
         val batteryOk = pm?.isIgnoringBatteryOptimizations(context.packageName) == true
         val overlayOk = Settings.canDrawOverlays(context)
+        val phantomStatus = PhantomProcessGate.evaluate(context, prefs)
+        val phantomOk = phantomStatus.isUnlocked
+        val phantomRationale = when {
+            phantomStatus.systemSettingDisabled == true ->
+                "Verified OFF in Android Developer Options (${phantomStatus.maxSafeChildren} concurrent child processes unlocked)."
+            phantomStatus.manuallyAcknowledged ->
+                "Marked enabled (${phantomStatus.maxSafeChildren} concurrent child processes unlocked)."
+            else ->
+                "Recommended: enable 'Disable child process restrictions' in Developer Options to raise Android's 32-process cap to 96. Never blocks Settings, Shell, or launches."
+        }
 
         val items = listOf(
             PermissionCheckItem(
@@ -126,18 +137,18 @@ class PermissionGate(
                 title = oem.title,
                 rationale = oem.rationale,
                 granted = global.magicOsBatteryAck,
-                required = true,
+                required = false,
                 actionLabel = oem.buttonLabel,
                 supportsManualAck = true
             ),
             PermissionCheckItem(
                 id = PermissionGateId.PHANTOM_PROCESS_GUARD,
                 title = "Disable Child Process Restrictions",
-                rationale = "Android's 32-process cap kills desktop environments and video editors with SIGKILL (137). Enable 'Disable child process restrictions' in Developer Options.",
-                granted = global.childProcessGuardAck,
-                required = true,
+                rationale = phantomRationale,
+                granted = phantomOk,
+                required = false,
                 actionLabel = "Dev Options",
-                supportsManualAck = true
+                supportsManualAck = (phantomStatus.systemSettingDisabled != true)
             ),
             PermissionCheckItem(
                 id = PermissionGateId.OVERLAY_OPTIONAL,

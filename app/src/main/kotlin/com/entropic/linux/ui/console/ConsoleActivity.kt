@@ -63,6 +63,8 @@ import com.entropic.linux.runtime.ContainerSupervisor
 import com.entropic.linux.runtime.DeviceCaps
 import com.entropic.linux.runtime.DiagRunResult
 import com.entropic.linux.runtime.DiagScope
+import com.entropic.linux.runtime.DistroStateHub
+import com.entropic.linux.runtime.AppUiSnapshot
 import com.entropic.linux.runtime.EntropicSessionService
 import com.entropic.linux.runtime.HardwareProbe
 import com.entropic.linux.runtime.HealAssessment
@@ -106,10 +108,15 @@ class ConsoleActivity : AppCompatActivity() {
                 val exitCode = intent.getIntExtra(EntropicContracts.EXTRA_HEAL_EXIT_CODE, -1)
                 showVerboseSystemPopup(severity, title, message, action, logTail, exitCode)
             }
+            lifecycleScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+                DistroStateHub.refreshNow(this@ConsoleActivity)
+            }
             refreshAllUi()
         }
     }
 
+    private lateinit var navIconRail: LinearLayout
+    private lateinit var navRailDivider: View
     private lateinit var btnRailPermissions: ImageButton
     private lateinit var btnRailDistros: ImageButton
     private lateinit var btnRailShell: ImageButton
@@ -117,6 +124,26 @@ class ConsoleActivity : AppCompatActivity() {
     private lateinit var btnRailSettings: ImageButton
     private lateinit var viewGateLed: View
     private lateinit var tvGateMini: TextView
+
+    private lateinit var navBottomDivider: View
+    private lateinit var navBottomBar: LinearLayout
+    private lateinit var btnBottomPermissions: LinearLayout
+    private lateinit var btnBottomDistros: LinearLayout
+    private lateinit var btnBottomShell: LinearLayout
+    private lateinit var btnBottomHardware: LinearLayout
+    private lateinit var btnBottomSettings: LinearLayout
+    private lateinit var ivBottomPermissions: ImageView
+    private lateinit var ivBottomDistros: ImageView
+    private lateinit var ivBottomShell: ImageView
+    private lateinit var ivBottomHardware: ImageView
+    private lateinit var ivBottomSettings: ImageView
+    private lateinit var tvBottomPermissions: TextView
+    private lateinit var tvBottomDistros: TextView
+    private lateinit var tvBottomShell: TextView
+    private lateinit var tvBottomHardware: TextView
+    private lateinit var tvBottomSettings: TextView
+
+    private var latestSnapshot: AppUiSnapshot = AppUiSnapshot()
 
     private lateinit var drawerScrim: View
     private lateinit var navOverlayDrawer: LinearLayout
@@ -171,6 +198,7 @@ class ConsoleActivity : AppCompatActivity() {
     private var deployInProgress = false
     private var vaultPullInProgress = false
     private var diagInProgress = false
+    private val poppingOutDistroIds = mutableSetOf<String>()
 
     private enum class NavTab { PERMISSIONS, DISTROS, SHELL, HARDWARE, SETTINGS }
     private enum class BtnTone { PRIMARY, TONAL, OUTLINED, DANGER }
@@ -212,6 +240,14 @@ class ConsoleActivity : AppCompatActivity() {
         setupNavControls()
         setupShellControls()
         setupHardwareControls()
+        applyOrientationChrome()
+
+        DistroStateHub.observeLive(this, this, pollIntervalMs = 1500L) { snap ->
+            latestSnapshot = snap
+            // Avoid stealing IME focus if user is typing in Settings path EditTexts
+            if (activeTab == NavTab.SETTINGS && currentFocus is EditText) return@observeLive
+            refreshAllUi()
+        }
 
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
@@ -297,6 +333,8 @@ class ConsoleActivity : AppCompatActivity() {
         tvTelemetryStatus = findViewById(R.id.tvTelemetryStatus)
         btnStopActiveSession = findViewById(R.id.btnStopActiveSession)
 
+        navIconRail = findViewById(R.id.navIconRail)
+        navRailDivider = findViewById(R.id.navRailDivider)
         btnRailPermissions = findViewById(R.id.btnRailPermissions)
         btnRailDistros = findViewById(R.id.btnRailDistros)
         btnRailShell = findViewById(R.id.btnRailShell)
@@ -304,6 +342,24 @@ class ConsoleActivity : AppCompatActivity() {
         btnRailSettings = findViewById(R.id.btnRailSettings)
         viewGateLed = findViewById(R.id.viewGateLed)
         tvGateMini = findViewById(R.id.tvGateMini)
+
+        navBottomDivider = findViewById(R.id.navBottomDivider)
+        navBottomBar = findViewById(R.id.navBottomBar)
+        btnBottomPermissions = findViewById(R.id.btnBottomPermissions)
+        btnBottomDistros = findViewById(R.id.btnBottomDistros)
+        btnBottomShell = findViewById(R.id.btnBottomShell)
+        btnBottomHardware = findViewById(R.id.btnBottomHardware)
+        btnBottomSettings = findViewById(R.id.btnBottomSettings)
+        ivBottomPermissions = findViewById(R.id.ivBottomPermissions)
+        ivBottomDistros = findViewById(R.id.ivBottomDistros)
+        ivBottomShell = findViewById(R.id.ivBottomShell)
+        ivBottomHardware = findViewById(R.id.ivBottomHardware)
+        ivBottomSettings = findViewById(R.id.ivBottomSettings)
+        tvBottomPermissions = findViewById(R.id.tvBottomPermissions)
+        tvBottomDistros = findViewById(R.id.tvBottomDistros)
+        tvBottomShell = findViewById(R.id.tvBottomShell)
+        tvBottomHardware = findViewById(R.id.tvBottomHardware)
+        tvBottomSettings = findViewById(R.id.tvBottomSettings)
 
         drawerScrim = findViewById(R.id.drawerScrim)
         navOverlayDrawer = findViewById(R.id.navOverlayDrawer)
@@ -339,23 +395,21 @@ class ConsoleActivity : AppCompatActivity() {
     }
 
     private fun applyEdgeToEdgeInsets() {
-        val barPadStart = topTelemetryBar.paddingStart
-        val barPadTop = topTelemetryBar.paddingTop
-        val barPadEnd = topTelemetryBar.paddingEnd
-        val barPadBottom = topTelemetryBar.paddingBottom
-
         ViewCompat.setOnApplyWindowInsetsListener(rootConsole) { view, insets ->
             val sysBars = insets.getInsets(
                 WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout()
             )
             val imeBottom = insets.getInsets(WindowInsetsCompat.Type.ime()).bottom
             val bottomInset = maxOf(sysBars.bottom, imeBottom)
+            val land = isLandscape()
+            val barPadH = dp(8)
+            val barPadV = if (land) dp(3) else dp(6)
 
             topTelemetryBar.setPaddingRelative(
-                barPadStart + sysBars.left,
-                barPadTop + sysBars.top,
-                barPadEnd + sysBars.right,
-                barPadBottom
+                barPadH + sysBars.left,
+                barPadV + sysBars.top,
+                barPadH + sysBars.right,
+                barPadV
             )
             view.setPadding(0, 0, 0, bottomInset)
             insets
@@ -385,6 +439,9 @@ class ConsoleActivity : AppCompatActivity() {
         }
         checkCrashTombstone()
         applyOrientationChrome()
+        lifecycleScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+            DistroStateHub.refreshNow(this@ConsoleActivity)
+        }
         refreshAllUi()
         maybePromptFirstLaunchAdapterSetup()
     }
@@ -411,7 +468,11 @@ class ConsoleActivity : AppCompatActivity() {
         val brand = findViewById<TextView?>(R.id.tvBrandTitle)
         brand?.visibility = if (land) View.GONE else View.VISIBLE
         topTelemetryBar.minimumHeight = if (land) dp(38) else dp(52)
-        topTelemetryBar.setPadding(dp(8), if (land) dp(3) else dp(6), dp(8), if (land) dp(3) else dp(6))
+        navIconRail.visibility = if (land) View.VISIBLE else View.GONE
+        navRailDivider.visibility = if (land) View.VISIBLE else View.GONE
+        navBottomBar.visibility = if (land) View.GONE else View.VISIBLE
+        navBottomDivider.visibility = if (land) View.GONE else View.VISIBLE
+        ViewCompat.requestApplyInsets(rootConsole)
     }
 
     private fun addResponsiveCards(container: LinearLayout, cards: List<View>) {
@@ -473,6 +534,12 @@ class ConsoleActivity : AppCompatActivity() {
         btnRailHardware.setOnClickListener { switchTab(NavTab.HARDWARE) }
         btnRailSettings.setOnClickListener { switchTab(NavTab.SETTINGS) }
 
+        btnBottomPermissions.setOnClickListener { switchTab(NavTab.PERMISSIONS) }
+        btnBottomDistros.setOnClickListener { switchTab(NavTab.DISTROS) }
+        btnBottomShell.setOnClickListener { switchTab(NavTab.SHELL) }
+        btnBottomHardware.setOnClickListener { switchTab(NavTab.HARDWARE) }
+        btnBottomSettings.setOnClickListener { switchTab(NavTab.SETTINGS) }
+
         btnDrawerPermissions.setOnClickListener { switchTab(NavTab.PERMISSIONS); setDrawerOpen(false) }
         btnDrawerDistros.setOnClickListener { switchTab(NavTab.DISTROS); setDrawerOpen(false) }
         btnDrawerShell.setOnClickListener { switchTab(NavTab.SHELL); setDrawerOpen(false) }
@@ -533,6 +600,21 @@ class ConsoleActivity : AppCompatActivity() {
             btn.backgroundTintList = ColorStateList.valueOf(if (selected) cyanDim else Color.TRANSPARENT)
             btn.setTextColor(if (selected) cyan else ContextCompat.getColor(this, R.color.entropic_text_primary))
             btn.iconTint = ColorStateList.valueOf(if (selected) cyan else muted)
+        }
+
+        val bottomTriples = listOf(
+            Triple(NavTab.PERMISSIONS, btnBottomPermissions, ivBottomPermissions to tvBottomPermissions),
+            Triple(NavTab.DISTROS, btnBottomDistros, ivBottomDistros to tvBottomDistros),
+            Triple(NavTab.SHELL, btnBottomShell, ivBottomShell to tvBottomShell),
+            Triple(NavTab.HARDWARE, btnBottomHardware, ivBottomHardware to tvBottomHardware),
+            Triple(NavTab.SETTINGS, btnBottomSettings, ivBottomSettings to tvBottomSettings)
+        )
+        for ((tab, itemView, iconAndLabel) in bottomTriples) {
+            val selected = (tab == activeTab)
+            itemView.setBackgroundResource(if (selected) R.drawable.bg_rail_active else 0)
+            iconAndLabel.first.imageTintList = ColorStateList.valueOf(if (selected) cyan else muted)
+            iconAndLabel.second.setTextColor(if (selected) cyan else muted)
+            iconAndLabel.second.setTypeface(null, if (selected) Typeface.BOLD else Typeface.NORMAL)
         }
     }
 
@@ -620,8 +702,10 @@ class ConsoleActivity : AppCompatActivity() {
             else -> "${readiness.missingRequiredCount}M"
         }
         tvGateMini.setTextColor(gateColor)
-        btnRailPermissions.visibility = if (readiness.allRequiredGranted && activeTab != NavTab.PERMISSIONS) View.GONE else View.VISIBLE
-        btnDrawerPermissions.visibility = if (readiness.allRequiredGranted && activeTab != NavTab.PERMISSIONS) View.GONE else View.VISIBLE
+        val showPermTab = !readiness.allRequiredGranted || activeTab == NavTab.PERMISSIONS
+        btnRailPermissions.visibility = if (showPermTab) View.VISIBLE else View.GONE
+        btnDrawerPermissions.visibility = if (showPermTab) View.VISIBLE else View.GONE
+        btnBottomPermissions.visibility = if (showPermTab) View.VISIBLE else View.GONE
 
         val gpuBrief = when {
             caps.kgslRw -> "Adreno GPU"
@@ -728,6 +812,9 @@ class ConsoleActivity : AppCompatActivity() {
                             }
                         }
                         if (!item.granted) expandedPermissionIds.remove(item.id)
+                        lifecycleScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+                            DistroStateHub.refreshNow(this@ConsoleActivity)
+                        }
                         refreshAllUi()
                     }
                 }
@@ -776,6 +863,7 @@ class ConsoleActivity : AppCompatActivity() {
     }
 
     private fun renderDistrosPane(gateReady: Boolean, caps: DeviceCaps) {
+        if (poppingOutDistroIds.isNotEmpty()) return
         val container = containerDistros
         container.removeAllViews()
 
@@ -790,24 +878,61 @@ class ConsoleActivity : AppCompatActivity() {
         }
 
         val global = prefs.getGlobalSettings()
+        val snap = latestSnapshot.takeIf { it.revision > 0L } ?: DistroStateHub.refreshNow(this)
+        val installedIds = snap.installedIds
+        val runningIds = snap.runningIds
         val sourcePool = if (!catalogFilter.isDefault || global.showExpandableDistros) {
             catalog.allDistros()
         } else {
             catalog.visibleDistros(includeExpandable = false)
         }
         val fatHwReady = (caps.totalRamBytes / (1024L * 1024L)) >= 3800L && caps.canRunGui
-        val distros = catalogFilter.apply(sourcePool, fatHardwareReady = fatHwReady)
+        val distros = catalogFilter.apply(
+            distros = sourcePool,
+            fatHardwareReady = fatHwReady,
+            installedIds = installedIds + snap.uninstallingIds,
+            runningIds = runningIds
+        )
 
-        // Row 1: Single-line horizontal multi-facet quick filter strip
+        // Row 0: Primary Install/Live Status Toggles (All / Installed / Running) + secondary labels
         val filterStrip = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(0, dp(2), 0, dp(8))
         }
-        val chipRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        chipRow.addView(makeFilterChip("All", catalogFilter.isDefault) {
-            catalogFilter = com.entropic.linux.data.DistroCatalogFilterState()
+        val statusRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, 0, 0, dp(6))
+        }
+        val totalVisibleCount = if (global.showExpandableDistros) catalog.allDistros().size else sourcePool.size
+        statusRow.addView(makeFilterChip("All ($totalVisibleCount)", catalogFilter.installFilter == com.entropic.linux.data.InstallFilter.ALL) {
+            catalogFilter = catalogFilter.copy(installFilter = com.entropic.linux.data.InstallFilter.ALL)
             refreshAllUi()
         })
+        statusRow.addView(makeFilterChip("Installed (${installedIds.size})", catalogFilter.installFilter == com.entropic.linux.data.InstallFilter.INSTALLED) {
+            val nxt = if (catalogFilter.installFilter == com.entropic.linux.data.InstallFilter.INSTALLED) {
+                com.entropic.linux.data.InstallFilter.ALL
+            } else {
+                com.entropic.linux.data.InstallFilter.INSTALLED
+            }
+            catalogFilter = catalogFilter.copy(installFilter = nxt)
+            refreshAllUi()
+        })
+        statusRow.addView(makeFilterChip("Running (${runningIds.size})", catalogFilter.installFilter == com.entropic.linux.data.InstallFilter.RUNNING) {
+            val nxt = if (catalogFilter.installFilter == com.entropic.linux.data.InstallFilter.RUNNING) {
+                com.entropic.linux.data.InstallFilter.ALL
+            } else {
+                com.entropic.linux.data.InstallFilter.RUNNING
+            }
+            catalogFilter = catalogFilter.copy(installFilter = nxt)
+            refreshAllUi()
+        })
+        filterStrip.addView(android.widget.HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            addView(statusRow)
+        })
+
+        // Row 1: Single-line horizontal multi-facet quick filter strip
+        val chipRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         chipRow.addView(makeFilterChip("No-systemd", catalogFilter.initFilter == com.entropic.linux.data.InitFilter.NO_SYSTEMD) {
             val nxt = if (catalogFilter.initFilter == com.entropic.linux.data.InitFilter.NO_SYSTEMD) com.entropic.linux.data.InitFilter.ALL else com.entropic.linux.data.InitFilter.NO_SYSTEMD
             catalogFilter = catalogFilter.copy(initFilter = nxt)
@@ -915,13 +1040,31 @@ class ConsoleActivity : AppCompatActivity() {
 
         val distroCards = mutableListOf<View>()
 
+        if (distros.isEmpty()) {
+            val emptyHint = when (catalogFilter.installFilter) {
+                com.entropic.linux.data.InstallFilter.INSTALLED -> "No installed Linux systems yet. Switch to All to install one."
+                com.entropic.linux.data.InstallFilter.RUNNING -> "No Linux systems are currently running or suspended."
+                else -> "No systems match the active filters."
+            }
+            container.addView(bannerText(emptyHint, R.color.entropic_text_secondary))
+        }
+
         for (def in distros) {
             val cfg = prefs.getDistroConfig(def.id, def.defaultDe)
+            val st = snap.distros[def.id]
             val fsReady = EntropicContracts.isDistroFilesystemReady(this, def.id)
-            val deployed = cfg.isDeployed && fsReady
+            val deployed = st?.installed ?: (cfg.isDeployed && fsReady)
+            val isUninstalling = st?.uninstalling == true || DistroStateHub.isUninstalling(def.id)
+            val isLiveNode = st?.isLive == true
+            val isPausedNode = st?.isSuspended == true
             val activePipe = cfg.latchedPipe ?: cfg.gpuPipe
 
-            val card = makeCardLayout()
+            val card = makeCardLayout().apply {
+                tag = "distro_card:${def.id}"
+                if (isUninstalling) {
+                    alpha = 0.78f
+                }
+            }
             val topRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
             topRow.addView(ImageView(this).apply {
                 val customIcon = AliasManager.customIconFile(this@ConsoleActivity, def.id)
@@ -929,32 +1072,55 @@ class ConsoleActivity : AppCompatActivity() {
                 if (bmp != null) setImageBitmap(bmp) else setImageResource(def.iconResId)
                 scaleType = ImageView.ScaleType.FIT_CENTER
                 layoutParams = LinearLayout.LayoutParams(dp(46), dp(46)).apply { marginEnd = dp(12) }
-                setOnClickListener { openDistroCustomizer(def) }
+                setOnClickListener { if (!isUninstalling) openDistroCustomizer(def) }
             })
 
             val metaCol = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
                 layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
             }
-            metaCol.addView(TextView(this).apply {
+            val titleRow = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            val dotColor = when {
+                isUninstalling -> "#F59E0B"
+                isLiveNode && !isPausedNode -> "#00E5FF"
+                isPausedNode -> "#F59E0B"
+                deployed -> "#10B981"
+                else -> "#334155"
+            }
+            titleRow.addView(View(this).apply {
+                background = android.graphics.drawable.GradientDrawable().apply {
+                    shape = android.graphics.drawable.GradientDrawable.OVAL
+                    setColor(Color.parseColor(dotColor))
+                }
+                layoutParams = LinearLayout.LayoutParams(dp(8), dp(8)).apply { marginEnd = dp(6) }
+            })
+            titleRow.addView(TextView(this).apply {
                 val tierTag = if (def.stabilityTier == "guaranteed") "GUARANTEED" else "EXPERIMENTAL"
                 text = "${cfg.customLabel.ifBlank { def.displayName }}  [$tierTag]"
                 setTextColor(ContextCompat.getColor(context, R.color.entropic_text_primary))
                 textSize = 14.5f
                 setTypeface(null, Typeface.BOLD)
             })
+            metaCol.addView(titleRow)
             metaCol.addView(TextView(this).apply {
                 val guiTag = if (deployed) cfg.guiTier.wireValue.uppercase() else if (def.supportsFatGui) "FAT+THIN" else "THIN"
                 val stackTag = "${def.initSystem} • ${def.pkgManager} • ${def.libc} • $guiTag"
-                text = if (deployed) {
-                    "Ready • ${cfg.deFlavor.displayLabel} • ${activePipe.displayLabel} • $stackTag"
-                } else {
-                    "Not installed • ~${def.estThinRamMb}MB RAM • $stackTag"
+                text = when {
+                    isUninstalling -> "Uninstalling ${def.displayName}… removing rootfs & runtime state"
+                    isLiveNode && !isPausedNode -> "Running • ${cfg.deFlavor.displayLabel} • ${activePipe.displayLabel} • $stackTag"
+                    isPausedNode -> "Suspended • ${cfg.deFlavor.displayLabel} • ${activePipe.displayLabel} • $stackTag"
+                    deployed -> "Ready • ${cfg.deFlavor.displayLabel} • ${activePipe.displayLabel} • $stackTag"
+                    else -> "Not installed • ~${def.estThinRamMb}MB RAM • $stackTag"
                 }
                 setTextColor(
                     ContextCompat.getColor(
                         context,
                         when {
+                            isUninstalling || isPausedNode -> R.color.entropic_amber
+                            isLiveNode -> R.color.entropic_cyan
                             deployed -> R.color.entropic_emerald
                             def.stabilityTier != "guaranteed" -> R.color.entropic_amber
                             else -> R.color.entropic_text_secondary
@@ -963,6 +1129,15 @@ class ConsoleActivity : AppCompatActivity() {
                 )
                 textSize = 11.5f
             })
+            if (isUninstalling) {
+                metaCol.addView(ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+                    isIndeterminate = true
+                    layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(6)).apply {
+                        topMargin = dp(6)
+                        bottomMargin = dp(4)
+                    }
+                })
+            }
             metaCol.addView(TextView(this).apply {
                 text = def.summary
                 setTextColor(ContextCompat.getColor(context, R.color.entropic_text_muted))
@@ -983,7 +1158,9 @@ class ConsoleActivity : AppCompatActivity() {
             card.addView(topRow)
 
             val buttons = mutableListOf<View>()
-            if (deployed) {
+            if (isUninstalling) {
+                buttons += makeActionButton("Uninstalling…", BtnTone.DANGER, enabled = false) {}
+            } else if (deployed) {
                 val primaryLabel = when {
                     !caps.canRunGui -> "Open Browser Mode"
                     cfg.launchMode == LaunchMode.HEADLESS_WEB -> "Open Browser Mode"
@@ -1138,6 +1315,7 @@ class ConsoleActivity : AppCompatActivity() {
     private fun startDeployment(def: DistroDefinition) {
         if (deployInProgress) return
         deployInProgress = true
+        DistroStateHub.markDeploying(this, def.id, true)
         prefs.updateGlobalSettings { it.copy(activeDistroId = def.id) }
         switchTab(NavTab.SHELL)
         shellAdapter.clear()
@@ -1156,6 +1334,7 @@ class ConsoleActivity : AppCompatActivity() {
                 }
             )
             deployInProgress = false
+            DistroStateHub.markDeploying(this@ConsoleActivity, def.id, false)
             tvShellStage.text = if (outcome.success) "Installed — ${def.displayName} is ready" else "Install stopped — see details below"
             refreshAllUi()
             if (outcome.success) {
@@ -1524,7 +1703,7 @@ class ConsoleActivity : AppCompatActivity() {
     }
 
     private fun confirmWipe(def: DistroDefinition) {
-        if (deployInProgress) return
+        if (deployInProgress || DistroStateHub.isUninstalling(def.id)) return
         if (EntropicContracts.isDistroLive(this, def.id)) {
             Toast.makeText(this, "Stop ${def.displayName} before uninstalling it.", Toast.LENGTH_LONG).show()
             return
@@ -1533,9 +1712,34 @@ class ConsoleActivity : AppCompatActivity() {
             .setTitle("Uninstall ${def.displayName}?")
             .setMessage("This removes ${def.displayName} from the app. Your photos, videos, and Downloads on the phone are not touched.")
             .setPositiveButton("Uninstall") { _, _ ->
+                // Immediately transition the card to Uninstalling... in-place with progress indicator
+                DistroStateHub.markUninstalling(this, def.id, true)
+                refreshAllUi()
                 lifecycleScope.launch {
-                    rootfsManager.wipeDistro(def) { line -> runOnUiThread { appendShellLine(line) } }
-                    refreshAllUi()
+                    val wiped = rootfsManager.wipeDistro(def) { line -> runOnUiThread { appendShellLine(line) } }
+                    val cardView = containerDistros.findViewWithTag<View>("distro_card:${def.id}")
+                    if (wiped && cardView != null && activeTab == NavTab.DISTROS) {
+                        poppingOutDistroIds += def.id
+                        cardView.animate()
+                            .alpha(0f)
+                            .scaleX(0.92f)
+                            .scaleY(0.80f)
+                            .setDuration(220L)
+                            .withEndAction {
+                                poppingOutDistroIds -= def.id
+                                DistroStateHub.markUninstalling(this@ConsoleActivity, def.id, false)
+                                Toast.makeText(this@ConsoleActivity, "Uninstalled ${def.displayName}.", Toast.LENGTH_SHORT).show()
+                                refreshAllUi()
+                            }
+                            .start()
+                    } else {
+                        poppingOutDistroIds -= def.id
+                        DistroStateHub.markUninstalling(this@ConsoleActivity, def.id, false)
+                        if (wiped) {
+                            Toast.makeText(this@ConsoleActivity, "Uninstalled ${def.displayName}.", Toast.LENGTH_SHORT).show()
+                        }
+                        refreshAllUi()
+                    }
                 }
             }
             .setNegativeButton("Cancel", null)
@@ -2147,71 +2351,80 @@ class ConsoleActivity : AppCompatActivity() {
             refreshAllUi()
         }
         if (activeDef.supportsFatGui) {
+            val runGuiTierAction: (com.entropic.linux.data.GuiTier) -> Unit = { targetTier ->
+                if (deployInProgress) {
+                    Toast.makeText(this, "Wait for the current operation to finish first.", Toast.LENGTH_SHORT).show()
+                } else {
+                    val elig = com.entropic.linux.runtime.GuiTierSelector.evaluate(caps, activeDef)
+                    if (targetTier == com.entropic.linux.data.GuiTier.FAT && !elig.fatClassAEligible) {
+                        Toast.makeText(this, elig.autoThinReason, Toast.LENGTH_LONG).show()
+                    } else if (activeCfg.isDeployed && EntropicContracts.isDistroFilesystemReady(this, activeDef.id)) {
+                        if (EntropicContracts.isDistroLive(this, activeDef.id)) {
+                            showVerboseSystemPopup(
+                                title = "Stop ${activeDef.displayName} First",
+                                message = "Stop ${activeDef.displayName} before applying ${targetTier.displayLabel} in-place.",
+                                actionTaken = "Other suspended distros can stay running; all files in /home/entropic remain untouched."
+                            )
+                        } else {
+                            deployInProgress = true
+                            switchTab(NavTab.SHELL)
+                            shellAdapter.clear()
+                            appendShellLine("[GUI] Applying ${targetTier.displayLabel} to ${activeDef.displayName} in-place...")
+                            lifecycleScope.launch {
+                                val outcome = rootfsManager.applyGuiTierInPlace(
+                                    distro = activeDef,
+                                    targetTier = targetTier,
+                                    onLog = { line -> runOnUiThread { appendShellLine(line) } },
+                                    onStageProgress = { cur, total, label ->
+                                        runOnUiThread {
+                                            pbDeployStage.max = total
+                                            pbDeployStage.progress = cur
+                                            tvShellStage.text = "GUI Skin $cur/$total — $label"
+                                        }
+                                    }
+                                )
+                                deployInProgress = false
+                                tvShellStage.text = outcome.summary
+                                Toast.makeText(this@ConsoleActivity, outcome.summary, Toast.LENGTH_LONG).show()
+                                if (!outcome.success) {
+                                    showVerboseSystemPopup(
+                                        title = "GUI Skin Switch Warning",
+                                        message = outcome.summary,
+                                        actionTaken = "Your existing rootfs and /home/entropic were preserved cleanly."
+                                    )
+                                }
+                                refreshAllUi()
+                            }
+                        }
+                    } else {
+                        prefs.updateDistroConfig(activeDef.id, activeDef.defaultDe) {
+                            it.copy(
+                                guiTier = targetTier,
+                                guiWmSafe = (targetTier == com.entropic.linux.data.GuiTier.THIN) || !elig.fatClassBEligible
+                            )
+                        }
+                        Toast.makeText(this, "GUI Skin set to ${targetTier.displayLabel} (will apply on deploy).", Toast.LENGTH_LONG).show()
+                        refreshAllUi()
+                    }
+                }
+            }
             vramBtns += makeActionButton(
                 if (activeCfg.guiTier == com.entropic.linux.data.GuiTier.FAT) "Switch to Thin GUI" else "Switch to Fat GUI",
                 BtnTone.OUTLINED
             ) {
-                if (deployInProgress) {
-                    Toast.makeText(this, "Wait for the current operation to finish first.", Toast.LENGTH_SHORT).show()
-                    return@makeActionButton
-                }
-                val elig = com.entropic.linux.runtime.GuiTierSelector.evaluate(caps, activeDef)
                 val nextTier = if (activeCfg.guiTier == com.entropic.linux.data.GuiTier.FAT) {
                     com.entropic.linux.data.GuiTier.THIN
                 } else {
                     com.entropic.linux.data.GuiTier.FAT
                 }
-                if (nextTier == com.entropic.linux.data.GuiTier.FAT && !elig.fatClassAEligible) {
-                    Toast.makeText(this, elig.autoThinReason, Toast.LENGTH_LONG).show()
-                    return@makeActionButton
-                }
-                if (activeCfg.isDeployed && EntropicContracts.isDistroFilesystemReady(this, activeDef.id)) {
-                    if (EntropicContracts.isDistroLive(this, activeDef.id)) {
-                        showVerboseSystemPopup(
-                            title = "Stop ${activeDef.displayName} First",
-                            message = "Stop ${activeDef.displayName} before applying ${nextTier.displayLabel} in-place.",
-                            actionTaken = "Other suspended distros can stay running; all files in /home/entropic remain untouched."
-                        )
-                        return@makeActionButton
-                    }
-                    deployInProgress = true
-                    switchTab(NavTab.SHELL)
-                    shellAdapter.clear()
-                    appendShellLine("[GUI] Switching ${activeDef.displayName} in-place to ${nextTier.displayLabel}...")
-                    lifecycleScope.launch {
-                        val outcome = rootfsManager.applyGuiTierInPlace(
-                            distro = activeDef,
-                            targetTier = nextTier,
-                            onLog = { line -> runOnUiThread { appendShellLine(line) } },
-                            onStageProgress = { cur, total, label ->
-                                runOnUiThread {
-                                    pbDeployStage.max = total
-                                    pbDeployStage.progress = cur
-                                    tvShellStage.text = "GUI Switch $cur/$total — $label"
-                                }
-                            }
-                        )
-                        deployInProgress = false
-                        tvShellStage.text = outcome.summary
-                        Toast.makeText(this@ConsoleActivity, outcome.summary, Toast.LENGTH_LONG).show()
-                        if (!outcome.success) {
-                            showVerboseSystemPopup(
-                                title = "GUI Skin Switch Warning",
-                                message = outcome.summary,
-                                actionTaken = "Your existing rootfs and /home/entropic were preserved cleanly."
-                            )
-                        }
-                        refreshAllUi()
-                    }
-                } else {
-                    prefs.updateDistroConfig(activeDef.id, activeDef.defaultDe) {
-                        it.copy(
-                            guiTier = nextTier,
-                            guiWmSafe = (nextTier == com.entropic.linux.data.GuiTier.THIN) || !elig.fatClassBEligible
-                        )
-                    }
-                    Toast.makeText(this, "GUI Skin set to ${nextTier.displayLabel} (will apply on deploy).", Toast.LENGTH_LONG).show()
-                    refreshAllUi()
+                runGuiTierAction(nextTier)
+            }
+            if (activeCfg.guiTier == com.entropic.linux.data.GuiTier.FAT &&
+                activeCfg.isDeployed &&
+                EntropicContracts.isDistroFilesystemReady(this, activeDef.id)
+            ) {
+                vramBtns += makeActionButton("Repair / Re-apply Fat GUI", BtnTone.TONAL) {
+                    runGuiTierAction(com.entropic.linux.data.GuiTier.FAT)
                 }
             }
         }
@@ -2721,7 +2934,12 @@ class ConsoleActivity : AppCompatActivity() {
             if (!targetDistroId.isNullOrBlank()) putExtra(EntropicContracts.EXTRA_DISTRO_ID, targetDistroId)
         })
         appendShellLine(if (isPaused) "[SYSTEM] Resuming Linux hydrant..." else "[SYSTEM] Suspending Linux hydrant (RAM preserved, 0% CPU)...")
-        window.decorView.postDelayed({ refreshAllUi() }, 350L)
+        lifecycleScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+            kotlinx.coroutines.delay(350L)
+            DistroStateHub.refreshNow(this@ConsoleActivity)
+            kotlinx.coroutines.delay(750L)
+            DistroStateHub.refreshNow(this@ConsoleActivity)
+        }
     }
 
     private fun sendGracefulShutdownFromConsole(targetDistroId: String? = null, stopAll: Boolean = false) {
@@ -2731,7 +2949,12 @@ class ConsoleActivity : AppCompatActivity() {
         })
         appendShellLine(if (stopAll) "[SYSTEM] Stopping all Linux hydrants safely..." else "[SYSTEM] Graceful shutdown initiated (syncing guest filesystem)...")
         Toast.makeText(this, if (stopAll) "Stopping all Linux nodes..." else "Shutting down Linux safely...", Toast.LENGTH_SHORT).show()
-        window.decorView.postDelayed({ refreshAllUi() }, 800L)
+        lifecycleScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+            kotlinx.coroutines.delay(450L)
+            DistroStateHub.refreshNow(this@ConsoleActivity)
+            kotlinx.coroutines.delay(1000L)
+            DistroStateHub.refreshNow(this@ConsoleActivity)
+        }
     }
 
     private fun addLiveSessionBar(container: LinearLayout) {
@@ -2874,6 +3097,9 @@ class ConsoleActivity : AppCompatActivity() {
             if (sealed != null) {
                 appendShellLine("[ADAPTER] Sealed Primary for ${def.displayName}: ${sealed.scorecard.percentage}% (${sealed.verifiedRenderer})")
             }
+            lifecycleScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+                DistroStateHub.refreshNow(this@ConsoleActivity)
+            }
             refreshAllUi()
         }
     }
@@ -2897,6 +3123,9 @@ class ConsoleActivity : AppCompatActivity() {
         ) { sealed ->
             if (sealed != null) {
                 appendShellLine("[ADAPTER] Sealed Advanced Primary for ${def.displayName}: ${sealed.scorecard.percentage}% (${sealed.verifiedRenderer})")
+            }
+            lifecycleScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+                DistroStateHub.refreshNow(this@ConsoleActivity)
             }
             refreshAllUi()
         }

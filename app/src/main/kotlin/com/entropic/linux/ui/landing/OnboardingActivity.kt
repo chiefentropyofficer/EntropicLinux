@@ -39,6 +39,7 @@ class OnboardingActivity : AppCompatActivity() {
     private lateinit var rootContainer: LinearLayout
     private lateinit var stepHost: LinearLayout
     private lateinit var tvStepPill: TextView
+    private lateinit var stepDotsRow: LinearLayout
 
     private var step: Int = 0 // 0=Mode, 1=DeepConfig, 2=Permissions, 3=Logs, 4=Hardware
     private var deepMode: Boolean = false
@@ -96,8 +97,14 @@ class OnboardingActivity : AppCompatActivity() {
             setTypeface(null, Typeface.BOLD)
             setTextColor(Color.parseColor("#CBD5E1"))
             background = pillBg("#111720", "#233042", 8)
-            setPadding(dp(12), dp(5), dp(12), dp(5))
+            setPadding(dp(10), dp(4), dp(10), dp(4))
         }
+        stepDotsRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, 0, dp(10), 0)
+        }
+        topBar.addView(stepDotsRow)
         topBar.addView(tvStepPill)
         rootContainer.addView(topBar)
 
@@ -165,8 +172,30 @@ class OnboardingActivity : AppCompatActivity() {
 
     private fun renderStep() {
         stepHost.removeAllViews()
-        val displayStep = when (step) { 0 -> "1 / 4"; 1 -> "1b / 4"; 2 -> "2 / 4"; 3 -> "3 / 4"; else -> "4 / 4" }
-        tvStepPill.text = "Step $displayStep"
+        val activeDot = when (step) { 0, 1 -> 0; 2 -> 1; 3 -> 2; else -> 3 }
+        stepDotsRow.removeAllViews()
+        for (i in 0 until 4) {
+            val dot = View(this).apply {
+                background = GradientDrawable().apply {
+                    shape = GradientDrawable.OVAL
+                    setColor(
+                        Color.parseColor(
+                            when {
+                                i < activeDot -> "#10B981"
+                                i == activeDot -> "#00E5FF"
+                                else -> "#233042"
+                            }
+                        )
+                    )
+                }
+                layoutParams = LinearLayout.LayoutParams(
+                    dp(if (i == activeDot) 9 else 7),
+                    dp(if (i == activeDot) 9 else 7)
+                ).apply { if (i < 3) marginEnd = dp(6) }
+            }
+            stepDotsRow.addView(dot)
+        }
+        tvStepPill.text = "${activeDot + 1}/4"
         when (step) {
             0 -> renderModeChoice()
             1 -> renderDeepConfig()
@@ -177,15 +206,14 @@ class OnboardingActivity : AppCompatActivity() {
     }
 
     private fun renderModeChoice() {
-        stepHost.addView(titleText("Configure Entropic Linux"))
-        stepHost.addView(subText("Choose a fast baremetal default or dial in your pointer, camera, and controls first."))
+        stepHost.addView(titleText("Setup"))
 
         addResponsiveCards(listOf(
             choiceCard(
-                badge = "RECOMMENDED",
+                badge = "DEFAULT",
                 badgeColor = "#10B981",
-                title = "Quick Setup",
-                detail = "Trackpad glide cursor, 4-finger bonk keyboard, native-Hz HWC direct scanout, and default /sdcard access.",
+                title = "Quick",
+                detail = "Trackpad • Direct HWC • /sdcard",
                 accentHex = "#00E5FF"
             ) {
                 deepMode = false
@@ -195,8 +223,8 @@ class OnboardingActivity : AppCompatActivity() {
             choiceCard(
                 badge = "CUSTOM",
                 badgeColor = "#38BDF8",
-                title = "Deep Setup",
-                detail = "Pick your pointer control style (Trackpad, Direct Touch, Direct Cursor, Single-Handed) and default webcam lens before starting.",
+                title = "Custom",
+                detail = "Pointer mode • Camera lens",
                 accentHex = "#233042"
             ) {
                 deepMode = true
@@ -208,8 +236,7 @@ class OnboardingActivity : AppCompatActivity() {
 
     private fun renderDeepConfig() {
         val s = InteractionStore.load(this)
-        stepHost.addView(titleText("Interface & Hardware"))
-        stepHost.addView(subText("Tune how you control Linux. Everything here can be changed live from the desktop HUD anytime."))
+        stepHost.addView(titleText("Controls"))
 
         val modeCard = cardBox()
         modeCard.addView(labelText("Pointer Control Style"))
@@ -258,33 +285,50 @@ class OnboardingActivity : AppCompatActivity() {
 
     private fun renderPermissionsStep() {
         val report = permissionGate.evaluate()
-        stepHost.addView(titleText("Phone Permissions"))
-        stepHost.addView(subText("Grant storage and background permissions once so Linux runs smoothly without Android killing it."))
+        stepHost.addView(titleText("Permissions"))
 
         val permCards = mutableListOf<View>()
         for (item in report.items) {
             val c = cardBox()
-            c.addView(TextView(this).apply {
-                text = (if (item.granted) "✓ " else "• ") + item.title
-                textSize = 14f
-                setTypeface(null, Typeface.BOLD)
-                setTextColor(Color.parseColor(if (item.granted) "#10B981" else "#F59E0B"))
+            val hdr = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            hdr.addView(View(this).apply {
+                background = GradientDrawable().apply {
+                    shape = GradientDrawable.OVAL
+                    setColor(Color.parseColor(if (item.granted) "#10B981" else if (item.required) "#F59E0B" else "#38BDF8"))
+                }
+                layoutParams = LinearLayout.LayoutParams(dp(8), dp(8)).apply { marginEnd = dp(8) }
             })
-            if (!item.granted) {
-                c.addView(TextView(this).apply {
-                    text = item.rationale
-                    textSize = 12f
-                    setTextColor(Color.parseColor("#94A3B8"))
-                    setPadding(0, dp(4), 0, dp(10))
+            hdr.addView(TextView(this).apply {
+                text = item.title
+                textSize = 13.5f
+                setTypeface(null, Typeface.BOLD)
+                setTextColor(Color.parseColor(if (item.granted) "#10B981" else "#F8FAFC"))
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            })
+            if (item.granted) {
+                hdr.addView(TextView(this).apply {
+                    text = "OK"
+                    textSize = 10.5f
+                    typeface = Typeface.MONOSPACE
+                    setTextColor(Color.parseColor("#10B981"))
                 })
-                val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+            }
+            c.addView(hdr)
+            if (!item.granted) {
+                val row = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    setPadding(0, dp(10), 0, 0)
+                }
                 row.addView(actionPill(item.actionLabel, true) {
                     if (item.id == PermissionGateId.NOTIFICATIONS && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                         notifLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
                     } else {
                         runCatching { startActivity(permissionGate.buildSettingsIntent(item.id)) }
                     }
-                }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(40)).apply { marginEnd = dp(8) })
+                }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(38)).apply { marginEnd = dp(8) })
                 if (item.supportsManualAck) {
                     row.addView(actionPill("Done", false) {
                         prefs.updateGlobalSettings { g ->
@@ -292,7 +336,7 @@ class OnboardingActivity : AppCompatActivity() {
                             else g.copy(childProcessGuardAck = true)
                         }
                         renderStep()
-                    }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(40)))
+                    }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(38)))
                 }
                 c.addView(row)
             }
@@ -302,21 +346,20 @@ class OnboardingActivity : AppCompatActivity() {
 
         stepHost.addView(navRow(
             "Back",
-            if (report.allRequiredGranted) "Continue" else "Continue Anyway",
+            if (report.allRequiredGranted) "Continue" else "Skip",
             onBack = { step = if (deepMode) 1 else 0; renderStep() },
             onNext = { step = 3; renderStep() }
         ))
     }
 
     private fun renderLogsStep() {
-        stepHost.addView(titleText("Save Diagnostic Logs?"))
-        stepHost.addView(subText("Do you want Entropic Linux to save session and system check logs to a folder on your device?"))
+        stepHost.addView(titleText("Logs"))
 
         stepHost.addView(choiceCard(
-            badge = "YES",
+            badge = "EXPORT",
             badgeColor = "#00E5FF",
-            title = "Yes — Choose a Logs Folder",
-            detail = "Opens your folder picker now so diagnostic and session logs are exported there automatically.",
+            title = "Save to Folder",
+            detail = "Export session logs to shared storage",
             accentHex = "#00E5FF"
         ) {
             runCatching { logFolderLauncher.launch(null) }
@@ -328,10 +371,10 @@ class OnboardingActivity : AppCompatActivity() {
         })
 
         stepHost.addView(choiceCard(
-            badge = "NO",
+            badge = "INTERNAL",
             badgeColor = "#94A3B8",
-            title = "No — Keep App Storage Clean",
-            detail = "Only keep a tiny rolling internal log for troubleshooting; nothing written to your shared folders.",
+            title = "App Storage Only",
+            detail = "Minimal rolling internal log",
             accentHex = "#334155"
         ) {
             prefs.updateGlobalSettings { it.copy(saveLogsEnabled = false, logFolderUri = "", logFolderPath = "") }
@@ -352,8 +395,7 @@ class OnboardingActivity : AppCompatActivity() {
         val summary = "${caps.manufacturer} ${caps.model} • ${String.format(Locale.US, "%.1f", caps.totalRamGb)}GB RAM • $gpuText"
         prefs.updateGlobalSettings { it.copy(hardwareBaselineSummary = summary) }
 
-        stepHost.addView(titleText("Hardware Inspection Complete"))
-        stepHost.addView(subText("Your phone profile is latched for future distro installs and graphics tuning."))
+        stepHost.addView(titleText("Ready"))
 
         val card = cardBox()
         fun addRow(k: String, v: String, accent: String = "#F1F5F9") {

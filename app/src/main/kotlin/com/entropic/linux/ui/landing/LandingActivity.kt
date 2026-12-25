@@ -33,14 +33,20 @@ import androidx.core.view.WindowInsetsCompat
 import androidx.lifecycle.lifecycleScope
 import com.entropic.linux.EntropicContracts
 import com.entropic.linux.conduit.ConduitAdapterStore
+import com.entropic.linux.conduit.ConduitCubeCompiler
 import com.entropic.linux.data.DistroCatalog
 import com.entropic.linux.data.DistroDefinition
 import com.entropic.linux.data.LaunchMode
 import com.entropic.linux.data.PrefsStore
 import com.entropic.linux.deploy.AliasManager
+import com.entropic.linux.runtime.AppUiSnapshot
+import com.entropic.linux.runtime.ContainerSupervisor
+import com.entropic.linux.runtime.DistroStateHub
 import com.entropic.linux.runtime.EntropicSessionService
 import com.entropic.linux.runtime.HardwareProbe
 import com.entropic.linux.runtime.InteractionStore
+import com.entropic.linux.runtime.PhantomProcessGate
+import com.entropic.linux.runtime.SynthProcGenerator
 import com.entropic.linux.runtime.setAdaptiveMenuTrigger
 import com.entropic.linux.ui.console.ConsoleActivity
 import com.entropic.linux.ui.console.DistroIconCustomizer
@@ -62,10 +68,16 @@ class LandingActivity : AppCompatActivity() {
     private lateinit var bodyHost: LinearLayout
     private lateinit var tvTelemetry: TextView
     private lateinit var sessionBarHost: LinearLayout
+    private lateinit var utilityBarHost: LinearLayout
+    private var latestSnapshot: AppUiSnapshot = AppUiSnapshot()
 
     private var receiverRegistered = false
     private val sessionReceiver = object : BroadcastReceiver() {
-        override fun onReceive(context: Context?, intent: Intent?) { renderLaunchpad() }
+        override fun onReceive(context: Context?, intent: Intent?) {
+            lifecycleScope.launch(Dispatchers.IO) {
+                DistroStateHub.refreshNow(this@LandingActivity)
+            }
+        }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -84,6 +96,13 @@ class LandingActivity : AppCompatActivity() {
 
         buildShell()
         handleIncomingShareIntent(intent)
+        DistroStateHub.observeLive(this, this, pollIntervalMs = 1500L) { snap ->
+            latestSnapshot = snap
+            renderLaunchpad()
+        }
+        lifecycleScope.launch(Dispatchers.IO) {
+            DistroStateHub.refreshNow(this@LandingActivity)
+        }
         renderLaunchpad()
         maybePromptFirstLaunchAdapterSetup()
     }
@@ -92,6 +111,9 @@ class LandingActivity : AppCompatActivity() {
         super.onNewIntent(intent)
         setIntent(intent)
         handleIncomingShareIntent(intent)
+        lifecycleScope.launch(Dispatchers.IO) {
+            DistroStateHub.refreshNow(this@LandingActivity)
+        }
         renderLaunchpad()
         maybePromptFirstLaunchAdapterSetup()
     }
@@ -194,13 +216,14 @@ class LandingActivity : AppCompatActivity() {
         }
     }
 
-    private fun isPhantomCapUnlocked(): Boolean = runCatching {
-        val v = Settings.Global.getString(contentResolver, "settings_enable_monitor_phantom_procs")
-        v != null && (v.equals("false", ignoreCase = true) || v == "0")
-    }.getOrDefault(false)
+    private fun isPhantomCapUnlocked(): Boolean =
+        PhantomProcessGate.isUnlocked(this, prefs)
 
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
+        lifecycleScope.launch(Dispatchers.IO) {
+            DistroStateHub.refreshNow(this@LandingActivity)
+        }
         renderLaunchpad()
         maybePromptFirstLaunchAdapterSetup()
     }
@@ -216,6 +239,9 @@ class LandingActivity : AppCompatActivity() {
                 )
                 receiverRegistered = true
             }
+        }
+        lifecycleScope.launch(Dispatchers.IO) {
+            DistroStateHub.refreshNow(this@LandingActivity)
         }
         renderLaunchpad()
         maybePromptFirstLaunchAdapterSetup()
@@ -306,6 +332,19 @@ class LandingActivity : AppCompatActivity() {
             addView(bodyHost)
         }
         rootLayout.addView(scroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+
+        // Pin utility navigation tabs OUTSIDE ScrollView so all 4 tabs are ALWAYS visible in Portrait & Landscape
+        rootLayout.addView(View(this).apply {
+            setBackgroundColor(Color.parseColor("#1E293B"))
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(1))
+        })
+        utilityBarHost = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Color.parseColor("#0B1018"))
+            setPadding(dp(12), dp(8), dp(12), dp(8))
+            addView(buildFlatUtilityBar())
+        }
+        rootLayout.addView(utilityBarHost, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
 
         ViewCompat.setOnApplyWindowInsetsListener(rootLayout) { v, insets ->
             val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout())
@@ -412,12 +451,8 @@ class LandingActivity : AppCompatActivity() {
         bodyHost.addView(
             distrosSection,
             LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                bottomMargin = dp(16)
+                bottomMargin = dp(8)
             }
-        )
-        bodyHost.addView(
-            buildFlatUtilityBar(),
-            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
         )
     }
 
@@ -447,6 +482,12 @@ class LandingActivity : AppCompatActivity() {
                 action = EntropicContracts.ACTION_SHUTDOWN_ALL
             })
             Toast.makeText(this, "Stopping all Linux nodes safely...", Toast.LENGTH_SHORT).show()
+            lifecycleScope.launch(Dispatchers.IO) {
+                kotlinx.coroutines.delay(450L)
+                DistroStateHub.refreshNow(this@LandingActivity)
+                kotlinx.coroutines.delay(1000L)
+                DistroStateHub.refreshNow(this@LandingActivity)
+            }
         })
         sessionBarHost.addView(bar)
     }
@@ -467,17 +508,29 @@ class LandingActivity : AppCompatActivity() {
             setTextColor(Color.parseColor("#55657A"))
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         })
-        headerRow.addView(TextView(this).apply {
-            text = "Tap: Open  •  Right-Click / Hold: Menu"
-            textSize = 10.5f
-            typeface = Typeface.MONOSPACE
-            setTextColor(Color.parseColor("#55657A"))
-        })
+        // Minimal visual indicator dots only — zero coaching text or hold tooltips
+        val legend = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        listOf("#00E5FF", "#F59E0B", "#10B981").forEachIndexed { idx, hex ->
+            legend.addView(View(this).apply {
+                background = GradientDrawable().apply {
+                    shape = GradientDrawable.OVAL
+                    setColor(Color.parseColor(hex))
+                }
+                layoutParams = LinearLayout.LayoutParams(dp(7), dp(7)).apply {
+                    if (idx < 2) marginEnd = dp(5)
+                }
+            })
+        }
+        headerRow.addView(legend)
         section.addView(headerRow)
 
         val installed = catalog.allDistros().filter { def ->
             val cfg = prefs.getDistroConfig(def.id, def.defaultDe)
-            cfg.isDeployed && EntropicContracts.isDistroFilesystemReady(this, def.id)
+            (cfg.isDeployed && EntropicContracts.isDistroFilesystemReady(this, def.id)) ||
+                DistroStateHub.isUninstalling(def.id)
         }
 
         if (installed.isEmpty()) {
@@ -607,9 +660,11 @@ class LandingActivity : AppCompatActivity() {
     private fun buildDistroTile(def: DistroDefinition, hydrant: LiveHydrantInfo?): LinearLayout {
         val cfg = prefs.getDistroConfig(def.id, def.defaultDe)
         val label = cfg.customLabel.ifBlank { def.displayName }
+        val isUninstalling = DistroStateHub.isUninstalling(def.id)
         val isPaused = hydrant?.phase == EntropicSessionService.PHASE_PAUSED
         val isRunning = hydrant != null && !isPaused
         val railColor = when {
+            isUninstalling -> "#F59E0B"
             isRunning -> "#00E5FF"
             isPaused -> "#F59E0B"
             else -> "#233042"
@@ -618,8 +673,9 @@ class LandingActivity : AppCompatActivity() {
         val outer = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             background = cardDrawable("#111720", railColor, 8)
-            setOnClickListener { handleDistroTileTap(def) }
-            setAdaptiveMenuTrigger { openDistroContextMenu(def, hydrant) }
+            if (isUninstalling) alpha = 0.65f
+            setOnClickListener { if (!isUninstalling) handleDistroTileTap(def) }
+            setAdaptiveMenuTrigger { if (!isUninstalling) openDistroContextMenu(def, hydrant) }
         }
 
         // 3dp solid matte status edge rail
@@ -658,6 +714,7 @@ class LandingActivity : AppCompatActivity() {
         })
         val savedAdapter = ConduitAdapterStore.loadPrimary(this, def.id)
         val metaText = when {
+            isUninstalling -> "UNINSTALLING…"
             hydrant != null && hydrant.pidCount > 0 ->
                 "${if (isRunning) "ACT" else "SUS"} ${hydrant.display} • ${hydrant.pidCount}p/${hydrant.rssMb}M"
             isRunning -> "ACTIVE ${hydrant?.display.orEmpty()}"
@@ -673,13 +730,22 @@ class LandingActivity : AppCompatActivity() {
             textSize = 10f
             typeface = Typeface.MONOSPACE
             setTextColor(Color.parseColor(when {
+                isUninstalling || isPaused -> "#F59E0B"
                 isRunning -> "#00E5FF"
-                isPaused -> "#F59E0B"
                 else -> "#8B9BB0"
             }))
             maxLines = 1
         })
         topRow.addView(titleCol)
+        topRow.addView(TextView(this).apply {
+            text = "⋮"
+            textSize = 16f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Color.parseColor("#8B9BB0"))
+            gravity = Gravity.CENTER
+            setPadding(dp(8), dp(2), dp(2), dp(2))
+            setOnClickListener { openDistroContextMenu(def, hydrant) }
+        })
         content.addView(topRow)
 
         val actions = LinearLayout(this).apply {
@@ -695,7 +761,7 @@ class LandingActivity : AppCompatActivity() {
                 putExtra(ConsoleActivity.EXTRA_RUN_FORENSICS_DISTRO, def.id)
             })
         })
-        if (hydrant != null) {
+        if (hydrant != null && !isUninstalling) {
             if (isRunning) {
                 actions.addView(miniBtn("Suspend", "#18212E", "#F59E0B") {
                     startService(Intent(this, EntropicSessionService::class.java).apply {
@@ -703,6 +769,10 @@ class LandingActivity : AppCompatActivity() {
                         putExtra(EntropicContracts.EXTRA_DISTRO_ID, def.id)
                         putExtra(EntropicSessionService.EXTRA_EXPLICIT_SUSPEND, true)
                     })
+                    lifecycleScope.launch(Dispatchers.IO) {
+                        kotlinx.coroutines.delay(400L)
+                        DistroStateHub.refreshNow(this@LandingActivity)
+                    }
                 })
             }
             actions.addView(miniBtn("Stop", "#2A1218", "#EF4444") {
@@ -711,6 +781,12 @@ class LandingActivity : AppCompatActivity() {
                     putExtra(EntropicContracts.EXTRA_DISTRO_ID, def.id)
                 })
                 Toast.makeText(this, "Stopping $label safely...", Toast.LENGTH_SHORT).show()
+                lifecycleScope.launch(Dispatchers.IO) {
+                    kotlinx.coroutines.delay(450L)
+                    DistroStateHub.refreshNow(this@LandingActivity)
+                    kotlinx.coroutines.delay(1000L)
+                    DistroStateHub.refreshNow(this@LandingActivity)
+                }
             })
         }
         content.addView(actions)
@@ -777,12 +853,38 @@ class LandingActivity : AppCompatActivity() {
         })
     }
 
-    private fun findInstalledDistrosNeedingAdapter(): List<DistroDefinition> =
-        catalog.allDistros().filter { def ->
+    private fun findInstalledDistrosNeedingAdapter(): List<DistroDefinition> {
+        if (latestSnapshot.hasMasterBlueprint) return emptyList()
+        val caps = hardwareProbe.probe()
+        val hwSig = ConduitAdapterStore.computeHardwareSignature(caps)
+        if (ConduitAdapterStore.hasValidBlueprint(this, hwSig)) return emptyList()
+        val installed = catalog.allDistros().filter { def ->
             val cfg = prefs.getDistroConfig(def.id, def.defaultDe)
-            cfg.isDeployed && EntropicContracts.isDistroFilesystemReady(this, def.id) &&
-                ConduitAdapterStore.needsBuild(this, def.id)
+            (cfg.isDeployed && EntropicContracts.isDistroFilesystemReady(this, def.id)) ||
+                DistroStateHub.isUninstalling(def.id)
         }
+        // If any installed distro already has a verified Primary, promote it to Master Blueprint silently
+        val existingPrimary = installed.firstNotNullOfOrNull { def ->
+            ConduitAdapterStore.loadPrimary(this, def.id)?.takeIf { it.scorecard.pixelGatePassed }
+        }
+        if (existingPrimary != null) {
+            ConduitAdapterStore.saveAsBlueprint(this, existingPrimary, hwSig)
+            if (!blueprintPromotionStarted) {
+                blueprintPromotionStarted = true
+                lifecycleScope.launch(Dispatchers.IO) {
+                    val compiler = ConduitCubeCompiler(
+                        this@LandingActivity,
+                        ContainerSupervisor(this@LandingActivity),
+                        SynthProcGenerator(this@LandingActivity)
+                    )
+                    compiler.cloneBlueprintToInstalledDistros(existingPrimary, catalog, prefs, caps, overwriteAdvanced = false)
+                    DistroStateHub.refreshNow(this@LandingActivity)
+                }
+            }
+            return emptyList()
+        }
+        return installed.filter { ConduitAdapterStore.needsBuild(this, it.id) }
+    }
 
     private fun buildAdapterSetupBanner(unbuilt: List<DistroDefinition>): LinearLayout {
         val primary = unbuilt.firstOrNull { it.id == prefs.getGlobalSettings().activeDistroId } ?: unbuilt.first()
@@ -966,5 +1068,7 @@ class LandingActivity : AppCompatActivity() {
     companion object {
         @Volatile
         private var firstLaunchAdapterPromptShown: Boolean = false
+        @Volatile
+        private var blueprintPromotionStarted: Boolean = false
     }
 }

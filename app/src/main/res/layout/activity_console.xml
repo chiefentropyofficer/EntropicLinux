@@ -176,6 +176,7 @@
             </LinearLayout>
 
             <View
+                android:id="@+id/navRailDivider"
                 android:layout_width="1dp"
                 android:layout_height="match_parent"
                 android:background="@color/entropic_border" />
@@ -614,4 +615,166 @@
                 android:textSize="11.5sp" />
         </LinearLayout>
     </FrameLayout>
+
+    <View
+        android:id="@+id/navBottomDivider"
+        android:layout_width="match_parent"
+        android:layout_height="1dp"
+        android:background="@color/entropic_border" />
+
+    <LinearLayout
+        android:id="@+id/navBottomBar"
+        android:layout_width="match_parent"
+        android:layout_height="56dp"
+        android:background="@color/entropic_surface"
+        android:gravity="center_vertical"
+        android:orientation="horizontal"
+        android:paddingHorizontal="4dp"
+        android:paddingVertical="4dp">
+
+        <LinearLayout
+            android:id="@+id/btnBottomPermissions"
+            android:layout_width="0dp"
+            android:layout_height="match_parent"
+            android:layout_weight="1"
+            android:background="?attr/selectableItemBackgroundBorderless"
+            android:clickable="true"
+            android:focusable="true"
+            android:gravity="center"
+            android:orientation="vertical">
+
+            <ImageView
+                android:id="@+id/ivBottomPermissions"
+                android:layout_width="20dp"
+                android:layout_height="20dp"
+                android:contentDescription="Setup"
+                android:src="@drawable/ic_nav_permissions" />
+
+            <TextView
+                android:id="@+id/tvBottomPermissions"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="2dp"
+                android:maxLines="1"
+                android:text="Setup"
+                android:textColor="@color/entropic_text_secondary"
+                android:textSize="10sp" />
+        </LinearLayout>
+
+        <LinearLayout
+            android:id="@+id/btnBottomDistros"
+            android:layout_width="0dp"
+            android:layout_height="match_parent"
+            android:layout_weight="1"
+            android:background="?attr/selectableItemBackgroundBorderless"
+            android:clickable="true"
+            android:focusable="true"
+            android:gravity="center"
+            android:orientation="vertical">
+
+            <ImageView
+                android:id="@+id/ivBottomDistros"
+                android:layout_width="20dp"
+                android:layout_height="20dp"
+                android:contentDescription="Systems"
+                android:src="@drawable/ic_nav_distros" />
+
+            <TextView
+                android:id="@+id/tvBottomDistros"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="2dp"
+                android:maxLines="1"
+                android:text="Systems"
+                android:textColor="@color/entropic_text_secondary"
+                android:textSize="10sp" />
+        </LinearLayout>
+
+        <LinearLayout
+            android:id="@+id/btnBottomShell"
+            android:layout_width="0dp"
+            android:layout_height="match_parent"
+            android:layout_weight="1"
+            android:background="?attr/selectableItemBackgroundBorderless"
+            android:clickable="true"
+            android:focusable="true"
+            android:gravity="center"
+            android:orientation="vertical">
+
+            <ImageView
+                android:id="@+id/ivBottomShell"
+                android:layout_width="20dp"
+                android:layout_height="20dp"
+                android:contentDescription="Shell"
+                android:src="@drawable/ic_nav_shell" />
+
+            <TextView
+                android:id="@+id/tvBottomShell"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="2dp"
+                android:maxLines="1"
+                android:text="Shell"
+                android:textColor="@color/entropic_text_secondary"
+                android:textSize="10sp" />
+        </LinearLayout>
+
+        <LinearLayout
+            android:id="@+id/btnBottomHardware"
+            android:layout_width="0dp"
+            android:layout_height="match_parent"
+            android:layout_weight="1"
+            android:background="?attr/selectableItemBackgroundBorderless"
+            android:clickable="true"
+            android:focusable="true"
+            android:gravity="center"
+            android:orientation="vertical">
+
+            <ImageView
+                android:id="@+id/ivBottomHardware"
+                android:layout_width="20dp"
+                android:layout_height="20dp"
+                android:contentDescription="Check"
+                android:src="@drawable/ic_nav_hardware" />
+
+            <TextView
+                android:id="@+id/tvBottomHardware"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="2dp"
+                android:maxLines="1"
+                android:text="Check"
+                android:textColor="@color/entropic_text_secondary"
+                android:textSize="10sp" />
+        </LinearLayout>
+
+        <LinearLayout
+            android:id="@+id/btnBottomSettings"
+            android:layout_width="0dp"
+            android:layout_height="match_parent"
+            android:layout_weight="1"
+            android:background="?attr/selectableItemBackgroundBorderless"
+            android:clickable="true"
+            android:focusable="true"
+            android:gravity="center"
+            android:orientation="vertical">
+
+            <ImageView
+                android:id="@+id/ivBottomSettings"
+                android:layout_width="20dp"
+                android:layout_height="20dp"
+                android:contentDescription="Settings"
+                android:src="@drawable/ic_nav_settings" />
+
+            <TextView
+                android:id="@+id/tvBottomSettings"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="2dp"
+                android:maxLines="1"
+                android:text="Settings"
+                android:textColor="@color/entropic_text_secondary"
+                android:textSize="10sp" />
+        </LinearLayout>
+    </LinearLayout>
 </LinearLayout>

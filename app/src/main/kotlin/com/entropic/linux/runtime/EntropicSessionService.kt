@@ -534,10 +534,8 @@ class EntropicSessionService : Service() {
         hosesAttachedDistroId = null
     }
 
-    private fun isPhantomProcessMonitorDisabled(): Boolean = runCatching {
-        val v = Settings.Global.getString(contentResolver, "settings_enable_monitor_phantom_procs")
-        v != null && (v.equals("false", ignoreCase = true) || v == "0")
-    }.getOrDefault(false)
+    private fun isPhantomProcessMonitorDisabled(): Boolean =
+        PhantomProcessGate.isUnlocked(this, prefs)
 
     private fun enforceResourceAdmissionGuardLocked(incomingDistroId: String) {
         val am = getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager

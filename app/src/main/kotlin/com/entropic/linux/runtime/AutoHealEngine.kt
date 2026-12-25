@@ -225,11 +225,13 @@ class AutoHealEngine(
                     if (cfg.displayWidth > 1280 || cfg.deFlavor != DesktopFlavor.LXQT) {
                         propose(HealActionId.OPTIMIZE_LIGHT_DESKTOP)
                     }
-                    guided += GuidedUserStep(
-                        "Android background limit active",
-                        "Open Developer Options and turn on 'Disable child process restrictions'.",
-                        PermissionGateId.PHANTOM_PROCESS_GUARD
-                    )
+                    if (!PhantomProcessGate.isUnlocked(context, prefs)) {
+                        guided += GuidedUserStep(
+                            "Android background limit active",
+                            "Open Developer Options and turn on 'Disable child process restrictions'.",
+                            PermissionGateId.PHANTOM_PROCESS_GUARD
+                        )
+                    }
                 }
                 FaultCode.X11_LIB_MISSING -> Unit
                 // Info / non-blocking notices
