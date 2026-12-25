@@ -127,7 +127,7 @@ if [ "${ENTROPIC_DISPLAY_DRIVER:-}" = "wayland_dmabuf" ] || [ "${ENTROPIC_DISPLA
         export GDK_BACKEND="wayland,x11"
         export QT_QPA_PLATFORM="wayland;xcb"
         export SDL_VIDEODRIVER="wayland,x11"
-        unset LIBGL_DRI3_DISABLE QT_XCB_GL_INTEGRATION __GLX_VENDOR_LIBRARY_NAME SDL_VIDEO_X11_FORCE_EGL
+        unset LIBGL_DRI3_DISABLE QT_XCB_GL_INTEGRATION
         if [ "${ENTROPIC_DISPLAY_DRIVER:-}" = "wayland_dmabuf" ]; then
             unset MESA_VK_WSI_DEBUG
         else
@@ -144,29 +144,21 @@ else
     if [ "${ENTROPIC_SAFE_GRAPHICS:-0}" != "1" ]; then
         unset LIBGL_ALWAYS_SOFTWARE QT_QUICK_BACKEND GDK_GL GSK_RENDERER
         export LIBGL_DRI3_DISABLE=1
-        export SDL_VIDEO_X11_FORCE_EGL=1
-        export MESA_VK_WSI_DEBUG="${MESA_VK_WSI_DEBUG:-sw}"
         if [ -f /tmp/entropic/egl_vendor.d/50_mesa.json ] && [ -f /usr/local/lib/libEGL_entropic.so ]; then
             export __EGL_VENDOR_LIBRARY_DIRS="/tmp/entropic/egl_vendor.d"
-            if [ -f /usr/local/lib/libGLX_entropic.so.0 ]; then
-                export __GLX_VENDOR_LIBRARY_NAME="entropic"
-                case ":${LD_LIBRARY_PATH:-}:" in
-                    *:/usr/local/lib:*) ;;
-                    *) export LD_LIBRARY_PATH="${LD_LIBRARY_PATH:+${LD_LIBRARY_PATH}:}/usr/local/lib" ;;
-                esac
-            fi
-        fi
-        if [ -f /tmp/entropic/vk_layers/VkLayer_entropic_vram.json ]; then
-            export VK_ADD_LAYER_PATH="/tmp/entropic/vk_layers"
         fi
         if [ -f /tmp/entropic/qt-gl.env ]; then
             . /tmp/entropic/qt-gl.env
-        else
+        elif [ -f /usr/lib/aarch64-linux-gnu/qt6/plugins/xcbglintegrations/libqxcb-egl-integration.so ] || \
+             [ -f /usr/lib/aarch64-linux-gnu/qt5/plugins/xcbglintegrations/libqxcb-egl-integration.so ] || \
+             [ -f /usr/lib/qt6/plugins/xcbglintegrations/libqxcb-egl-integration.so ]; then
             export QT_XCB_GL_INTEGRATION=xcb_egl
+        else
+            unset QT_XCB_GL_INTEGRATION
         fi
     else
-        unset LD_LIBRARY_PATH LIBGL_DRIVERS_PATH __EGL_VENDOR_LIBRARY_DIRS __GLX_VENDOR_LIBRARY_NAME VK_ICD_FILENAMES VK_DRIVER_FILES VK_ADD_LAYER_PATH
-        unset ENABLE_ENTROPIC_VRAM MESA_LOADER_DRIVER_OVERRIDE MESA_VK_WSI_DEBUG TU_DEBUG FD_DEV_FEATURES ZINK_DESCRIPTORS QT_XCB_GL_INTEGRATION SDL_VIDEO_X11_FORCE_EGL
+        unset LD_LIBRARY_PATH LIBGL_DRIVERS_PATH __EGL_VENDOR_LIBRARY_DIRS VK_ICD_FILENAMES VK_DRIVER_FILES VK_ADD_LAYER_PATH
+        unset ENABLE_ENTROPIC_VRAM MESA_LOADER_DRIVER_OVERRIDE TU_DEBUG FD_DEV_FEATURES ZINK_DESCRIPTORS QT_XCB_GL_INTEGRATION
         export LIBGL_ALWAYS_SOFTWARE=1
         export GALLIUM_DRIVER=llvmpipe
         export GSK_RENDERER=cairo
@@ -186,18 +178,12 @@ if [ "${ENTROPIC_VAAPI_ENABLE:-1}" = "1" ]; then
         fi
     done
 fi
-if [ "${ENTROPIC_VAAPI_ENABLE:-1}" = "1" ]; then
-    export ENTROPIC_CODEC_SOCKET=/tmp/entropic/termux-va.sock
-    export ENTROPIC_CODEC_CAPS=/tmp/entropic/codecs.json
-fi
 if [ "$_ent_has_va" = "1" ]; then
     export LIBVA_DRIVER_NAME=termuxva
     export TERMUX_VA_BRIDGE=1
     export TERMUX_VA_SOCKET=/tmp/entropic/termux-va.sock
-    export GST_VAAPI_ALL_DRIVERS=1
-    export GST_PLUGIN_FEATURE_RANK="vah264dec:MAX,vahevcdec:MAX,vavp9dec:MAX,vah264enc:MAX,vahevcenc:MAX,vaapidecodebin:MAX"
 else
-    unset LIBVA_DRIVER_NAME TERMUX_VA_BRIDGE GST_VAAPI_ALL_DRIVERS GST_PLUGIN_FEATURE_RANK
+    unset LIBVA_DRIVER_NAME TERMUX_VA_BRIDGE
 fi
 
 export SDL_AUDIODRIVER=alsa
@@ -214,9 +200,6 @@ if [ -f /usr/local/lib/libentropic_shm.so ]; then
 fi
 EHWEOF
 chmod 0644 /etc/profile.d/entropic-hw.sh 2>/dev/null || true
-if [ -f /etc/bash.bashrc ] && ! grep -qs '/etc/profile.d/entropic-hw.sh' /etc/bash.bashrc 2>/dev/null; then
-    printf '\n[ -f /etc/profile.d/entropic-hw.sh ] && . /etc/profile.d/entropic-hw.sh\n' >> /etc/bash.bashrc 2>/dev/null || true
-fi
 if [ -f /etc/profile.d/entropic-hw.sh ]; then
     . /etc/profile.d/entropic-hw.sh
     [ -n "$_ENV_GUI_TIER" ] && export ENTROPIC_GUI_TIER="$_ENV_GUI_TIER"
@@ -245,50 +228,23 @@ DISP_H=$(( (DISP_H / 8) * 8 ))
 export ENTROPIC_DISPLAY_WIDTH="$DISP_W"
 export ENTROPIC_DISPLAY_HEIGHT="$DISP_H"
 
-# Composite compiler + libc ABI signature so rolling-release glibc/musl/gcc upgrades invalidate stale .so/.bin caches
-entropic_cc_abi_sig() {
-    _cc="$1"
-    _cv="$("$_cc" --version 2>/dev/null | head -n1 | cksum | awk '{print $1}')"
-    _lv="$(ldd --version 2>&1 | head -n1 | cksum | awk '{print $1}')"
-    printf '%s-%s' "${_cv:-0}" "${_lv:-0}"
-}
-
-entropic_lock_acquire() {
-    _lpath="$1"
-    _lmax="${2:-100}"
-    _lw=0
-    while ! mkdir "$_lpath" 2>/dev/null; do
-        sleep 0.2
-        _lw=$((_lw + 1))
-        if [ "$_lw" -ge "$_lmax" ]; then
-            rmdir "$_lpath" 2>/dev/null || true
-            break
-        fi
-    done
-}
-
 # 0a. Per-hydrant native-libc build of libVkLayer_entropic_vram.so (exact glibc/musl ABI parity)
 VK_LAYER_SO="/usr/local/lib/libVkLayer_entropic_vram.so"
 VK_LAYER_SRC="/tmp/entropic/entropic-vk-vram-layer.c"
 VK_LAYER_VER="/usr/local/share/entropic-vk-vram.ver"
 if [ -f "$VK_LAYER_SRC" ]; then
     mkdir -p /usr/local/lib /usr/local/share /tmp/entropic/vk_layers 2>/dev/null || true
-    _CC=""
-    command -v gcc >/dev/null 2>&1 && _CC="gcc"
-    [ -z "$_CC" ] && command -v clang >/dev/null 2>&1 && _CC="clang"
-    [ -z "$_CC" ] && command -v cc >/dev/null 2>&1 && _CC="cc"
-    if [ -n "$_CC" ]; then
-        VK_LAYER_HASH="$(cksum "$VK_LAYER_SRC" | awk '{print $1"-"$2}')-$(entropic_cc_abi_sig "$_CC")"
-        if [ ! -f "$VK_LAYER_SO" ] || [ "$(cat "$VK_LAYER_VER" 2>/dev/null || true)" != "$VK_LAYER_HASH" ]; then
-            entropic_lock_acquire "/tmp/entropic/.vk-vram-build.lock" 100
-            if [ ! -f "$VK_LAYER_SO" ] || [ "$(cat "$VK_LAYER_VER" 2>/dev/null || true)" != "$VK_LAYER_HASH" ]; then
-                env -u LD_LIBRARY_PATH -u LD_PRELOAD "$_CC" -shared -fPIC -O2 "$VK_LAYER_SRC" -o "${VK_LAYER_SO}.tmp.$$" -ldl -lpthread 2>/dev/null \
-                    && mv -f "${VK_LAYER_SO}.tmp.$$" "$VK_LAYER_SO" \
-                    && chmod 0755 "$VK_LAYER_SO" \
-                    && printf '%s\n' "$VK_LAYER_HASH" > "$VK_LAYER_VER" \
-                    || rm -f "${VK_LAYER_SO}.tmp.$$"
-            fi
-            rmdir "/tmp/entropic/.vk-vram-build.lock" 2>/dev/null || true
+    VK_LAYER_HASH="$(cksum "$VK_LAYER_SRC" | awk '{print $1"-"$2}')"
+    if [ ! -f "$VK_LAYER_SO" ] || [ "$(cat "$VK_LAYER_VER" 2>/dev/null || true)" != "$VK_LAYER_HASH" ]; then
+        _CC=""
+        command -v gcc >/dev/null 2>&1 && _CC="gcc"
+        [ -z "$_CC" ] && command -v clang >/dev/null 2>&1 && _CC="clang"
+        [ -z "$_CC" ] && command -v cc >/dev/null 2>&1 && _CC="cc"
+        if [ -n "$_CC" ]; then
+            env -u LD_LIBRARY_PATH -u LD_PRELOAD "$_CC" -shared -fPIC -O2 "$VK_LAYER_SRC" -o "${VK_LAYER_SO}.tmp.$$" -ldl -lpthread 2>/dev/null \
+                && mv -f "${VK_LAYER_SO}.tmp.$$" "$VK_LAYER_SO" \
+                && printf '%s\n' "$VK_LAYER_HASH" > "$VK_LAYER_VER" \
+                || rm -f "${VK_LAYER_SO}.tmp.$$"
         fi
     fi
     if [ -f "$VK_LAYER_SO" ]; then
@@ -392,89 +348,41 @@ if [ "${ENTROPIC_DISPLAY_DRIVER:-}" = "wayland_dmabuf" ] || [ "${ENTROPIC_DISPLA
 
     if [ -n "$_WL_CC" ]; then
         mkdir -p /usr/local/bin /usr/local/lib /usr/local/share 2>/dev/null || true
-        _WL_ABI="$(entropic_cc_abi_sig "$_WL_CC")"
         if [ -f "$WL_COMP_SRC" ]; then
-            _WL_CH="$(cksum "$WL_COMP_SRC" | awk '{print $1"-"$2}')-${_WL_ABI}"
+            _WL_CH="$(cksum "$WL_COMP_SRC" | awk '{print $1"-"$2}')"
             if [ ! -x "$WL_COMP_BIN" ] || [ "$(cat "$WL_COMP_VER" 2>/dev/null || true)" != "$_WL_CH" ]; then
-                entropic_lock_acquire "/tmp/entropic/.wl-presentd-build.lock" 150
-                if [ ! -x "$WL_COMP_BIN" ] || [ "$(cat "$WL_COMP_VER" 2>/dev/null || true)" != "$_WL_CH" ]; then
-                    printf '[ENTROPIC:WAYLAND] Compiling entropic-wl-presentd (pure C11, zero external -dev deps)...\n'
-                    if env -u LD_LIBRARY_PATH -u LD_PRELOAD "$_WL_CC" -O2 -Wall -Wextra "$WL_COMP_SRC" \
-                        -o "${WL_COMP_BIN}.tmp.$$" -lm -lpthread >/tmp/entropic/wl-build.log 2>&1; then
-                        mv -f "${WL_COMP_BIN}.tmp.$$" "$WL_COMP_BIN"
-                        chmod 0755 "$WL_COMP_BIN"
-                        printf '%s\n' "$_WL_CH" > "$WL_COMP_VER"
-                    else
-                        printf '[ENTROPIC:WAYLAND:WARN] entropic-wl-presentd compile failed (see wl-build.log)\n'
-                        rm -f "${WL_COMP_BIN}.tmp.$$" 2>/dev/null || true
-                    fi
+                printf '[ENTROPIC:WAYLAND] Compiling entropic-wl-presentd (pure C11, zero external -dev deps)...\n'
+                if env -u LD_LIBRARY_PATH -u LD_PRELOAD "$_WL_CC" -O2 -Wall -Wextra "$WL_COMP_SRC" \
+                    -o "${WL_COMP_BIN}.tmp.$$" -lm -lpthread >/tmp/entropic/wl-build.log 2>&1; then
+                    mv -f "${WL_COMP_BIN}.tmp.$$" "$WL_COMP_BIN"
+                    chmod 0755 "$WL_COMP_BIN"
+                    printf '%s\n' "$_WL_CH" > "$WL_COMP_VER"
+                else
+                    printf '[ENTROPIC:WAYLAND:WARN] entropic-wl-presentd compile failed (see wl-build.log)\n'
+                    rm -f "${WL_COMP_BIN}.tmp.$$" 2>/dev/null || true
                 fi
-                rmdir "/tmp/entropic/.wl-presentd-build.lock" 2>/dev/null || true
             fi
         fi
         if [ -f /tmp/entropic/entropic-shm-shim.c ]; then
-            _WL_SHM_H="$(cksum /tmp/entropic/entropic-shm-shim.c | awk '{print $1"-"$2}')-${_WL_ABI}"
+            _WL_SHM_H="$(cksum /tmp/entropic/entropic-shm-shim.c | awk '{print $1"-"$2}')"
             if [ ! -f /usr/local/lib/libentropic_shm.so ] || [ "$(cat /usr/local/share/entropic-shm.ver 2>/dev/null || true)" != "$_WL_SHM_H" ]; then
-                entropic_lock_acquire "/tmp/entropic/.shm-build.lock" 100
-                if [ ! -f /usr/local/lib/libentropic_shm.so ] || [ "$(cat /usr/local/share/entropic-shm.ver 2>/dev/null || true)" != "$_WL_SHM_H" ]; then
-                    env -u LD_LIBRARY_PATH -u LD_PRELOAD "$_WL_CC" -O2 -shared -fPIC /tmp/entropic/entropic-shm-shim.c \
-                        -o /usr/local/lib/libentropic_shm.so.tmp.$$ -ldl -lpthread 2>/dev/null \
-                        && mv -f /usr/local/lib/libentropic_shm.so.tmp.$$ /usr/local/lib/libentropic_shm.so \
-                        && chmod 0755 /usr/local/lib/libentropic_shm.so \
-                        && printf '%s\n' "$_WL_SHM_H" > /usr/local/share/entropic-shm.ver \
-                        || rm -f /usr/local/lib/libentropic_shm.so.tmp.$$ 2>/dev/null || true
-                fi
-                rmdir "/tmp/entropic/.shm-build.lock" 2>/dev/null || true
+                env -u LD_LIBRARY_PATH -u LD_PRELOAD "$_WL_CC" -O2 -shared -fPIC /tmp/entropic/entropic-shm-shim.c \
+                    -o /usr/local/lib/libentropic_shm.so.tmp.$$ -ldl -lpthread 2>/dev/null \
+                    && mv -f /usr/local/lib/libentropic_shm.so.tmp.$$ /usr/local/lib/libentropic_shm.so \
+                    && printf '%s\n' "$_WL_SHM_H" > /usr/local/share/entropic-shm.ver \
+                    || rm -f /usr/local/lib/libentropic_shm.so.tmp.$$ 2>/dev/null || true
             fi
         fi
         if [ -f /tmp/entropic/entropic-v4l2-shim.c ]; then
-            _WL_V4L_H="$(cksum /tmp/entropic/entropic-v4l2-shim.c | awk '{print $1"-"$2}')-${_WL_ABI}"
+            _WL_V4L_H="$(cksum /tmp/entropic/entropic-v4l2-shim.c | awk '{print $1"-"$2}')"
             if [ ! -f /usr/local/lib/libentropic_v4l2.so ] || [ "$(cat /usr/local/share/entropic-v4l2.ver 2>/dev/null || true)" != "$_WL_V4L_H" ]; then
-                entropic_lock_acquire "/tmp/entropic/.v4l2-build.lock" 100
-                if [ ! -f /usr/local/lib/libentropic_v4l2.so ] || [ "$(cat /usr/local/share/entropic-v4l2.ver 2>/dev/null || true)" != "$_WL_V4L_H" ]; then
-                    env -u LD_LIBRARY_PATH -u LD_PRELOAD "$_WL_CC" -O2 -shared -fPIC /tmp/entropic/entropic-v4l2-shim.c \
-                        -o /usr/local/lib/libentropic_v4l2.so.tmp.$$ -ldl -lpthread 2>/dev/null \
-                        && mv -f /usr/local/lib/libentropic_v4l2.so.tmp.$$ /usr/local/lib/libentropic_v4l2.so \
-                        && chmod 0755 /usr/local/lib/libentropic_v4l2.so \
-                        && printf '%s\n' "$_WL_V4L_H" > /usr/local/share/entropic-v4l2.ver \
-                        || rm -f /usr/local/lib/libentropic_v4l2.so.tmp.$$ 2>/dev/null || true
-                fi
-                rmdir "/tmp/entropic/.v4l2-build.lock" 2>/dev/null || true
+                env -u LD_LIBRARY_PATH -u LD_PRELOAD "$_WL_CC" -O2 -shared -fPIC /tmp/entropic/entropic-v4l2-shim.c \
+                    -o /usr/local/lib/libentropic_v4l2.so.tmp.$$ -ldl -lpthread 2>/dev/null \
+                    && mv -f /usr/local/lib/libentropic_v4l2.so.tmp.$$ /usr/local/lib/libentropic_v4l2.so \
+                    && printf '%s\n' "$_WL_V4L_H" > /usr/local/share/entropic-v4l2.ver \
+                    || rm -f /usr/local/lib/libentropic_v4l2.so.tmp.$$ 2>/dev/null || true
             fi
         fi
-        if [ -f /tmp/entropic/entropic-codec.c ]; then
-            _WL_CODEC_H="$(cksum /tmp/entropic/entropic-codec.c | awk '{print $1"-"$2}')-${_WL_ABI}"
-            if [ ! -x /usr/local/bin/entropic-codec ] || [ "$(cat /usr/local/share/entropic-codec.ver 2>/dev/null || true)" != "$_WL_CODEC_H" ]; then
-                entropic_lock_acquire "/tmp/entropic/.codec-build.lock" 100
-                if [ ! -x /usr/local/bin/entropic-codec ] || [ "$(cat /usr/local/share/entropic-codec.ver 2>/dev/null || true)" != "$_WL_CODEC_H" ]; then
-                    mkdir -p /usr/local/bin /usr/local/share
-                    env -u LD_LIBRARY_PATH -u LD_PRELOAD "$_WL_CC" -O2 /tmp/entropic/entropic-codec.c \
-                        -o /usr/local/bin/entropic-codec.tmp.$$ 2>/dev/null \
-                        && mv -f /usr/local/bin/entropic-codec.tmp.$$ /usr/local/bin/entropic-codec \
-                        && chmod 0755 /usr/local/bin/entropic-codec \
-                        && printf '%s\n' "$_WL_CODEC_H" > /usr/local/share/entropic-codec.ver \
-                        || rm -f /usr/local/bin/entropic-codec.tmp.$$ 2>/dev/null || true
-                fi
-                rmdir "/tmp/entropic/.codec-build.lock" 2>/dev/null || true
-            fi
-        fi
-        if [ -f /tmp/entropic/entropic-codec-shim.c ]; then
-            _WL_CSHIM_H="$(cksum /tmp/entropic/entropic-codec-shim.c | awk '{print $1"-"$2}')-${_WL_ABI}"
-            if [ ! -f /usr/local/lib/libentropic_codec.so ] || [ "$(cat /usr/local/share/entropic-codec-shim.ver 2>/dev/null || true)" != "$_WL_CSHIM_H" ]; then
-                entropic_lock_acquire "/tmp/entropic/.codec-shim-build.lock" 100
-                if [ ! -f /usr/local/lib/libentropic_codec.so ] || [ "$(cat /usr/local/share/entropic-codec-shim.ver 2>/dev/null || true)" != "$_WL_CSHIM_H" ]; then
-                    mkdir -p /usr/local/lib /usr/local/share
-                    env -u LD_LIBRARY_PATH -u LD_PRELOAD "$_WL_CC" -O2 -shared -fPIC /tmp/entropic/entropic-codec-shim.c \
-                        -o /usr/local/lib/libentropic_codec.so.tmp.$$ -ldl -pthread 2>/dev/null \
-                        && mv -f /usr/local/lib/libentropic_codec.so.tmp.$$ /usr/local/lib/libentropic_codec.so \
-                        && chmod 0755 /usr/local/lib/libentropic_codec.so \
-                        && printf '%s\n' "$_WL_CSHIM_H" > /usr/local/share/entropic-codec-shim.ver \
-                        || rm -f /usr/local/lib/libentropic_codec.so.tmp.$$ 2>/dev/null || true
-                fi
-                rmdir "/tmp/entropic/.codec-shim-build.lock" 2>/dev/null || true
-            fi
-        fi
-        [ -f /usr/local/lib/libentropic_codec.so ] && export ENTROPIC_CODEC_SHIM=/usr/local/lib/libentropic_codec.so
     fi
 
     if [ ! -x "$WL_COMP_BIN" ]; then
@@ -575,19 +483,9 @@ fi
 PRESENTD_BIN="/usr/local/bin/entropic-presentd"
 PRESENTD_SRC="/tmp/entropic/entropic-presentd.c"
 PRESENTD_VER="/usr/local/share/entropic-presentd.ver"
-GUEST_CC=""
-if command -v gcc >/dev/null 2>&1; then
-    GUEST_CC="gcc"
-elif command -v clang >/dev/null 2>&1; then
-    GUEST_CC="clang"
-elif command -v cc >/dev/null 2>&1; then
-    GUEST_CC="cc"
-fi
-GUEST_ABI_SIG=""
-[ -n "$GUEST_CC" ] && GUEST_ABI_SIG="$(entropic_cc_abi_sig "$GUEST_CC")"
 SRC_HASH=""
 if [ -f "$PRESENTD_SRC" ]; then
-    SRC_HASH="$(cksum "$PRESENTD_SRC" | awk '{print $1"-"$2}')${GUEST_ABI_SIG:+-${GUEST_ABI_SIG}}"
+    SRC_HASH="$(cksum "$PRESENTD_SRC" | awk '{print $1"-"$2}')"
 fi
 NEED_BUILD=0
 if ! command -v Xvfb >/dev/null 2>&1 || [ ! -x "$PRESENTD_BIN" ]; then
@@ -596,6 +494,15 @@ elif [ -n "$SRC_HASH" ] && [ "$(cat "$PRESENTD_VER" 2>/dev/null || true)" != "$S
     NEED_BUILD=1
 elif [ "$("$PRESENTD_BIN" --version 2>/dev/null || true)" != "entropic-presentd-v2" ]; then
     NEED_BUILD=1
+fi
+
+GUEST_CC=""
+if command -v gcc >/dev/null 2>&1; then
+    GUEST_CC="gcc"
+elif command -v clang >/dev/null 2>&1; then
+    GUEST_CC="clang"
+elif command -v cc >/dev/null 2>&1; then
+    GUEST_CC="cc"
 fi
 
 X11_DEV_OK=0
@@ -665,13 +572,17 @@ if [ "$NEED_BUILD" = "1" ]; then
         elif command -v cc >/dev/null 2>&1; then GUEST_CC="cc"
         fi
     fi
-    if [ -n "$GUEST_CC" ] && [ -z "$GUEST_ABI_SIG" ]; then
-        GUEST_ABI_SIG="$(entropic_cc_abi_sig "$GUEST_CC")"
-        [ -f "$PRESENTD_SRC" ] && SRC_HASH="$(cksum "$PRESENTD_SRC" | awk '{print $1"-"$2}')-${GUEST_ABI_SIG}"
-    fi
     if [ -f "$PRESENTD_SRC" ] && [ -n "$GUEST_CC" ]; then
         BUILD_LOCK="/tmp/entropic/.presentd-build.lock"
-        entropic_lock_acquire "$BUILD_LOCK" 150
+        LOCK_WAIT=0
+        while ! mkdir "$BUILD_LOCK" 2>/dev/null; do
+            sleep 0.2
+            LOCK_WAIT=$((LOCK_WAIT + 1))
+            if [ "$LOCK_WAIT" -ge 150 ]; then
+                rmdir "$BUILD_LOCK" 2>/dev/null || true
+                break
+            fi
+        done
         if [ ! -x "$PRESENTD_BIN" ] || [ "$(cat "$PRESENTD_VER" 2>/dev/null || true)" != "$SRC_HASH" ] || [ "$("$PRESENTD_BIN" --version 2>/dev/null || true)" != "entropic-presentd-v2" ]; then
             TMP_OUT="${PRESENTD_BIN}.tmp.$$"
             env -u LD_LIBRARY_PATH -u LD_PRELOAD "$GUEST_CC" -O2 -Wall -Wextra "$PRESENTD_SRC" -o "$TMP_OUT" \
@@ -694,11 +605,14 @@ SHM_SO="/usr/local/lib/libentropic_shm.so"
 SHM_SRC="/tmp/entropic/entropic-shm-shim.c"
 SHM_VER="/usr/local/share/entropic-shm.ver"
 if [ -f "$SHM_SRC" ] && [ -n "$GUEST_CC" ]; then
-    [ -z "$GUEST_ABI_SIG" ] && GUEST_ABI_SIG="$(entropic_cc_abi_sig "$GUEST_CC")"
-    SHM_HASH="$(cksum "$SHM_SRC" | awk '{print $1"-"$2}')-${GUEST_ABI_SIG}"
+    SHM_HASH="$(cksum "$SHM_SRC" | awk '{print $1"-"$2}')"
     if [ ! -f "$SHM_SO" ] || [ "$(cat "$SHM_VER" 2>/dev/null || true)" != "$SHM_HASH" ]; then
         SLOCK="/tmp/entropic/.shm-build.lock"
-        entropic_lock_acquire "$SLOCK" 100
+        SW=0
+        while ! mkdir "$SLOCK" 2>/dev/null; do
+            sleep 0.2; SW=$((SW + 1))
+            [ "$SW" -ge 100 ] && { rmdir "$SLOCK" 2>/dev/null || true; break; }
+        done
         if [ ! -f "$SHM_SO" ] || [ "$(cat "$SHM_VER" 2>/dev/null || true)" != "$SHM_HASH" ]; then
             mkdir -p /usr/local/lib /usr/local/share
             if env -u LD_LIBRARY_PATH -u LD_PRELOAD "$GUEST_CC" -O2 -shared -fPIC -Wall -Wextra "$SHM_SRC" -o "${SHM_SO}.tmp.$$" -ldl -lpthread 2>/tmp/entropic/shm-build.log; then
@@ -721,11 +635,14 @@ V4L2_SO="/usr/local/lib/libentropic_v4l2.so"
 V4L2_SRC="/tmp/entropic/entropic-v4l2-shim.c"
 V4L2_VER="/usr/local/share/entropic-v4l2.ver"
 if [ -f "$V4L2_SRC" ] && [ -n "$GUEST_CC" ]; then
-    [ -z "$GUEST_ABI_SIG" ] && GUEST_ABI_SIG="$(entropic_cc_abi_sig "$GUEST_CC")"
-    V4L2_HASH="$(cksum "$V4L2_SRC" | awk '{print $1"-"$2}')-${GUEST_ABI_SIG}"
+    V4L2_HASH="$(cksum "$V4L2_SRC" | awk '{print $1"-"$2}')"
     if [ ! -f "$V4L2_SO" ] || [ "$(cat "$V4L2_VER" 2>/dev/null || true)" != "$V4L2_HASH" ]; then
         VLOCK="/tmp/entropic/.v4l2-build.lock"
-        entropic_lock_acquire "$VLOCK" 100
+        VW=0
+        while ! mkdir "$VLOCK" 2>/dev/null; do
+            sleep 0.2; VW=$((VW + 1))
+            [ "$VW" -ge 100 ] && { rmdir "$VLOCK" 2>/dev/null || true; break; }
+        done
         if [ ! -f "$V4L2_SO" ] || [ "$(cat "$V4L2_VER" 2>/dev/null || true)" != "$V4L2_HASH" ]; then
             mkdir -p /usr/local/lib /usr/local/share
             if env -u LD_LIBRARY_PATH -u LD_PRELOAD "$GUEST_CC" -O2 -shared -fPIC -Wall -Wextra "$V4L2_SRC" -o "${V4L2_SO}.tmp.$$" -ldl -lpthread 2>/tmp/entropic/v4l2-build.log; then
@@ -749,11 +666,14 @@ EGL_PRESENT_SO="/usr/local/lib/libEGL_entropic.so"
 EGL_PRESENT_SRC="/tmp/entropic/entropic-egl-present.c"
 EGL_PRESENT_VER="/usr/local/share/entropic-egl-present.ver"
 if [ -f "$EGL_PRESENT_SRC" ] && [ -n "$GUEST_CC" ]; then
-    [ -z "$GUEST_ABI_SIG" ] && GUEST_ABI_SIG="$(entropic_cc_abi_sig "$GUEST_CC")"
-    EGL_HASH="$(cksum "$EGL_PRESENT_SRC" | awk '{print $1"-"$2}')-${GUEST_ABI_SIG}"
+    EGL_HASH="$(cksum "$EGL_PRESENT_SRC" | awk '{print $1"-"$2}')"
     if [ ! -f "$EGL_PRESENT_SO" ] || [ "$(cat "$EGL_PRESENT_VER" 2>/dev/null || true)" != "$EGL_HASH" ]; then
         ELOCK="/tmp/entropic/.egl-present-build.lock"
-        entropic_lock_acquire "$ELOCK" 100
+        EW=0
+        while ! mkdir "$ELOCK" 2>/dev/null; do
+            sleep 0.2; EW=$((EW + 1))
+            [ "$EW" -ge 100 ] && { rmdir "$ELOCK" 2>/dev/null || true; break; }
+        done
         if [ ! -f "$EGL_PRESENT_SO" ] || [ "$(cat "$EGL_PRESENT_VER" 2>/dev/null || true)" != "$EGL_HASH" ]; then
             mkdir -p /usr/local/lib /usr/local/share
             if env -u LD_LIBRARY_PATH -u LD_PRELOAD "$GUEST_CC" -O2 -shared -fPIC -Wall -Wextra "$EGL_PRESENT_SRC" -o "${EGL_PRESENT_SO}.tmp.$$" -ldl -lpthread 2>/tmp/entropic/egl-present-build.log; then
@@ -788,214 +708,6 @@ EGLVEOF
         printf '[ENTROPIC:EGL] Activated libglvnd X11 present proxy (%s)\n' "$EGL_PRESENT_SO"
     fi
 fi
-
-# 1d. Compile libglvnd GLX-to-EGL Hardware Bridge (/usr/local/lib/libGLX_entropic.so.0)
-# App-agnostic hardware OpenGL 4.6 Core/Compat for Blender, FreeCAD, Godot, GLFW, GLUT, SDL2, Wine over DRI3=0 Xvfb
-GLX_BRIDGE_SO="/usr/local/lib/libGLX_entropic.so.0"
-GLX_BRIDGE_SRC="/tmp/entropic/entropic-glx-bridge.c"
-GLX_BRIDGE_VER="/usr/local/share/entropic-glx-bridge.ver"
-if [ -f "$GLX_BRIDGE_SRC" ] && [ -n "$GUEST_CC" ]; then
-    [ -z "$GUEST_ABI_SIG" ] && GUEST_ABI_SIG="$(entropic_cc_abi_sig "$GUEST_CC")"
-    GLX_HASH="$(cksum "$GLX_BRIDGE_SRC" | awk '{print $1"-"$2}')-${GUEST_ABI_SIG}"
-    if [ ! -f "$GLX_BRIDGE_SO" ] || [ "$(cat "$GLX_BRIDGE_VER" 2>/dev/null || true)" != "$GLX_HASH" ]; then
-        GLOCK="/tmp/entropic/.glx-bridge-build.lock"
-        entropic_lock_acquire "$GLOCK" 100
-        if [ ! -f "$GLX_BRIDGE_SO" ] || [ "$(cat "$GLX_BRIDGE_VER" 2>/dev/null || true)" != "$GLX_HASH" ]; then
-            mkdir -p /usr/local/lib /usr/local/share
-            if env -u LD_LIBRARY_PATH -u LD_PRELOAD "$GUEST_CC" -O2 -shared -fPIC -Wall -Wextra "$GLX_BRIDGE_SRC" -o "${GLX_BRIDGE_SO}.tmp.$$" -ldl -lpthread 2>/tmp/entropic/glx-bridge-build.log; then
-                mv -f "${GLX_BRIDGE_SO}.tmp.$$" "$GLX_BRIDGE_SO"
-                chmod 0755 "$GLX_BRIDGE_SO"
-                printf '%s\n' "$GLX_HASH" > "$GLX_BRIDGE_VER"
-                printf '[ENTROPIC:GLX] Compiled %s cleanly (hash=%s)\n' "$GLX_BRIDGE_SO" "$GLX_HASH"
-            else
-                rm -f "${GLX_BRIDGE_SO}.tmp.$$" 2>/dev/null || true
-                printf '[ENTROPIC:GLX:WARN] GLX bridge compile warning (desktop continues):\n'
-                cat /tmp/entropic/glx-bridge-build.log 2>/dev/null | head -n 12 || true
-            fi
-        fi
-        rmdir "$GLOCK" 2>/dev/null || true
-    fi
-fi
-if [ "${ENTROPIC_SAFE_GRAPHICS:-0}" != "1" ] && [ -f "$GLX_BRIDGE_SO" ] && [ -f "$EGL_PRESENT_SO" ] && [ -f /tmp/entropic/egl_vendor.d/50_mesa.json ]; then
-    export __GLX_VENDOR_LIBRARY_NAME="entropic"
-    case ":${LD_LIBRARY_PATH:-}:" in
-        *:/usr/local/lib:*) ;;
-        *) export LD_LIBRARY_PATH="${LD_LIBRARY_PATH:+${LD_LIBRARY_PATH}:}/usr/local/lib" ;;
-    esac
-    printf '[ENTROPIC:GLX] Activated libglvnd GLX-to-EGL hardware bridge (%s)\n' "$GLX_BRIDGE_SO"
-fi
-
-# Auto-compile Universal Android Hardware Codec CLI (/usr/local/bin/entropic-codec)
-CODEC_CLI_SRC="/tmp/entropic/entropic-codec.c"
-CODEC_CLI_BIN="/usr/local/bin/entropic-codec"
-CODEC_CLI_VER="/usr/local/share/entropic-codec.ver"
-if [ -f "$CODEC_CLI_SRC" ]; then
-    CODEC_CC=""
-    for _cc in gcc clang cc; do
-        if command -v "$_cc" >/dev/null 2>&1; then CODEC_CC="$_cc"; break; fi
-    done
-    if [ -n "$CODEC_CC" ]; then
-        CODEC_HASH="$(cksum "$CODEC_CLI_SRC" | awk '{print $1"-"$2}')-$(entropic_cc_abi_sig "$CODEC_CC")"
-        if [ ! -x "$CODEC_CLI_BIN" ] || [ "$(cat "$CODEC_CLI_VER" 2>/dev/null || true)" != "$CODEC_HASH" ]; then
-            CLOCK="/tmp/entropic/.codec-build.lock"
-            entropic_lock_acquire "$CLOCK" 100
-            if [ ! -x "$CODEC_CLI_BIN" ] || [ "$(cat "$CODEC_CLI_VER" 2>/dev/null || true)" != "$CODEC_HASH" ]; then
-                mkdir -p /usr/local/bin /usr/local/share
-                if env -u LD_LIBRARY_PATH -u LD_PRELOAD "$CODEC_CC" -O2 -Wall -Wextra "$CODEC_CLI_SRC" -o "${CODEC_CLI_BIN}.tmp.$$" 2>/tmp/entropic/codec-build.log; then
-                    mv -f "${CODEC_CLI_BIN}.tmp.$$" "$CODEC_CLI_BIN"
-                    chmod 0755 "$CODEC_CLI_BIN"
-                    printf '%s\n' "$CODEC_HASH" > "$CODEC_CLI_VER"
-                    printf '[ENTROPIC:CODEC] Compiled %s cleanly (hash=%s)\n' "$CODEC_CLI_BIN" "$CODEC_HASH"
-                else
-                    rm -f "${CODEC_CLI_BIN}.tmp.$$" 2>/dev/null || true
-                fi
-            fi
-            rmdir "$CLOCK" 2>/dev/null || true
-        fi
-    fi
-fi
-
-# Auto-compile App-Agnostic libavcodec VA-API interposer (/usr/local/lib/libentropic_codec.so)
-CODEC_SHIM_SRC="/tmp/entropic/entropic-codec-shim.c"
-CODEC_SHIM_SO="/usr/local/lib/libentropic_codec.so"
-CODEC_SHIM_VER="/usr/local/share/entropic-codec-shim.ver"
-if [ -f "$CODEC_SHIM_SRC" ]; then
-    CODEC_SCC=""
-    for _cc in gcc clang cc; do
-        if command -v "$_cc" >/dev/null 2>&1; then CODEC_SCC="$_cc"; break; fi
-    done
-    if [ -n "$CODEC_SCC" ]; then
-        CODEC_SHASH="$(cksum "$CODEC_SHIM_SRC" | awk '{print $1"-"$2}')-$(entropic_cc_abi_sig "$CODEC_SCC")"
-        if [ ! -f "$CODEC_SHIM_SO" ] || [ "$(cat "$CODEC_SHIM_VER" 2>/dev/null || true)" != "$CODEC_SHASH" ]; then
-            CSLOCK="/tmp/entropic/.codec-shim-build.lock"
-            entropic_lock_acquire "$CSLOCK" 100
-            if [ ! -f "$CODEC_SHIM_SO" ] || [ "$(cat "$CODEC_SHIM_VER" 2>/dev/null || true)" != "$CODEC_SHASH" ]; then
-                mkdir -p /usr/local/lib /usr/local/share
-                if env -u LD_LIBRARY_PATH -u LD_PRELOAD "$CODEC_SCC" -O2 -Wall -Wextra -shared -fPIC "$CODEC_SHIM_SRC" -o "${CODEC_SHIM_SO}.tmp.$$" -ldl -pthread 2>/tmp/entropic/codec-shim-build.log; then
-                    mv -f "${CODEC_SHIM_SO}.tmp.$$" "$CODEC_SHIM_SO"
-                    chmod 0755 "$CODEC_SHIM_SO"
-                    printf '%s\n' "$CODEC_SHASH" > "$CODEC_SHIM_VER"
-                    printf '[ENTROPIC:CODEC] Compiled %s cleanly (hash=%s)\n' "$CODEC_SHIM_SO" "$CODEC_SHASH"
-                else
-                    rm -f "${CODEC_SHIM_SO}.tmp.$$" 2>/dev/null || true
-                fi
-            fi
-            rmdir "$CSLOCK" 2>/dev/null || true
-        fi
-    fi
-fi
-if [ -f "$CODEC_SHIM_SO" ]; then
-    export ENTROPIC_CODEC_SHIM="$CODEC_SHIM_SO"
-    mkdir -p /usr/local/bin 2>/dev/null || true
-    cat << 'ECRUNEOF' > /usr/local/bin/entropic-codec-run 2>/dev/null || true
-#!/bin/sh
-if [ $# -eq 0 ]; then
-    printf 'Usage: entropic-codec-run <app> [args...]\n' >&2
-    exit 2
-fi
-_cs="/usr/local/lib/libentropic_codec.so"
-if [ "${ENTROPIC_CODEC_AUTO:-1}" != "0" ] && [ -f "$_cs" ]; then
-    case ":${LD_PRELOAD:-}:" in
-        *:"$_cs":*) ;;
-        *) LD_PRELOAD="${_cs}${LD_PRELOAD:+:${LD_PRELOAD}}" ; export LD_PRELOAD ;;
-    esac
-fi
-exec "$@"
-ECRUNEOF
-    chmod 0755 /usr/local/bin/entropic-codec-run 2>/dev/null || true
-fi
-
-# Install transparent POSIX sh wrapper at /usr/local/bin/ffmpeg (preserving real /usr/bin/ffmpeg)
-if [ -x /usr/bin/ffmpeg ]; then
-    if [ ! -e /usr/local/bin/ffmpeg ] || grep -qs '^# ENTROPIC_FFMPEG_WRAPPER$' /usr/local/bin/ffmpeg 2>/dev/null; then
-        mkdir -p /usr/local/bin 2>/dev/null || true
-        cat << 'EFFMPEGEOF' > /usr/local/bin/ffmpeg 2>/dev/null || true
-#!/bin/sh
-# ENTROPIC_FFMPEG_WRAPPER
-REAL_FFMPEG="/usr/bin/ffmpeg"
-[ -x "$REAL_FFMPEG" ] || { printf 'entropic-ffmpeg: missing %s\n' "$REAL_FFMPEG" >&2; exit 127; }
-
-if [ "${ENTROPIC_FFMPEG_NO_HW:-0}" = "1" ] || [ "${ENTROPIC_CODEC_AUTO:-1}" = "0" ] || [ ! -S /tmp/entropic/termux-va.sock ] || [ ! -r /tmp/entropic/codecs.json ]; then
-    exec "$REAL_FFMPEG" "$@"
-fi
-
-_skip=0
-_has_input=0
-_prev_i=0
-for _arg in "$@"; do
-    if [ "$_prev_i" = "1" ]; then
-        _prev_i=0
-        case "$_arg" in
-            -|pipe:*|/dev/fd/*)
-                _skip=1
-                break
-                ;;
-        esac
-    fi
-    case "$_arg" in
-        -hwaccel|-hwaccel_device|-vaapi_device|-init_hw_device|-filter_hw_device|-filter_complex|-vf|-lavfi|-version|-codecs|-encoders|-decoders|-formats|-filters|-h|-help|--help|-L|-buildconf)
-            _skip=1
-            break
-            ;;
-        -i)
-            _has_input=1
-            _prev_i=1
-            ;;
-    esac
-done
-
-if [ "$_skip" = "1" ] || [ "$_has_input" = "0" ]; then
-    exec "$REAL_FFMPEG" "$@"
-fi
-
-_hw_dec_ok=0
-if awk '
-    BEGIN { in_obj=0; hw=0; enc=-1; v=0; found=0 }
-    /\{/ { in_obj=1; hw=0; enc=-1; v=0 }
-    in_obj && /"hardware"[[:space:]]*:[[:space:]]*true/ { hw=1 }
-    in_obj && /"encoder"[[:space:]]*:[[:space:]]*false/ { enc=0 }
-    in_obj && /"encoder"[[:space:]]*:[[:space:]]*true/ { enc=1 }
-    in_obj && (/video\/avc/ || /video\\\/avc/ || /video\/hevc/ || /video\\\/hevc/ || /video\/x-vnd\.on2\.vp9/ || /video\\\/x-vnd\.on2\.vp9/) { v=1 }
-    /\}/ { if (in_obj && hw && enc == 0 && v) found=1; in_obj=0 }
-    END { exit (found ? 0 : 1) }
-' /tmp/entropic/codecs.json 2>/dev/null; then
-    _hw_dec_ok=1
-fi
-
-if [ "$_hw_dec_ok" != "1" ]; then
-    exec "$REAL_FFMPEG" "$@"
-fi
-
-if [ -e /dev/dri/renderD128 ]; then
-    "$REAL_FFMPEG" -hwaccel vaapi -hwaccel_device /dev/dri/renderD128 "$@"
-else
-    "$REAL_FFMPEG" -hwaccel vaapi "$@"
-fi
-_rc=$?
-if [ "$_rc" -ne 0 ]; then
-    exec "$REAL_FFMPEG" "$@"
-fi
-exit 0
-EFFMPEGEOF
-        chmod 0755 /usr/local/bin/ffmpeg 2>/dev/null || true
-    fi
-fi
-
-# Auto-seed Kdenlive Android Hardware VA-API export presets for both user & root (non-destructive)
-for _khome in "${HOME}" /root; do
-    [ -d "$_khome" ] || continue
-    _kdir="${_khome}/.local/share/kdenlive/export"
-    _kxml="${_kdir}/customprofiles.xml"
-    if [ ! -f "$_kxml" ] && command -v kdenlive >/dev/null 2>&1; then
-        mkdir -p "$_kdir" 2>/dev/null || true
-        cat << 'KDENEOF' > "$_kxml" 2>/dev/null || true
-<profiles version="1">
- <profile name="Entropic Android HW H.264 (VA-API)" category="Hardware Accelerated (experimental)" extension="mp4" args="vaapi_device=/dev/dri/renderD128 f=mp4 vcodec=h264_vaapi vb=12000k acodec=aac ab=192k"/>
- <profile name="Entropic Android HW H.265/HEVC (VA-API)" category="Hardware Accelerated (experimental)" extension="mp4" args="vaapi_device=/dev/dri/renderD128 f=mp4 vcodec=hevc_vaapi vb=10000k acodec=aac ab=192k"/>
-</profiles>
-KDENEOF
-    fi
-done
 
 cat << 'ECAMEOF' > /usr/local/bin/entropic-cam
 #!/bin/sh
@@ -1118,43 +830,28 @@ _entropic_parse_args() {
                 fi
                 ;;
             --info-fd)
-                if [ $# -ge 2 ]; then
-                    case "$2" in
-                        ''|*[!0-9]*) ;;
-                        *) _entropic_bwrap_info_fd="$2" ;;
-                    esac
-                fi
+                [ $# -ge 2 ] && _entropic_bwrap_info_fd="$2"
                 shift 2 2>/dev/null || shift $#
                 ;;
             --json-status-fd)
-                if [ $# -ge 2 ]; then
-                    case "$2" in
-                        ''|*[!0-9]*) ;;
-                        *) _entropic_bwrap_json_fd="$2" ;;
-                    esac
-                fi
+                [ $# -ge 2 ] && _entropic_bwrap_json_fd="$2"
                 shift 2 2>/dev/null || shift $#
                 ;;
             --args)
-                # Read NUL-separated bubblewrap arguments from inherited FD preserving empty strings ("") & spaces
-                if [ $# -ge 2 ]; then
-                    case "$2" in
-                        ''|*[!0-9]*)
-                            shift 2 2>/dev/null || shift $#
-                            ;;
-                        *)
-                            _afd="$2"
-                            shift 2
-                            if [ -r "/proc/self/fd/$_afd" ]; then
-                                _bwrap_qargs="$(tr '\0' '\n' < "/proc/self/fd/$_afd" 2>/dev/null | sed "s/'/'\\\\''/g; s/^/'/; s/\$/'/" | tr '\n' ' ')"
-                                if [ -n "$_bwrap_qargs" ]; then
-                                    eval "set -- ${_bwrap_qargs} \"\$@\""
-                                fi
-                            fi
-                            ;;
-                    esac
+                # Read NUL-separated bubblewrap arguments from inherited FD if readable
+                if [ $# -ge 2 ] && [ -r "/proc/self/fd/$2" ]; then
+                    _afd="$2"
+                    shift 2
+                    _saved_ifs="$IFS"
+                    IFS='
+'
+                    set -f
+                    # shellcheck disable=SC2046
+                    set -- $(tr '\0' '\n' < "/proc/self/fd/$_afd" 2>/dev/null) "$@"
+                    set +f
+                    IFS="$_saved_ifs"
                 else
-                    shift $#
+                    shift 2 2>/dev/null || shift $#
                 fi
                 ;;
             --unshare-all|--unshare-user|--unshare-user-try|--unshare-ipc|--unshare-pid|--unshare-net|--unshare-uts|--unshare-cgroup|--unshare-cgroup-try|--share-net|--die-with-parent|--new-session|--as-pid-1|--clearenv|--disable-userns|--assert-userns-disabled|--level-prefix)
@@ -1186,14 +883,12 @@ _entropic_parse_args() {
             exit 1
             ;;
     esac
-    case "$_entropic_bwrap_info_fd" in
-        ''|*[!0-9]*) ;;
-        *) eval "printf '{\"child-pid\": %s}\n' \"\$\$\" >&${_entropic_bwrap_info_fd}" 2>/dev/null || true ;;
-    esac
-    case "$_entropic_bwrap_json_fd" in
-        ''|*[!0-9]*) ;;
-        *) eval "printf '{\"child-pid\": %s}\n' \"\$\$\" >&${_entropic_bwrap_json_fd}" 2>/dev/null || true ;;
-    esac
+    if [ -n "$_entropic_bwrap_info_fd" ]; then
+        eval "printf '{\"child-pid\": %s}\n' \"\$\$\" >&${_entropic_bwrap_info_fd}" 2>/dev/null || true
+    fi
+    if [ -n "$_entropic_bwrap_json_fd" ]; then
+        eval "printf '{\"child-pid\": %s}\n' \"\$\$\" >&${_entropic_bwrap_json_fd}" 2>/dev/null || true
+    fi
     exec "$@"
 }
 _entropic_parse_args "$@"
@@ -1313,9 +1008,8 @@ rm -f "/tmp/.X${DISP_NUM}-lock" "/tmp/.X11-unix/X${DISP_NUM}" \
       /tmp/entropic/entropic-dmabuf.sock /tmp/entropic/entropic-display.hdr \
       /tmp/entropic/presentd.log /tmp/entropic/xvfb.log \
       /tmp/entropic/session.pids /tmp/entropic/shutdown.flag \
+      /tmp/entropic/.presentd-build.lock /tmp/entropic/.shm-build.lock /tmp/entropic/.v4l2-build.lock /tmp/entropic/.egl-present-build.lock \
       /dev/shm/.entropic_sysv_v2 /dev/shm/.entropic_sysv_v3 /dev/shm/entropic_seg_* 2>/dev/null || true
-rmdir /tmp/entropic/.presentd-build.lock /tmp/entropic/.wl-presentd-build.lock /tmp/entropic/.shm-build.lock /tmp/entropic/.v4l2-build.lock \
-      /tmp/entropic/.egl-present-build.lock /tmp/entropic/.glx-bridge-build.lock /tmp/entropic/.codec-build.lock /tmp/entropic/.codec-shim-build.lock /tmp/entropic/.vk-vram-build.lock 2>/dev/null || true
 
 FB_DIR="/dev/shm"
 if [ ! -d "$FB_DIR" ] || [ ! -w "$FB_DIR" ]; then
@@ -1428,7 +1122,6 @@ rm -f /tmp/entropic/qt-gl.env 2>/dev/null || true
 if [ "${ENTROPIC_SAFE_GRAPHICS:-0}" != "1" ]; then
     unset LIBGL_ALWAYS_SOFTWARE QT_QUICK_BACKEND GDK_GL GSK_RENDERER
     export LIBGL_DRI3_DISABLE=1
-    export SDL_VIDEO_X11_FORCE_EGL=1
     export MESA_VK_WSI_DEBUG="${MESA_VK_WSI_DEBUG:-sw}"
     export MESA_VK_WSI_PRESENT_MODE="${MESA_VK_WSI_PRESENT_MODE:-fifo}"
     if [ "${ENTROPIC_ACTIVE_PIPE:-}" = "freedreno" ]; then
@@ -1488,7 +1181,13 @@ if [ "${ENTROPIC_SAFE_GRAPHICS:-0}" != "1" ]; then
         fi
     fi
 
-    if [ "$_EGL_X11_OK" = "1" ] || [ "$_GLX_X11_OK" != "1" ]; then
+    if [ "$_HAS_XCB_EGL" = "1" ] && [ "$_EGL_X11_OK" = "1" ]; then
+        export QT_XCB_GL_INTEGRATION=xcb_egl
+        printf 'export QT_XCB_GL_INTEGRATION="xcb_egl"\n' > /tmp/entropic/qt-gl.env
+    elif [ "$_GLX_X11_OK" = "1" ]; then
+        unset QT_XCB_GL_INTEGRATION
+        printf 'unset QT_XCB_GL_INTEGRATION\n' > /tmp/entropic/qt-gl.env
+    elif [ "$_HAS_XCB_EGL" = "1" ]; then
         export QT_XCB_GL_INTEGRATION=xcb_egl
         printf 'export QT_XCB_GL_INTEGRATION="xcb_egl"\n' > /tmp/entropic/qt-gl.env
     else
@@ -1537,16 +1236,13 @@ fi
 # 6. Start isolated session D-Bus + invoke bespoke per-distro hook (/tmp/entropic/distro-hook.sh)
 mkdir -p "${HOME}/.config" "${HOME}/.cache" "${HOME}/.local/share" "${HOME}/Inbox" /tmp/entropic/runtime
 chmod 0700 /tmp/entropic/runtime 2>/dev/null || true
-# ~/Downloads etc. are host bind mounts (see ContainerSupervisor ANDROID_MEDIA_BINDS).
-# Only migrate away legacy links into /sdcard; never create new ones, never delete contents.
-for _mp in Pictures Videos Downloads Documents Music; do
-    if [ -L "${HOME}/${_mp}" ]; then
-        case "$(readlink "${HOME}/${_mp}" 2>/dev/null)" in
-            /sdcard/*|/storage/*) rm -f "${HOME}/${_mp}" 2>/dev/null || true ;;
-        esac
+if [ -d /sdcard/Download ]; then
+    if [ ! -e "${HOME}/Downloads" ]; then
+        ln -s /sdcard/Download "${HOME}/Downloads" 2>/dev/null || true
+    elif [ -d "${HOME}/Downloads" ] && [ ! -L "${HOME}/Downloads" ] && [ -z "$(ls -A "${HOME}/Downloads" 2>/dev/null || true)" ]; then
+        rmdir "${HOME}/Downloads" 2>/dev/null && ln -s /sdcard/Download "${HOME}/Downloads" 2>/dev/null || true
     fi
-    [ -e "${HOME}/${_mp}" ] || mkdir -p "${HOME}/${_mp}" 2>/dev/null || true
-done
+fi
 export XDG_RUNTIME_DIR="/tmp/entropic/runtime"
 export XDG_DATA_DIRS="${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
 # Suppress 8-10 dead Android-unsupported background daemons (GVFS monitors, AT-SPI a11y bus,

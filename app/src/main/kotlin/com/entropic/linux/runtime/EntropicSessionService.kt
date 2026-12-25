@@ -86,7 +86,6 @@ class EntropicSessionService : Service() {
         @Volatile var cachedPidCount: Int = 0,
         @Volatile var cachedRssMb: Long = 0L,
         val token: AtomicLong = AtomicLong(0L),
-        val suspendEpoch: AtomicLong = AtomicLong(0L),
         val shutdownRequested: AtomicBoolean = AtomicBoolean(false)
     )
 
@@ -423,7 +422,6 @@ class EntropicSessionService : Service() {
         }
         node.suspendPending = false
         node.phase = PHASE_PAUSED
-        val mySuspendEpoch = node.suspendEpoch.incrementAndGet()
 
         // Sever Android hardware hoses first (Camera2, Audio, VA-API, Radio)
         if (attachedDistroId == node.distroId) {
@@ -436,16 +434,13 @@ class EntropicSessionService : Service() {
         // Signal GPU ledger quiesce (pressure=2, dynamic_budget=0) so Zink/Chromium shed pooled VRAM before freeze
         updateNodeVramLedgerPressure(node.runtimeDir, pressureLevel = 2, dynamicBudgetBytes = 0L, shadowBytes = -1L)
 
-        // Freeze guest leaf processes first (including double-forked daemons reparented to PID 1 via ENTROPIC_DISTRO_ID),
-        // then PRoot tracer last (0% CPU, 0% GPU, RAM intact)
+        // Freeze guest leaf processes first, then PRoot tracer last (0% CPU, 0% GPU, RAM intact)
         val prootPid = extractProcessPid(proc)
         val children = collectDescendantPids(prootPid)
         val guestFilePids = readGuestPidFile(node.runtimeDir)
-        val envTaggedPids = collectHydrantPidsByEnv(node.distroId)
         val allTargets = LinkedHashSet<Int>()
         allTargets.addAll(children)
         allTargets.addAll(guestFilePids)
-        allTargets.addAll(envTaggedPids)
         val myPid = android.os.Process.myPid()
         allTargets.remove(myPid)
         if (prootPid != null) allTargets.remove(prootPid)
@@ -467,29 +462,19 @@ class EntropicSessionService : Service() {
                 val kb = runCatching { EntropicHwcNative.nativeBalloonPidsToZram(pidArr) }.getOrDefault(-1)
                 if (kb > 0) {
                     logLine("[VALVE:zRAM] Ballooned ${kb / 1024} MB of suspended '${node.distroId}' pages into kernel zRAM.")
-                } else if (kb < 0 && guestTargets.isNotEmpty() &&
-                    node.suspendEpoch.get() == mySuspendEpoch &&
-                    node.phase == PHASE_PAUSED &&
-                    !node.shutdownRequested.get()
-                ) {
+                } else if (kb < 0 && guestTargets.isNotEmpty() && node.phase == PHASE_PAUSED) {
                     // Kernel seccomp blocked SYS_process_madvise: wake briefly, fire SIGURG (23 — default IGNORE
                     // on unshimmed processes and ABI-identical across glibc/musl/Bionic) so guest entropic-shm-shim.c
-                    // runs in-process madvise(MADV_PAGEOUT), then re-freeze ONLY if the same suspend epoch still holds.
+                    // runs in-process madvise(MADV_PAGEOUT), then re-freeze if still paused.
                     synchronized(valveLock) {
-                        if (node.suspendEpoch.get() != mySuspendEpoch ||
-                            node.phase != PHASE_PAUSED ||
-                            node.shutdownRequested.get()
-                        ) return@launch
+                        if (node.phase != PHASE_PAUSED) return@launch
                         if (prootPid != null && prootPid > 1 && prootPid != myPid) sendPosixSignal(prootPid, OsConstants.SIGCONT)
                         for (p in guestTargets) sendPosixSignal(p, OsConstants.SIGCONT)
                         for (p in guestTargets) sendPosixSignal(p, SIGURG_BALLOON)
                     }
                     delay(140L)
                     synchronized(valveLock) {
-                        if (node.suspendEpoch.get() == mySuspendEpoch &&
-                            node.phase == PHASE_PAUSED &&
-                            !node.shutdownRequested.get()
-                        ) {
+                        if (node.phase == PHASE_PAUSED) {
                             for (p in guestTargets) sendPosixSignal(p, OsConstants.SIGSTOP)
                             if (prootPid != null && prootPid > 1 && prootPid != myPid) sendPosixSignal(prootPid, OsConstants.SIGSTOP)
                         }
@@ -509,14 +494,11 @@ class EntropicSessionService : Service() {
     }
 
     private fun wakeNodeProcessesLocked(node: DistroNode) {
-        // Invalidate any in-flight SIGURG zRAM balloon coroutine before resuming
-        node.suspendEpoch.incrementAndGet()
         val proc = node.process
         val prootPid = proc?.let { extractProcessPid(it) }
         val myPid = android.os.Process.myPid()
         val saved = LinkedHashSet<Int>(node.pausedPids)
         saved.addAll(readGuestPidFile(node.runtimeDir))
-        saved.addAll(collectHydrantPidsByEnv(node.distroId))
         saved.remove(myPid)
 
         // Wake PRoot tracer first, then guest child processes
@@ -534,12 +516,7 @@ class EntropicSessionService : Service() {
         if (hosesAttachedDistroId == node.distroId) return
         audioBridge.start(serviceScope, node.audioBufferMs, ::logLine, targetRuntimeDir = node.runtimeDir)
         if (node.vaapiEnabled) {
-            vaServer.start(
-                scope = serviceScope,
-                onLog = ::logLine,
-                targetRuntimeDir = node.runtimeDir,
-                targetRootfsDir = EntropicContracts.distroBaseDir(this, node.distroId)
-            )
+            vaServer.start(serviceScope, ::logLine, targetRuntimeDir = node.runtimeDir)
         } else {
             vaServer.stop()
         }
@@ -613,8 +590,6 @@ class EntropicSessionService : Service() {
             return
         }
 
-        val wasPaused = (node.phase == PHASE_PAUSED)
-        node.suspendEpoch.incrementAndGet()
         val myToken = node.token.incrementAndGet()
         node.phase = PHASE_STOPPING
         if (attachedDistroId == distroId) {
@@ -631,16 +606,11 @@ class EntropicSessionService : Service() {
         node.shutdownJob = serviceScope.launch {
             val prootPid = procToStop?.let { extractProcessPid(it) }
             val myPid = android.os.Process.myPid()
-            if (previouslyPaused.isNotEmpty() || wasPaused) {
-                val wakeTargets = LinkedHashSet<Int>(previouslyPaused)
-                wakeTargets.addAll(readGuestPidFile(node.runtimeDir))
-                wakeTargets.addAll(collectHydrantPidsByEnv(distroId))
-                wakeTargets.remove(myPid)
+            if (previouslyPaused.isNotEmpty() || node.phase == PHASE_PAUSED) {
                 if (prootPid != null && prootPid > 1 && prootPid != myPid) {
                     sendPosixSignal(prootPid, OsConstants.SIGCONT)
-                    wakeTargets.remove(prootPid)
                 }
-                wakeTargets.forEach { pid -> sendPosixSignal(pid, OsConstants.SIGCONT) }
+                previouslyPaused.forEach { pid -> sendPosixSignal(pid, OsConstants.SIGCONT) }
                 node.pausedPids = emptySet()
                 delay(80L)
             }
@@ -650,18 +620,14 @@ class EntropicSessionService : Service() {
             // Phase 1: Signal user GUI applications FIRST while Xvfb & D-Bus remain alive so
             // editors/browsers/office apps flush recovery & autosave buffers instead of crashing on XIOError.
             val infraPids = readGuestPidFile(node.runtimeDir).toSet()
-            val allDescendants = LinkedHashSet<Int>().apply {
-                addAll(collectDescendantPids(prootPid))
-                addAll(collectHydrantPidsByEnv(distroId))
-            }
-            val appPids = allDescendants.filter { it != myPid && it != prootPid && it !in infraPids }
+            val allDescendants = collectDescendantPids(prootPid)
+            val appPids = allDescendants.filter { it != myPid && it !in infraPids }
             if (appPids.isNotEmpty()) {
                 for (pid in appPids) sendPosixSignal(pid, OsConstants.SIGTERM)
                 val appDeadline = System.currentTimeMillis() + 750L
                 while (System.currentTimeMillis() < appDeadline) {
                     if (node.token.get() != myToken) return@launch
-                    val stillUp = collectDescendantPids(prootPid, excludeDefunct = true).any { it in appPids } ||
-                        collectHydrantPidsByEnv(distroId, excludeDefunct = true).any { it in appPids }
+                    val stillUp = collectDescendantPids(prootPid, excludeDefunct = true).any { it in appPids }
                     if (!stillUp) break
                     delay(75L)
                 }
@@ -671,7 +637,6 @@ class EntropicSessionService : Service() {
             val guestPids = LinkedHashSet<Int>()
             guestPids.addAll(infraPids)
             guestPids.addAll(collectDescendantPids(prootPid))
-            guestPids.addAll(collectHydrantPidsByEnv(distroId))
             guestPids.remove(myPid)
 
             for (pid in guestPids) sendPosixSignal(pid, OsConstants.SIGTERM)
@@ -686,16 +651,14 @@ class EntropicSessionService : Service() {
                 if (node.token.get() != myToken) return@launch
                 delay(100L)
             }
-            val survivors = LinkedHashSet<Int>().apply {
-                addAll(readGuestPidFile(node.runtimeDir))
-                addAll(collectDescendantPids(prootPid, excludeDefunct = true))
-                addAll(collectHydrantPidsByEnv(distroId, excludeDefunct = true))
-                remove(myPid)
-            }
-            if ((procToStop != null && procToStop.isAlive) || survivors.isNotEmpty()) {
-                logLine("[SESSION:WARN] Hydrant '$distroId' did not exit within 2.0s; escalating to SIGKILL (${survivors.size} survivors).")
-                survivors.forEach { pid -> sendPosixSignal(pid, OsConstants.SIGKILL) }
-                runCatching { procToStop?.destroyForcibly() }
+            if (procToStop != null && procToStop.isAlive) {
+                logLine("[SESSION:WARN] Hydrant '$distroId' did not exit within 2.0s; escalating to SIGKILL.")
+                val remaining = LinkedHashSet<Int>()
+                remaining.addAll(readGuestPidFile(node.runtimeDir))
+                remaining.addAll(collectDescendantPids(prootPid))
+                remaining.remove(myPid)
+                remaining.forEach { pid -> sendPosixSignal(pid, OsConstants.SIGKILL) }
+                runCatching { procToStop.destroyForcibly() }
             } else {
                 logLine("[SESSION] Hydrant '$distroId' exited cleanly after app flush & filesystem sync.")
             }
@@ -799,30 +762,10 @@ class EntropicSessionService : Service() {
                 cfg = prefs.clearPipeDemotions(def.id, fingerprint, def.defaultDe)
             }
 
-            val chamberHwSig = com.entropic.linux.conduit.ConduitAdapterStore.computeHardwareSignature(caps)
-            val chamberFile = com.entropic.linux.conduit.EliminationChamberStore.distroFile(this@EntropicSessionService, def.id)
-            val chamber = com.entropic.linux.conduit.EliminationChamberStore.load(this@EntropicSessionService, def.id, expectedHwSig = chamberHwSig)
-            if (chamber == null && chamberFile.isFile && chamberFile.length() >= 16L) {
-                logLine("[CHAMBER:STALE] Skipped Elimination Chamber report for ${def.id} due to OS/hardware signature drift (hwSig=$chamberHwSig).")
-            }
-            var resolvedDriver = if (cfg.displayDriver != com.entropic.linux.data.DisplayDriver.AUTO) {
+            val resolvedDriver = if (cfg.displayDriver != com.entropic.linux.data.DisplayDriver.AUTO) {
                 cfg.displayDriver
             } else {
                 cfg.latchedDisplayDriver ?: com.entropic.linux.data.DisplayDriver.X11_ZINK_HWC
-            }
-            if (chamber != null && resolvedDriver != com.entropic.linux.data.DisplayDriver.AUTO && !chamber.isDriverSupported(resolvedDriver)) {
-                val blockedReason = chamber.driverEntry(resolvedDriver)?.reason?.ifBlank { "eliminated by chamber" } ?: "eliminated by chamber"
-                val survivingDrv = chamber.bestSurvivingDriver(preferX11ForDesktop = true)
-                logLine("[CHAMBER:GATE] Blocked eliminated display driver '${resolvedDriver.wireValue}' ($blockedReason) -> routing to '${survivingDrv.wireValue}'.")
-                resolvedDriver = survivingDrv
-                cfg = cfg.copy(
-                    displayDriver = if (cfg.displayDriver == com.entropic.linux.data.DisplayDriver.AUTO) {
-                        com.entropic.linux.data.DisplayDriver.AUTO
-                    } else {
-                        survivingDrv
-                    },
-                    latchedDisplayDriver = survivingDrv
-                )
             }
             val requestedMode = when {
                 modeOverride != null -> modeOverride
@@ -868,18 +811,10 @@ class EntropicSessionService : Service() {
                 }
                 val gates = supervisor.hardwareProbe.evaluateGpuGates(caps, def.mesaAbiKey, supervisor.vaultManager)
                     .associateBy { it.pipe }
-                val chamberEliminatedPipes = if (chamber != null) {
-                    GpuPipe.orderedByPriority.filterTo(LinkedHashSet()) { !chamber.isPipeSupported(it) }
-                } else {
-                    emptySet<GpuPipe>()
-                }
-                val effectiveBlacklist = LinkedHashSet<GpuPipe>(cfg.demotedPipes).apply {
-                    addAll(chamberEliminatedPipes)
-                }
                 val latchedPipe = cfg.latchedPipe
                 if (sealedAdapter != null &&
                     sealedAdapter.scorecard.pixelGatePassed &&
-                    sealedAdapter.resolvedGpuPipe !in effectiveBlacklist &&
+                    sealedAdapter.resolvedGpuPipe !in cfg.demotedPipes &&
                     gates[sealedAdapter.resolvedGpuPipe]?.unlocked == true &&
                     (cfg.gpuAutoSelect || sealedAdapter.resolvedGpuPipe == cfg.gpuPipe)
                 ) {
@@ -887,7 +822,7 @@ class EntropicSessionService : Service() {
                     rendererSummary = sealedAdapter.verifiedRenderer.ifBlank { effectivePipe.displayLabel }
                     logLine("[ADAPTER] Using Sealed Primary Adapter (${sealedAdapter.scorecard.percentage}%): ${effectivePipe.displayLabel} ($rendererSummary)")
                 } else if (latchedPipe != null &&
-                    latchedPipe !in effectiveBlacklist &&
+                    latchedPipe !in cfg.demotedPipes &&
                     gates[latchedPipe]?.unlocked == true &&
                     (cfg.gpuAutoSelect || latchedPipe == cfg.gpuPipe)
                 ) {
@@ -895,36 +830,20 @@ class EntropicSessionService : Service() {
                     rendererSummary = cfg.lastProbeRenderer.ifBlank { effectivePipe.displayLabel }
                     logLine("[LADDER] Using verified ${effectivePipe.displayLabel} ($rendererSummary)")
                 } else {
-                    val preferred = if (!cfg.gpuAutoSelect && cfg.gpuPipe !in effectiveBlacklist) {
-                        cfg.gpuPipe
-                    } else {
-                        if (!cfg.gpuAutoSelect && cfg.gpuPipe in chamberEliminatedPipes) {
-                            val why = chamber?.pipeEntry(cfg.gpuPipe)?.reason?.ifBlank { "eliminated by chamber" } ?: "eliminated by chamber"
-                            logLine("[CHAMBER:GATE] Blocked eliminated manual GPU pipe '${cfg.gpuPipe.wireValue}' ($why).")
-                        }
-                        null
-                    }
+                    val preferred = if (!cfg.gpuAutoSelect) cfg.gpuPipe else null
                     val res = supervisor.ladderResolver.resolveAndLatch(
                         distroId = def.id,
                         abiKey = def.mesaAbiKey,
                         rootfsDir = rootfsBase,
                         cfg = cfg,
                         caps = caps,
-                        blacklist = effectiveBlacklist,
+                        blacklist = cfg.demotedPipes,
                         preferredPipe = preferred,
                         onLog = ::logLine
                     )
                     effectivePipe = res.held.pipe
                     rendererSummary = res.held.renderer
                     cfg = prefs.latchResolvedPipe(def.id, effectivePipe, rendererSummary, fingerprint, def.defaultDe)
-                }
-
-                if (chamber != null && !chamber.isPipeSupported(effectivePipe)) {
-                    val why = chamber.pipeEntry(effectivePipe)?.reason?.ifBlank { "eliminated by chamber" } ?: "eliminated by chamber"
-                    val survivingPipe = chamber.bestSurvivingPipe()
-                    logLine("[CHAMBER:GATE] Post-resolve guard blocked eliminated GPU pipe '${effectivePipe.wireValue}' ($why) -> '${survivingPipe.wireValue}'.")
-                    effectivePipe = survivingPipe
-                    rendererSummary = chamber.pipeEntry(survivingPipe)?.renderer?.ifBlank { survivingPipe.displayLabel } ?: survivingPipe.displayLabel
                 }
 
                 if (effectivePipe.requiresVirglDaemon) {
@@ -938,10 +857,10 @@ class EntropicSessionService : Service() {
                         rendererSummary = "Compatibility 2D"
                     }
                 } else {
-                    stopVirglDaemonIfUnused(excludeDistroId = def.id)
+                    supervisor.ladderResolver.stopVirglDaemon()
                 }
             } else {
-                stopVirglDaemonIfUnused(excludeDistroId = def.id)
+                supervisor.ladderResolver.stopVirglDaemon()
                 rendererSummary = if (effectiveMode == LaunchMode.DESKTOP) "Compatibility 2D" else effectiveMode.displayLabel
             }
 
@@ -1683,48 +1602,19 @@ class EntropicSessionService : Service() {
         runCatching { File(File(tmp, ".X11-unix"), "X$dispNum").delete() }
         runCatching { File(rt, EntropicContracts.FILE_SESSION_PIDS).delete() }
         runCatching { File(rt, EntropicContracts.FILE_SHUTDOWN_FLAG).delete() }
-        runCatching { File(rt, XlorieBridge.SOCKET_FILE_NAME).delete() }
         runCatching { File(rt, XlorieBridge.STATE_HDR_FILE_NAME).delete() }
         runCatching { File(rt, XlorieBridge.DMABUF_SOCKET_FILE_NAME).delete() }
         runCatching { File(rt, "wayland-0").delete() }
-        runCatching { File(rt, "wayland-0.lock").delete() }
-        runCatching { File(rt, "dbus-session.sock").delete() }
-        runCatching { File(rt, "Xvfb_screen0").delete() }
-        runCatching { File(shm, "Xvfb_screen0").delete() }
-        if (hosesAttachedDistroId != distroId) {
-            runCatching { File(rt, EntropicContracts.SOCKET_VAAPI).delete() }
-            runCatching { File(rt, CameraBridgeServer.SOCK_NAME).delete() }
-            runCatching { File(rt, HostRadioBridge.SOCK_NAME).delete() }
-        }
         runCatching { File(rt, "host-power.req").delete() }
         runCatching { File(rt, "vram_ledger.shm").delete() }
         runCatching { File(rt, "drirc").delete() }
-        runCatching { File(rt, "egl_vendor.d").deleteTreeSafely() }
-        runCatching { File(rt, "vk_layers").deleteTreeSafely() }
-        runCatching { File(rt, ".presentd-build.lock").deleteTreeSafely() }
-        runCatching { File(rt, ".wl-presentd-build.lock").deleteTreeSafely() }
-        runCatching { File(rt, ".shm-build.lock").deleteTreeSafely() }
-        runCatching { File(rt, ".v4l2-build.lock").deleteTreeSafely() }
-        runCatching { File(rt, ".egl-present-build.lock").deleteTreeSafely() }
-        runCatching { File(rt, ".glx-bridge-build.lock").deleteTreeSafely() }
-        runCatching { File(rt, ".codec-build.lock").deleteTreeSafely() }
-        runCatching { File(rt, ".codec-shim-build.lock").deleteTreeSafely() }
-        runCatching { File(rt, ".vk-vram-build.lock").deleteTreeSafely() }
+        runCatching { File(rt, "vk_layers").deleteRecursively() }
+        runCatching { File(rt, ".presentd-build.lock").deleteRecursively() }
+        runCatching { File(rt, ".shm-build.lock").deleteRecursively() }
+        runCatching { File(rt, ".v4l2-build.lock").deleteRecursively() }
         runCatching { File(shm, ".entropic_sysv_v2").delete() }
         runCatching { File(shm, ".entropic_sysv_v3").delete() }
         runCatching { shm.listFiles()?.forEach { if (it.name.startsWith("entropic_seg_")) it.delete() } }
-    }
-
-    private fun stopVirglDaemonIfUnused(excludeDistroId: String? = null) {
-        val stillNeeded = nodes.values.any { n ->
-            n.distroId != excludeDistroId &&
-                n.pipe.requiresVirglDaemon &&
-                n.phase != PHASE_STOPPED &&
-                !n.shutdownRequested.get()
-        }
-        if (!stillNeeded) {
-            supervisor.ladderResolver.stopVirglDaemon()
-        }
     }
 
     private fun buildNotification(distroId: String, detail: String): Notification {
@@ -1822,55 +1712,6 @@ class EntropicSessionService : Service() {
         return out
     }
 
-    private fun collectHydrantPidsByEnv(distroId: String, excludeDefunct: Boolean = false): Set<Int> {
-        if (distroId.isBlank()) return emptySet()
-        val needle = "ENTROPIC_DISTRO_ID=$distroId".toByteArray(Charsets.UTF_8)
-        val myPid = android.os.Process.myPid()
-        val result = LinkedHashSet<Int>()
-        runCatching {
-            File("/proc").listFiles()?.forEach { entry ->
-                val name = entry.name
-                if (name.isEmpty() || !name.all { it.isDigit() }) return@forEach
-                val pid = name.toIntOrNull() ?: return@forEach
-                if (pid <= 1 || pid == myPid) return@forEach
-                val envBytes = runCatching { File(entry, "environ").readBytes() }.getOrNull() ?: return@forEach
-                if (!containsExactEnvEntry(envBytes, needle)) return@forEach
-                if (excludeDefunct) {
-                    val stat = runCatching { File(entry, "stat").readText() }.getOrNull() ?: return@forEach
-                    val rp = stat.lastIndexOf(')')
-                    if (rp > 0 && rp + 2 < stat.length) {
-                        val st = stat.substring(rp + 2).trim().firstOrNull()
-                        if (st == 'Z' || st == 'X') return@forEach
-                    }
-                }
-                result.add(pid)
-            }
-        }
-        return result
-    }
-
-    private fun containsExactEnvEntry(envBytes: ByteArray, needle: ByteArray): Boolean {
-        val nLen = needle.size
-        if (nLen == 0 || envBytes.size < nLen) return false
-        var start = 0
-        while (start <= envBytes.size - nLen) {
-            var end = start
-            while (end < envBytes.size && envBytes[end].toInt() != 0) end++
-            if (end - start == nLen) {
-                var match = true
-                for (i in 0 until nLen) {
-                    if (envBytes[start + i] != needle[i]) {
-                        match = false
-                        break
-                    }
-                }
-                if (match) return true
-            }
-            start = end + 1
-        }
-        return false
-    }
-
     private fun collectDescendantPids(rootPid: Int?, excludeDefunct: Boolean = false): Set<Int> {
         if (rootPid == null || rootPid <= 1) return emptySet()
         val childrenMap = HashMap<Int, MutableList<Int>>()
@@ -1934,32 +1775,12 @@ class EntropicSessionService : Service() {
     }
 
     private fun teardownNodeProcessOnly(node: DistroNode) {
-        val wasPaused = (node.phase == PHASE_PAUSED)
-        node.suspendEpoch.incrementAndGet()
         node.token.incrementAndGet()
         node.sessionJob?.cancel()
         node.sessionJob = null
         val p = node.process
         node.process = null
-        val savedPaused = node.pausedPids
         node.pausedPids = emptySet()
-
-        val prootPid = p?.let { extractProcessPid(it) }
-        val myPid = android.os.Process.myPid()
-        val allTargets = LinkedHashSet<Int>().apply {
-            addAll(savedPaused)
-            addAll(readGuestPidFile(node.runtimeDir))
-            addAll(collectDescendantPids(prootPid))
-            addAll(collectHydrantPidsByEnv(node.distroId))
-            remove(myPid)
-        }
-        if (wasPaused || savedPaused.isNotEmpty()) {
-            if (prootPid != null && prootPid > 1 && prootPid != myPid) {
-                sendPosixSignal(prootPid, OsConstants.SIGCONT)
-            }
-            allTargets.forEach { pid -> sendPosixSignal(pid, OsConstants.SIGCONT) }
-        }
-        allTargets.forEach { pid -> sendPosixSignal(pid, OsConstants.SIGTERM) }
         if (p != null && p.isAlive) {
             runCatching { p.destroy() }
             val deadline = System.currentTimeMillis() + 600L
@@ -1968,13 +1789,6 @@ class EntropicSessionService : Service() {
             }
             if (p.isAlive) runCatching { p.destroyForcibly() }
         }
-        val survivors = LinkedHashSet<Int>().apply {
-            addAll(readGuestPidFile(node.runtimeDir))
-            addAll(collectDescendantPids(prootPid, excludeDefunct = true))
-            addAll(collectHydrantPidsByEnv(node.distroId, excludeDefunct = true))
-            remove(myPid)
-        }
-        survivors.forEach { pid -> sendPosixSignal(pid, OsConstants.SIGKILL) }
     }
 
     override fun onDestroy() {

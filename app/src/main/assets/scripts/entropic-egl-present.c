@@ -100,25 +100,11 @@ typedef void *GLsync;
 #define GL_SYNC_GPU_COMMANDS_COMPLETE    0x9117u
 #define GL_SYNC_FLUSH_COMMANDS_BIT       0x00000001u
 #define GL_ALREADY_SIGNALED              0x911Au
-#define GL_TIMEOUT_EXPIRED               0x911Bu
 #define GL_CONDITION_SATISFIED           0x911Cu
 
-/* Verified against NVIDIA/libglvnd include/glvnd/libeglabi.h & src/EGL/libeglvendor.c */
+/* Verified against NVIDIA/libglvnd include/glvnd/libeglabi.h (ABI v0.2) */
 typedef struct __EGLvendorInfoRec __EGLvendorInfo;
-typedef struct __EGLapiExportsRec {
-    void             (*threadInit)(void);
-    EGLenum          (*getCurrentApi)(void);
-    __EGLvendorInfo *(*getCurrentVendor)(void);
-    EGLContext       (*getCurrentContext)(void);
-    EGLDisplay       (*getCurrentDisplay)(void);
-    EGLSurface       (*getCurrentSurface)(EGLint readdraw);
-    void *           (*fetchDispatchEntry)(__EGLvendorInfo *vendor, int index);
-    void             (*setEGLError)(EGLint error);
-    void             (*setLastVendor)(__EGLvendorInfo *vendor);
-    __EGLvendorInfo *(*getVendorFromDisplay)(EGLDisplay dpy);
-    __EGLvendorInfo *(*getVendorFromDevice)(void *dev);
-    EGLBoolean       (*setVendorForDevice)(void *dev, __EGLvendorInfo *vendor);
-} __EGLapiExports;
+typedef struct __EGLapiExportsRec __EGLapiExports;
 typedef struct __EGLapiImportsRec {
     EGLDisplay   (*getPlatformDisplay)(EGLenum platform, void *nativeDisplay, const EGLAttrib *attrib_list);
     EGLBoolean   (*getSupportsAPI)(EGLenum api);
@@ -179,39 +165,25 @@ typedef XImage * (*PFN_XCreateImage)(Display *, Visual *, unsigned int, int, int
 typedef int      (*PFN_XPutImage)(Display *, Drawable, GC, XImage *, int, int, int, int, unsigned int, unsigned int);
 typedef int      (*PFN_XFlush)(Display *);
 typedef int      (*PFN_XSync)(Display *, Bool);
-typedef int      (*PFN_XEventsQueued)(Display *, int);
-typedef int      (*PFN_XNextEvent)(Display *, XEvent *);
 typedef long     (*PFN_XMaxRequestSize)(Display *);
 typedef XErrorHandler (*PFN_XSetErrorHandler)(XErrorHandler);
 
 typedef Bool     (*PFN_XShmQueryExtension)(Display *);
-typedef int      (*PFN_XShmGetEventBase)(Display *);
 typedef XImage * (*PFN_XShmCreateImage)(Display *, Visual *, unsigned int, int, char *, XShmSegmentInfo *, unsigned int, unsigned int);
 typedef Bool     (*PFN_XShmAttach)(Display *, XShmSegmentInfo *);
 typedef Bool     (*PFN_XShmDetach)(Display *, XShmSegmentInfo *);
 typedef Bool     (*PFN_XShmPutImage)(Display *, Drawable, GC, XImage *, int, int, int, int, unsigned int, unsigned int, Bool);
 
 /* ==================== STATE TABLES & CONFIGURATION ==================== */
-#define MAX_DISPLAYS  16
-#define MAX_SURFACES  64
-#define SHM_SLOTS     3
+#define MAX_DISPLAYS 16
+#define MAX_SURFACES 64
+#define SHM_SLOTS    2
 #define PBO_CTX_SLOTS 4
-#define PBO_RING      3
 
 typedef struct {
     EGLContext ctx;
-    GLuint     id[PBO_RING];
-    size_t     bytes[PBO_RING];
-    GLsync     fence[PBO_RING];
-    int        pending[PBO_RING];
-    int        rx[PBO_RING];
-    int        ry_x11[PBO_RING];
-    int        rw[PBO_RING];
-    int        rh[PBO_RING];
-    int        rb_swap[PBO_RING];
-    int        surf_w[PBO_RING];
-    int        surf_h[PBO_RING];
-    int        write_idx;
+    GLuint     id;
+    size_t     bytes;
 } CtxPboSlot;
 
 typedef struct {
@@ -222,7 +194,6 @@ typedef struct {
 
 typedef struct {
     int             ready;
-    int             in_flight;
     XImage         *img;
     XShmSegmentInfo info;
     size_t          bytes;
@@ -240,7 +211,7 @@ typedef struct {
     int        has_read_fbo;
     int        is_desktop_gl;
 
-    /* Context-keyed GL PBO ring (prevents multi-context ID corruption & overlaps GPU readback) */
+    /* Context-keyed GL PBO cache (prevents multi-context ID corruption & ping-pong leaks) */
     CtxPboSlot pbo_cache[PBO_CTX_SLOTS];
     uint8_t   *scratch_buf;     /* GLES 2.0 / non-PBO fallback */
     size_t     scratch_bytes;
@@ -252,7 +223,6 @@ typedef struct {
     int        win_h;
     int        buf_w;
     int        buf_h;
-    int        need_attr_refresh;
     GC         gc;
     int        shm_disabled;
     ShmSlot    shm[SHM_SLOTS];
@@ -261,7 +231,6 @@ typedef struct {
     size_t     xput_bytes;
     XImage    *xput_img;
     uint64_t   frame_seq;
-    uint64_t   last_swap_ns;
 } TrackedSurface;
 
 static pthread_mutex_t g_mtx = PTHREAD_MUTEX_INITIALIZER;
@@ -294,7 +263,6 @@ static PFN_glPixelStorei   g_glPixelStorei = NULL;
 static PFN_glReadBuffer    g_glReadBuffer = NULL;
 static PFN_glBindFramebuffer g_glBindFramebuffer = NULL;
 static PFN_glReadPixels    g_glReadPixels = NULL;
-static PFN_glFlush         g_glFlush = NULL;
 static PFN_glFinish        g_glFinish = NULL;
 static PFN_glGenBuffers    g_glGenBuffers = NULL;
 static PFN_glDeleteBuffers g_glDeleteBuffers = NULL;
@@ -313,7 +281,6 @@ static void                    *g_libx11 = NULL;
 static void                    *g_libxext = NULL;
 static Display                 *g_xdpy = NULL;
 static int                      g_has_xshm = 0;
-static int                      g_shm_ev_base = -1;
 static long                     g_max_req_bytes = 65536;
 static PFN_XOpenDisplay         p_XOpenDisplay = NULL;
 static PFN_XCloseDisplay        p_XCloseDisplay = NULL;
@@ -325,12 +292,9 @@ static PFN_XCreateImage         p_XCreateImage = NULL;
 static PFN_XPutImage            p_XPutImage = NULL;
 static PFN_XFlush               p_XFlush = NULL;
 static PFN_XSync                p_XSync = NULL;
-static PFN_XEventsQueued        p_XEventsQueued = NULL;
-static PFN_XNextEvent           p_XNextEvent = NULL;
 static PFN_XMaxRequestSize      p_XMaxRequestSize = NULL;
 static PFN_XSetErrorHandler     p_XSetErrorHandler = NULL;
 static PFN_XShmQueryExtension   p_XShmQueryExtension = NULL;
-static PFN_XShmGetEventBase     p_XShmGetEventBase = NULL;
 static PFN_XShmCreateImage      p_XShmCreateImage = NULL;
 static PFN_XShmAttach           p_XShmAttach = NULL;
 static PFN_XShmDetach           p_XShmDetach = NULL;
@@ -380,49 +344,6 @@ static void atfork_parent(void) {
     pthread_mutex_unlock(&g_mtx);
 }
 
-static uint64_t monotonic_ns(void) {
-    struct timespec ts;
-    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0ull;
-    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
-}
-
-static void drain_shm_completions_locked(void) {
-    if (!g_xdpy || g_shm_ev_base < 0 || !p_XEventsQueued || !p_XNextEvent) return;
-    int comp_type = g_shm_ev_base + ShmCompletion;
-    while (p_XEventsQueued(g_xdpy, QueuedAfterReading) > 0) {
-        XEvent ev;
-        p_XNextEvent(g_xdpy, &ev);
-        if (ev.type == comp_type) {
-            XShmCompletionEvent *cev = (XShmCompletionEvent *)&ev;
-            for (int i = 0; i < MAX_SURFACES; i++) {
-                if (!g_surfaces[i].in_use) continue;
-                for (int s = 0; s < SHM_SLOTS; s++) {
-                    if (g_surfaces[i].shm[s].ready && g_surfaces[i].shm[s].info.shmseg == cev->shmseg) {
-                        g_surfaces[i].shm[s].in_flight = 0;
-                    }
-                }
-            }
-        }
-    }
-}
-
-static void clear_pbo_slot_locked(CtxPboSlot *ps, int same_ctx) {
-    for (int k = 0; k < PBO_RING; k++) {
-        if (ps->fence[k] && same_ctx && g_glDeleteSync) {
-            g_glDeleteSync(ps->fence[k]);
-        }
-        ps->fence[k] = NULL;
-        ps->pending[k] = 0;
-        if (ps->id[k] != 0 && same_ctx && g_glDeleteBuffers) {
-            g_glDeleteBuffers(1, &ps->id[k]);
-        }
-        ps->id[k] = 0;
-        ps->bytes[k] = 0;
-    }
-    ps->ctx = EGL_NO_CONTEXT;
-    ps->write_idx = 0;
-}
-
 static void atfork_child(void) {
     /* Child must never send X11 disconnect over parent socket or hold stale mutex/table */
     if (g_xdpy) {
@@ -432,7 +353,6 @@ static void atfork_child(void) {
     }
     g_x11_init_done = 0;
     g_x11_active = 0;
-    g_shm_ev_base = -1;
     memset(g_displays, 0, sizeof(g_displays));
     memset(g_surfaces, 0, sizeof(g_surfaces));
     pthread_mutex_init(&g_mtx, NULL);
@@ -476,8 +396,6 @@ static int ensure_x11_locked(void) {
     p_XPutImage            = (PFN_XPutImage)dlsym(g_libx11, "XPutImage");
     p_XFlush               = (PFN_XFlush)dlsym(g_libx11, "XFlush");
     p_XSync                = (PFN_XSync)dlsym(g_libx11, "XSync");
-    p_XEventsQueued        = (PFN_XEventsQueued)dlsym(g_libx11, "XEventsQueued");
-    p_XNextEvent           = (PFN_XNextEvent)dlsym(g_libx11, "XNextEvent");
     p_XMaxRequestSize      = (PFN_XMaxRequestSize)dlsym(g_libx11, "XMaxRequestSize");
     p_XSetErrorHandler     = (PFN_XSetErrorHandler)dlsym(g_libx11, "XSetErrorHandler");
 
@@ -513,7 +431,6 @@ static int ensure_x11_locked(void) {
     if (!g_libxext) g_libxext = dlopen("libXext.so", RTLD_LAZY | RTLD_LOCAL);
     if (g_libxext) {
         p_XShmQueryExtension = (PFN_XShmQueryExtension)dlsym(g_libxext, "XShmQueryExtension");
-        p_XShmGetEventBase   = (PFN_XShmGetEventBase)dlsym(g_libxext, "XShmGetEventBase");
         p_XShmCreateImage    = (PFN_XShmCreateImage)dlsym(g_libxext, "XShmCreateImage");
         p_XShmAttach         = (PFN_XShmAttach)dlsym(g_libxext, "XShmAttach");
         p_XShmDetach         = (PFN_XShmDetach)dlsym(g_libxext, "XShmDetach");
@@ -521,9 +438,6 @@ static int ensure_x11_locked(void) {
         if (p_XShmQueryExtension && p_XShmCreateImage && p_XShmAttach &&
             p_XShmDetach && p_XShmPutImage && p_XShmQueryExtension(g_xdpy)) {
             g_has_xshm = 1;
-            if (p_XShmGetEventBase && p_XEventsQueued && p_XNextEvent) {
-                g_shm_ev_base = p_XShmGetEventBase(g_xdpy);
-            }
         }
     }
 
@@ -546,7 +460,6 @@ static void ensure_gl_procs_locked(void) {
     g_glReadBuffer      = (PFN_glReadBuffer)resolve_gl_proc("glReadBuffer");
     g_glBindFramebuffer = (PFN_glBindFramebuffer)resolve_gl_proc("glBindFramebuffer");
     g_glReadPixels      = (PFN_glReadPixels)resolve_gl_proc("glReadPixels");
-    g_glFlush           = (PFN_glFlush)resolve_gl_proc("glFlush");
     g_glFinish          = (PFN_glFinish)resolve_gl_proc("glFinish");
     g_glGenBuffers      = (PFN_glGenBuffers)resolve_gl_proc("glGenBuffers");
     g_glDeleteBuffers   = (PFN_glDeleteBuffers)resolve_gl_proc("glDeleteBuffers");
@@ -597,7 +510,6 @@ static void destroy_x11_buffers_locked(TrackedSurface *ts) {
             }
         }
         xerr_trap_end_locked(1);
-        drain_shm_completions_locked();
     }
     if (ts->xput_img) {
         ts->xput_img->data = NULL;
@@ -612,12 +524,15 @@ static void destroy_x11_buffers_locked(TrackedSurface *ts) {
 }
 
 static void destroy_surface_entry_locked(TrackedSurface *ts, EGLContext cur_ctx) {
-    /* Only delete GL PBOs/fences whose owning context is currently bound on this thread */
+    /* Only delete GL PBOs whose owning context is currently bound on this thread */
     for (int i = 0; i < PBO_CTX_SLOTS; i++) {
-        if (ts->pbo_cache[i].ctx != EGL_NO_CONTEXT) {
-            int same_ctx = (cur_ctx != EGL_NO_CONTEXT && cur_ctx == ts->pbo_cache[i].ctx);
-            clear_pbo_slot_locked(&ts->pbo_cache[i], same_ctx);
+        if (ts->pbo_cache[i].id != 0 && cur_ctx != EGL_NO_CONTEXT &&
+            cur_ctx == ts->pbo_cache[i].ctx && g_glDeleteBuffers) {
+            g_glDeleteBuffers(1, &ts->pbo_cache[i].id);
         }
+        ts->pbo_cache[i].ctx = EGL_NO_CONTEXT;
+        ts->pbo_cache[i].id = 0;
+        ts->pbo_cache[i].bytes = 0;
     }
 
     free(ts->scratch_buf);
@@ -637,14 +552,6 @@ static void destroy_surface_entry_locked(TrackedSurface *ts, EGLContext cur_ctx)
 static int ensure_x11_surface_buffers_locked(TrackedSurface *ts, int w, int h) {
     if (!g_xdpy || w <= 0 || h <= 0) return 0;
 
-    /* Fast path: steady-state video/UI playback skips synchronous XGetWindowAttributes round-trip */
-    int buffers_ready = (ts->gc != NULL && ts->buf_w == w && ts->buf_h == h &&
-                         ((!ts->shm_disabled && ts->shm[0].ready) ||
-                          (ts->shm_disabled && ts->xput_img != NULL)));
-    if (buffers_ready && !ts->need_attr_refresh && ts->win_w == w && ts->win_h == h) {
-        return 1;
-    }
-
     XWindowAttributes attr;
     memset(&attr, 0, sizeof(attr));
     xerr_trap_begin_locked();
@@ -655,7 +562,6 @@ static int ensure_x11_surface_buffers_locked(TrackedSurface *ts, int w, int h) {
     }
     ts->win_w = attr.width;
     ts->win_h = attr.height;
-    ts->need_attr_refresh = 0;
 
     if (!ts->gc || ts->visual != attr.visual || ts->depth != attr.depth) {
         destroy_x11_buffers_locked(ts);
@@ -685,7 +591,7 @@ static int ensure_x11_surface_buffers_locked(TrackedSurface *ts, int w, int h) {
 
     destroy_x11_buffers_locked(ts);
 
-    /* Prefer triple-buffered MIT-SHM backed by libentropic_shm.so (/dev/shm) */
+    /* Prefer double-buffered MIT-SHM backed by libentropic_shm.so (/dev/shm) */
     if (g_has_xshm && !ts->shm_disabled) {
         int all_ok = 1;
         for (int i = 0; i < SHM_SLOTS; i++) {
@@ -730,7 +636,6 @@ static int ensure_x11_surface_buffers_locked(TrackedSurface *ts, int w, int h) {
             }
             s->bytes = bytes;
             s->ready = 1;
-            s->in_flight = 0;
         }
         if (all_ok) {
             ts->buf_w = w;
@@ -765,26 +670,12 @@ static int ensure_x11_surface_buffers_locked(TrackedSurface *ts, int w, int h) {
 static void copy_row_rb_swap(uint8_t *dst, const uint8_t *src, int pixels) {
     int x = 0;
 #if defined(__aarch64__)
-    static const uint8_t k_swiz_tbl[16] = {
-        2, 1, 0, 3,
-        6, 5, 4, 7,
-        10, 9, 8, 11,
-        14, 13, 12, 15
-    };
-    const uint8x16_t tbl = vld1q_u8(k_swiz_tbl);
     for (; x + 16 <= pixels; x += 16) {
-        const uint8_t *s = src + (size_t)x * 4u;
-        uint8_t *d = dst + (size_t)x * 4u;
-        __builtin_prefetch(s + 256, 0, 1);
-        vst1q_u8(d,      vqtbl1q_u8(vld1q_u8(s),      tbl));
-        vst1q_u8(d + 16, vqtbl1q_u8(vld1q_u8(s + 16), tbl));
-        vst1q_u8(d + 32, vqtbl1q_u8(vld1q_u8(s + 32), tbl));
-        vst1q_u8(d + 48, vqtbl1q_u8(vld1q_u8(s + 48), tbl));
-    }
-    for (; x + 4 <= pixels; x += 4) {
-        const uint8_t *s = src + (size_t)x * 4u;
-        uint8_t *d = dst + (size_t)x * 4u;
-        vst1q_u8(d, vqtbl1q_u8(vld1q_u8(s), tbl));
+        uint8x16x4_t v = vld4q_u8(src + (size_t)x * 4u);
+        uint8x16_t tmp = v.val[0];
+        v.val[0] = v.val[2];
+        v.val[2] = tmp;
+        vst4q_u8(dst + (size_t)x * 4u, v);
     }
 #endif
     for (; x < pixels; x++) {
@@ -910,12 +801,6 @@ static void present_surface_before_swap(EGLDisplay edpy, EGLSurface surf,
         return;
     }
 
-    /* If X11 window geometry disagrees with EGL surface (mid-resize/layout), force a full-frame
-     * readback so partial damage rects from a different height can never land at the wrong Y. */
-    if ((rects && n_rects > 0) && (surf_w != ts->win_w || surf_h != ts->win_h)) {
-        rx = 0; ry_gl = 0; rw = surf_w; rh = surf_h;
-    }
-
     /* Clamp damage rect to live X11 window geometry to prevent resize BadMatch */
     int ry_x11 = surf_h - (ry_gl + rh);
     if (ry_x11 < 0) { rh += ry_x11; ry_x11 = 0; }
@@ -934,23 +819,14 @@ static void present_surface_before_swap(EGLDisplay edpy, EGLSurface surf,
         return;
     }
 
-    /* Select destination buffer (triple-buffered XShm[3] with non-blocking completion tracking) */
+    /* Select destination buffer (double-buffered XShm[2] with tear-free pre-reuse sync) */
     uint8_t *dst_base = NULL;
     int dst_stride = 0;
     int use_shm = (!ts->shm_disabled && ts->shm[0].ready);
     int cur_slot = ts->shm_idx;
     if (use_shm) {
-        if (g_shm_ev_base >= 0) {
-            drain_shm_completions_locked();
-            if (ts->shm[cur_slot].in_flight) {
-                /* All 3 slots still busy (or X error dropped an event): single bounded sync */
-                xerr_trap_begin_locked();
-                p_XSync(g_xdpy, False);
-                xerr_trap_end_locked(0);
-                drain_shm_completions_locked();
-                for (int s = 0; s < SHM_SLOTS; s++) ts->shm[s].in_flight = 0;
-            }
-        } else if (ts->frame_seq >= (uint64_t)SHM_SLOTS) {
+        if (ts->frame_seq >= (uint64_t)SHM_SLOTS) {
+            /* Wait only for Xvfb to finish reading the older slot from 2 frames ago */
             xerr_trap_begin_locked();
             p_XSync(g_xdpy, False);
             xerr_trap_end_locked(0);
@@ -1009,208 +885,61 @@ static void present_surface_before_swap(EGLDisplay edpy, EGLSurface surf,
     int rb_swap = ts->use_bgra ? 0 : 1;
     size_t tight_bytes = (size_t)rw * (size_t)rh * 4u;
     int copied = 0;
-    int pbo_handled = 0;
-    int out_rx = rx, out_ry_x11 = ry_x11, out_rw = rw, out_rh = rh;
 
-    uint64_t now_ns = monotonic_ns();
-    uint64_t dt_ns = (ts->last_swap_ns > 0ull && now_ns >= ts->last_swap_ns)
-                         ? (now_ns - ts->last_swap_ns)
-                         : 1000000000ull;
-    ts->last_swap_ns = now_ns;
-
-    /* Context-keyed adaptive PBO ring (bypassed cleanly if Glovebox sets ENTROPIC_EGL_SYNC_READBACK=1) */
+    /* Context-keyed PBO UMA readback (bypassed cleanly if Glovebox sets ENTROPIC_EGL_SYNC_READBACK=1) */
     const char *force_sync = getenv("ENTROPIC_EGL_SYNC_READBACK");
-    const char *async_env  = getenv("ENTROPIC_EGL_ASYNC_PBO");
-    int allow_pbo   = !(force_sync && force_sync[0] == '1');
-    int allow_async = !(async_env && async_env[0] == '0');
-    int stream_mode = (allow_async && ts->frame_seq >= 4ull && dt_ns <= 75000000ull &&
-                       surf_w == ts->win_w && surf_h == ts->win_h &&
-                       (int64_t)rw * (int64_t)rh >= ((int64_t)surf_w * (int64_t)surf_h) / 16 &&
-                       g_glFlush != NULL && g_glFenceSync != NULL &&
-                       g_glClientWaitSync != NULL && g_glDeleteSync != NULL);
-
+    int allow_pbo = !(force_sync && force_sync[0] == '1');
     if (allow_pbo && ts->has_pbo) {
         CtxPboSlot *ps = NULL;
         for (int i = 0; i < PBO_CTX_SLOTS; i++) {
-            if (ts->pbo_cache[i].ctx == cur_ctx) {
+            if (ts->pbo_cache[i].ctx == cur_ctx && ts->pbo_cache[i].id != 0) {
                 ps = &ts->pbo_cache[i];
                 break;
             }
         }
         if (!ps) {
             for (int i = 0; i < PBO_CTX_SLOTS; i++) {
-                if (ts->pbo_cache[i].ctx == EGL_NO_CONTEXT) {
+                if (ts->pbo_cache[i].id == 0) {
                     ps = &ts->pbo_cache[i];
-                    memset(ps, 0, sizeof(*ps));
-                    ps->ctx = cur_ctx;
                     break;
                 }
             }
         }
         if (ps) {
-            size_t full_bytes = (size_t)surf_w * (size_t)surf_h * 4u;
-            int w_i = ps->write_idx % PBO_RING;
-            if (ps->id[w_i] == 0) {
-                g_glGenBuffers(1, &ps->id[w_i]);
-                ps->bytes[w_i] = 0;
+            if (ps->id == 0) {
+                g_glGenBuffers(1, &ps->id);
+                ps->ctx = cur_ctx;
+                ps->bytes = 0;
             }
-            if (ps->id[w_i] != 0) {
-                if (stream_mode) {
-                    /* 1. Drain oldest ready frame first with zero-stall non-blocking fence poll */
-                    for (int step = 1; step < PBO_RING; step++) {
-                        int cand = (w_i + step) % PBO_RING;
-                        if (!ps->pending[cand] || ps->id[cand] == 0) continue;
-                        if (ps->surf_w[cand] != surf_w || ps->surf_h[cand] != surf_h) {
-                            if (ps->fence[cand]) {
-                                g_glDeleteSync(ps->fence[cand]);
-                                ps->fence[cand] = NULL;
-                            }
-                            ps->pending[cand] = 0;
-                            continue;
-                        }
-                        int ready = 1;
-                        if (ps->fence[cand]) {
-                            GLenum wr = g_glClientWaitSync(ps->fence[cand], 0, 0ull);
-                            if (wr == GL_ALREADY_SIGNALED || wr == GL_CONDITION_SATISFIED) {
-                                g_glDeleteSync(ps->fence[cand]);
-                                ps->fence[cand] = NULL;
-                                ready = 1;
-                            } else if (wr == GL_TIMEOUT_EXPIRED) {
-                                ready = 0;
-                            } else {
-                                g_glDeleteSync(ps->fence[cand]);
-                                ps->fence[cand] = NULL;
-                                ps->pending[cand] = 0;
-                                ready = 0;
-                            }
-                        }
-                        if (!ready) continue;
-                        ps->pending[cand] = 0;
-                        size_t r_tight = (size_t)ps->rw[cand] * (size_t)ps->rh[cand] * 4u;
-                        if (ps->bytes[cand] >= r_tight && r_tight > 0u) {
-                            g_glBindBuffer(GL_PIXEL_PACK_BUFFER, ps->id[cand]);
-                            const uint8_t *mapped = (const uint8_t *)g_glMapBufferRange(
-                                GL_PIXEL_PACK_BUFFER, 0, (GLsizeiptr)r_tight, GL_MAP_READ_BIT);
-                            if (mapped) {
-                                out_rx     = ps->rx[cand];
-                                out_ry_x11 = ps->ry_x11[cand];
-                                out_rw     = ps->rw[cand];
-                                out_rh     = ps->rh[cand];
-                                yflip_copy_rect(dst_base, dst_stride, mapped,
-                                                out_rx, out_ry_x11, out_rw, out_rh, ps->rb_swap[cand]);
-                                g_glUnmapBuffer(GL_PIXEL_PACK_BUFFER);
-                                copied = 1;
-                                break;
-                            }
-                        }
+            if (ps->id != 0) {
+                g_glBindBuffer(GL_PIXEL_PACK_BUFFER, ps->id);
+                size_t full_bytes = (size_t)surf_w * (size_t)surf_h * 4u;
+                if (ps->bytes < full_bytes) {
+                    g_glBufferData(GL_PIXEL_PACK_BUFFER, (GLsizeiptr)full_bytes, NULL, GL_STREAM_READ);
+                    ps->bytes = full_bytes;
+                }
+                g_glReadPixels(rx, ry_gl, rw, rh, read_fmt, GL_UNSIGNED_BYTE, (void *)0);
+                if (g_glFenceSync && g_glClientWaitSync && g_glDeleteSync) {
+                    GLsync fence = g_glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+                    if (fence) {
+                        g_glClientWaitSync(fence, GL_SYNC_FLUSH_COMMANDS_BIT, 100000000ull); /* 100ms cap */
+                        g_glDeleteSync(fence);
                     }
-
-                    /* 2. Reclaim w_i only if already finished (or within a short 8ms budget, never 250ms/glFinish) */
-                    int can_issue = 1;
-                    if (ps->pending[w_i] && ps->fence[w_i]) {
-                        GLenum wr = g_glClientWaitSync(ps->fence[w_i], GL_SYNC_FLUSH_COMMANDS_BIT, 8000000ull);
-                        if (wr == GL_ALREADY_SIGNALED || wr == GL_CONDITION_SATISFIED) {
-                            g_glDeleteSync(ps->fence[w_i]);
-                            ps->fence[w_i] = NULL;
-                            if (!copied && ps->surf_w[w_i] == surf_w && ps->surf_h[w_i] == surf_h) {
-                                size_t r_tight = (size_t)ps->rw[w_i] * (size_t)ps->rh[w_i] * 4u;
-                                if (ps->bytes[w_i] >= r_tight && r_tight > 0u) {
-                                    g_glBindBuffer(GL_PIXEL_PACK_BUFFER, ps->id[w_i]);
-                                    const uint8_t *mapped = (const uint8_t *)g_glMapBufferRange(
-                                        GL_PIXEL_PACK_BUFFER, 0, (GLsizeiptr)r_tight, GL_MAP_READ_BIT);
-                                    if (mapped) {
-                                        out_rx     = ps->rx[w_i];
-                                        out_ry_x11 = ps->ry_x11[w_i];
-                                        out_rw     = ps->rw[w_i];
-                                        out_rh     = ps->rh[w_i];
-                                        yflip_copy_rect(dst_base, dst_stride, mapped,
-                                                        out_rx, out_ry_x11, out_rw, out_rh, ps->rb_swap[w_i]);
-                                        g_glUnmapBuffer(GL_PIXEL_PACK_BUFFER);
-                                        copied = 1;
-                                    }
-                                }
-                            }
-                            ps->pending[w_i] = 0;
-                        } else if (wr == GL_TIMEOUT_EXPIRED) {
-                            /* GPU still draining 3 frames back; skip overwriting w_i to keep UI/app stall-free */
-                            can_issue = 0;
-                            pbo_handled = 1;
-                        } else {
-                            g_glDeleteSync(ps->fence[w_i]);
-                            ps->fence[w_i] = NULL;
-                            ps->pending[w_i] = 0;
-                        }
-                    }
-
-                    /* 3. Issue frame N async readback into w_i without waiting on it */
-                    if (can_issue) {
-                        g_glBindBuffer(GL_PIXEL_PACK_BUFFER, ps->id[w_i]);
-                        if (ps->bytes[w_i] != full_bytes) {
-                            g_glBufferData(GL_PIXEL_PACK_BUFFER, (GLsizeiptr)full_bytes, NULL, GL_STREAM_READ);
-                            ps->bytes[w_i] = full_bytes;
-                        }
-                        g_glReadPixels(rx, ry_gl, rw, rh, read_fmt, GL_UNSIGNED_BYTE, (void *)0);
-                        ps->fence[w_i] = g_glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
-                        if (ps->fence[w_i] != NULL) {
-                            g_glFlush();
-                            ps->pending[w_i] = 1;
-                            ps->rx[w_i]      = rx;
-                            ps->ry_x11[w_i]  = ry_x11;
-                            ps->rw[w_i]      = rw;
-                            ps->rh[w_i]      = rh;
-                            ps->rb_swap[w_i] = rb_swap;
-                            ps->surf_w[w_i]  = surf_w;
-                            ps->surf_h[w_i]  = surf_h;
-                            ps->write_idx    = (w_i + 1) % PBO_RING;
-                            pbo_handled      = 1;
-                        }
-                    }
-                } else {
-                    /* Idle / single-frame UI / resize / first 4 frames: zero-latency synchronous readback */
-                    for (int k = 0; k < PBO_RING; k++) {
-                        if (ps->fence[k] && g_glDeleteSync) {
-                            g_glDeleteSync(ps->fence[k]);
-                        }
-                        ps->fence[k] = NULL;
-                        ps->pending[k] = 0;
-                    }
-                    g_glBindBuffer(GL_PIXEL_PACK_BUFFER, ps->id[w_i]);
-                    if (ps->bytes[w_i] != full_bytes) {
-                        g_glBufferData(GL_PIXEL_PACK_BUFFER, (GLsizeiptr)full_bytes, NULL, GL_STREAM_READ);
-                        ps->bytes[w_i] = full_bytes;
-                    }
-                    g_glReadPixels(rx, ry_gl, rw, rh, read_fmt, GL_UNSIGNED_BYTE, (void *)0);
-                    int fence_ready = 0;
-                    if (g_glFenceSync && g_glClientWaitSync && g_glDeleteSync) {
-                        GLsync fence = g_glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
-                        if (fence) {
-                            GLenum wr = g_glClientWaitSync(fence, GL_SYNC_FLUSH_COMMANDS_BIT, 250000000ull);
-                            g_glDeleteSync(fence);
-                            if (wr == GL_ALREADY_SIGNALED || wr == GL_CONDITION_SATISFIED) {
-                                fence_ready = 1;
-                            }
-                        }
-                    }
-                    if (!fence_ready && g_glFinish) {
-                        g_glFinish();
-                        fence_ready = 1;
-                    }
-                    if (fence_ready) {
-                        const uint8_t *mapped = (const uint8_t *)g_glMapBufferRange(
-                            GL_PIXEL_PACK_BUFFER, 0, (GLsizeiptr)tight_bytes, GL_MAP_READ_BIT);
-                        if (mapped) {
-                            yflip_copy_rect(dst_base, dst_stride, mapped, rx, ry_x11, rw, rh, rb_swap);
-                            g_glUnmapBuffer(GL_PIXEL_PACK_BUFFER);
-                            copied = 1;
-                            pbo_handled = 1;
-                        }
-                    }
+                } else if (g_glFinish) {
+                    g_glFinish();
+                }
+                const uint8_t *mapped = (const uint8_t *)g_glMapBufferRange(
+                    GL_PIXEL_PACK_BUFFER, 0, (GLsizeiptr)tight_bytes, GL_MAP_READ_BIT);
+                if (mapped) {
+                    yflip_copy_rect(dst_base, dst_stride, mapped, rx, ry_x11, rw, rh, rb_swap);
+                    g_glUnmapBuffer(GL_PIXEL_PACK_BUFFER);
+                    copied = 1;
                 }
             }
         }
     }
 
-    if (!copied && !pbo_handled) {
+    if (!copied) {
         if (ts->has_pbo) g_glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
         if (ts->scratch_bytes < tight_bytes) {
             uint8_t *nb = (uint8_t *)realloc(ts->scratch_buf, tight_bytes);
@@ -1220,7 +949,6 @@ static void present_surface_before_swap(EGLDisplay edpy, EGLSurface surf,
             }
         }
         if (ts->scratch_buf && ts->scratch_bytes >= tight_bytes) {
-            if (g_glFinish) g_glFinish();
             g_glReadPixels(rx, ry_gl, rw, rh, read_fmt, GL_UNSIGNED_BYTE, ts->scratch_buf);
             yflip_copy_rect(dst_base, dst_stride, ts->scratch_buf, rx, ry_x11, rw, rh, rb_swap);
             copied = 1;
@@ -1244,41 +972,27 @@ static void present_surface_before_swap(EGLDisplay edpy, EGLSurface surf,
         g_glBindFramebuffer(GL_FRAMEBUFFER, (GLuint)prev_read_fbo);
     }
 
-    /* Commit to Xvfb over isolated private Display*:
-     *   - First 4 frames: XSync so render-probes and initial paint land synchronously.
-     *   - Steady-state: XFlush + XShmCompletionEvent so Xvfb blits concurrently with next frame. */
+    /* Commit to Xvfb over isolated private Display* */
     if (copied) {
         xerr_trap_begin_locked();
         if (use_shm) {
-            Bool want_ev = (g_shm_ev_base >= 0) ? True : False;
             p_XShmPutImage(g_xdpy, ts->win, ts->gc, ts->shm[cur_slot].img,
-                           out_rx, out_ry_x11, out_rx, out_ry_x11,
-                           (unsigned int)out_rw, (unsigned int)out_rh, want_ev);
-            if (want_ev) ts->shm[cur_slot].in_flight = 1;
+                           rx, ry_x11, rx, ry_x11, (unsigned int)rw, (unsigned int)rh, False);
             ts->shm_idx = (cur_slot + 1) % SHM_SLOTS;
         } else {
             long row_b = (long)dst_stride;
-            int max_rows = (row_b > 0) ? (int)(g_max_req_bytes / row_b) : out_rh;
+            int max_rows = (row_b > 0) ? (int)(g_max_req_bytes / row_b) : rh;
             if (max_rows < 1) max_rows = 1;
-            for (int off = 0; off < out_rh; off += max_rows) {
-                int chunk = out_rh - off;
+            for (int off = 0; off < rh; off += max_rows) {
+                int chunk = rh - off;
                 if (chunk > max_rows) chunk = max_rows;
                 p_XPutImage(g_xdpy, ts->win, ts->gc, ts->xput_img,
-                            out_rx, out_ry_x11 + off, out_rx, out_ry_x11 + off,
-                            (unsigned int)out_rw, (unsigned int)chunk);
+                            rx, ry_x11 + off, rx, ry_x11 + off,
+                            (unsigned int)rw, (unsigned int)chunk);
             }
         }
-        int need_sync = (ts->frame_seq < 4ull) ? 1 : 0;
-        if (!need_sync) p_XFlush(g_xdpy);
-        if (xerr_trap_end_locked(need_sync)) {
-            ts->need_attr_refresh = 1;
-        }
-        if (need_sync && use_shm) {
-            drain_shm_completions_locked();
-            ts->shm[cur_slot].in_flight = 0;
-        }
-        ts->frame_seq++;
-    } else if (pbo_handled) {
+        p_XFlush(g_xdpy);
+        xerr_trap_end_locked(0);
         ts->frame_seq++;
     }
 
@@ -1387,7 +1101,13 @@ static EGLBoolean wrap_eglDestroyContext(EGLDisplay dpy, EGLContext ctx) {
         if (!g_surfaces[i].in_use) continue;
         for (int j = 0; j < PBO_CTX_SLOTS; j++) {
             if (g_surfaces[i].pbo_cache[j].ctx == ctx) {
-                clear_pbo_slot_locked(&g_surfaces[i].pbo_cache[j], cur_ctx == ctx);
+                if (g_surfaces[i].pbo_cache[j].id != 0 && cur_ctx == ctx && g_glDeleteBuffers) {
+                    g_glDeleteBuffers(1, &g_surfaces[i].pbo_cache[j].id);
+                }
+                /* Otherwise real_eglDestroyContext frees GL objects owned by ctx */
+                g_surfaces[i].pbo_cache[j].ctx = EGL_NO_CONTEXT;
+                g_surfaces[i].pbo_cache[j].id = 0;
+                g_surfaces[i].pbo_cache[j].bytes = 0;
             }
         }
     }
@@ -1490,149 +1210,41 @@ static void *open_real_mesa_egl(void) {
     return NULL;
 }
 
-static const __EGLapiExports *g_real_libegl_exports = NULL;
-static __EGLvendorInfo       *g_real_libegl_vendor  = NULL;
-static int                    g_mesa_initialized    = 0;
-static __EGLapiImports        g_cached_imports;
-static __EGLvendorInfo *const g_stub_vendor_tag     = (__EGLvendorInfo *)(uintptr_t)0x454E5452u;
-
-static void proxy_threadInit(void) {
-    if (g_real_libegl_exports && g_real_libegl_exports->threadInit) g_real_libegl_exports->threadInit();
-}
-static EGLenum proxy_getCurrentApi(void) {
-    if (g_real_libegl_exports && g_real_libegl_exports->getCurrentApi) return g_real_libegl_exports->getCurrentApi();
-    return EGL_OPENGL_API;
-}
-static __EGLvendorInfo *proxy_getCurrentVendor(void) {
-    if (g_real_libegl_exports && g_real_libegl_exports->getCurrentVendor) return g_real_libegl_exports->getCurrentVendor();
-    return g_real_libegl_vendor ? g_real_libegl_vendor : g_stub_vendor_tag;
-}
-static EGLContext proxy_getCurrentContext(void) {
-    if (g_real_libegl_exports && g_real_libegl_exports->getCurrentContext) return g_real_libegl_exports->getCurrentContext();
-    return EGL_NO_CONTEXT;
-}
-static EGLDisplay proxy_getCurrentDisplay(void) {
-    if (g_real_libegl_exports && g_real_libegl_exports->getCurrentDisplay) return g_real_libegl_exports->getCurrentDisplay();
-    return EGL_NO_DISPLAY;
-}
-static EGLSurface proxy_getCurrentSurface(EGLint readdraw) {
-    if (g_real_libegl_exports && g_real_libegl_exports->getCurrentSurface) return g_real_libegl_exports->getCurrentSurface(readdraw);
-    return EGL_NO_SURFACE;
-}
-static void *proxy_fetchDispatchEntry(__EGLvendorInfo *vendor, int index) {
-    if (g_real_libegl_exports && g_real_libegl_exports->fetchDispatchEntry) {
-        return g_real_libegl_exports->fetchDispatchEntry(g_real_libegl_vendor ? g_real_libegl_vendor : vendor, index);
-    }
-    return NULL;
-}
-static void proxy_setEGLError(EGLint error) {
-    if (g_real_libegl_exports && g_real_libegl_exports->setEGLError) g_real_libegl_exports->setEGLError(error);
-}
-static void proxy_setLastVendor(__EGLvendorInfo *vendor) {
-    if (g_real_libegl_exports && g_real_libegl_exports->setLastVendor) {
-        g_real_libegl_exports->setLastVendor(g_real_libegl_vendor ? g_real_libegl_vendor : vendor);
-    }
-}
-static __EGLvendorInfo *proxy_getVendorFromDisplay(EGLDisplay dpy) {
-    if (g_real_libegl_exports && g_real_libegl_exports->getVendorFromDisplay) {
-        return g_real_libegl_exports->getVendorFromDisplay(dpy);
-    }
-    return g_real_libegl_vendor ? g_real_libegl_vendor : g_stub_vendor_tag;
-}
-static __EGLvendorInfo *proxy_getVendorFromDevice(void *dev) {
-    if (g_real_libegl_exports && g_real_libegl_exports->getVendorFromDevice) {
-        return g_real_libegl_exports->getVendorFromDevice(dev);
-    }
-    return g_real_libegl_vendor ? g_real_libegl_vendor : g_stub_vendor_tag;
-}
-static EGLBoolean proxy_setVendorForDevice(void *dev, __EGLvendorInfo *vendor) {
-    if (g_real_libegl_exports && g_real_libegl_exports->setVendorForDevice) {
-        return g_real_libegl_exports->setVendorForDevice(dev, g_real_libegl_vendor ? g_real_libegl_vendor : vendor);
-    }
-    return EGL_TRUE;
-}
-
-static const __EGLapiExports g_proxy_egl_exports = {
-    proxy_threadInit,
-    proxy_getCurrentApi,
-    proxy_getCurrentVendor,
-    proxy_getCurrentContext,
-    proxy_getCurrentDisplay,
-    proxy_getCurrentSurface,
-    proxy_fetchDispatchEntry,
-    proxy_setEGLError,
-    proxy_setLastVendor,
-    proxy_getVendorFromDisplay,
-    proxy_getVendorFromDevice,
-    proxy_setVendorForDevice
-};
-
-static EGLBoolean init_mesa_egl_locked(uint32_t version, __EGLvendorInfo *vendor) {
-    if (g_mesa_initialized) return EGL_TRUE;
-
-    void *h = open_real_mesa_egl();
-    if (!h) return EGL_FALSE;
-
-    PFN_egl_Main real_main = (PFN_egl_Main)dlsym(h, "__egl_Main");
-    if (!real_main) return EGL_FALSE;
-
-    memset(&g_cached_imports, 0, sizeof(g_cached_imports));
-    if (!real_main(version, &g_proxy_egl_exports, vendor, &g_cached_imports)) {
-        return EGL_FALSE;
-    }
-
-    if (env_force_mode() != 0) {
-        g_mesa_getPlatformDisplay = g_cached_imports.getPlatformDisplay;
-        g_mesa_getProcAddress     = g_cached_imports.getProcAddress;
-
-        if (g_mesa_getProcAddress) {
-            g_real_querySurf  = (PFN_eglQuerySurface)g_mesa_getProcAddress("eglQuerySurface");
-            g_real_queryCtx   = (PFN_eglQueryContext)g_mesa_getProcAddress("eglQueryContext");
-            g_real_getCurSurf = (PFN_eglGetCurrentSurface)g_mesa_getProcAddress("eglGetCurrentSurface");
-            g_real_getCurCtx  = (PFN_eglGetCurrentContext)g_mesa_getProcAddress("eglGetCurrentContext");
-        }
-
-        g_cached_imports.getPlatformDisplay = wrap_getPlatformDisplay;
-        g_cached_imports.getProcAddress     = wrap_getProcAddress;
-    }
-
-    g_mesa_initialized = 1;
-    return EGL_TRUE;
-}
-
 __attribute__((visibility("default")))
 EGLBoolean __egl_Main(uint32_t version, const __EGLapiExports *exports,
                       __EGLvendorInfo *vendor, __EGLapiImports *imports) {
     pthread_once(&g_atfork_once, register_atfork_once);
     pthread_mutex_lock(&g_mtx);
 
-    g_real_libegl_exports = exports;
-    g_real_libegl_vendor  = vendor;
+    void *h = open_real_mesa_egl();
+    if (!h) { pthread_mutex_unlock(&g_mtx); return EGL_FALSE; }
 
-    if (!init_mesa_egl_locked(version, vendor)) {
+    PFN_egl_Main real_main = (PFN_egl_Main)dlsym(h, "__egl_Main");
+    if (!real_main) { pthread_mutex_unlock(&g_mtx); return EGL_FALSE; }
+
+    if (!real_main(version, exports, vendor, imports)) {
         pthread_mutex_unlock(&g_mtx);
         return EGL_FALSE;
     }
 
-    *imports = g_cached_imports;
-    pthread_mutex_unlock(&g_mtx);
-    return EGL_TRUE;
-}
-
-/* Direct vendor acquisition for libGLX_entropic.so.0 (bypasses libEGL.so.1 to prevent libGLdispatch TLS collision) */
-__attribute__((visibility("default")))
-int entropic_egl_bridge_acquire(__EGLapiImports *out_imports) {
-    if (!out_imports) return 0;
-    pthread_once(&g_atfork_once, register_atfork_once);
-    pthread_mutex_lock(&g_mtx);
-
-    /* EGL vendor ABI v0.1 (0x00000001u) is accepted by all Mesa 19..27 libEGL_mesa builds */
-    if (!init_mesa_egl_locked(0x00000001u, g_real_libegl_vendor ? g_real_libegl_vendor : g_stub_vendor_tag)) {
+    /* Instant kill switch: zero hooks installed when ENTROPIC_EGL_PRESENT=0 */
+    if (env_force_mode() == 0) {
         pthread_mutex_unlock(&g_mtx);
-        return 0;
+        return EGL_TRUE;
     }
 
-    *out_imports = g_cached_imports;
+    g_mesa_getPlatformDisplay = imports->getPlatformDisplay;
+    g_mesa_getProcAddress     = imports->getProcAddress;
+
+    if (g_mesa_getProcAddress) {
+        g_real_querySurf  = (PFN_eglQuerySurface)g_mesa_getProcAddress("eglQuerySurface");
+        g_real_queryCtx   = (PFN_eglQueryContext)g_mesa_getProcAddress("eglQueryContext");
+        g_real_getCurSurf = (PFN_eglGetCurrentSurface)g_mesa_getProcAddress("eglGetCurrentSurface");
+        g_real_getCurCtx  = (PFN_eglGetCurrentContext)g_mesa_getProcAddress("eglGetCurrentContext");
+    }
+
+    imports->getPlatformDisplay = wrap_getPlatformDisplay;
+    imports->getProcAddress     = wrap_getProcAddress;
     pthread_mutex_unlock(&g_mtx);
-    return 1;
+    return EGL_TRUE;
 }

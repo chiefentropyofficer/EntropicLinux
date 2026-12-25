@@ -61,8 +61,8 @@
 #define PKT_CURSOR_SHAPE    13u
 
 #define MAX_DAMAGE_TILES    8u
-#define MAX_IN_FLIGHT       3u
-#define ACK_WATCHDOG_NS     25000000ull /* 25 ms safety release if host surface backgrounded */
+#define MAX_IN_FLIGHT       2u
+#define ACK_WATCHDOG_NS     36000000ull /* 36 ms safety release if host surface backgrounded */
 
 #define IN_MOUSE_MOVE       1u
 #define IN_MOUSE_BUTTON     2u
@@ -298,37 +298,16 @@ static int send_packet_with_fds(int client_fd, const PresentPacket *pkt, const i
         memcpy(CMSG_DATA(cmsg), fds, sizeof(int) * (size_t)fd_count);
     }
 
-    ssize_t n;
-    do {
-        n = sendmsg(client_fd, &msg, MSG_NOSIGNAL);
-    } while (n < 0 && errno == EINTR);
-    if (n < 0) return -1;
-    /* Handle rare short stream write after initial byte (and cmsg) were accepted */
-    size_t sent = (size_t)n;
-    const uint8_t *raw = (const uint8_t *)pkt;
-    while (sent < sizeof(*pkt)) {
-        ssize_t w = send(client_fd, raw + sent, sizeof(*pkt) - sent, MSG_NOSIGNAL);
-        if (w < 0) {
-            if (errno == EINTR) continue;
-            if (errno == EAGAIN || errno == EWOULDBLOCK) {
-                struct pollfd p = { client_fd, POLLOUT, 0 };
-                if (poll(&p, 1, 20) > 0) continue;
-            }
-            return -1;
-        }
-        if (w == 0) return -1;
-        sent += (size_t)w;
-    }
-    return 0;
+    ssize_t n = sendmsg(client_fd, &msg, MSG_NOSIGNAL);
+    return (n == (ssize_t)sizeof(*pkt)) ? 0 : -1;
 }
 
 static int recv_dmabuf_packet(int fd, DmabufClientMsg *out_hdr, int out_fds[2], int *out_fd_count) {
-    *out_fd_count = 0;
     struct iovec iov;
     iov.iov_base = out_hdr;
     iov.iov_len  = sizeof(*out_hdr);
 
-    char cbuf[CMSG_SPACE(sizeof(int) * 8)];
+    char cbuf[CMSG_SPACE(sizeof(int) * 2)];
     memset(cbuf, 0, sizeof(cbuf));
 
     struct msghdr msg;
@@ -338,34 +317,19 @@ static int recv_dmabuf_packet(int fd, DmabufClientMsg *out_hdr, int out_fds[2], 
     msg.msg_control    = cbuf;
     msg.msg_controllen = sizeof(cbuf);
 
-    ssize_t n;
-    do {
-        n = recvmsg(fd, &msg, MSG_DONTWAIT | MSG_CMSG_CLOEXEC);
-    } while (n < 0 && errno == EINTR);
+    ssize_t n = recvmsg(fd, &msg, MSG_DONTWAIT | MSG_CMSG_CLOEXEC);
+    if (n != (ssize_t)sizeof(*out_hdr)) return -1;
 
     int got_fds = 0;
-    if (n > 0) {
-        for (struct cmsghdr *cmsg = CMSG_FIRSTHDR(&msg); cmsg != NULL; cmsg = CMSG_NXTHDR(&msg, cmsg)) {
-            if (cmsg->cmsg_level == SOL_SOCKET && cmsg->cmsg_type == SCM_RIGHTS) {
-                size_t payload = cmsg->cmsg_len - CMSG_LEN(0);
-                int cnt = (int)(payload / sizeof(int));
-                const int *rfds = (const int *)CMSG_DATA(cmsg);
-                for (int i = 0; i < cnt; i++) {
-                    if (got_fds < 2) {
-                        out_fds[got_fds++] = rfds[i];
-                    } else if (rfds[i] >= 0) {
-                        close(rfds[i]);
-                    }
-                }
-            }
+    for (struct cmsghdr *cmsg = CMSG_FIRSTHDR(&msg); cmsg != NULL; cmsg = CMSG_NXTHDR(&msg, cmsg)) {
+        if (cmsg->cmsg_level == SOL_SOCKET && cmsg->cmsg_type == SCM_RIGHTS) {
+            size_t payload = cmsg->cmsg_len - CMSG_LEN(0);
+            int cnt = (int)(payload / sizeof(int));
+            if (cnt > 2) cnt = 2;
+            memcpy(out_fds, CMSG_DATA(cmsg), (size_t)cnt * sizeof(int));
+            got_fds = cnt;
+            break;
         }
-    }
-    if (n != (ssize_t)sizeof(*out_hdr)) {
-        for (int i = 0; i < got_fds; i++) {
-            if (out_fds[i] >= 0) close(out_fds[i]);
-            out_fds[i] = -1;
-        }
-        return -1;
     }
     *out_fd_count = got_fds;
     return 0;
@@ -428,14 +392,10 @@ static void update_cursor(Display *dpy, CtrlHeader *hdr, uint8_t *ctrl_base) {
             out[x * 4u + 3u] = (uint8_t)((px >> 24) & 0xFFu); /* A */
         }
     }
-    uint32_t xhot = (uint32_t)ci->xhot;
-    uint32_t yhot = (uint32_t)ci->yhot;
-    if (cw > 0u && xhot >= cw) xhot = cw - 1u;
-    if (ch > 0u && yhot >= ch) yhot = ch - 1u;
     hdr->cursor_w = cw;
     hdr->cursor_h = ch;
-    hdr->cursor_xhot = xhot;
-    hdr->cursor_yhot = yhot;
+    hdr->cursor_xhot = (uint32_t)ci->xhot;
+    hdr->cursor_yhot = (uint32_t)ci->yhot;
     hdr->cursor_x = (int32_t)ci->x;
     hdr->cursor_y = (int32_t)ci->y;
     hdr->cursor_visible = (cw > 0u && ch > 0u) ? 1u : 0u;
@@ -774,8 +734,6 @@ int main(int argc, char **argv) {
     int client_fd     = -1;
     int dma_client_fd = -1;
     int x11_fd        = ConnectionNumber(dpy);
-    uint8_t in_rx[1024];
-    size_t  in_rx_len = 0u;
     uint64_t seq      = 0ull;
     uint64_t ack_seq  = 0ull;
     uint64_t last_emit_ns = 0ull;
@@ -846,7 +804,6 @@ int main(int argc, char **argv) {
             if (cfd >= 0) {
                 if (client_fd >= 0) close(client_fd);
                 client_fd = cfd;
-                in_rx_len = 0u;
                 ack_seq = seq;
 
                 PresentPacket hello;
@@ -881,77 +838,58 @@ int main(int argc, char **argv) {
             }
         }
 
-        /* 2. Drain input + VSync credits from Android :display (stream-safe accumulation) */
+        /* 2. Drain input + VSync credits from Android :display */
         if (idx_client >= 0 && client_fd >= 0 && (pfds[idx_client].revents & (POLLIN | POLLHUP | POLLERR))) {
-            while (client_fd >= 0) {
-                size_t space = sizeof(in_rx) - in_rx_len;
-                if (space == 0u) {
-                    in_rx_len = 0u;
-                    space = sizeof(in_rx);
-                }
-                ssize_t r = recv(client_fd, in_rx + in_rx_len, space, MSG_DONTWAIT);
-                if (r > 0) {
-                    in_rx_len += (size_t)r;
-                    size_t off = 0u;
-                    while (off + sizeof(InputMsg) <= in_rx_len) {
-                        InputMsg in_msg;
-                        memcpy(&in_msg, in_rx + off, sizeof(in_msg));
-                        off += sizeof(in_msg);
-                        if (in_msg.type == IN_MOUSE_MOVE) {
-                            if (has_xtest) XTestFakeMotionEvent(dpy, -1, in_msg.a, in_msg.b, CurrentTime);
-                            hdr->cursor_x = in_msg.a;
-                            hdr->cursor_y = in_msg.b;
-                            XFlush(dpy);
-                        } else if (in_msg.type == IN_MOUSE_BUTTON) {
-                            if (has_xtest) XTestFakeButtonEvent(dpy, (unsigned int)in_msg.a, in_msg.b ? True : False, CurrentTime);
-                            XFlush(dpy);
-                        } else if (in_msg.type == IN_KEY_EVENT) {
-                            if (has_xtest) XTestFakeKeyEvent(dpy, (unsigned int)in_msg.a, in_msg.b ? True : False, CurrentTime);
-                            XFlush(dpy);
-                        } else if (in_msg.type == IN_FULL_REFRESH) {
-                            tiles_mark_full(&pending, fb_w, fb_h);
-                            damage_signaled = 1;
-                        } else if (in_msg.type == IN_HIDE_CURSOR && has_fixes) {
-                            if (in_msg.a && !cursor_hidden) {
-                                XFixesHideCursor(dpy, root);
-                                cursor_hidden = 1;
-                            } else if (!in_msg.a && cursor_hidden) {
-                                XFixesShowCursor(dpy, root);
-                                cursor_hidden = 0;
-                            }
-                            XFlush(dpy);
-                        } else if (in_msg.type == IN_SET_REFRESH_HZ) {
-                            uint32_t hz = (in_msg.a >= 30 && in_msg.a <= 240) ? (uint32_t)in_msg.a : 60u;
-                            refresh_hz = hz;
-                            hdr->host_refresh_hz = hz;
-                            frame_interval_ns = 1000000000ull / (uint64_t)hz;
-                            publish_state_snapshot(hdr);
-                        } else if (in_msg.type == IN_FRAME_ACK) {
-                            uint64_t aseq = ((uint64_t)(uint32_t)in_msg.b << 32) | (uint64_t)(uint32_t)in_msg.a;
-                            if (aseq > ack_seq) {
-                                ack_seq = aseq;
-                                hdr->ack_seq = ack_seq;
-                            }
-                        } else if (in_msg.type == IN_CLIPBOARD_SYNC) {
-                            if (in_msg.a == 0) {
-                                clip_load_from_android(dpy, &clip);
-                            } else {
-                                clip_request_linux_selection(dpy, &clip);
-                            }
+            InputMsg in_msg;
+            while (1) {
+                ssize_t r = recv(client_fd, &in_msg, sizeof(in_msg), MSG_DONTWAIT);
+                if (r == (ssize_t)sizeof(in_msg)) {
+                    if (in_msg.type == IN_MOUSE_MOVE) {
+                        if (has_xtest) XTestFakeMotionEvent(dpy, -1, in_msg.a, in_msg.b, CurrentTime);
+                        hdr->cursor_x = in_msg.a;
+                        hdr->cursor_y = in_msg.b;
+                        XFlush(dpy);
+                    } else if (in_msg.type == IN_MOUSE_BUTTON) {
+                        if (has_xtest) XTestFakeButtonEvent(dpy, (unsigned int)in_msg.a, in_msg.b ? True : False, CurrentTime);
+                        XFlush(dpy);
+                    } else if (in_msg.type == IN_KEY_EVENT) {
+                        if (has_xtest) XTestFakeKeyEvent(dpy, (unsigned int)in_msg.a, in_msg.b ? True : False, CurrentTime);
+                        XFlush(dpy);
+                    } else if (in_msg.type == IN_FULL_REFRESH) {
+                        tiles_mark_full(&pending, fb_w, fb_h);
+                        damage_signaled = 1;
+                    } else if (in_msg.type == IN_HIDE_CURSOR && has_fixes) {
+                        if (in_msg.a && !cursor_hidden) {
+                            XFixesHideCursor(dpy, root);
+                            cursor_hidden = 1;
+                        } else if (!in_msg.a && cursor_hidden) {
+                            XFixesShowCursor(dpy, root);
+                            cursor_hidden = 0;
+                        }
+                        XFlush(dpy);
+                    } else if (in_msg.type == IN_SET_REFRESH_HZ) {
+                        uint32_t hz = (in_msg.a >= 30 && in_msg.a <= 240) ? (uint32_t)in_msg.a : 60u;
+                        refresh_hz = hz;
+                        hdr->host_refresh_hz = hz;
+                        frame_interval_ns = 1000000000ull / (uint64_t)hz;
+                        publish_state_snapshot(hdr);
+                    } else if (in_msg.type == IN_FRAME_ACK) {
+                        uint64_t aseq = ((uint64_t)(uint32_t)in_msg.b << 32) | (uint64_t)(uint32_t)in_msg.a;
+                        if (aseq > ack_seq) {
+                            ack_seq = aseq;
+                            hdr->ack_seq = ack_seq;
+                        }
+                    } else if (in_msg.type == IN_CLIPBOARD_SYNC) {
+                        if (in_msg.a == 0) {
+                            clip_load_from_android(dpy, &clip);
+                        } else {
+                            clip_request_linux_selection(dpy, &clip);
                         }
                     }
-                    if (off > 0u) {
-                        size_t rem = in_rx_len - off;
-                        if (rem > 0u) memmove(in_rx, in_rx + off, rem);
-                        in_rx_len = rem;
-                    }
-                } else if (r == 0 || (r < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
+                } else if (r == 0 || (r < 0 && errno != EAGAIN && errno != EWOULDBLOCK)) {
                     close(client_fd);
                     client_fd = -1;
-                    in_rx_len = 0u;
                     break;
-                } else if (r < 0 && errno == EINTR) {
-                    continue;
                 } else {
                     break;
                 }
@@ -972,12 +910,17 @@ int main(int argc, char **argv) {
             int dfd_cnt = 0;
             if (recv_dmabuf_packet(dma_client_fd, &dmsg, dfds, &dfd_cnt) == 0) {
                 if (dmsg.magic == DMABUF_CLIENT_MAGIC && dfd_cnt >= 1 && client_fd >= 0) {
-                    uint64_t next_seq = seq + 1ull;
+                    seq++;
+                    hdr->transport_mode  = MODE_DMABUF_GPU;
+                    hdr->dmabuf_fourcc   = dmsg.fourcc;
+                    hdr->dmabuf_modifier = dmsg.modifier;
+                    __atomic_store_n(&hdr->frame_seq, seq, __ATOMIC_RELEASE);
+
                     PresentPacket dpkt;
                     memset(&dpkt, 0, sizeof(dpkt));
                     dpkt.type       = PKT_DMABUF_COMMIT;
                     dpkt.rect_count = 1u;
-                    dpkt.seq        = next_seq;
+                    dpkt.seq        = seq;
                     dpkt.width      = dmsg.width;
                     dpkt.height     = dmsg.height;
                     dpkt.stride     = dmsg.stride;
@@ -986,19 +929,13 @@ int main(int argc, char **argv) {
                     dpkt.rects[0].y1 = 0u;
                     dpkt.rects[0].x2 = (uint16_t)dmsg.width;
                     dpkt.rects[0].y2 = (uint16_t)dmsg.height;
-                    if (send_packet_with_fds(client_fd, &dpkt, dfds, dfd_cnt) == 0) {
-                        seq = next_seq;
-                        hdr->transport_mode  = MODE_DMABUF_GPU;
-                        hdr->dmabuf_fourcc   = dmsg.fourcc;
-                        hdr->dmabuf_modifier = dmsg.modifier;
-                        __atomic_store_n(&hdr->frame_seq, seq, __ATOMIC_RELEASE);
-                        last_emit_ns = now_ns();
-                    } else if (errno != EAGAIN && errno != EWOULDBLOCK) {
+                    if (send_packet_with_fds(client_fd, &dpkt, dfds, dfd_cnt) != 0 &&
+                        errno != EAGAIN && errno != EWOULDBLOCK) {
                         tlog("CLIENT_DROP on dmabuf commit errno=%d(%s)", errno, strerror(errno));
                         close(client_fd);
                         client_fd = -1;
-                        in_rx_len = 0u;
                     }
+                    last_emit_ns = now_ns();
                 }
                 for (int k = 0; k < dfd_cnt; k++) {
                     if (dfds[k] >= 0) close(dfds[k]);
@@ -1068,12 +1005,15 @@ int main(int argc, char **argv) {
             }
 
             if (pending.count > 0u) {
-                uint64_t next_seq = seq + 1ull;
+                seq++;
+                hdr->transport_mode = MODE_SHM_DIRECT;
+                __atomic_store_n(&hdr->frame_seq, seq, __ATOMIC_RELEASE);
+
                 PresentPacket fpkt;
                 memset(&fpkt, 0, sizeof(fpkt));
                 fpkt.type       = PKT_FRAME_COMMIT;
                 fpkt.rect_count = pending.count;
-                fpkt.seq        = next_seq;
+                fpkt.seq        = seq;
                 fpkt.width      = fb_w;
                 fpkt.height     = fb_h;
                 fpkt.stride     = fb_stride;
@@ -1083,9 +1023,6 @@ int main(int argc, char **argv) {
                 }
 
                 if (send_packet_with_fds(client_fd, &fpkt, NULL, 0) == 0) {
-                    seq = next_seq;
-                    hdr->transport_mode = MODE_SHM_DIRECT;
-                    __atomic_store_n(&hdr->frame_seq, seq, __ATOMIC_RELEASE);
                     if (seq == 1ull || seq == 5ull || seq == 30ull) {
                         tlog("COMMIT seq=%llu tiles=%u first=%u,%u->%u,%u hz=%u ack=%llu",
                              (unsigned long long)seq, pending.count,
@@ -1095,16 +1032,11 @@ int main(int argc, char **argv) {
                         publish_state_snapshot(hdr);
                     }
                     tiles_reset(&pending);
-                    if (last_emit_ns > 0ull && t_now >= last_emit_ns && (t_now - last_emit_ns) < (frame_interval_ns * 2ull)) {
-                        last_emit_ns += frame_interval_ns;
-                    } else {
-                        last_emit_ns = t_now;
-                    }
+                    last_emit_ns = t_now;
                 } else if (errno != EAGAIN && errno != EWOULDBLOCK) {
                     tlog("CLIENT_DROP on commit errno=%d(%s)", errno, strerror(errno));
                     close(client_fd);
                     client_fd = -1;
-                    in_rx_len = 0u;
                 }
             }
         }

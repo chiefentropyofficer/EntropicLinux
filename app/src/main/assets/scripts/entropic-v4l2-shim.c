@@ -61,8 +61,6 @@ typedef struct {
     int ring_fd;
     uint8_t *ring_map;
     size_t ring_size;
-    dev_t ring_dev;
-    ino_t ring_ino;
     uint32_t width;
     uint32_t height;
     uint32_t frame_bytes;
@@ -179,29 +177,16 @@ static void send_ctrl(VirtualVideoFd *v, uint32_t cmd) {
 static void remap_ring_if_needed(VirtualVideoFd *v) {
     struct stat st;
     if (real_stat(CAM_RING_PATH, &st) != 0 || (size_t)st.st_size < CAM_DATA_OFF + 4096u) return;
-    if (v->ring_map &&
-        v->ring_size == (size_t)st.st_size &&
-        v->ring_ino == st.st_ino &&
-        v->ring_dev == st.st_dev) {
-        return;
-    }
+    if (v->ring_map && v->ring_size == (size_t)st.st_size) return;
+    if (v->ring_map) { real_munmap(v->ring_map, v->ring_size); v->ring_map = NULL; v->ring_size = 0; }
+    if (v->ring_fd >= 0) { real_close(v->ring_fd); v->ring_fd = -1; }
     int rfd = real_open(CAM_RING_PATH, O_RDONLY | O_CLOEXEC, 0);
     if (rfd < 0) return;
-    struct stat fst;
-    if (real_fstat(rfd, &fst) != 0 || (size_t)fst.st_size < CAM_DATA_OFF + 4096u) {
-        real_close(rfd);
-        return;
-    }
-    void *m = real_mmap(NULL, (size_t)fst.st_size, PROT_READ, MAP_SHARED, rfd, 0);
+    void *m = real_mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_SHARED, rfd, 0);
     if (m == MAP_FAILED) { real_close(rfd); return; }
-    if (v->ring_map) { real_munmap(v->ring_map, v->ring_size); }
-    if (v->ring_fd >= 0) { real_close(v->ring_fd); }
     v->ring_fd = rfd;
     v->ring_map = (uint8_t *)m;
-    v->ring_size = (size_t)fst.st_size;
-    v->ring_dev = fst.st_dev;
-    v->ring_ino = fst.st_ino;
-    v->last_seq = 0;
+    v->ring_size = (size_t)st.st_size;
 }
 
 static void init_vfd(int fd, int flags) {
@@ -422,24 +407,6 @@ int munmap(void *addr, size_t length) {
     return real_munmap(addr, length);
 }
 
-static void rescale_yuyv_nearest(
-    uint8_t *dst, uint32_t dw, uint32_t dh,
-    const uint8_t *src, uint32_t sw, uint32_t sh
-) {
-    uint32_t d_pairs = dw / 2u;
-    uint32_t s_pairs = sw / 2u;
-    if (d_pairs == 0u || s_pairs == 0u || dh == 0u || sh == 0u) return;
-    for (uint32_t y = 0; y < dh; y++) {
-        uint32_t sy = (uint32_t)(((uint64_t)y * sh) / dh);
-        const uint8_t *sr = src + (size_t)sy * (size_t)sw * 2u;
-        uint8_t *dr = dst + (size_t)y * (size_t)dw * 2u;
-        for (uint32_t px = 0; px < d_pairs; px++) {
-            uint32_t sx = (uint32_t)(((uint64_t)px * s_pairs) / d_pairs);
-            memcpy(dr + (size_t)px * 4u, sr + (size_t)sx * 4u, 4u);
-        }
-    }
-}
-
 static int copy_latest_frame(VirtualVideoFd *v, void *dst, size_t dst_cap, uint32_t *out_bytes, uint64_t *out_seq) {
     int waits = v->nonblock ? 1 : 400;
     for (int w = 0; w < waits; w++) {
@@ -448,34 +415,17 @@ static int copy_latest_frame(VirtualVideoFd *v, void *dst, size_t dst_cap, uint3
             CamRingHeader *h = (CamRingHeader *)v->ring_map;
             if (h->magic == CAM_RING_MAGIC) {
                 uint64_t seq = __atomic_load_n(&h->frame_seq, __ATOMIC_ACQUIRE);
-                if (seq > v->last_seq && h->slot_count > 0u && h->slot_bytes > 0u &&
-                    h->width >= 16u && h->height >= 16u) {
+                if (seq > v->last_seq && h->slot_count > 0u && h->slot_bytes > 0u) {
                     uint32_t slot = h->active_slot % h->slot_count;
-                    uint32_t sw = h->width;
-                    uint32_t sh = h->height;
                     size_t src_off = (size_t)CAM_DATA_OFF + (size_t)slot * (size_t)h->slot_bytes;
-                    size_t src_bytes = (size_t)sw * (size_t)sh * 2u;
-                    size_t dst_bytes = (size_t)v->width * (size_t)v->height * 2u;
-                    if (dst_bytes > dst_cap) dst_bytes = dst_cap;
-                    if (src_off + src_bytes <= v->ring_size) {
-                        if (sw == v->width && sh == v->height) {
-                            memcpy(dst, v->ring_map + src_off, dst_bytes);
-                        } else if (dst_bytes == (size_t)v->width * (size_t)v->height * 2u) {
-                            rescale_yuyv_nearest((uint8_t *)dst, v->width, v->height,
-                                                 v->ring_map + src_off, sw, sh);
-                        } else {
-                            size_t cp = (src_bytes < dst_bytes) ? src_bytes : dst_bytes;
-                            memcpy(dst, v->ring_map + src_off, cp);
-                            dst_bytes = cp;
-                        }
-                        /* Seqlock check: reject frame if producer lapped our slot mid-copy */
-                        uint64_t seq_after = __atomic_load_n(&h->frame_seq, __ATOMIC_ACQUIRE);
-                        if (seq_after - seq < (uint64_t)h->slot_count && h->width == sw && h->height == sh) {
-                            v->last_seq = seq;
-                            *out_bytes = (uint32_t)dst_bytes;
-                            *out_seq = seq;
-                            return 0;
-                        }
+                    uint32_t bytes = h->width * h->height * 2u;
+                    if (bytes > dst_cap) bytes = (uint32_t)dst_cap;
+                    if (src_off + bytes <= v->ring_size) {
+                        memcpy(dst, v->ring_map + src_off, bytes);
+                        v->last_seq = seq;
+                        *out_bytes = bytes;
+                        *out_seq = seq;
+                        return 0;
                     }
                 }
             }
@@ -500,28 +450,17 @@ ssize_t read(int fd, void *buf, size_t count) {
 int poll(struct pollfd *fds, nfds_t nfds, int timeout) {
     resolve_syms();
     int has_cam = 0;
-    int has_other = 0;
     for (nfds_t i = 0; i < nfds; i++) {
         if (is_vfd(fds[i].fd)) has_cam = 1;
-        else if (fds[i].fd >= 0) has_other = 1;
     }
     if (!has_cam) return real_poll(fds, nfds, timeout);
-
-    struct pollfd stack_other[64];
-    struct pollfd *other = NULL;
-    if (has_other) {
-        other = (nfds <= 64) ? stack_other : (struct pollfd *)malloc(sizeof(struct pollfd) * nfds);
-        if (!other) { errno = ENOMEM; return -1; }
-    }
-
     int elapsed = 0;
-    int rc = 0;
+    int limit = (timeout < 0) ? 2000 : timeout;
     while (1) {
         int ready = 0;
         for (nfds_t i = 0; i < nfds; i++) {
             fds[i].revents = 0;
             if (is_vfd(fds[i].fd)) {
-                if (other) { other[i].fd = -1; other[i].events = 0; other[i].revents = 0; }
                 VirtualVideoFd *v = &g_vfds[fds[i].fd];
                 remap_ring_if_needed(v);
                 if (v->ring_map) {
@@ -532,51 +471,12 @@ int poll(struct pollfd *fds, nfds_t nfds, int timeout) {
                         if (fds[i].revents) ready++;
                     }
                 }
-            } else if (other) {
-                other[i].fd = fds[i].fd;
-                other[i].events = fds[i].events;
-                other[i].revents = 0;
             }
         }
-
-        if (other) {
-            int slice = 0;
-            if (ready == 0 && timeout != 0) {
-                slice = (timeout < 0) ? 4 : ((timeout - elapsed < 4) ? (timeout - elapsed) : 4);
-                if (slice < 0) slice = 0;
-            }
-            int orc = real_poll(other, nfds, slice);
-            if (orc < 0) {
-                int saved = errno;
-                if (other != stack_other) free(other);
-                errno = saved;
-                return -1;
-            }
-            if (orc > 0) {
-                for (nfds_t i = 0; i < nfds; i++) {
-                    if (!is_vfd(fds[i].fd) && other[i].revents != 0) {
-                        fds[i].revents = other[i].revents;
-                        ready++;
-                    }
-                }
-            }
-            elapsed += slice;
-            if (ready > 0 || (timeout >= 0 && elapsed >= timeout)) {
-                rc = ready;
-                break;
-            }
-        } else {
-            if (ready > 0 || timeout == 0 || (timeout > 0 && elapsed >= timeout)) {
-                rc = ready;
-                break;
-            }
-            int step = (timeout > 0 && timeout - elapsed < 4) ? (timeout - elapsed) : 4;
-            usleep((useconds_t)step * 1000u);
-            elapsed += step;
-        }
+        if (ready > 0 || elapsed >= limit) return ready;
+        usleep(4000);
+        elapsed += 4;
     }
-    if (other && other != stack_other) free(other);
-    return rc;
 }
 
 static void fill_v4l2_fmt(VirtualVideoFd *v, struct v4l2_format *fmt) {

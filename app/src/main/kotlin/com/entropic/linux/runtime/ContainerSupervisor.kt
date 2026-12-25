@@ -44,15 +44,6 @@ data class CommandResult(
     val outputTail: String
 )
 
-/** Android shared-storage folder -> guest ~/ mountpoint. Exposed as proot binds, never symlinks. */
-internal val ANDROID_MEDIA_BINDS: List<Pair<String, String>> = listOf(
-    "DCIM" to "Pictures",
-    "Movies" to "Videos",
-    "Download" to "Downloads",
-    "Documents" to "Documents",
-    "Music" to "Music"
-)
-
 class ContainerSupervisor(private val context: Context) {
 
     private val nativeDir: File
@@ -79,32 +70,16 @@ class ContainerSupervisor(private val context: Context) {
         if (!uprootBin.isFile || !uprootBin.canExecute()) {
             return UprootBinaryRole.ABSENT.also { cachedUprootRole = it }
         }
-        var shouldCache = false
         val role = runCatching {
             val proc = ProcessBuilder(uprootBin.absolutePath, "--help")
                 .redirectErrorStream(true)
                 .start()
-            val outBuf = StringBuilder(2048)
-            val drainer = Thread({
-                runCatching {
-                    proc.inputStream.bufferedReader().use { r ->
-                        val c = CharArray(512)
-                        var n: Int
-                        while (r.read(c).also { n = it } != -1 && outBuf.length < 16384) {
-                            outBuf.append(c, 0, n)
-                        }
-                    }
-                }
-            }, "entropic-uproot-role").apply { isDaemon = true; start() }
             val done = proc.waitFor(1500L, TimeUnit.MILLISECONDS)
             if (!done) {
                 proc.destroyForcibly()
-                runCatching { drainer.join(150L) }
-                UprootBinaryRole.ABSENT
+                UprootBinaryRole.CONTAINER_ENGINE
             } else {
-                runCatching { drainer.join(250L) }
-                val out = outBuf.toString()
-                shouldCache = true
+                val out = proc.inputStream.bufferedReader().use { it.readText() }
                 if (out.contains("uproot-gpud", ignoreCase = true) || out.contains("--probe-soc", ignoreCase = true)) {
                     UprootBinaryRole.GPU_DAEMON
                 } else {
@@ -112,7 +87,7 @@ class ContainerSupervisor(private val context: Context) {
                 }
             }
         }.getOrDefault(UprootBinaryRole.ABSENT)
-        if (shouldCache) cachedUprootRole = role
+        cachedUprootRole = role
         return role
     }
 
@@ -181,33 +156,18 @@ class ContainerSupervisor(private val context: Context) {
             prootNoSeccomp = config.prootNoSeccomp,
             extraEnv = emptyMap(),
             command = probeCmd,
-            workDir = "/root",
-            isolatedHydrant = true
+            workDir = "/root"
         )
 
         return@withContext runCatching {
             val proc = pb.start()
-            val outBuf = StringBuilder(4096)
-            val drainer = Thread({
-                runCatching {
-                    proc.inputStream.bufferedReader().use { r ->
-                        val c = CharArray(512)
-                        var n: Int
-                        while (r.read(c).also { n = it } != -1 && outBuf.length < 16384) {
-                            outBuf.append(c, 0, n)
-                        }
-                    }
-                }
-            }, "entropic-uproot-probe").apply { isDaemon = true; start() }
             val finished = proc.waitFor(3500L, TimeUnit.MILLISECONDS)
             if (!finished) {
                 proc.destroyForcibly()
-                runCatching { drainer.join(200L) }
                 onLog("[PROBE:WARN] uProot check timed out; keeping PRoot.")
                 return@runCatching false
             }
-            runCatching { drainer.join(250L) }
-            val out = outBuf.toString()
+            val out = proc.inputStream.bufferedReader().use { it.readText() }
             val ok = proc.exitValue() == 0 && out.contains("ENTROPIC_UPROOT_OK")
             if (ok) {
                 onLog("[PROBE] uProot verified on ${Build.MODEL}.")
@@ -353,24 +313,6 @@ class ContainerSupervisor(private val context: Context) {
                 eglPresentSrc.outputStream().use { output -> input.copyTo(output) }
             }
         }
-        val glxBridgeSrc = File(nodeRuntime, "entropic-glx-bridge.c")
-        runCatching {
-            context.assets.open("scripts/entropic-glx-bridge.c").use { input ->
-                glxBridgeSrc.outputStream().use { output -> input.copyTo(output) }
-            }
-        }
-        val codecClientSrc = File(nodeRuntime, "entropic-codec.c")
-        runCatching {
-            context.assets.open("scripts/entropic-codec.c").use { input ->
-                codecClientSrc.outputStream().use { output -> input.copyTo(output) }
-            }
-        }
-        val codecShimSrc = File(nodeRuntime, "entropic-codec-shim.c")
-        runCatching {
-            context.assets.open("scripts/entropic-codec-shim.c").use { input ->
-                codecShimSrc.outputStream().use { output -> input.copyTo(output) }
-            }
-        }
         val cubeBenchSrc = File(nodeRuntime, "entropic-cube-bench.c")
         runCatching {
             context.assets.open("scripts/entropic-cube-bench.c").use { input ->
@@ -419,7 +361,7 @@ class ContainerSupervisor(private val context: Context) {
 
         val dispNum = EntropicContracts.nodeDisplayNum(distroId)
         val effectivePipe = if (safeGraphics) GpuPipe.SOFTWARE else activePipe
-        val env = linkedMapOf(
+        val env = mapOf(
             "ENTROPIC_DISTRO_ID" to distroId,
             "ENTROPIC_DE" to config.deFlavor.wireValue,
             "ENTROPIC_GUI_TIER" to config.guiTier.wireValue,
@@ -432,10 +374,6 @@ class ContainerSupervisor(private val context: Context) {
             "ENTROPIC_DISPLAY_NUM" to dispNum.toString(),
             "DISPLAY" to ":$dispNum"
         )
-        if (effectivePipe != GpuPipe.SOFTWARE && !config.displayDriver.isWayland) {
-            env["QT_XCB_GL_INTEGRATION"] = "xcb_egl"
-            env["SDL_VIDEO_X11_FORCE_EGL"] = "1"
-        }
 
         val pb = buildContainerProcess(
             distroId = distroId,
@@ -562,19 +500,6 @@ class ContainerSupervisor(private val context: Context) {
         binds += "${scratchDir.absolutePath}:/var/tmp/entropic-cache"
         if (File("/sdcard").exists()) {
             binds += "/sdcard:/sdcard"
-            // Android media folders are exposed as BIND MOUNTS onto empty mountpoints (exFAT-style),
-            // never as symlinks stored in the rootfs. A bind only exists inside the proot process,
-            // so nothing on the host side can ever traverse from the rootfs into real storage.
-            val guestHome = File(rootfsDir, "home/entropic")
-            if (guestHome.isDirectory && !SafeFs.isSymlink(guestHome)) {
-                for ((androidDir, guestName) in ANDROID_MEDIA_BINDS) {
-                    val host = File("/sdcard", androidDir)
-                    if (!host.isDirectory) continue
-                    if (SafeFs.prepareMountpoint(File(guestHome, guestName))) {
-                        binds += "${host.absolutePath}:/home/entropic/$guestName"
-                    }
-                }
-            }
         }
         runCatching {
             val cfgMounts = PrefsStore(context).getDistroConfig(distroId).customMounts
@@ -583,7 +508,7 @@ class ContainerSupervisor(private val context: Context) {
                 if (!hostDir.isDirectory || hostDir.absolutePath.contains(':')) continue
                 val safeName = rule.safeMountName().replace(':', '_')
                 val guestRel = if (rule.targetRoot == MountTargetRoot.HOME) "home/entropic/$safeName" else "mnt/$safeName"
-                SafeFs.prepareMountpoint(File(rootfsDir, guestRel)) // unlinks legacy symlinks, never follows them
+                File(rootfsDir, guestRel).mkdirs()
                 binds += "${hostDir.absolutePath}:/$guestRel"
             }
         }

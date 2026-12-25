@@ -24,7 +24,6 @@
 #include <fcntl.h>
 #include <math.h>
 #include <poll.h>
-#include <setjmp.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stdbool.h>
@@ -41,18 +40,6 @@
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
-
-static sigjmp_buf g_shm_jmp;
-static volatile sig_atomic_t g_shm_guard_active = 0;
-
-static void on_sigbus(int sig) {
-    (void)sig;
-    if (g_shm_guard_active) {
-        g_shm_guard_active = 0;
-        siglongjmp(g_shm_jmp, 1);
-    }
-    _exit(135);
-}
 
 #if defined(__aarch64__)
 #include <arm_neon.h>
@@ -90,8 +77,8 @@ struct wl_dma_buf_sync {
 #define PKT_CURSOR_SHAPE    13u
 
 #define MAX_DAMAGE_TILES    8u
-#define MAX_IN_FLIGHT       3u
-#define ACK_WATCHDOG_NS     25000000ull
+#define MAX_IN_FLIGHT       2u
+#define ACK_WATCHDOG_NS     40000000ull
 
 #define IN_MOUSE_MOVE       1u
 #define IN_MOUSE_BUTTON     2u
@@ -336,8 +323,6 @@ typedef struct {
 
 typedef struct {
     bool     in_use;
-    bool     obj_alive;
-    int      buf_refs;
     uint32_t obj_id;
     int      fd;
     void    *base;
@@ -359,13 +344,10 @@ typedef struct {
 
 typedef struct {
     bool     in_use;
-    bool     invalid;
     uint32_t obj_id;
     int      fd;
     int32_t  offset;
     int32_t  stride;
-    uint32_t plane_count;
-    uint64_t modifier;
 } WlDmabufParams;
 
 typedef struct {
@@ -758,36 +740,6 @@ static void load_default_cursor_sprite(Comp *g, bool notify_hwc) {
     }
 }
 
-static __attribute__((noinline)) bool copy_cursor_pixels_guarded(
-    uint8_t *dst, const uint8_t *src, uint32_t cw, uint32_t ch, uint32_t stride, uint32_t format, bool *out_any_visible
-) {
-    volatile bool any_vis = false;
-    if (sigsetjmp(g_shm_jmp, 1) == 0) {
-        g_shm_guard_active = 1;
-        for (uint32_t y = 0; y < ch; y++) {
-            const uint8_t *sr = src + (size_t)y * (size_t)stride;
-            uint8_t *dr = dst + (size_t)y * cw * 4u;
-            for (uint32_t x = 0; x < cw; x++) {
-                uint8_t sb = sr[x * 4u + 0];
-                uint8_t sg = sr[x * 4u + 1];
-                uint8_t sr_c = sr[x * 4u + 2];
-                uint8_t sa = (format == WL_SHM_XRGB8888) ? 255u : sr[x * 4u + 3];
-                dr[x * 4u + 0] = sr_c; /* BGRA -> RGBA for cursor_sc */
-                dr[x * 4u + 1] = sg;
-                dr[x * 4u + 2] = sb;
-                dr[x * 4u + 3] = sa;
-                if (sa > 20u) any_vis = true;
-            }
-        }
-        g_shm_guard_active = 0;
-        *out_any_visible = any_vis;
-        return true;
-    }
-    g_shm_guard_active = 0;
-    *out_any_visible = false;
-    return false;
-}
-
 static void upload_wl_cursor_surface(Comp *g, WlClient *c, int surf_idx, int32_t xhot, int32_t yhot) {
     if (!g->ctrl_map) return;
     if (surf_idx < 0 || surf_idx >= WL_MAX_SURFACES) {
@@ -821,8 +773,22 @@ static void upload_wl_cursor_surface(Comp *g, WlClient *c, int surf_idx, int32_t
     uint8_t *dst = g->ctrl_map + CURSOR_OFFSET;
     bool any_visible_px = false;
 
-    if (!copy_cursor_pixels_guarded(dst, src, cw, ch, (uint32_t)b->stride, b->format, &any_visible_px) ||
-        !any_visible_px) {
+    for (uint32_t y = 0; y < ch; y++) {
+        const uint8_t *sr = src + (size_t)y * (size_t)b->stride;
+        uint8_t *dr = dst + (size_t)y * cw * 4u;
+        for (uint32_t x = 0; x < cw; x++) {
+            uint8_t sb = sr[x * 4u + 0];
+            uint8_t sg = sr[x * 4u + 1];
+            uint8_t sr_c = sr[x * 4u + 2];
+            uint8_t sa = (b->format == WL_SHM_XRGB8888) ? 255u : sr[x * 4u + 3];
+            dr[x * 4u + 0] = sr_c; /* BGRA -> RGBA for cursor_sc */
+            dr[x * 4u + 1] = sg;
+            dr[x * 4u + 2] = sb;
+            dr[x * 4u + 3] = sa;
+            if (sa > 20u) any_visible_px = true;
+        }
+    }
+    if (!any_visible_px) {
         load_default_cursor_sprite(g, true);
         return;
     }
@@ -909,8 +875,8 @@ static void scan_desktop_dir(Comp *g, const char *dirpath) {
             if (strncmp(line, "Type=Application", 16) == 0) is_app = true;
             else if (strncmp(line, "NoDisplay=true", 14) == 0 || strncmp(line, "Hidden=true", 11) == 0) no_display = true;
             else if (strncmp(line, "Terminal=true", 13) == 0) is_term = true;
-            else if (strncmp(line, "Name=", 5) == 0 && !name[0]) snprintf(name, sizeof(name), "%.*s", (int)(sizeof(name) - 1u), line + 5);
-            else if (strncmp(line, "Exec=", 5) == 0 && !exec_raw[0]) snprintf(exec_raw, sizeof(exec_raw), "%.*s", (int)(sizeof(exec_raw) - 1u), line + 5);
+            else if (strncmp(line, "Name=", 5) == 0 && !name[0]) snprintf(name, sizeof(name), "%s", line + 5);
+            else if (strncmp(line, "Exec=", 5) == 0 && !exec_raw[0]) snprintf(exec_raw, sizeof(exec_raw), "%s", line + 5);
             else if (strncmp(line, "Categories=", 11) == 0) {
                 if (strstr(line, "AudioVideo") || strstr(line, "Video")) snprintf(cat, sizeof(cat), "Video");
                 else if (strstr(line, "Graphics")) snprintf(cat, sizeof(cat), "Graphics");
@@ -1321,7 +1287,7 @@ static void draw_wallpaper(Comp *g) {
     draw_text_5x7(g, (int32_t)g->fb_w - wmw - 16, (int32_t)g->fb_h - 18, wm, pack_bgrx(42, 62, 86), 1, 0);
 }
 
-static __attribute__((noinline)) void blit_bgra_surface(
+static void blit_bgra_surface(
     Comp *g, const uint8_t *src, uint32_t src_stride, int32_t sw, int32_t sh,
     int32_t dx, int32_t dy, bool alpha_blend
 ) {
@@ -1365,19 +1331,6 @@ static __attribute__((noinline)) void blit_bgra_surface(
     }
 }
 
-static __attribute__((noinline)) bool blit_bgra_surface_guarded(
-    Comp *g, const uint8_t *src, uint32_t stride, int32_t w, int32_t h, int32_t dx, int32_t dy, bool alpha
-) {
-    if (sigsetjmp(g_shm_jmp, 1) == 0) {
-        g_shm_guard_active = 1;
-        blit_bgra_surface(g, src, stride, w, h, dx, dy, alpha);
-        g_shm_guard_active = 0;
-        return true;
-    }
-    g_shm_guard_active = 0;
-    return false;
-}
-
 static void composite_surface_and_subsurfaces(Comp *g, int ci, int si, int32_t base_x, int32_t base_y, int depth) {
     if (depth > 4) return;
     WlClient *c = &g->clients[ci];
@@ -1389,7 +1342,6 @@ static void composite_surface_and_subsurfaces(Comp *g, int ci, int si, int32_t b
     const uint8_t *src = NULL;
     void *dma_map = NULL;
     size_t dma_len = 0;
-    bool dma_synced = false;
     if (!b->is_dmabuf) {
         if (b->pool_idx < 0 || b->pool_idx >= WL_MAX_POOLS) return;
         WlShmPool *pool = &c->pools[b->pool_idx];
@@ -1401,7 +1353,6 @@ static void composite_surface_and_subsurfaces(Comp *g, int ci, int si, int32_t b
         if (b->dmabuf_fd < 0) return;
         struct wl_dma_buf_sync sync_st = { WL_DMA_BUF_SYNC_START | WL_DMA_BUF_SYNC_READ };
         (void)ioctl(b->dmabuf_fd, WL_DMA_BUF_IOCTL_SYNC, &sync_st);
-        dma_synced = true;
         dma_len = (size_t)b->offset + (size_t)b->stride * (size_t)b->height;
         struct stat dst;
         if (fstat(b->dmabuf_fd, &dst) == 0 && dst.st_size > 0 && (size_t)dst.st_size < dma_len) {
@@ -1410,8 +1361,6 @@ static void composite_surface_and_subsurfaces(Comp *g, int ci, int si, int32_t b
                 s_logged_short_dma = true;
                 wlog("DMABUF_SHORT fd_size=%lld need=%zu", (long long)dst.st_size, dma_len);
             }
-            struct wl_dma_buf_sync sync_end = { WL_DMA_BUF_SYNC_END | WL_DMA_BUF_SYNC_READ };
-            (void)ioctl(b->dmabuf_fd, WL_DMA_BUF_IOCTL_SYNC, &sync_end);
             return;
         }
         dma_map = mmap(NULL, dma_len, PROT_READ, MAP_SHARED, b->dmabuf_fd, 0);
@@ -1421,8 +1370,6 @@ static void composite_surface_and_subsurfaces(Comp *g, int ci, int si, int32_t b
                 s_logged_dma_err = true;
                 wlog("DMABUF_MMAP_FAIL errno=%d len=%zu", errno, dma_len);
             }
-            struct wl_dma_buf_sync sync_end = { WL_DMA_BUF_SYNC_END | WL_DMA_BUF_SYNC_READ };
-            (void)ioctl(b->dmabuf_fd, WL_DMA_BUF_IOCTL_SYNC, &sync_end);
             return;
         }
         src = (const uint8_t *)dma_map + b->offset;
@@ -1432,14 +1379,10 @@ static void composite_surface_and_subsurfaces(Comp *g, int ci, int si, int32_t b
     /* Opaque top-level SSD windows don't need slow per-pixel SrcOver */
     if (s->xdg_toplevel_id != 0 && s->has_ssd && depth == 0) alpha = false;
 
-    if (!blit_bgra_surface_guarded(g, src, (uint32_t)b->stride, b->width, b->height, base_x, base_y, alpha)) {
-        wlog("SHM_SIGBUS client=%d surf=%u (backing buffer truncated/shrunk)", ci, s->obj_id);
-    }
+    blit_bgra_surface(g, src, (uint32_t)b->stride, b->width, b->height, base_x, base_y, alpha);
 
     if (dma_map && dma_map != MAP_FAILED) {
         munmap(dma_map, dma_len);
-    }
-    if (dma_synced) {
         struct wl_dma_buf_sync sync_end = { WL_DMA_BUF_SYNC_END | WL_DMA_BUF_SYNC_READ };
         (void)ioctl(b->dmabuf_fd, WL_DMA_BUF_IOCTL_SYNC, &sync_end);
     }
@@ -2552,14 +2495,10 @@ static void wl_dispatch(Comp *g, int ci, uint32_t obj_id, uint16_t op, const uin
                 size_t sz = (size_t)args[1];
                 int idx = -1;
                 for (int i = 0; i < WL_MAX_POOLS; i++) if (!c->pools[i].in_use) { idx = i; break; }
-                struct stat pst;
-                if (idx >= 0 && fd >= 0 && sz > 0 && sz <= (512u * 1024u * 1024u) &&
-                    fstat(fd, &pst) == 0 && pst.st_size > 0 && (size_t)pst.st_size >= sz) {
+                if (idx >= 0 && fd >= 0 && sz > 0 && sz <= (512u * 1024u * 1024u)) {
                     void *m = mmap(NULL, sz, PROT_READ, MAP_SHARED, fd, 0);
                     if (m != MAP_FAILED) {
                         c->pools[idx].in_use = true;
-                        c->pools[idx].obj_alive = true;
-                        c->pools[idx].buf_refs = 0;
                         c->pools[idx].obj_id = pid;
                         c->pools[idx].fd = fd;
                         c->pools[idx].base = m;
@@ -2578,55 +2517,35 @@ static void wl_dispatch(Comp *g, int ci, uint32_t obj_id, uint16_t op, const uin
             if (op == 0 && nwords >= 6) { /* create_buffer */
                 int bidx = -1;
                 for (int i = 0; i < WL_MAX_BUFFERS; i++) if (!c->buffers[i].in_use) { bidx = i; break; }
-                if (bidx >= 0 && o->aux >= 0 && o->aux < WL_MAX_POOLS &&
-                    c->pools[o->aux].in_use && c->pools[o->aux].obj_alive) {
-                    uint32_t boff = args[1];
-                    int32_t bw = (int32_t)args[2];
-                    int32_t bh = (int32_t)args[3];
-                    int32_t bstride = (int32_t)args[4];
-                    uint64_t end_bytes = (bw > 0 && bh > 0 && bstride >= bw * 4)
-                        ? ((uint64_t)boff + (uint64_t)(uint32_t)bstride * (uint64_t)(uint32_t)bh)
-                        : UINT64_MAX;
-                    if (end_bytes <= (uint64_t)c->pools[o->aux].size) {
-                        WlBuffer *b = &c->buffers[bidx];
-                        memset(b, 0, sizeof(*b));
-                        b->in_use = true;
-                        b->obj_id = args[0];
-                        b->is_dmabuf = false;
-                        b->pool_idx = o->aux;
-                        b->dmabuf_fd = -1;
-                        b->offset = boff;
-                        b->width = bw;
-                        b->height = bh;
-                        b->stride = bstride;
-                        b->format = args[5];
-                        if (wl_add_obj(c, args[0], OBJ_BUFFER, bidx)) {
-                            c->pools[o->aux].buf_refs++;
-                        } else {
-                            b->in_use = false;
-                        }
-                    }
+                if (bidx >= 0) {
+                    WlBuffer *b = &c->buffers[bidx];
+                    memset(b, 0, sizeof(*b));
+                    b->in_use = true;
+                    b->obj_id = args[0];
+                    b->is_dmabuf = false;
+                    b->pool_idx = o->aux;
+                    b->dmabuf_fd = -1;
+                    b->offset = args[1];
+                    b->width = (int32_t)args[2];
+                    b->height = (int32_t)args[3];
+                    b->stride = (int32_t)args[4];
+                    b->format = args[5];
+                    if (!wl_add_obj(c, args[0], OBJ_BUFFER, bidx)) b->in_use = false;
                 }
-            } else if (op == 1) { /* destroy: defer munmap while live wl_buffers still reference this pool */
+            } else if (op == 1) { /* destroy */
                 if (o->aux >= 0 && o->aux < WL_MAX_POOLS) {
                     WlShmPool *p = &c->pools[o->aux];
-                    p->obj_alive = false;
-                    if (p->buf_refs <= 0) {
-                        if (p->base && p->size > 0) munmap(p->base, p->size);
-                        if (p->fd >= 0) close(p->fd);
-                        memset(p, 0, sizeof(*p));
-                        p->fd = -1;
-                    }
+                    if (p->base && p->size > 0) munmap(p->base, p->size);
+                    if (p->fd >= 0) close(p->fd);
+                    memset(p, 0, sizeof(*p));
+                    p->fd = -1;
                 }
                 wl_del_obj(g, ci, obj_id);
             } else if (op == 2 && nwords >= 1) { /* resize */
                 if (o->aux >= 0 && o->aux < WL_MAX_POOLS) {
                     WlShmPool *p = &c->pools[o->aux];
                     size_t nsz = (size_t)args[0];
-                    struct stat pst;
-                    if (p->in_use && p->obj_alive && p->fd >= 0 && nsz > p->size &&
-                        nsz <= (512u * 1024u * 1024u) &&
-                        fstat(p->fd, &pst) == 0 && pst.st_size > 0 && (size_t)pst.st_size >= nsz) {
+                    if (p->in_use && p->fd >= 0 && nsz > p->size && nsz <= (512u * 1024u * 1024u)) {
                         void *nm = mmap(NULL, nsz, PROT_READ, MAP_SHARED, p->fd, 0);
                         if (nm != MAP_FAILED) {
                             if (p->base) munmap(p->base, p->size);
@@ -2643,10 +2562,11 @@ static void wl_dispatch(Comp *g, int ci, uint32_t obj_id, uint16_t op, const uin
                 int idx = -1;
                 for (int i = 0; i < WL_MAX_DMABUF_P; i++) if (!c->dmabuf_params[i].in_use) { idx = i; break; }
                 if (idx >= 0) {
-                    memset(&c->dmabuf_params[idx], 0, sizeof(c->dmabuf_params[idx]));
                     c->dmabuf_params[idx].in_use = true;
                     c->dmabuf_params[idx].obj_id = args[0];
                     c->dmabuf_params[idx].fd = -1;
+                    c->dmabuf_params[idx].offset = 0;
+                    c->dmabuf_params[idx].stride = 0;
                     wl_add_obj(c, args[0], OBJ_DMABUF_PARAMS, idx);
                 }
             } else if (op == 0) wl_del_obj(g, ci, obj_id);
@@ -2655,39 +2575,24 @@ static void wl_dispatch(Comp *g, int ci, uint32_t obj_id, uint16_t op, const uin
         case OBJ_DMABUF_PARAMS:
             if (op == 1 && nwords >= 5) { /* add(plane, off, stride, mod_hi, mod_lo) + fd */
                 int fd = wl_pop_fd(c);
-                if (o->aux >= 0 && o->aux < WL_MAX_DMABUF_P) {
-                    WlDmabufParams *dp = &c->dmabuf_params[o->aux];
-                    uint64_t mod = ((uint64_t)args[3] << 32) | (uint64_t)args[4];
-                    bool mod_linear_ok = (mod == 0ull || mod == 0x00ffffffffffffffull);
-                    dp->plane_count++;
-                    if (args[0] == 0 && dp->plane_count == 1 && mod_linear_ok && fd >= 0) {
-                        if (dp->fd >= 0) close(dp->fd);
-                        dp->fd = fd;
-                        dp->offset = (int32_t)args[1];
-                        dp->stride = (int32_t)args[2];
-                        dp->modifier = mod;
-                    } else {
-                        /* Reject multi-plane or tiled/UBWC modifiers rather than misinterpreting as linear */
-                        dp->invalid = true;
-                        if (fd >= 0) close(fd);
-                    }
+                if (o->aux >= 0 && o->aux < WL_MAX_DMABUF_P && args[0] == 0) {
+                    if (c->dmabuf_params[o->aux].fd >= 0) close(c->dmabuf_params[o->aux].fd);
+                    c->dmabuf_params[o->aux].fd = fd;
+                    c->dmabuf_params[o->aux].offset = (int32_t)args[1];
+                    c->dmabuf_params[o->aux].stride = (int32_t)args[2];
                 } else if (fd >= 0) close(fd);
             } else if (op == 2 && nwords >= 4) { /* create */
                 int bidx = -1;
                 for (int i = 0; i < WL_MAX_BUFFERS; i++) if (!c->buffers[i].in_use) { bidx = i; break; }
-                WlDmabufParams *dp = (o->aux >= 0 && o->aux < WL_MAX_DMABUF_P) ? &c->dmabuf_params[o->aux] : NULL;
-                int32_t dw = (int32_t)args[0], dh = (int32_t)args[1];
-                bool fmt_ok = (args[2] == DRM_FORMAT_XRGB8888 || args[2] == DRM_FORMAT_ARGB8888);
-                if (bidx >= 0 && dp && !dp->invalid && dp->fd >= 0 && dp->plane_count == 1 &&
-                    fmt_ok && dw > 0 && dh > 0 && dp->offset >= 0 && dp->stride >= dw * 4) {
+                if (bidx >= 0 && o->aux >= 0 && o->aux < WL_MAX_DMABUF_P && c->dmabuf_params[o->aux].fd >= 0) {
                     uint32_t nid = 0xFF000000u + (++c->next_srv_id);
                     WlBuffer *b = &c->buffers[bidx];
                     memset(b, 0, sizeof(*b));
                     b->in_use = true; b->obj_id = nid; b->is_dmabuf = true; b->pool_idx = -1;
-                    b->dmabuf_fd = dp->fd; dp->fd = -1;
-                    b->offset = (uint32_t)dp->offset;
-                    b->stride = dp->stride;
-                    b->width = dw; b->height = dh; b->format = args[2];
+                    b->dmabuf_fd = c->dmabuf_params[o->aux].fd; c->dmabuf_params[o->aux].fd = -1;
+                    b->offset = (uint32_t)c->dmabuf_params[o->aux].offset;
+                    b->stride = c->dmabuf_params[o->aux].stride;
+                    b->width = (int32_t)args[0]; b->height = (int32_t)args[1]; b->format = args[2];
                     if (wl_add_obj(c, nid, OBJ_BUFFER, bidx)) {
                         uint32_t cp[1] = { nid };
                         wl_send_msg(g, ci, obj_id, 0 /* created */, cp, 1, -1);
@@ -2696,34 +2601,26 @@ static void wl_dispatch(Comp *g, int ci, uint32_t obj_id, uint16_t op, const uin
                         wl_send_msg(g, ci, obj_id, 1 /* failed */, NULL, 0, -1);
                     }
                 } else {
-                    if (dp && dp->fd >= 0) { close(dp->fd); dp->fd = -1; }
                     wl_send_msg(g, ci, obj_id, 1 /* failed */, NULL, 0, -1);
                 }
             } else if (op == 3 && nwords >= 5) { /* create_immed */
                 int bidx = -1;
                 for (int i = 0; i < WL_MAX_BUFFERS; i++) if (!c->buffers[i].in_use) { bidx = i; break; }
-                WlDmabufParams *dp = (o->aux >= 0 && o->aux < WL_MAX_DMABUF_P) ? &c->dmabuf_params[o->aux] : NULL;
-                int32_t dw = (int32_t)args[1], dh = (int32_t)args[2];
-                bool fmt_ok = (args[3] == DRM_FORMAT_XRGB8888 || args[3] == DRM_FORMAT_ARGB8888);
-                if (bidx >= 0 && dp && !dp->invalid && dp->fd >= 0 && dp->plane_count == 1 &&
-                    fmt_ok && dw > 0 && dh > 0 && dp->offset >= 0 && dp->stride >= dw * 4) {
+                if (bidx >= 0 && o->aux >= 0 && o->aux < WL_MAX_DMABUF_P && c->dmabuf_params[o->aux].fd >= 0) {
                     WlBuffer *b = &c->buffers[bidx];
                     memset(b, 0, sizeof(*b));
                     b->in_use = true; b->obj_id = args[0]; b->is_dmabuf = true; b->pool_idx = -1;
-                    b->dmabuf_fd = dp->fd; dp->fd = -1;
-                    b->offset = (uint32_t)dp->offset;
-                    b->stride = dp->stride;
-                    b->width = dw; b->height = dh; b->format = args[3];
+                    b->dmabuf_fd = c->dmabuf_params[o->aux].fd; c->dmabuf_params[o->aux].fd = -1;
+                    b->offset = (uint32_t)c->dmabuf_params[o->aux].offset;
+                    b->stride = c->dmabuf_params[o->aux].stride;
+                    b->width = (int32_t)args[1]; b->height = (int32_t)args[2]; b->format = args[3];
                     if (!wl_add_obj(c, args[0], OBJ_BUFFER, bidx)) {
                         close(b->dmabuf_fd); b->dmabuf_fd = -1; b->in_use = false;
                     }
-                } else if (dp && dp->fd >= 0) {
-                    close(dp->fd); dp->fd = -1;
                 }
             } else if (op == 0) {
                 if (o->aux >= 0 && o->aux < WL_MAX_DMABUF_P) {
                     if (c->dmabuf_params[o->aux].fd >= 0) close(c->dmabuf_params[o->aux].fd);
-                    c->dmabuf_params[o->aux].fd = -1;
                     c->dmabuf_params[o->aux].in_use = false;
                 }
                 wl_del_obj(g, ci, obj_id);
@@ -2733,21 +2630,9 @@ static void wl_dispatch(Comp *g, int ci, uint32_t obj_id, uint16_t op, const uin
         case OBJ_BUFFER:
             if (op == 0) {
                 if (o->aux >= 0 && o->aux < WL_MAX_BUFFERS) {
-                    WlBuffer *b = &c->buffers[o->aux];
-                    if (b->in_use && !b->is_dmabuf && b->pool_idx >= 0 && b->pool_idx < WL_MAX_POOLS) {
-                        WlShmPool *p = &c->pools[b->pool_idx];
-                        if (p->buf_refs > 0) p->buf_refs--;
-                        if (!p->obj_alive && p->buf_refs <= 0) {
-                            if (p->base && p->size > 0) munmap(p->base, p->size);
-                            if (p->fd >= 0) close(p->fd);
-                            memset(p, 0, sizeof(*p));
-                            p->fd = -1;
-                        }
-                    }
-                    if (b->dmabuf_fd >= 0) close(b->dmabuf_fd);
-                    b->in_use = false;
-                    b->pool_idx = -1;
-                    b->dmabuf_fd = -1;
+                    if (c->buffers[o->aux].dmabuf_fd >= 0) close(c->buffers[o->aux].dmabuf_fd);
+                    c->buffers[o->aux].in_use = false;
+                    c->buffers[o->aux].dmabuf_fd = -1;
                 }
                 wl_del_obj(g, ci, obj_id);
             }
@@ -3301,14 +3186,6 @@ int main(int argc, char **argv) {
     signal(SIGTERM, on_sig);
     signal(SIGPIPE, SIG_IGN);
     signal(SIGCHLD, SIG_IGN);
-    {
-        struct sigaction sa_bus;
-        memset(&sa_bus, 0, sizeof(sa_bus));
-        sa_bus.sa_handler = on_sigbus;
-        sigemptyset(&sa_bus.sa_mask);
-        sa_bus.sa_flags = 0;
-        sigaction(SIGBUS, &sa_bus, NULL);
-    }
 
     void *fb_m = NULL, *ctrl_m = NULL;
     g->fb_fd = create_shm_arena("entropic-wl-fb", "/dev/shm/.entropic_wl_fb", g->fb_bytes, &fb_m);
@@ -3483,15 +3360,6 @@ int main(int argc, char **argv) {
                 continue;
             }
             if (pfds[p].revents & POLLIN) {
-                if (c->rx_len >= WL_RX_CAP) {
-                    wl_process_rx(g, ci);
-                    if (!c->active) continue;
-                    if (c->rx_len >= WL_RX_CAP) {
-                        wlog("WL_RX_OVERFLOW client=%d (message > %d bytes), closing", ci, WL_RX_CAP);
-                        wl_close_client(g, ci);
-                        continue;
-                    }
-                }
                 struct iovec iov = { c->rx + c->rx_len, WL_RX_CAP - c->rx_len };
                 char cbuf[CMSG_SPACE(sizeof(int) * 8)];
                 struct msghdr msg;

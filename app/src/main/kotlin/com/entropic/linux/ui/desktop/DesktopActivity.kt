@@ -1593,31 +1593,13 @@ class DesktopActivity : AppCompatActivity() {
         Toast.makeText(this, "Input: ${nextMode.label} (Right-click / Hold for all modes)", Toast.LENGTH_SHORT).show()
     }
 
-    private var lastHudNodeChipsSig: String? = null
-
     private fun refreshHudNodeChips() {
         val strip = hudNodesStrip ?: return
+        strip.removeAllViews()
         val d = resources.displayMetrics.density
         val liveMap = readAllLiveNodes()
         val ordered = liveMap.values.sortedByDescending { it.optString("distro_id") == distroId }
         val shown = ordered.take(2)
-        val extraCount = (liveMap.size - shown.size).coerceAtLeast(0)
-        val sig = buildString {
-            append(distroId).append('|').append(extraCount).append('|')
-            shown.forEach { node ->
-                val id = node.optString("distro_id")
-                val def = catalog.findById(id)
-                val fullName = def?.let { prefs.getDistroConfig(it.id, it.defaultDe).customLabel.ifBlank { it.displayName } }
-                    ?: node.optString("distro_name", id)
-                val isActive = (id == distroId && node.optString("phase") != EntropicSessionService.PHASE_PAUSED)
-                append(id).append(':').append(fullName.substringBefore(" ").take(9)).append(':').append(isActive).append(';')
-            }
-        }
-        if (sig == lastHudNodeChipsSig && strip.childCount > 0) return
-        if (SystemsQuickSwitcher.isShowing() && strip.childCount > 0) return
-        lastHudNodeChipsSig = sig
-
-        strip.removeAllViews()
         shown.forEach { node ->
             val id = node.optString("distro_id")
             val def = catalog.findById(id)
@@ -1650,6 +1632,7 @@ class DesktopActivity : AppCompatActivity() {
                 }
             })
         }
+        val extraCount = (liveMap.size - shown.size).coerceAtLeast(0)
         val plusBtn = Button(this).apply {
             text = if (extraCount > 0) "+$extraCount" else "+"
             textSize = 11f

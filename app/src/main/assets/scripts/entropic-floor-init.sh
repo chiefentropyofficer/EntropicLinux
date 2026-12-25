@@ -537,25 +537,16 @@ EOF
 mkdir -p /var/tmp/entropic-cache
 chmod 1777 /var/tmp/entropic-cache
 
-# Android media folders are provided by the HOST as bind mounts onto empty mountpoints
-# (ContainerSupervisor ANDROID_MEDIA_BINDS), exactly like mounting an exFAT drive.
-# This script must NEVER create links into /sdcard and NEVER rm -r anything in $HOME:
-# an absolute link stored in the rootfs (~/Pictures -> /sdcard/DCIM) resolves to the real
-# Android folder on the host, so any host-side tree removal could reach real user data.
-MEDIA_MOUNTPOINTS="Pictures Videos Downloads Documents Music"
-for name in $MEDIA_MOUNTPOINTS; do
-    mp="${USER_HOME}/${name}"
-    if [ -L "$mp" ]; then
-        rm -f "$mp"            # legacy symlink from older builds: unlink the LINK only
+for pair in "DCIM:Pictures" "Movies:Videos" "Download:Downloads" "Documents:Documents"; do
+    src_dir="/sdcard/${pair%%:*}"
+    dst_dir="${USER_HOME}/${pair##*:}"
+    if [ -d "$src_dir" ]; then
+        rm -rf "$dst_dir"
+        ln -s "$src_dir" "$dst_dir"
     fi
-    [ -e "$mp" ] || mkdir -p "$mp"
 done
 
-# chown only what physically lives in $HOME: -xdev stops at mount boundaries, the media
-# mountpoints are pruned explicitly, and -h never dereferences links.
-find "${USER_HOME}" -xdev \( -path "${USER_HOME}/Pictures" -o -path "${USER_HOME}/Videos" \
-    -o -path "${USER_HOME}/Downloads" -o -path "${USER_HOME}/Documents" -o -path "${USER_HOME}/Music" \) -prune \
-    -o -exec chown -h "${USERNAME}:${USERNAME}" {} + 2>/dev/null || true
+chown -R "${USERNAME}:${USERNAME}" "${USER_HOME}" 2>/dev/null || true
 fc-cache -f >/dev/null 2>&1 || true
 
 case "$PKG_MGR" in

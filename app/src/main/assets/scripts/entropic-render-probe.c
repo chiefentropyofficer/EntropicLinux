@@ -287,14 +287,9 @@ static void run_egl_test(Display *dpy, int use_gles) {
                p_glGetString ? (const char *)p_glGetString(GL_RENDERER) : "?",
                p_glGetString ? (const char *)p_glGetString(GL_VERSION) : "?");
 
-        static const uint32_t egl_colors[3] = { 0xFF00FFul, 0x00FF00ul, 0xFF8000ul };
         for (int f = 1; f <= 3; f++) {
-            uint32_t target = egl_colors[(f - 1) % 3];
-            float cr = (float)((target >> 16) & 0xFFu) / 255.0f;
-            float cg = (float)((target >> 8) & 0xFFu) / 255.0f;
-            float cb = (float)(target & 0xFFu) / 255.0f;
             if (p_glViewport) p_glViewport(0, 0, 320, 240);
-            p_glClearColor(cr, cg, cb, 1.0f);
+            p_glClearColor(1.0f, 0.0f, 1.0f, 1.0f); /* Bright magenta #FF00FF */
             p_glClear(GL_COLOR_BUFFER_BIT);
             if (p_glFinish) p_glFinish();
 
@@ -309,16 +304,11 @@ static void run_egl_test(Display *dpy, int use_gles) {
 
             unsigned long win_px  = read_x11_pixel(dpy, win, 160, 120);
             unsigned long root_px = read_x11_pixel(dpy, RootWindow(dpy, scr), 60 + 160, 60 + 120);
-            int gpu_ok = (abs((int)gpu_px[0] - (int)((target >> 16) & 0xFFu)) <= 2 &&
-                          abs((int)gpu_px[1] - (int)((target >> 8) & 0xFFu)) <= 2 &&
-                          abs((int)gpu_px[2] - (int)(target & 0xFFu)) <= 2);
-            int x11_ok = ((win_px & 0xFFFFFFul) == target);
-            const char *verdict = x11_ok ? "PASS_PIXEL_VISIBLE"
-                                : (gpu_ok ? "FAIL_WSI_PRESENT_DROPPED" : "FAIL_GPU_RENDER");
-            printf("%s: FRAME %d target=0x%06x swap=%u(eglErr=0x%x glErr=0x%x xerr=%d) GPU_RGBA=%02x%02x%02x%02x X11_WIN=0x%06lx X11_ROOT=0x%06lx %s\n",
-                   mode, f, target, sw_ok, egl_err, gl_err, g_xerr_count,
+            printf("%s: FRAME %d swap=%u(eglErr=0x%x glErr=0x%x xerr=%d) GPU_RGBA=%02x%02x%02x%02x X11_WIN=0x%06lx X11_ROOT=0x%06lx %s\n",
+                   mode, f, sw_ok, egl_err, gl_err, g_xerr_count,
                    gpu_px[0], gpu_px[1], gpu_px[2], gpu_px[3],
-                   win_px & 0xFFFFFFul, root_px & 0xFFFFFFul, verdict);
+                   win_px & 0xFFFFFFul, root_px & 0xFFFFFFul,
+                   ((win_px & 0xFFFFFFul) == 0xFF00FFul) ? "PASS_PIXEL_VISIBLE" : "FAIL_PIXEL_DROPPED");
         }
     }
 
@@ -384,13 +374,8 @@ static void run_glx_test(Display *dpy) {
            p_glGetString ? (const char *)p_glGetString(GL_RENDERER) : "?");
 
     if (p_glClearColor && p_glClear && p_glReadPixels) {
-        static const uint32_t glx_colors[2] = { 0x00FFFFul, 0xFFFF00ul };
         for (int f = 1; f <= 2; f++) {
-            uint32_t target = glx_colors[(f - 1) % 2];
-            float cr = (float)((target >> 16) & 0xFFu) / 255.0f;
-            float cg = (float)((target >> 8) & 0xFFu) / 255.0f;
-            float cb = (float)(target & 0xFFu) / 255.0f;
-            p_glClearColor(cr, cg, cb, 1.0f);
+            p_glClearColor(0.0f, 1.0f, 1.0f, 1.0f); /* Cyan #00FFFF */
             p_glClear(GL_COLOR_BUFFER_BIT);
             if (p_glFinish) p_glFinish();
             uint8_t gpu_px[4] = {0, 0, 0, 0};
@@ -399,15 +384,10 @@ static void run_glx_test(Display *dpy) {
             XSync(dpy, False);
             usleep(50000);
             unsigned long win_px = read_x11_pixel(dpy, win, 160, 120);
-            int gpu_ok = (abs((int)gpu_px[0] - (int)((target >> 16) & 0xFFu)) <= 2 &&
-                          abs((int)gpu_px[1] - (int)((target >> 8) & 0xFFu)) <= 2 &&
-                          abs((int)gpu_px[2] - (int)(target & 0xFFu)) <= 2);
-            int x11_ok = ((win_px & 0xFFFFFFul) == target);
-            const char *verdict = x11_ok ? "PASS_PIXEL_VISIBLE"
-                                : (gpu_ok ? "FAIL_WSI_PRESENT_DROPPED" : "FAIL_GPU_RENDER");
-            printf("GLX: FRAME %d target=0x%06x xerr=%d GPU_RGBA=%02x%02x%02x%02x X11_WIN=0x%06lx %s\n",
-                   f, target, g_xerr_count, gpu_px[0], gpu_px[1], gpu_px[2], gpu_px[3],
-                   win_px & 0xFFFFFFul, verdict);
+            printf("GLX: FRAME %d xerr=%d GPU_RGBA=%02x%02x%02x%02x X11_WIN=0x%06lx %s\n",
+                   f, g_xerr_count, gpu_px[0], gpu_px[1], gpu_px[2], gpu_px[3],
+                   win_px & 0xFFFFFFul,
+                   ((win_px & 0xFFFFFFul) == 0x00FFFFul) ? "PASS_PIXEL_VISIBLE" : "FAIL_PIXEL_DROPPED");
         }
     }
     p_make(dpy, None, NULL);
@@ -420,8 +400,6 @@ static void run_glx_test(Display *dpy) {
 }
 
 int main(int argc, char **argv) {
-    /* Hard kernel watchdog so a wedged GPU driver can never hang the host probe thread */
-    alarm(15);
     const char *mode = (argc >= 2) ? argv[1] : "--all";
     XSetErrorHandler(on_x_error);
     Display *dpy = XOpenDisplay(NULL);

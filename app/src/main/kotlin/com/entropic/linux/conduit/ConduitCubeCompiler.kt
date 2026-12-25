@@ -174,44 +174,27 @@ class ConduitCubeCompiler(
         }.getOrNull()
 
         if (probeProc != null) {
-            val probeDone = java.util.concurrent.atomic.AtomicBoolean(false)
-            val watchdog = Thread({
-                try {
-                    Thread.sleep(15_000L)
-                    if (!probeDone.get()) {
-                        runCatching { probeProc.destroyForcibly() }
-                        runCatching { probeProc.inputStream.close() }
-                    }
-                } catch (_: InterruptedException) {
-                    // Normal completion before timeout
-                }
-            }, "entropic-silicon-probe-watchdog").apply { isDaemon = true; start() }
-            try {
-                runCatching {
-                    BufferedReader(InputStreamReader(probeProc.inputStream)).use { br ->
-                        var line: String?
-                        while (br.readLine().also { line = it } != null) {
-                            val trimmed = line?.trim().orEmpty()
-                            if (trimmed.startsWith("{\"type\":\"silicon\"")) {
-                                runCatching { JSONObject(trimmed) }.getOrNull()?.let { j ->
-                                    merged = merged.mergeGuestSiliconJson(j)
-                                    onShell("[PROBE:P2/P3] ${merged.compactSummary()}")
-                                    if (merged.vkName.isNotBlank()) {
-                                        onShell("[PROBE:VK] ${merged.vkName} | api=${merged.vkApiHex} | max2D=${merged.vkMaxDim2d} | sg=${merged.vkSubgroupSize} | UMA=${merged.vkUmaCoherent}")
-                                    }
+            runCatching {
+                BufferedReader(InputStreamReader(probeProc.inputStream)).use { br ->
+                    var line: String?
+                    while (br.readLine().also { line = it } != null) {
+                        val trimmed = line?.trim().orEmpty()
+                        if (trimmed.startsWith("{\"type\":\"silicon\"")) {
+                            runCatching { JSONObject(trimmed) }.getOrNull()?.let { j ->
+                                merged = merged.mergeGuestSiliconJson(j)
+                                onShell("[PROBE:P2/P3] ${merged.compactSummary()}")
+                                if (merged.vkName.isNotBlank()) {
+                                    onShell("[PROBE:VK] ${merged.vkName} | api=${merged.vkApiHex} | max2D=${merged.vkMaxDim2d} | sg=${merged.vkSubgroupSize} | UMA=${merged.vkUmaCoherent}")
                                 }
-                            } else if (trimmed.isNotBlank() && !trimmed.startsWith("MESA-")) {
-                                onShell("[PROBE] $trimmed")
                             }
+                        } else if (trimmed.isNotBlank() && !trimmed.startsWith("MESA-")) {
+                            onShell("[PROBE] $trimmed")
                         }
                     }
-                    probeProc.waitFor(4_000L, java.util.concurrent.TimeUnit.MILLISECONDS)
                 }
-            } finally {
-                probeDone.set(true)
-                watchdog.interrupt()
-                runCatching { probeProc.destroyForcibly() }
+                probeProc.waitFor(4_000L, java.util.concurrent.TimeUnit.MILLISECONDS)
             }
+            runCatching { probeProc.destroyForcibly() }
         }
         merged
     }
@@ -320,37 +303,20 @@ class ConduitCubeCompiler(
         var noCompilerOffline = false
         val readyDeadline = SystemClock.elapsedRealtime() + 25_000L
         log("[PHASE 2] Starting persistent fork()+execv() micro-kernel worker & Xvfb :89...")
-        val readyDone = java.util.concurrent.atomic.AtomicBoolean(false)
-        val readyWatchdog = Thread({
-            try {
-                Thread.sleep(25_500L)
-                if (!readyDone.get()) {
-                    runCatching { proc.destroyForcibly() }
-                    runCatching { proc.inputStream.close() }
-                }
-            } catch (_: InterruptedException) {
-                // Worker became ready before timeout
+        while (SystemClock.elapsedRealtime() < readyDeadline) {
+            val line = runCatching { reader.readLine() }.getOrNull() ?: break
+            val t = line.trim()
+            if (t.startsWith("{\"type\":\"ready\"")) {
+                ready = true
+                log("[BENCH] Persistent fork()-isolated micro-kernel worker online.")
+                break
+            } else if (t.startsWith("{\"type\":\"no_compiler\"")) {
+                noCompilerOffline = true
+                log("[BENCH:WARN] Guest C compiler not installed yet; constructing static Tier-P1 adapter.")
+                break
+            } else if (t.isNotBlank()) {
+                log("[BUILD] $t")
             }
-        }, "entropic-bench-ready-watchdog").apply { isDaemon = true; start() }
-        try {
-            while (SystemClock.elapsedRealtime() < readyDeadline) {
-                val line = runCatching { reader.readLine() }.getOrNull() ?: break
-                val t = line.trim()
-                if (t.startsWith("{\"type\":\"ready\"")) {
-                    ready = true
-                    log("[BENCH] Persistent fork()-isolated micro-kernel worker online.")
-                    break
-                } else if (t.startsWith("{\"type\":\"no_compiler\"")) {
-                    noCompilerOffline = true
-                    log("[BENCH:WARN] Guest C compiler not installed yet; constructing static Tier-P1 adapter.")
-                    break
-                } else if (t.isNotBlank()) {
-                    log("[BUILD] $t")
-                }
-            }
-        } finally {
-            readyDone.set(true)
-            readyWatchdog.interrupt()
         }
         if (!ready && !noCompilerOffline) {
             runCatching { proc.destroyForcibly() }
@@ -403,30 +369,13 @@ class ConduitCubeCompiler(
 
             var resultJson: JSONObject? = null
             val stepDeadline = SystemClock.elapsedRealtime() + 5_000L
-            val stepDone = java.util.concurrent.atomic.AtomicBoolean(false)
-            val stepWatchdog = Thread({
-                try {
-                    Thread.sleep(5_500L)
-                    if (!stepDone.get()) {
-                        runCatching { proc.destroyForcibly() }
-                        runCatching { proc.inputStream.close() }
-                    }
-                } catch (_: InterruptedException) {
-                    // Step returned cleanly before timeout
+            while (SystemClock.elapsedRealtime() < stepDeadline) {
+                val ln = runCatching { reader.readLine() }.getOrNull() ?: break
+                val t = ln.trim()
+                if (t.startsWith("{\"type\":\"result\"")) {
+                    resultJson = runCatching { JSONObject(t) }.getOrNull()
+                    break
                 }
-            }, "entropic-bench-step-watchdog").apply { isDaemon = true; start() }
-            try {
-                while (SystemClock.elapsedRealtime() < stepDeadline) {
-                    val ln = runCatching { reader.readLine() }.getOrNull() ?: break
-                    val t = ln.trim()
-                    if (t.startsWith("{\"type\":\"result\"")) {
-                        resultJson = runCatching { JSONObject(t) }.getOrNull()
-                        break
-                    }
-                }
-            } finally {
-                stepDone.set(true)
-                stepWatchdog.interrupt()
             }
             val j = resultJson ?: return KernelVerdict(passed = false, reason = "probe timeout")
             val rawPass = j.optInt("pass", 0) != 0
@@ -609,16 +558,9 @@ class ConduitCubeCompiler(
         val sealed = ConduitAdapterStore.saveAsPrimary(context, adapter)
         if (sealed) {
             compileAdapterIntoRuntime(adapter, rtDir)
-            val isWorkbenchOverride = buildMode.equals("advanced", ignoreCase = true) ||
-                pinnedByUser.isNotEmpty() ||
-                bannedByUser.isNotEmpty()
-            if (!isWorkbenchOverride) {
-                val hwSig = ConduitAdapterStore.computeHardwareSignature(caps)
-                if (ConduitAdapterStore.saveAsBlueprint(context, adapter, hwSig)) {
-                    log("[BLUEPRINT] Saved as device Master Silicon Blueprint (${scorecard.percentage}% • ${distro.id}).")
-                }
-            } else {
-                log("[BLUEPRINT] Preserved device Master Silicon Blueprint (Advanced Workbench override scoped strictly to ${distro.id}).")
+            val hwSig = ConduitAdapterStore.computeHardwareSignature(caps)
+            if (ConduitAdapterStore.saveAsBlueprint(context, adapter, hwSig)) {
+                log("[BLUEPRINT] Saved as device Master Silicon Blueprint (${scorecard.percentage}% • ${distro.id}).")
             }
         }
         val elapsed = SystemClock.elapsedRealtime() - tStart

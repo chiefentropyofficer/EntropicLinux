@@ -744,50 +744,37 @@ class SystemDiagnosticsRunner(
         rootfsDir: File?,
         synth: SynthMountFiles
     ) {
-        sink.section("7. Video & Audio Codec Hardware")
-        var vDec = 0
-        var vEnc = 0
-        var aDec = 0
-        var aEnc = 0
-        val mimeSummary = linkedSetOf<String>()
+        sink.section("7. Video Hardware")
+        val mimes = listOf("video/avc", "video/hevc", "video/x-vnd.on2.vp9", "video/av01")
+        var dec = 0
+        var enc = 0
         runCatching {
             for (info in MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos) {
-                if (info.isAlias) continue
-                val lname = info.name.lowercase()
-                if (lname.endsWith(".secure") || lname.contains(".secure.")) continue
-                val isHw = info.isHardwareAccelerated && !info.isSoftwareOnly
-                for (t in info.supportedTypes) {
-                    val lt = t.lowercase()
-                    if (lt.startsWith("video/") && isHw) {
-                        if (info.isEncoder) vEnc++ else vDec++
-                        mimeSummary += lt.removePrefix("video/")
-                        sink.verbose("HW VIDEO ${if (info.isEncoder) "ENC" else "DEC"}: ${info.name} ($lt)")
-                    } else if (lt.startsWith("audio/")) {
-                        if (info.isEncoder) aEnc++ else aDec++
-                        sink.verbose("${if (isHw) "HW" else "SW"} AUDIO ${if (info.isEncoder) "ENC" else "DEC"}: ${info.name} ($lt)")
-                    }
-                }
+                if (!info.isHardwareAccelerated) continue
+                val hit = info.supportedTypes.any { t -> mimes.any { t.equals(it, true) } }
+                if (!hit) continue
+                if (info.isEncoder) enc++ else dec++
+                sink.verbose("Codec ${if (info.isEncoder) "ENC" else "DEC"}: ${info.name}")
             }
         }
-        if (vDec > 0) {
-            sink.pass("Universal Codec Engine ready (HW Video: $vDec dec / $vEnc enc [${mimeSummary.joinToString(", ")}]; Audio: $aDec dec / $aEnc enc)")
+        if (dec > 0) {
+            sink.pass("Hardware video acceleration ready ($dec decoders, $enc encoders)")
         } else {
-            sink.warn("No hardware video decoders reported by Android (software Android codecs still available).")
+            sink.warn("No hardware video decoders reported by Android.")
             sink.addFault(FaultCode.VAAPI_NO_HW_CODECS, DiagScope.VAAPI_VIDEO, FaultSeverity.INFO,
-                "No hardware video decoders found", "Video playback will use software decoding.")
+                "No hardware video decoders found", "Video playback will use CPU decoding.")
         }
 
         if (rootfsDir != null && cfg.vaapiEnabled) {
             val hasVaDrv = File(supervisor.vaultManager.vaultDir(distro.mesaAbiKey, "kgsl"),
                 "usr/lib/aarch64-linux-gnu/dri/termuxva_drv_video.so").exists() ||
                 File(rootfsDir, "usr/lib/aarch64-linux-gnu/dri/termuxva_drv_video.so").exists()
-            val hasCodecCli = File(rootfsDir, "usr/local/bin/entropic-codec").exists()
-            if (hasVaDrv || hasCodecCli) {
-                sink.pass("Guest codec bridges ready (termuxva=${if (hasVaDrv) "OK" else "optional"} • entropic-codec SHM=${if (hasCodecCli) "OK" else "compiles on start"})")
+            if (hasVaDrv) {
+                sink.pass("Linux hardware video bridge driver (termuxva) present")
             } else {
                 sink.warn("Linux hardware video bridge driver not present yet.")
                 sink.addFault(FaultCode.VAAPI_DRIVER_MISSING, DiagScope.VAAPI_VIDEO, FaultSeverity.INFO,
-                    "Video bridge driver not installed", "Pull the graphics driver pack or start the desktop once to compile entropic-codec.")
+                    "Video bridge driver not installed", "Pull the graphics driver pack or disable hardware video bridge.")
             }
         }
     }

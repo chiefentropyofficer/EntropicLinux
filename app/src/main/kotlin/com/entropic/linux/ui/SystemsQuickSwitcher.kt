@@ -34,8 +34,6 @@ object SystemsQuickSwitcher {
 
     private var activePopup: PopupWindow? = null
 
-    fun isShowing(): Boolean = activePopup?.isShowing == true
-
     fun dismiss() {
         runCatching { activePopup?.dismiss() }
         activePopup = null
@@ -351,9 +349,6 @@ object SystemsQuickSwitcher {
         val popup = PopupWindow(card, popupW, ViewGroup.LayoutParams.WRAP_CONTENT, true).apply {
             isOutsideTouchable = true
             setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
-            setOnDismissListener {
-                if (activePopup === this) activePopup = null
-            }
         }
         activePopup = popup
 
@@ -364,12 +359,13 @@ object SystemsQuickSwitcher {
         popup.showAtLocation(activity.window.decorView, Gravity.NO_GRAVITY, xOff, yOff)
     }
 
-    fun updateSystemsChip(
-        chip: TextView,
+    fun createSystemsChip(
+        context: Context,
         installedCount: Int,
-        liveCount: Int
-    ) {
-        val d = chip.resources.displayMetrics.density
+        liveCount: Int,
+        onClick: (View) -> Unit
+    ): TextView {
+        val d = context.resources.displayMetrics.density
         fun dp(v: Int): Int = (v * d).toInt()
         fun dpF(v: Float): Float = v * d
 
@@ -389,26 +385,14 @@ object SystemsQuickSwitcher {
             cornerRadius = dpF(8f)
             setStroke(dp(1), Color.parseColor("#00E5FF"))
         }
-        chip.text = label
-        chip.setTextColor(Color.parseColor(if (hasLive) "#4ADE80" else "#CBD5E1"))
-        EntropicUiCompanion.attachDesktopHover(chip, idleBg, hoverBg)
-    }
-
-    fun createSystemsChip(
-        context: Context,
-        installedCount: Int,
-        liveCount: Int,
-        onClick: (View) -> Unit
-    ): TextView {
-        val d = context.resources.displayMetrics.density
-        fun dp(v: Int): Int = (v * d).toInt()
-
         return TextView(context).apply {
+            text = label
             textSize = 11.5f
             typeface = Typeface.MONOSPACE
             setTypeface(Typeface.MONOSPACE, Typeface.BOLD)
+            setTextColor(Color.parseColor(if (hasLive) "#4ADE80" else "#CBD5E1"))
             setPadding(dp(10), dp(5), dp(10), dp(5))
-            updateSystemsChip(this, installedCount, liveCount)
+            EntropicUiCompanion.attachDesktopHover(this, idleBg, hoverBg)
             setOnClickListener { onClick(it) }
         }
     }

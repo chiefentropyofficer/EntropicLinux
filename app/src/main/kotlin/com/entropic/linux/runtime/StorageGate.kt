@@ -81,15 +81,15 @@ object StorageGate {
     fun reclaimInternalCaches(context: Context): Long {
         val before = measureReclaimableBytes(context)
         runCatching {
-            EntropicContracts.cacheDirRoot(context).listFiles()?.forEach { it.deleteTreeSafely() }
+            EntropicContracts.cacheDirRoot(context).listFiles()?.forEach { it.deleteRecursively() }
         }
         val distrosRoot = EntropicContracts.distrosDir(context)
         distrosRoot.listFiles()?.forEach { d ->
             if (d.name.endsWith(".staging")) {
-                runCatching { d.deleteTreeSafely() }
+                runCatching { d.deleteRecursively() }
                 return@forEach
             }
-            runCatching { File(d, ".staging").deleteTreeSafely() }
+            runCatching { File(d, ".staging").deleteRecursively() }
             val base = File(d, "base")
             if (base.isDirectory) {
                 for (rel in PKG_CACHE_REL_PATHS) {
@@ -98,7 +98,7 @@ object StorageGate {
                         if (dir.isDirectory) {
                             dir.listFiles()?.forEach { child ->
                                 if (child.name != "lock" && child.name != "partial") {
-                                    child.deleteTreeSafely()
+                                    child.deleteRecursively()
                                 }
                             }
                         }
@@ -110,8 +110,21 @@ object StorageGate {
         return (before - after).coerceAtLeast(0L)
     }
 
-    // lstat-based: never follows links into /sdcard and never crosses mount boundaries
-    private fun dirSize(file: File): Long = SafeFs.treeSize(file)
+    private fun dirSize(file: File): Long {
+        if (!file.exists()) return 0L
+        if (file.isFile) return file.length()
+        var sum = 0L
+        file.listFiles()?.forEach { child ->
+            // Avoid following symlinks inside rootfs
+            val isSym = runCatching {
+                val canonParent = file.canonicalFile
+                val canonChild = child.canonicalFile
+                canonChild.parentFile != canonParent
+            }.getOrDefault(false)
+            if (!isSym) sum += dirSize(child)
+        }
+        return sum
+    }
 
     private val PKG_CACHE_REL_PATHS = listOf(
         "var/cache/apt/archives",

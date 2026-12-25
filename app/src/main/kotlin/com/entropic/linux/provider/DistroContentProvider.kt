@@ -103,7 +103,6 @@ class DistroContentProvider : ContentProvider() {
                 )
             )
         }
-        cursor.setNotificationUri(ctx.contentResolver, com.entropic.linux.runtime.EntropicUiCompanion.PROVIDER_DISTROS_URI)
         return cursor
     }
 
@@ -122,12 +121,6 @@ class DistroContentProvider : ContentProvider() {
             throw FileNotFoundException("Unknown distro icon id: $distroId")
         }
         val iconFile = AliasManager.customIconFile(ctx, distroId)
-        val iconsDir = iconFile.parentFile
-        val canonicalDir = runCatching { iconsDir?.canonicalPath }.getOrNull()
-        val canonicalIcon = runCatching { iconFile.canonicalPath }.getOrNull()
-        if (canonicalDir == null || canonicalIcon == null || !canonicalIcon.startsWith("$canonicalDir${File.separator}")) {
-            throw SecurityException("Icon path escapes containment directory")
-        }
         if (!iconFile.isFile || iconFile.length() <= 0L) {
             throw FileNotFoundException("No custom icon set for $distroId")
         }

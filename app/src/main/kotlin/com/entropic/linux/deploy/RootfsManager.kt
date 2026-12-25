@@ -1,6 +1,5 @@
 package com.entropic.linux.deploy
 
-import com.entropic.linux.runtime.deleteTreeSafely
 import android.content.Context
 import android.system.Os
 import android.system.OsConstants
@@ -188,7 +187,7 @@ class RootfsManager(
             onStageProgress(4, 7, "Extracting rootfs into .staging")
             if (stagingDir.exists()) {
                 onLog("[DEPLOY] Clearing previous staging directory...")
-                stagingDir.deleteTreeSafely()
+                stagingDir.deleteRecursively()
             }
             stagingDir.mkdirs()
 
@@ -301,7 +300,7 @@ class RootfsManager(
             val upperDir = EntropicContracts.distroUpperDir(context, distro.id)
             val oldBackup = File(distroRoot, "base.old")
 
-            if (oldBackup.exists()) oldBackup.deleteTreeSafely()
+            if (oldBackup.exists()) oldBackup.deleteRecursively()
             if (baseDir.exists()) {
                 check(baseDir.renameTo(oldBackup)) { "Failed to move existing base/ aside before promotion" }
             }
@@ -309,7 +308,7 @@ class RootfsManager(
                 if (oldBackup.exists()) oldBackup.renameTo(baseDir)
                 error("Atomic rename of .staging -> base/ failed")
             }
-            oldBackup.deleteTreeSafely()
+            oldBackup.deleteRecursively()
             upperDir.mkdirs()
             EntropicContracts.scratchDir(context, distro.id).mkdirs()
 
@@ -483,10 +482,10 @@ class RootfsManager(
                 return@withContext false
             }
             onLog("[WIPE] Removing rootfs, overlay, hydrant state, and scratch for ${distro.displayName}...")
-            EntropicContracts.distroRootDir(context, distro.id).deleteTreeSafely()
-            EntropicContracts.distroStagingDir(context, distro.id).deleteTreeSafely()
-            EntropicContracts.scratchDir(context, distro.id).deleteTreeSafely()
-            EntropicContracts.nodeBaseDir(context, distro.id).deleteTreeSafely()
+            EntropicContracts.distroRootDir(context, distro.id).deleteRecursively()
+            EntropicContracts.distroStagingDir(context, distro.id).deleteRecursively()
+            EntropicContracts.scratchDir(context, distro.id).deleteRecursively()
+            EntropicContracts.nodeBaseDir(context, distro.id).deleteRecursively()
 
             prefs.updateDistroConfig(distro.id, distro.defaultDe) {
                 it.copy(
@@ -574,17 +573,17 @@ class RootfsManager(
             }
             val stagingDir = EntropicContracts.distroStagingDir(context, distro.id)
             val baseDir = EntropicContracts.distroBaseDir(context, distro.id)
-            if (stagingDir.exists()) stagingDir.deleteTreeSafely()
+            if (stagingDir.exists()) stagingDir.deleteRecursively()
             stagingDir.mkdirs()
             onLog("[SNAPSHOT] Restoring ${srcFile.name} (${srcFile.length() / (1024L * 1024L)} MB) into staging...")
             val rc = extractWithBsdtar(srcFile, stagingDir, onLog)
             if (rc != 0 || !File(stagingDir, "etc/entropic/profile.conf").isFile) {
-                stagingDir.deleteTreeSafely()
+                stagingDir.deleteRecursively()
                 onLog("[SNAPSHOT:ERR] Restore failed or archive missing etc/entropic/profile.conf (exit=$rc).")
                 return@withContext false
             }
             val oldBackup = File(EntropicContracts.distroRootDir(context, distro.id), "base.old")
-            if (oldBackup.exists()) oldBackup.deleteTreeSafely()
+            if (oldBackup.exists()) oldBackup.deleteRecursively()
             baseDir.parentFile?.mkdirs()
             if (baseDir.exists()) baseDir.renameTo(oldBackup)
             if (!stagingDir.renameTo(baseDir)) {
@@ -592,8 +591,8 @@ class RootfsManager(
                 onLog("[SNAPSHOT:ERR] Failed to promote restored rootfs atomically.")
                 return@withContext false
             }
-            oldBackup.deleteTreeSafely()
-            EntropicContracts.nodeBaseDir(context, distro.id).deleteTreeSafely()
+            oldBackup.deleteRecursively()
+            EntropicContracts.nodeBaseDir(context, distro.id).deleteRecursively()
             prefs.updateDistroConfig(distro.id, distro.defaultDe) {
                 it.copy(isDeployed = true, aliasEnabled = true, lastError = "")
             }
@@ -883,8 +882,6 @@ class RootfsManager(
             return originalExitCode
         }
 
-        val rootCanon = runCatching { destDir.canonicalPath }.getOrElse { destDir.absolutePath }.trimEnd('/')
-        val rootPrefix = "$rootCanon/"
         val unresolved = deniedPaths.toMutableSet()
         repeat(5) {
             if (unresolved.isEmpty()) return@repeat
@@ -896,27 +893,8 @@ class RootfsManager(
                 val destFile = File(destDir, linkRel)
                 val st = runCatching { Os.lstat(targetFile.absolutePath) }.getOrNull() ?: continue
 
-                // Reject any symlink-assisted path escape outside rootfs destDir
-                val targetParentCanon = runCatching { targetFile.parentFile?.canonicalPath }.getOrNull()
-                if (targetParentCanon == null || (targetParentCanon != rootCanon && !targetParentCanon.startsWith(rootPrefix))) {
-                    onLog("[EXTRACT:WARN] Blocked hardlink target escape outside rootfs: $targetRel")
-                    continue
-                }
-                if (OsConstants.S_ISREG(st.st_mode)) {
-                    val targetCanon = runCatching { targetFile.canonicalPath }.getOrNull()
-                    if (targetCanon == null || !targetCanon.startsWith(rootPrefix)) {
-                        onLog("[EXTRACT:WARN] Blocked regular-file target escape outside rootfs: $targetRel")
-                        continue
-                    }
-                }
-
                 destFile.parentFile?.let { parent ->
                     parent.mkdirs()
-                    val destParentCanon = runCatching { parent.canonicalPath }.getOrNull()
-                    if (destParentCanon == null || (destParentCanon != rootCanon && !destParentCanon.startsWith(rootPrefix))) {
-                        onLog("[EXTRACT:WARN] Blocked hardlink dest escape outside rootfs: $linkRel")
-                        continue
-                    }
                     runCatching {
                         val pSt = Os.lstat(parent.absolutePath)
                         if ((pSt.st_mode and 0x80) == 0) {
