@@ -167,39 +167,52 @@ class HostRadioBridge(private val context: Context) {
     }
 
     @SuppressLint("MissingPermission")
-    private fun wifiStatus(): String = buildString {
-        val wm = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
-        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
-        val net = cm?.activeNetwork
-        val nc = if (net != null) cm.getNetworkCapabilities(net) else null
-        val lp = if (net != null) cm.getLinkProperties(net) else null
-        val enabled = wm?.isWifiEnabled == true
-        val onWifi = nc?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true
-        appendLine("Wi-Fi Radio: ${if (enabled) "ON" else "OFF"} | Active Transport: ${if (onWifi) "Wi-Fi" else "Other/Offline"}")
-        val info = nc?.transportInfo as? WifiInfo
-        if (info != null) {
-            appendLine("SSID: ${info.ssid ?: "<hidden>"} | RSSI: ${info.rssi} dBm | Link: ${info.linkSpeed} Mbps")
+    private fun wifiStatus(): String = try {
+        buildString {
+            val wm = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+            val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            val net = cm?.activeNetwork
+            val nc = if (net != null) cm.getNetworkCapabilities(net) else null
+            val lp = if (net != null) cm.getLinkProperties(net) else null
+            val enabled = wm?.isWifiEnabled == true
+            val onWifi = nc?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true
+            appendLine("Wi-Fi Radio: ${if (enabled) "ON" else "OFF"} | Active Transport: ${if (onWifi) "Wi-Fi" else "Other/Offline"}")
+            val info = nc?.transportInfo as? WifiInfo
+            if (info != null) {
+                appendLine("SSID: ${info.ssid ?: "<hidden>"} | RSSI: ${info.rssi} dBm | Link: ${info.linkSpeed} Mbps")
+            }
+            val ips = lp?.linkAddresses?.joinToString { it.address.hostAddress.orEmpty() }.orEmpty()
+            if (ips.isNotBlank()) appendLine("IPs: $ips")
         }
-        val ips = lp?.linkAddresses?.joinToString { it.address.hostAddress.orEmpty() }.orEmpty()
-        if (ips.isNotBlank()) appendLine("IPs: $ips")
+    } catch (se: SecurityException) {
+        "PERMISSION_DENIED: Android blocked Wi-Fi state query (${se.message ?: "missing ACCESS_WIFI_STATE/ACCESS_NETWORK_STATE"}). Open EntropicLinux Settings -> Grant Cam/Wi-Fi/BT."
     }
 
     @SuppressLint("MissingPermission")
     private fun wifiScan(): String {
         val hasLoc = ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
-        if (!hasLoc) return "Location permission required for Wi-Fi scan. Open EntropicLinux Settings -> Grant Cam/Wi-Fi/BT."
+        if (!hasLoc) return "PERMISSION_DENIED: Location permission required for Wi-Fi scan. Open EntropicLinux Settings -> Grant Cam/Wi-Fi/BT."
         val wm = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager ?: return "WifiManager unavailable."
-        @Suppress("DEPRECATION")
-        runCatching { wm.startScan() }
-        val results = runCatching { wm.scanResults }.getOrDefault(emptyList())
-        if (results.isEmpty()) return "No Wi-Fi scan results cached yet (try entropic-wifi panel)."
-        return buildString {
-            appendLine("Visible Wi-Fi Networks (${results.size}):")
-            results.sortedByDescending { it.level }.take(20).forEach { r ->
-                @Suppress("DEPRECATION")
-                val ssid = r.SSID.orEmpty().ifBlank { "<hidden>" }
-                appendLine("  $ssid | ${r.level} dBm | ${r.frequency} MHz | ${r.capabilities}")
+        return try {
+            @Suppress("DEPRECATION")
+            wm.startScan()
+            val results = wm.scanResults.orEmpty()
+            if (results.isEmpty()) {
+                "No Wi-Fi scan results cached yet (Android may throttle scans or Location services may be OFF; try 'entropic-wifi panel')."
+            } else {
+                buildString {
+                    appendLine("Visible Wi-Fi Networks (${results.size}):")
+                    results.sortedByDescending { it.level }.take(20).forEach { r ->
+                        @Suppress("DEPRECATION")
+                        val ssid = r.SSID.orEmpty().ifBlank { "<hidden>" }
+                        appendLine("  $ssid | ${r.level} dBm | ${r.frequency} MHz | ${r.capabilities}")
+                    }
+                }
             }
+        } catch (se: SecurityException) {
+            "PERMISSION_DENIED: Android blocked Wi-Fi scan (${se.message ?: "ACCESS_FINE_LOCATION/NEARBY_WIFI_DEVICES revoked"}). Open EntropicLinux Settings -> Grant Cam/Wi-Fi/BT."
+        } catch (t: Throwable) {
+            "Wi-Fi scan error: ${t.message}"
         }
     }
 
@@ -216,10 +229,16 @@ class HostRadioBridge(private val context: Context) {
         val adapter = bm?.adapter ?: return "Bluetooth hardware unavailable."
         val canConnect = Build.VERSION.SDK_INT < Build.VERSION_CODES.S ||
             ContextCompat.checkSelfPermission(context, Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED
-        if (!canConnect) return "Bluetooth permission not granted. Open EntropicLinux Settings -> Grant Cam/Wi-Fi/BT."
-        val enabled = runCatching { adapter.isEnabled }.getOrDefault(false)
-        val count = runCatching { adapter.bondedDevices?.size ?: 0 }.getOrDefault(0)
-        return "Bluetooth Radio: ${if (enabled) "ON" else "OFF"} | Paired Devices: $count (run 'entropic-bt list' or 'entropic-bt panel')"
+        if (!canConnect) return "PERMISSION_DENIED: BLUETOOTH_CONNECT permission not granted. Open EntropicLinux Settings -> Grant Cam/Wi-Fi/BT."
+        return try {
+            val enabled = adapter.isEnabled
+            val count = adapter.bondedDevices?.size ?: 0
+            "Bluetooth Radio: ${if (enabled) "ON" else "OFF"} | Paired Devices: $count (run 'entropic-bt list' or 'entropic-bt panel')"
+        } catch (se: SecurityException) {
+            "PERMISSION_DENIED: Android blocked Bluetooth status query (${se.message ?: "BLUETOOTH_CONNECT revoked"}). Open EntropicLinux Settings -> Grant Cam/Wi-Fi/BT."
+        } catch (t: Throwable) {
+            "Bluetooth status error: ${t.message}"
+        }
     }
 
     @SuppressLint("MissingPermission")
@@ -228,14 +247,23 @@ class HostRadioBridge(private val context: Context) {
         val adapter = bm?.adapter ?: return "Bluetooth hardware unavailable."
         val canConnect = Build.VERSION.SDK_INT < Build.VERSION_CODES.S ||
             ContextCompat.checkSelfPermission(context, Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED
-        if (!canConnect) return "Bluetooth permission not granted. Open EntropicLinux Settings -> Grant Cam/Wi-Fi/BT."
-        val devices = runCatching { adapter.bondedDevices.orEmpty() }.getOrDefault(emptySet())
-        if (devices.isEmpty()) return "No paired Bluetooth devices. Run 'entropic-bt panel' to pair."
-        return buildString {
-            appendLine("Paired Bluetooth Devices (${devices.size}):")
-            devices.forEach { dev ->
-                appendLine("  ${dev.name ?: "Unnamed"} [${dev.address}]")
+        if (!canConnect) return "PERMISSION_DENIED: BLUETOOTH_CONNECT permission not granted. Open EntropicLinux Settings -> Grant Cam/Wi-Fi/BT."
+        return try {
+            val devices = adapter.bondedDevices.orEmpty()
+            if (devices.isEmpty()) {
+                "No paired Bluetooth devices. Run 'entropic-bt panel' to pair."
+            } else {
+                buildString {
+                    appendLine("Paired Bluetooth Devices (${devices.size}):")
+                    devices.forEach { dev ->
+                        appendLine("  ${dev.name ?: "Unnamed"} [${dev.address}]")
+                    }
+                }
             }
+        } catch (se: SecurityException) {
+            "PERMISSION_DENIED: Android blocked Bluetooth device list (${se.message ?: "BLUETOOTH_CONNECT revoked"}). Open EntropicLinux Settings -> Grant Cam/Wi-Fi/BT."
+        } catch (t: Throwable) {
+            "Bluetooth list error: ${t.message}"
         }
     }
 

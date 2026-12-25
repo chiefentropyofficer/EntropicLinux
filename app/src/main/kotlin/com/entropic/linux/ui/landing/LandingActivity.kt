@@ -929,8 +929,12 @@ class LandingActivity : AppCompatActivity() {
         launchDistroDirect(def)
     }
 
+    private var cachedHeaderSysChip: TextView? = null
+    private var cachedHeaderUiInstalled: Boolean? = null
+    private var cachedHeaderBadgeSig: String? = null
+    private var latestHeaderLiveSnaps: List<com.entropic.linux.runtime.LiveHydrantSnapshot> = emptyList()
+
     private fun renderHeaderQuickControls(snap: AppUiSnapshot, liveHydrants: List<LiveHydrantInfo>) {
-        headerQuickHost.removeAllViews()
         val installedCount = if (snap.revision > 0L) {
             snap.installedIds.size
         } else {
@@ -942,7 +946,7 @@ class LandingActivity : AppCompatActivity() {
         val liveCount = liveHydrants.count {
             it.phase != EntropicSessionService.PHASE_STOPPED && it.phase != EntropicSessionService.PHASE_PAUSED
         }
-        val liveSnaps = liveHydrants.map { h ->
+        latestHeaderLiveSnaps = liveHydrants.map { h ->
             com.entropic.linux.runtime.LiveHydrantSnapshot(
                 distroId = h.distroId,
                 distroName = h.distroName,
@@ -954,13 +958,31 @@ class LandingActivity : AppCompatActivity() {
                 rssMb = h.rssMb
             )
         }
+        val uiInstalled = EntropicUiCompanion.isInstalled(this)
+        val badgeSig = "$installedCount|$liveCount|$uiInstalled"
+
+        val existingChip = cachedHeaderSysChip
+        if (existingChip != null && cachedHeaderUiInstalled == uiInstalled && headerQuickHost.childCount > 0) {
+            if (cachedHeaderBadgeSig != badgeSig) {
+                SystemsQuickSwitcher.updateSystemsChip(existingChip, installedCount, liveCount)
+                cachedHeaderBadgeSig = badgeSig
+            }
+            return
+        }
+        if (SystemsQuickSwitcher.isShowing() && existingChip != null) {
+            SystemsQuickSwitcher.updateSystemsChip(existingChip, installedCount, liveCount)
+            cachedHeaderBadgeSig = badgeSig
+            return
+        }
+
+        headerQuickHost.removeAllViews()
         val sysChip = SystemsQuickSwitcher.createSystemsChip(this, installedCount, liveCount) { anchor ->
             SystemsQuickSwitcher.showDropdown(
                 activity = this,
                 anchor = anchor,
                 catalog = catalog,
                 prefs = prefs,
-                liveHydrants = liveSnaps,
+                liveHydrants = latestHeaderLiveSnaps,
                 currentDistroId = prefs.getGlobalSettings().activeDistroId,
                 onLaunch = { id, safe2d ->
                     catalog.findById(id)?.let { def -> launchDistroDirect(def, safe2d = safe2d) }
@@ -984,9 +1006,12 @@ class LandingActivity : AppCompatActivity() {
                 onOpenManage = { id -> openConsole("DISTROS", id) }
             )
         }
+        cachedHeaderSysChip = sysChip
+        cachedHeaderUiInstalled = uiInstalled
+        cachedHeaderBadgeSig = badgeSig
         headerQuickHost.addView(sysChip)
 
-        if (EntropicUiCompanion.isInstalled(this)) {
+        if (uiInstalled) {
             val homeChip = SystemsQuickSwitcher.createEntropicHomeChip(this) {
                 if (!EntropicUiCompanion.openEntropicUiDesktop(this)) {
                     Toast.makeText(this, "Unable to switch to EntropicUI", Toast.LENGTH_SHORT).show()

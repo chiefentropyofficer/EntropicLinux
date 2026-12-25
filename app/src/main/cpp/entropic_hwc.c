@@ -158,6 +158,7 @@ typedef struct {
     int             ack_efd;
     pthread_mutex_t mtx;
     uint32_t        valve_gen;
+    uint32_t        surface_gen;
     uint64_t        completed_seq;
     int             release_fences[DESKTOP_SLOTS];
 } HwcCallbackShared;
@@ -166,6 +167,7 @@ typedef struct {
     HwcCallbackShared *shared;
     ASurfaceControl   *desktop_sc;
     uint32_t           valve_gen;
+    uint32_t           surface_gen;
     uint64_t           seq;
     int                prev_slot;
 } TxCompleteToken;
@@ -262,6 +264,7 @@ typedef struct {
     InputMsg           in_ring[INPUT_RING_CAP];
     uint32_t           in_head;
     uint32_t           in_tail;
+    uint32_t           in_head_off;
 
     /* Guest shared memory arenas mapped via SCM_RIGHTS or node shm fallback */
     uint8_t           *fb_map;
@@ -397,11 +400,12 @@ static void on_surface_tx_complete(void *userdata, ASurfaceTransactionStats *sta
     if (!tok) return;
     HwcCallbackShared *s = tok->shared;
     int rf = -1;
-    if (stats != NULL && tok->desktop_sc != NULL) {
-        rf = ASurfaceTransactionStats_getPreviousReleaseFenceFd(stats, tok->desktop_sc);
-    }
-    if (atomic_load_explicit(&s->alive, memory_order_acquire)) {
-        pthread_mutex_lock(&s->mtx);
+    bool notify_ack = false;
+    pthread_mutex_lock(&s->mtx);
+    if (atomic_load_explicit(&s->alive, memory_order_acquire) && tok->surface_gen == s->surface_gen) {
+        if (stats != NULL && tok->desktop_sc != NULL) {
+            rf = ASurfaceTransactionStats_getPreviousReleaseFenceFd(stats, tok->desktop_sc);
+        }
         if (tok->prev_slot >= 0 && tok->prev_slot < (int)DESKTOP_SLOTS && rf >= 0) {
             if (s->release_fences[tok->prev_slot] >= 0) {
                 close(s->release_fences[tok->prev_slot]);
@@ -409,17 +413,19 @@ static void on_surface_tx_complete(void *userdata, ASurfaceTransactionStats *sta
             s->release_fences[tok->prev_slot] = rf;
             rf = -1;
         }
-        bool gen_ok = (tok->valve_gen == s->valve_gen);
-        if (gen_ok && tok->seq > s->completed_seq) {
-            s->completed_seq = tok->seq;
+        if (tok->valve_gen == s->valve_gen) {
+            if (tok->seq > s->completed_seq) {
+                s->completed_seq = tok->seq;
+            }
+            notify_ack = (s->ack_efd >= 0);
         }
-        pthread_mutex_unlock(&s->mtx);
+    }
+    pthread_mutex_unlock(&s->mtx);
 
-        if (gen_ok && s->ack_efd >= 0) {
-            uint64_t one = 1ull;
-            ssize_t w = write(s->ack_efd, &one, sizeof(one));
-            (void)w;
-        }
+    if (notify_ack) {
+        uint64_t one = 1ull;
+        ssize_t w = write(s->ack_efd, &one, sizeof(one));
+        (void)w;
     }
     if (rf >= 0) close(rf);
     free(tok);
@@ -601,6 +607,47 @@ static void neon_copy_tile_swizzle(
     }
 }
 
+/* Enqueue or partially-send an InputMsg while holding ctx->io_mtx without ever duplicating partial bytes */
+static bool enqueue_input_msg_locked(EntropicHwcCtx *ctx, const InputMsg *msg, bool allow_coalesce) {
+    if (ctx->sock_fd >= 0 && ctx->in_head == ctx->in_tail && ctx->in_head_off == 0u) {
+        ssize_t n;
+        do {
+            n = send(ctx->sock_fd, msg, sizeof(*msg), MSG_DONTWAIT | MSG_NOSIGNAL);
+        } while (n < 0 && errno == EINTR);
+        if (n == (ssize_t)sizeof(*msg)) {
+            return false;
+        }
+        if (n > 0 && (size_t)n < sizeof(*msg)) {
+            ctx->in_ring[ctx->in_tail] = *msg;
+            ctx->in_tail = (ctx->in_tail + 1u) % INPUT_RING_CAP;
+            ctx->in_head_off = (uint32_t)n;
+            return true;
+        }
+        if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
+            return false;
+        }
+    }
+    if (allow_coalesce && msg->type == IN_MOUSE_MOVE && ctx->in_head != ctx->in_tail) {
+        uint32_t prev = (ctx->in_tail + INPUT_RING_CAP - 1u) % INPUT_RING_CAP;
+        if ((prev != ctx->in_head || ctx->in_head_off == 0u) && ctx->in_ring[prev].type == IN_MOUSE_MOVE) {
+            ctx->in_ring[prev].a = msg->a;
+            ctx->in_ring[prev].b = msg->b;
+            return false;
+        }
+    }
+    uint32_t next_tail = (ctx->in_tail + 1u) % INPUT_RING_CAP;
+    if (next_tail == ctx->in_head) {
+        if (ctx->in_head_off == 0u) {
+            ctx->in_head = (ctx->in_head + 1u) % INPUT_RING_CAP;
+        } else {
+            return true;
+        }
+    }
+    ctx->in_ring[ctx->in_tail] = *msg;
+    ctx->in_tail = next_tail;
+    return true;
+}
+
 /* Flush any coalesced IN_MOUSE_MOVE while holding ctx->io_mtx */
 static void flush_pending_move_locked(EntropicHwcCtx *ctx) {
     if (!ctx->has_pending_move) return;
@@ -613,26 +660,7 @@ static void flush_pending_move_locked(EntropicHwcCtx *ctx) {
     mv.e = 0;
     ctx->has_pending_move = false;
     ctx->last_move_send_ns = hwc_now_ns();
-
-    if (ctx->sock_fd >= 0 && ctx->in_head == ctx->in_tail) {
-        ssize_t n = send(ctx->sock_fd, &mv, sizeof(mv), MSG_DONTWAIT | MSG_NOSIGNAL);
-        if (n == (ssize_t)sizeof(mv)) return;
-        if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK) return;
-    }
-    if (ctx->in_head != ctx->in_tail) {
-        uint32_t prev = (ctx->in_tail + INPUT_RING_CAP - 1u) % INPUT_RING_CAP;
-        if (ctx->in_ring[prev].type == IN_MOUSE_MOVE) {
-            ctx->in_ring[prev].a = mv.a;
-            ctx->in_ring[prev].b = mv.b;
-            return;
-        }
-    }
-    uint32_t next_tail = (ctx->in_tail + 1u) % INPUT_RING_CAP;
-    if (next_tail == ctx->in_head) {
-        ctx->in_head = (ctx->in_head + 1u) % INPUT_RING_CAP;
-    }
-    ctx->in_ring[ctx->in_tail] = mv;
-    ctx->in_tail = next_tail;
+    (void)enqueue_input_msg_locked(ctx, &mv, true);
 }
 
 /* Queue or transmit a 24-byte InputMsg to entropic-presentd */
@@ -669,34 +697,7 @@ static void send_or_queue_input(EntropicHwcCtx *ctx, uint32_t type, int32_t a, i
         flush_pending_move_locked(ctx);
     }
 
-    if (ctx->sock_fd >= 0 && ctx->in_head == ctx->in_tail) {
-        ssize_t n = send(ctx->sock_fd, &msg, sizeof(msg), MSG_DONTWAIT | MSG_NOSIGNAL);
-        if (n == (ssize_t)sizeof(msg)) {
-            pthread_mutex_unlock(&ctx->io_mtx);
-            return;
-        }
-        if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
-            pthread_mutex_unlock(&ctx->io_mtx);
-            return;
-        }
-    }
-    /* Coalesce consecutive mouse moves if ring has queued items */
-    if (type == IN_MOUSE_MOVE && ctx->in_head != ctx->in_tail) {
-        uint32_t prev = (ctx->in_tail + INPUT_RING_CAP - 1u) % INPUT_RING_CAP;
-        if (ctx->in_ring[prev].type == IN_MOUSE_MOVE) {
-            ctx->in_ring[prev].a = a;
-            ctx->in_ring[prev].b = b;
-            pthread_mutex_unlock(&ctx->io_mtx);
-            return;
-        }
-    }
-    uint32_t next_tail = (ctx->in_tail + 1u) % INPUT_RING_CAP;
-    if (next_tail == ctx->in_head) {
-        ctx->in_head = (ctx->in_head + 1u) % INPUT_RING_CAP;
-    }
-    ctx->in_ring[ctx->in_tail] = msg;
-    ctx->in_tail = next_tail;
-    should_wake = true;
+    should_wake = enqueue_input_msg_locked(ctx, &msg, true);
     pthread_mutex_unlock(&ctx->io_mtx);
 
     if (should_wake && ctx->wake_efd >= 0) {
@@ -712,10 +713,20 @@ static void flush_queued_inputs(EntropicHwcCtx *ctx) {
         flush_pending_move_locked(ctx);
     }
     while (ctx->sock_fd >= 0 && ctx->in_head != ctx->in_tail) {
-        const InputMsg *m = &ctx->in_ring[ctx->in_head];
-        ssize_t n = send(ctx->sock_fd, m, sizeof(*m), MSG_DONTWAIT | MSG_NOSIGNAL);
-        if (n == (ssize_t)sizeof(*m)) {
-            ctx->in_head = (ctx->in_head + 1u) % INPUT_RING_CAP;
+        const uint8_t *base = (const uint8_t *)&ctx->in_ring[ctx->in_head];
+        size_t rem = sizeof(InputMsg) - (size_t)ctx->in_head_off;
+        ssize_t n;
+        do {
+            n = send(ctx->sock_fd, base + ctx->in_head_off, rem, MSG_DONTWAIT | MSG_NOSIGNAL);
+        } while (n < 0 && errno == EINTR);
+        if (n > 0) {
+            ctx->in_head_off += (uint32_t)n;
+            if (ctx->in_head_off >= sizeof(InputMsg)) {
+                ctx->in_head_off = 0u;
+                ctx->in_head = (ctx->in_head + 1u) % INPUT_RING_CAP;
+            } else {
+                break;
+            }
         } else {
             break;
         }
@@ -1033,9 +1044,15 @@ static bool vk_blit_dmabuf_to_slot_locked(
     int             dmabuf_fd,
     uint32_t        src_w,
     uint32_t        src_h,
+    uint32_t        src_stride,
+    uint32_t        src_fmt,
+    uint64_t        dmabuf_modifier,
     int            *out_acquire_fence_fd
 ) {
     *out_acquire_fence_fd = -1;
+    /* Only linear / implicit-linear tightly-packed buffers can safely import under VK_IMAGE_TILING_LINEAR */
+    if (dmabuf_modifier != 0ull && dmabuf_modifier != 0x00ffffffffffffffull) return false;
+    if (src_stride != 0u && src_stride != src_w * 4u) return false;
     if (!vk_init_if_needed_locked(ctx)) return false;
     if (!vk_ensure_slot_ahb_imported_locked(ctx, slot_idx)) return false;
 
@@ -1053,7 +1070,7 @@ static bool vk_blit_dmabuf_to_slot_locked(
     ici.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
     ici.pNext = &ext_ici;
     ici.imageType = VK_IMAGE_TYPE_2D;
-    ici.format = VK_FORMAT_B8G8R8A8_UNORM;
+    ici.format = (src_fmt == FMT_RGBX8888) ? VK_FORMAT_R8G8B8A8_UNORM : VK_FORMAT_B8G8R8A8_UNORM;
     ici.extent.width = src_w;
     ici.extent.height = src_h;
     ici.extent.depth = 1;
@@ -1519,6 +1536,12 @@ static void upload_cursor_sprite_locked(EntropicHwcCtx *ctx) {
 }
 
 static void release_surface_locked(EntropicHwcCtx *ctx) {
+    /* Invalidate any in-flight ASurfaceTransaction onComplete callback BEFORE releasing desktop_sc */
+    if (ctx->cb_shared) {
+        pthread_mutex_lock(&ctx->cb_shared->mtx);
+        ctx->cb_shared->surface_gen++;
+        pthread_mutex_unlock(&ctx->cb_shared->mtx);
+    }
     if (ctx->desktop_sc || ctx->cursor_sc || ctx->root_sc) {
         ASurfaceTransaction *tx = ASurfaceTransaction_create();
         if (ctx->cursor_sc) {
@@ -1668,6 +1691,7 @@ static void apply_desktop_slot_tx_locked(
         tok->desktop_sc = ctx->desktop_sc;
         pthread_mutex_lock(&ctx->cb_shared->mtx);
         tok->valve_gen = ctx->cb_shared->valve_gen;
+        tok->surface_gen = ctx->cb_shared->surface_gen;
         pthread_mutex_unlock(&ctx->cb_shared->mtx);
         tok->seq = seq;
         tok->prev_slot = ctx->active_slot;
@@ -1820,7 +1844,12 @@ static void handle_dmabuf_frame_commit(EntropicHwcCtx *ctx, const PresentPacket 
     full_dmg.tiles[0].y2 = (uint16_t)pkt->height;
 
     int acquire_fence = -1;
-    if (vk_blit_dmabuf_to_slot_locked(ctx, slot, dmabuf_fd, pkt->width, pkt->height, &acquire_fence)) {
+    uint64_t dma_mod = 0ull;
+    if (ctx->ctrl_map && ctx->ctrl_map_len >= sizeof(CtrlHeader)) {
+        const CtrlHeader *ch = (const CtrlHeader *)ctx->ctrl_map;
+        dma_mod = ch->dmabuf_modifier;
+    }
+    if (vk_blit_dmabuf_to_slot_locked(ctx, slot, dmabuf_fd, pkt->width, pkt->height, pkt->stride, pkt->format, dma_mod, &acquire_fence)) {
         atomic_store_explicit(&ctx->transport_mode, (int)MODE_DMABUF_GPU, memory_order_relaxed);
         apply_desktop_slot_tx_locked(ctx, slot, pkt->seq, &full_dmg, acquire_fence, HWC_MODE_VK_DMABUF);
         pthread_mutex_unlock(&ctx->surf_mtx);
@@ -1842,7 +1871,7 @@ static void handle_dmabuf_frame_commit(EntropicHwcCtx *ctx, const PresentPacket 
                 (const uint8_t *)dma_map,
                 stride,
                 full_dmg.tiles[0],
-                FMT_BGRX8888);
+                pkt->format ? pkt->format : FMT_BGRX8888);
             int32_t uf = -1;
             AHardwareBuffer_unlock(ahb, &uf);
             atomic_store_explicit(&ctx->transport_mode, (int)MODE_DMABUF_GPU, memory_order_relaxed);
@@ -1874,6 +1903,8 @@ static void unmap_guest_arenas(EntropicHwcCtx *ctx) {
 
 static int recv_packet_and_fds(int sock_fd, PresentPacket *out_pkt, int out_fds[2], int *out_fd_cnt) {
     *out_fd_cnt = 0;
+    out_fds[0] = -1;
+    out_fds[1] = -1;
     uint8_t *dst = (uint8_t *)out_pkt;
     size_t got = 0;
 
@@ -1882,34 +1913,52 @@ static int recv_packet_and_fds(int sock_fd, PresentPacket *out_pkt, int out_fds[
         iov.iov_base = dst + got;
         iov.iov_len = sizeof(*out_pkt) - got;
 
-        char cbuf[CMSG_SPACE(sizeof(int) * 2)];
+        char cbuf[CMSG_SPACE(sizeof(int) * 8)];
         memset(cbuf, 0, sizeof(cbuf));
 
         struct msghdr msg;
         memset(&msg, 0, sizeof(msg));
         msg.msg_iov = &iov;
         msg.msg_iovlen = 1;
-        if (got == 0) {
-            msg.msg_control = cbuf;
-            msg.msg_controllen = sizeof(cbuf);
-        }
+        msg.msg_control = cbuf;
+        msg.msg_controllen = sizeof(cbuf);
 
-        ssize_t n = recvmsg(sock_fd, &msg, (got == 0 ? MSG_DONTWAIT : 0) | MSG_CMSG_CLOEXEC);
-        if (n == 0) return 0; /* Peer closed */
+        ssize_t n = recvmsg(sock_fd, &msg, MSG_DONTWAIT | MSG_CMSG_CLOEXEC);
+        if (n == 0) {
+            for (int i = 0; i < *out_fd_cnt; i++) {
+                if (out_fds[i] >= 0) close(out_fds[i]);
+                out_fds[i] = -1;
+            }
+            *out_fd_cnt = 0;
+            return 0; /* Peer closed */
+        }
         if (n < 0) {
             if (errno == EINTR) continue;
-            if (got == 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return -2;
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                if (got == 0) return -2;
+                struct pollfd pfd = { sock_fd, POLLIN, 0 };
+                int pr = poll(&pfd, 1, 200);
+                if (pr > 0) continue;
+                if (pr < 0 && errno == EINTR) continue;
+            }
+            for (int i = 0; i < *out_fd_cnt; i++) {
+                if (out_fds[i] >= 0) close(out_fds[i]);
+                out_fds[i] = -1;
+            }
+            *out_fd_cnt = 0;
             return -1;
         }
-        if (got == 0) {
-            for (struct cmsghdr *cmsg = CMSG_FIRSTHDR(&msg); cmsg != NULL; cmsg = CMSG_NXTHDR(&msg, cmsg)) {
-                if (cmsg->cmsg_level == SOL_SOCKET && cmsg->cmsg_type == SCM_RIGHTS) {
-                    size_t payload = cmsg->cmsg_len - CMSG_LEN(0);
-                    int cnt = (int)(payload / sizeof(int));
-                    if (cnt > 2) cnt = 2;
-                    memcpy(out_fds, CMSG_DATA(cmsg), (size_t)cnt * sizeof(int));
-                    *out_fd_cnt = cnt;
-                    break;
+        for (struct cmsghdr *cmsg = CMSG_FIRSTHDR(&msg); cmsg != NULL; cmsg = CMSG_NXTHDR(&msg, cmsg)) {
+            if (cmsg->cmsg_level == SOL_SOCKET && cmsg->cmsg_type == SCM_RIGHTS) {
+                size_t payload = cmsg->cmsg_len - CMSG_LEN(0);
+                int cnt = (int)(payload / sizeof(int));
+                const int *in_fds = (const int *)CMSG_DATA(cmsg);
+                for (int k = 0; k < cnt; k++) {
+                    if (*out_fd_cnt < 2) {
+                        out_fds[(*out_fd_cnt)++] = in_fds[k];
+                    } else if (in_fds[k] >= 0) {
+                        close(in_fds[k]);
+                    }
                 }
             }
         }
@@ -1946,7 +1995,10 @@ static uint8_t *mmap_fd_readonly(int fd, size_t max_len, size_t *out_len, int *o
 }
 
 static bool map_hello_fds(EntropicHwcCtx *ctx, const PresentPacket *pkt, int fds[2], int fd_cnt) {
+    pthread_mutex_lock(&ctx->surf_mtx);
     unmap_guest_arenas(ctx);
+    pthread_mutex_unlock(&ctx->surf_mtx);
+
     int fb_fd = (fd_cnt >= 1) ? fds[0] : -1;
     int ctrl_fd = (fd_cnt >= 2) ? fds[1] : -1;
     hwc_trace(ctx, "HELLO_FDS fd_cnt=%d fb_fd=%d ctrl_fd=%d %ux%u stride=%u fmt=%u",
@@ -2024,13 +2076,12 @@ static bool map_hello_fds(EntropicHwcCtx *ctx, const PresentPacket *pkt, int fds
         return false;
     }
 
+    pthread_mutex_lock(&ctx->surf_mtx);
     ctx->ctrl_map = cmap;
     ctx->ctrl_map_len = clen;
     ctx->fb_map = fmap;
     ctx->fb_map_len = flen;
     ctx->fb_pixel_off = hdr->pixel_offset;
-
-    pthread_mutex_lock(&ctx->surf_mtx);
     ctx->fb_w = pkt->width;
     ctx->fb_h = pkt->height;
     ctx->fb_stride = pkt->stride;
@@ -2055,6 +2106,7 @@ static void *hwc_worker_loop(void *arg) {
             ctx->sock_path[sizeof(ctx->sock_path) - 1] = '\0';
             ctx->in_head = 0;
             ctx->in_tail = 0;
+            ctx->in_head_off = 0u;
             pthread_mutex_unlock(&ctx->io_mtx);
 
             ctx->last_conn_errno = 0;
@@ -2070,6 +2122,15 @@ static void *hwc_worker_loop(void *arg) {
             }
             for (uint32_t i = 0; i < TILE_HISTORY_DEPTH; i++) {
                 ctx->hist_seqs[i] = 0ull;
+            }
+            /* Explicitly hide the previous hydrant's DPU hardware cursor plane during switch */
+            ctx->cursor_visible = false;
+            ctx->cursor_buffer_valid = false;
+            if (ctx->cursor_sc) {
+                ASurfaceTransaction *htx = ASurfaceTransaction_create();
+                ASurfaceTransaction_setVisibility(htx, ctx->cursor_sc, ASURFACE_TRANSACTION_VISIBILITY_HIDE);
+                ASurfaceTransaction_apply(htx);
+                ASurfaceTransaction_delete(htx);
             }
             pthread_mutex_unlock(&ctx->surf_mtx);
 
@@ -2129,6 +2190,9 @@ static void *hwc_worker_loop(void *arg) {
 
         pthread_mutex_lock(&ctx->io_mtx);
         ctx->sock_fd = fd;
+        ctx->in_head = 0;
+        ctx->in_tail = 0;
+        ctx->in_head_off = 0u;
         ctx->has_pending_move = false;
         ctx->last_move_send_ns = 0ull;
         pthread_mutex_unlock(&ctx->io_mtx);
@@ -2157,6 +2221,7 @@ static void *hwc_worker_loop(void *arg) {
             int poll_timeout = -1;
             pthread_mutex_lock(&ctx->io_mtx);
             if (ctx->has_pending_move) poll_timeout = 4;
+            if (ctx->in_head != ctx->in_tail) pfds[0].events |= POLLOUT;
             pthread_mutex_unlock(&ctx->io_mtx);
 
             int pr = poll(pfds, 3, poll_timeout);
@@ -2168,6 +2233,10 @@ static void *hwc_worker_loop(void *arg) {
             if (pr == 0) {
                 flush_queued_inputs(ctx);
                 continue;
+            }
+
+            if (pfds[0].revents & POLLOUT) {
+                flush_queued_inputs(ctx);
             }
 
             if (pfds[1].revents & POLLIN) {
@@ -2245,9 +2314,14 @@ static void *hwc_worker_loop(void *arg) {
         atomic_store_explicit(&ctx->socket_connected, false, memory_order_release);
         pthread_mutex_lock(&ctx->io_mtx);
         ctx->sock_fd = -1;
+        ctx->in_head = 0;
+        ctx->in_tail = 0;
+        ctx->in_head_off = 0u;
         pthread_mutex_unlock(&ctx->io_mtx);
         close(fd);
+        pthread_mutex_lock(&ctx->surf_mtx);
         unmap_guest_arenas(ctx);
+        pthread_mutex_unlock(&ctx->surf_mtx);
     }
     return NULL;
 }

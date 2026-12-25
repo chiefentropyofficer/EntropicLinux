@@ -196,9 +196,12 @@ object ConduitAdapterStore {
     fun blueprintFile(context: Context): File =
         File(EntropicContracts.conduitRepoDir(context), EntropicContracts.FILE_SILICON_BLUEPRINT)
 
-    /** Pure physical silicon signature (independent of distroId or mesaAbiKey). */
-    fun computeHardwareSignature(caps: DeviceCaps): String =
-        "${Build.BOARD}|${Build.HARDWARE}|api${Build.VERSION.SDK_INT}|ram${caps.totalRamBytes / (1024L * 1024L)}|kgsl${caps.kgslRw}|mali${caps.maliRw}|s${ResolvedConduitAdapter.CURRENT_SCHEMA_VERSION}"
+    /** Pure physical silicon + OS/kernel signature (invalidates cleanly across Android OTAs & GPU driver updates). */
+    fun computeHardwareSignature(caps: DeviceCaps): String {
+        val kernelRel = runCatching { android.system.Os.uname().release }.getOrDefault("unknown")
+        val fpHash = Build.FINGERPRINT.hashCode().toUInt().toString(16)
+        return "${Build.BOARD}|${Build.HARDWARE}|api${Build.VERSION.SDK_INT}|k${kernelRel}|fp${fpHash}|ram${caps.totalRamBytes / (1024L * 1024L)}|kgsl${caps.kgslRw}|mali${caps.maliRw}|s${ResolvedConduitAdapter.CURRENT_SCHEMA_VERSION}"
+    }
 
     fun saveAsBlueprint(context: Context, adapter: ResolvedConduitAdapter, hardwareSignature: String): Boolean = runCatching {
         val dst = blueprintFile(context)

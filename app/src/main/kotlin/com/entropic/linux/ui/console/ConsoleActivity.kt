@@ -773,9 +773,12 @@ class ConsoleActivity : AppCompatActivity() {
         return catalog.findById(activeId) ?: catalog.allDistros().first()
     }
 
+    private var cachedTopSysChip: TextView? = null
+    private var cachedTopUiInstalled: Boolean? = null
+    private var cachedTopBadgeSig: String? = null
+
     private fun renderTopQuickControls() {
         val host = topQuickControlsHost ?: return
-        host.removeAllViews()
         val snap = latestSnapshot
         val installedCount = if (snap.revision > 0L) {
             snap.installedIds.size
@@ -788,13 +791,31 @@ class ConsoleActivity : AppCompatActivity() {
         val liveCount = snap.liveHydrants.count {
             it.phase != EntropicSessionService.PHASE_STOPPED && it.phase != EntropicSessionService.PHASE_PAUSED
         }
+        val uiInstalled = EntropicUiCompanion.isInstalled(this)
+        val badgeSig = "$installedCount|$liveCount|$uiInstalled"
+
+        val existingChip = cachedTopSysChip
+        if (existingChip != null && cachedTopUiInstalled == uiInstalled && host.childCount > 0) {
+            if (cachedTopBadgeSig != badgeSig) {
+                SystemsQuickSwitcher.updateSystemsChip(existingChip, installedCount, liveCount)
+                cachedTopBadgeSig = badgeSig
+            }
+            return
+        }
+        if (SystemsQuickSwitcher.isShowing() && existingChip != null) {
+            SystemsQuickSwitcher.updateSystemsChip(existingChip, installedCount, liveCount)
+            cachedTopBadgeSig = badgeSig
+            return
+        }
+
+        host.removeAllViews()
         val sysChip = SystemsQuickSwitcher.createSystemsChip(this, installedCount, liveCount) { anchor ->
             SystemsQuickSwitcher.showDropdown(
                 activity = this,
                 anchor = anchor,
                 catalog = catalog,
                 prefs = prefs,
-                liveHydrants = snap.liveHydrants,
+                liveHydrants = latestSnapshot.liveHydrants,
                 currentDistroId = prefs.getGlobalSettings().activeDistroId,
                 onLaunch = { id, safe2d ->
                     catalog.findById(id)?.let { def ->
@@ -826,9 +847,12 @@ class ConsoleActivity : AppCompatActivity() {
                 }
             )
         }
+        cachedTopSysChip = sysChip
+        cachedTopUiInstalled = uiInstalled
+        cachedTopBadgeSig = badgeSig
         host.addView(sysChip)
 
-        if (EntropicUiCompanion.isInstalled(this)) {
+        if (uiInstalled) {
             val homeChip = SystemsQuickSwitcher.createEntropicHomeChip(this) {
                 if (!EntropicUiCompanion.openEntropicUiDesktop(this)) {
                     Toast.makeText(this, "Unable to open EntropicUI", Toast.LENGTH_SHORT).show()

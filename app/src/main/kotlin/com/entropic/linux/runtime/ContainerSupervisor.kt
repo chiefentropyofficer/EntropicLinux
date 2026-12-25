@@ -79,16 +79,32 @@ class ContainerSupervisor(private val context: Context) {
         if (!uprootBin.isFile || !uprootBin.canExecute()) {
             return UprootBinaryRole.ABSENT.also { cachedUprootRole = it }
         }
+        var shouldCache = false
         val role = runCatching {
             val proc = ProcessBuilder(uprootBin.absolutePath, "--help")
                 .redirectErrorStream(true)
                 .start()
+            val outBuf = StringBuilder(2048)
+            val drainer = Thread({
+                runCatching {
+                    proc.inputStream.bufferedReader().use { r ->
+                        val c = CharArray(512)
+                        var n: Int
+                        while (r.read(c).also { n = it } != -1 && outBuf.length < 16384) {
+                            outBuf.append(c, 0, n)
+                        }
+                    }
+                }
+            }, "entropic-uproot-role").apply { isDaemon = true; start() }
             val done = proc.waitFor(1500L, TimeUnit.MILLISECONDS)
             if (!done) {
                 proc.destroyForcibly()
-                UprootBinaryRole.CONTAINER_ENGINE
+                runCatching { drainer.join(150L) }
+                UprootBinaryRole.ABSENT
             } else {
-                val out = proc.inputStream.bufferedReader().use { it.readText() }
+                runCatching { drainer.join(250L) }
+                val out = outBuf.toString()
+                shouldCache = true
                 if (out.contains("uproot-gpud", ignoreCase = true) || out.contains("--probe-soc", ignoreCase = true)) {
                     UprootBinaryRole.GPU_DAEMON
                 } else {
@@ -96,7 +112,7 @@ class ContainerSupervisor(private val context: Context) {
                 }
             }
         }.getOrDefault(UprootBinaryRole.ABSENT)
-        cachedUprootRole = role
+        if (shouldCache) cachedUprootRole = role
         return role
     }
 
@@ -165,18 +181,33 @@ class ContainerSupervisor(private val context: Context) {
             prootNoSeccomp = config.prootNoSeccomp,
             extraEnv = emptyMap(),
             command = probeCmd,
-            workDir = "/root"
+            workDir = "/root",
+            isolatedHydrant = true
         )
 
         return@withContext runCatching {
             val proc = pb.start()
+            val outBuf = StringBuilder(4096)
+            val drainer = Thread({
+                runCatching {
+                    proc.inputStream.bufferedReader().use { r ->
+                        val c = CharArray(512)
+                        var n: Int
+                        while (r.read(c).also { n = it } != -1 && outBuf.length < 16384) {
+                            outBuf.append(c, 0, n)
+                        }
+                    }
+                }
+            }, "entropic-uproot-probe").apply { isDaemon = true; start() }
             val finished = proc.waitFor(3500L, TimeUnit.MILLISECONDS)
             if (!finished) {
                 proc.destroyForcibly()
+                runCatching { drainer.join(200L) }
                 onLog("[PROBE:WARN] uProot check timed out; keeping PRoot.")
                 return@runCatching false
             }
-            val out = proc.inputStream.bufferedReader().use { it.readText() }
+            runCatching { drainer.join(250L) }
+            val out = outBuf.toString()
             val ok = proc.exitValue() == 0 && out.contains("ENTROPIC_UPROOT_OK")
             if (ok) {
                 onLog("[PROBE] uProot verified on ${Build.MODEL}.")

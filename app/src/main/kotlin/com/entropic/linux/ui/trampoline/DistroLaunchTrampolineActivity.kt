@@ -133,21 +133,24 @@ class DistroLaunchTrampolineActivity : Activity() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             if (runCatching { launchedFromPackage == packageName }.getOrDefault(false)) return true
         }
-        return referrer?.host == packageName
+        return false
     }
 
     private fun isTrustedCompanionCaller(): Boolean {
         val uiPkg = EntropicUiCompanion.PACKAGE_NAME
-        if (callingPackage == uiPkg) return true
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            if (runCatching { launchedFromPackage == uiPkg }.getOrDefault(false)) return true
-        }
-        return referrer?.host == uiPkg
+        val callerMatches = (callingPackage == uiPkg) ||
+            (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE &&
+                runCatching { launchedFromPackage == uiPkg }.getOrDefault(false))
+        if (!callerMatches) return false
+        return runCatching {
+            @Suppress("DEPRECATION")
+            packageManager.checkSignatures(packageName, uiPkg) == PackageManager.SIGNATURE_MATCH
+        }.getOrDefault(false)
     }
 
     private fun resolveTargetDistroId(catalog: DistroCatalog): String? {
         val extraId = intent.getStringExtra(EntropicContracts.EXTRA_DISTRO_ID)?.takeIf { it.isNotBlank() }
-        if (isInternalAppCaller() && extraId != null) {
+        if ((isInternalAppCaller() || isTrustedCompanionCaller()) && extraId != null && catalog.findById(extraId) != null) {
             return extraId
         }
         // Accept pinned Home launcher shortcuts (ShortcutManagerCompat) ONLY for validated catalog distro IDs

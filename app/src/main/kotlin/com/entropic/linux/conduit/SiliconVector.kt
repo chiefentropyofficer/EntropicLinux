@@ -503,7 +503,7 @@ object GloveboxBits {
             h = h xor (b.toInt() and 0xFF)
             h *= 0x01000193
         }
-        return if (h == 0) 1 else h
+        return if (h == 0 || h == -1) 1 else h
     }
 }
 
@@ -575,6 +575,7 @@ object GloveboxIo {
             RandomAccessFile(file, "r").use { it.readFully(raw) }
             val bb = ByteBuffer.wrap(raw).order(ByteOrder.LITTLE_ENDIAN)
             if (bb.getInt(0) != GloveboxBits.MAGIC) return@runCatching null
+            if (bb.getInt(4) != GloveboxBits.VERSION) return@runCatching null
             val gMask = bb.getInt(8)
             val active = bb.getInt(12)
             val lastNs = bb.getLong(16)
@@ -582,7 +583,7 @@ object GloveboxIo {
             for (i in 0 until GloveboxBits.MAX_ENTRIES) {
                 val base = GloveboxBits.HEADER_BYTES + i * GloveboxBits.ENTRY_BYTES
                 val h = bb.getInt(base)
-                if (h == 0) continue
+                if (h == 0 || h == -1) continue
                 val pol = bb.getInt(base + 4)
                 val flt = bb.getInt(base + 8)
                 val cnt = bb.getInt(base + 12)

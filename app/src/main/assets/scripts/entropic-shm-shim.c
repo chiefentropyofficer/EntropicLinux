@@ -804,25 +804,41 @@ static void shim_reset_child_gpu_and_balloon(void) {
 }
 
 static ShimVramLedger *shim_get_vram_ledger(void) {
-    if (g_evr_ledger) return g_evr_ledger;
+    ShimVramLedger *cached = __atomic_load_n(&g_evr_ledger, __ATOMIC_ACQUIRE);
+    if (cached) return cached;
+    pthread_mutex_lock(&g_gpu_mtx);
+    cached = __atomic_load_n(&g_evr_ledger, __ATOMIC_RELAXED);
+    if (cached) {
+        pthread_mutex_unlock(&g_gpu_mtx);
+        return cached;
+    }
     int fd = open(EVR_LEDGER_PATH, O_RDWR | O_CLOEXEC);
-    if (fd < 0) return NULL;
+    if (fd < 0) {
+        pthread_mutex_unlock(&g_gpu_mtx);
+        return NULL;
+    }
     struct stat st;
     if (fstat(fd, &st) != 0 || (size_t)st.st_size < sizeof(ShimVramLedger)) {
         if (ftruncate(fd, (off_t)sizeof(ShimVramLedger)) != 0) {
             shim_raw_close(fd);
+            pthread_mutex_unlock(&g_gpu_mtx);
             return NULL;
         }
     }
     void *m = mmap(NULL, sizeof(ShimVramLedger), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
     shim_raw_close(fd);
-    if (m == MAP_FAILED) return NULL;
-    ShimVramLedger *l = (ShimVramLedger *)m;
-    if (l->magic != EVR_LEDGER_MAGIC) {
-        munmap(m, sizeof(ShimVramLedger));
+    if (m == MAP_FAILED) {
+        pthread_mutex_unlock(&g_gpu_mtx);
         return NULL;
     }
-    g_evr_ledger = l;
+    ShimVramLedger *l = (ShimVramLedger *)m;
+    if (__atomic_load_n(&l->magic, __ATOMIC_ACQUIRE) != EVR_LEDGER_MAGIC) {
+        munmap(m, sizeof(ShimVramLedger));
+        pthread_mutex_unlock(&g_gpu_mtx);
+        return NULL;
+    }
+    __atomic_store_n(&g_evr_ledger, l, __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&g_gpu_mtx);
     return l;
 }
 
@@ -1008,6 +1024,8 @@ static void entropic_shim_dtor(void) {
 
 #define EGBX_PATH        "/tmp/entropic/cube_glovebox.shm"
 #define EGBX_MAGIC       0x45474258u /* "EGBX" */
+#define EGBX_VERSION     1u
+#define EGBX_HASH_BUSY   0xFFFFFFFFu
 #define EGBX_MAX_ENTRIES 64
 #define EGBX_BIT_SYSMEM        (1u << 0)
 #define EGBX_BIT_NOUBWC        (1u << 1)
@@ -1040,7 +1058,7 @@ static uint32_t egbx_fnv1a(const char *s) {
         h ^= (uint32_t)(unsigned char)s[i];
         h *= 16777619u;
     }
-    return h ? h : 1u;
+    return (h == 0u || h == EGBX_HASH_BUSY) ? 1u : h;
 }
 
 static void egbx_append_csv_env(const char *var, const char *token) {
@@ -1073,7 +1091,7 @@ static void entropic_glovebox_apply_early(void) {
     if (m == MAP_FAILED) return;
 
     const EgbxShm *gb = (const EgbxShm *)m;
-    if (gb->magic != EGBX_MAGIC) {
+    if (gb->magic != EGBX_MAGIC || gb->version != EGBX_VERSION) {
         munmap(m, sizeof(EgbxShm));
         return;
     }
@@ -1094,6 +1112,7 @@ static void entropic_glovebox_apply_early(void) {
     if (my_hash != 0u) {
         for (int i = 0; i < EGBX_MAX_ENTRIES; i++) {
             uint32_t eh = atomic_load_explicit(&gb->entries[i].comm_hash, memory_order_acquire);
+            if (eh == EGBX_HASH_BUSY) continue;
             if (eh == my_hash) {
                 eff_mask |= atomic_load_explicit(&gb->entries[i].policy_mask, memory_order_acquire);
                 break;
@@ -1111,7 +1130,8 @@ static void entropic_glovebox_apply_early(void) {
 
 int close(int fd) {
     pthread_once(&g_syms_once, resolve_shim_syms);
-    if (fd >= 0 && atomic_load_explicit(&g_dmabuf_active, memory_order_relaxed) > 0 && g_evr_ledger != NULL) {
+    if (fd >= 0 && atomic_load_explicit(&g_dmabuf_active, memory_order_relaxed) > 0 &&
+        __atomic_load_n(&g_evr_ledger, __ATOMIC_ACQUIRE) != NULL) {
         shim_dmabuf_record_close(fd);
     }
     if (!g_real_close) {

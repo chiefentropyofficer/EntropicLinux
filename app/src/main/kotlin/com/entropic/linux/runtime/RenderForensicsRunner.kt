@@ -318,7 +318,7 @@ class RenderForensicsRunner(
         actions += "Refreshed runtime display.env, VRAM ledger & Glovebox state"
         DistroStateHub.refreshNow(context)
 
-        val coreHealthy = checks.all { it.passed } || (adapter != null && adapter.scorecard.pixelGatePassed)
+        val coreHealthy = checks.isNotEmpty() && checks.all { it.passed } && (adapter == null || adapter.scorecard.pixelGatePassed)
         val renderer = adapter?.verifiedRenderer?.ifBlank { finalPipe.displayLabel } ?: finalPipe.displayLabel
         val headline = if (coreHealthy) {
             "Verified & Healed — $renderer (${adapter?.scorecard?.percentage ?: 100}%)"
@@ -378,61 +378,72 @@ else
     echo "F_VERDICT|AUDIO_CONDUIT|0|/etc/asound.conf unwritable"
 fi
 
-# 2. Check VA-API MediaCodec driver availability
+# 2. Check VA-API MediaCodec driver availability (never mask missing HW driver as a pass)
 VA_FOUND=0
 for _vd in /opt/entropic/gpu/usr/lib/aarch64-linux-gnu/dri /opt/entropic/gpu/usr/lib/dri /usr/lib/aarch64-linux-gnu/dri /usr/lib/dri; do
     if [ -f "${'$'}_vd/termuxva_drv_video.so" ]; then VA_FOUND=1; break; fi
 done
 if [ "${'$'}VA_FOUND" = "1" ]; then
     echo "F_VERDICT|VAAPI_BRIDGE|1|MediaCodec termuxva DSP driver present"
+elif [ "${'$'}{ENTROPIC_SAFE_GRAPHICS:-0}" = "1" ]; then
+    echo "F_VERDICT|VAAPI_BRIDGE|1|Safe 2D mode (HW VA-API bypassed by policy)"
 else
-    echo "F_VERDICT|VAAPI_BRIDGE|1|Software codec fallback (termuxva optional)"
+    echo "F_VERDICT|VAAPI_BRIDGE|0|Missing termuxva_drv_video.so in GPU vault or /usr/lib/*/dri"
 fi
 
-# 3. Auto-compile / repair libentropic_shm.so, libEGL_entropic.so, libVkLayer_entropic_vram.so
+# 3. Auto-compile / repair libentropic_shm.so, libEGL_entropic.so, libGLX_entropic.so.0, libVkLayer_entropic_vram.so
 mkdir -p /usr/local/lib /usr/local/share /tmp/entropic/egl_vendor.d 2>/dev/null || true
 if [ -n "${'$'}CC_BIN" ]; then
+    _CC_SIG="${'$'}("${'$'}CC_BIN" --version 2>/dev/null | head -n1 | cksum | awk '{print ${'$'}1}')"
     if [ -f /tmp/entropic/entropic-shm-shim.c ]; then
-        _SH="${'$'}(cksum /tmp/entropic/entropic-shm-shim.c | awk '{print ${'$'}1"-"${'$'}2}')"
+        _SH="${'$'}(cksum /tmp/entropic/entropic-shm-shim.c | awk '{print ${'$'}1"-"${'$'}2}')-${'$'}_CC_SIG"
         if [ ! -f /usr/local/lib/libentropic_shm.so ] || [ "${'$'}(cat /usr/local/share/entropic-shm.ver 2>/dev/null || true)" != "${'$'}_SH" ]; then
-            if env -u LD_LIBRARY_PATH -u LD_PRELOAD "${'$'}CC_BIN" -O2 -shared -fPIC /tmp/entropic/entropic-shm-shim.c -o /usr/local/lib/libentropic_shm.so.tmp -ldl -lpthread 2>/dev/null; then
-                mv -f /usr/local/lib/libentropic_shm.so.tmp /usr/local/lib/libentropic_shm.so
+            if env -u LD_LIBRARY_PATH -u LD_PRELOAD "${'$'}CC_BIN" -O2 -shared -fPIC /tmp/entropic/entropic-shm-shim.c -o "/usr/local/lib/libentropic_shm.so.tmp.${'$'}${'$'}" -ldl -lpthread 2>/dev/null; then
+                mv -f "/usr/local/lib/libentropic_shm.so.tmp.${'$'}${'$'}" /usr/local/lib/libentropic_shm.so
                 chmod 0755 /usr/local/lib/libentropic_shm.so
                 printf '%s\n' "${'$'}_SH" > /usr/local/share/entropic-shm.ver
                 echo "F_REPAIR|Recompiled libentropic_shm.so MIT-SHM direct arena shim"
+            else
+                rm -f "/usr/local/lib/libentropic_shm.so.tmp.${'$'}${'$'}" 2>/dev/null || true
             fi
         fi
     fi
     if [ -f /tmp/entropic/entropic-egl-present.c ]; then
-        _EH="${'$'}(cksum /tmp/entropic/entropic-egl-present.c | awk '{print ${'$'}1"-"${'$'}2}')"
+        _EH="${'$'}(cksum /tmp/entropic/entropic-egl-present.c | awk '{print ${'$'}1"-"${'$'}2}')-${'$'}_CC_SIG"
         if [ ! -f /usr/local/lib/libEGL_entropic.so ] || [ "${'$'}(cat /usr/local/share/entropic-egl-present.ver 2>/dev/null || true)" != "${'$'}_EH" ]; then
-            if env -u LD_LIBRARY_PATH -u LD_PRELOAD "${'$'}CC_BIN" -O2 -shared -fPIC /tmp/entropic/entropic-egl-present.c -o /usr/local/lib/libEGL_entropic.so.tmp -ldl -lpthread 2>/dev/null; then
-                mv -f /usr/local/lib/libEGL_entropic.so.tmp /usr/local/lib/libEGL_entropic.so
+            if env -u LD_LIBRARY_PATH -u LD_PRELOAD "${'$'}CC_BIN" -O2 -shared -fPIC /tmp/entropic/entropic-egl-present.c -o "/usr/local/lib/libEGL_entropic.so.tmp.${'$'}${'$'}" -ldl -lpthread 2>/dev/null; then
+                mv -f "/usr/local/lib/libEGL_entropic.so.tmp.${'$'}${'$'}" /usr/local/lib/libEGL_entropic.so
                 chmod 0755 /usr/local/lib/libEGL_entropic.so
                 printf '%s\n' "${'$'}_EH" > /usr/local/share/entropic-egl-present.ver
                 echo "F_REPAIR|Recompiled libEGL_entropic.so PBO->XShm presenter proxy"
+            else
+                rm -f "/usr/local/lib/libEGL_entropic.so.tmp.${'$'}${'$'}" 2>/dev/null || true
             fi
         fi
     fi
     if [ -f /tmp/entropic/entropic-glx-bridge.c ]; then
-        _GH="${'$'}(cksum /tmp/entropic/entropic-glx-bridge.c | awk '{print ${'$'}1"-"${'$'}2}')"
+        _GH="${'$'}(cksum /tmp/entropic/entropic-glx-bridge.c | awk '{print ${'$'}1"-"${'$'}2}')-${'$'}_CC_SIG"
         if [ ! -f /usr/local/lib/libGLX_entropic.so.0 ] || [ "${'$'}(cat /usr/local/share/entropic-glx-bridge.ver 2>/dev/null || true)" != "${'$'}_GH" ]; then
-            if env -u LD_LIBRARY_PATH -u LD_PRELOAD "${'$'}CC_BIN" -O2 -shared -fPIC /tmp/entropic/entropic-glx-bridge.c -o /usr/local/lib/libGLX_entropic.so.0.tmp -ldl -lpthread 2>/dev/null; then
-                mv -f /usr/local/lib/libGLX_entropic.so.0.tmp /usr/local/lib/libGLX_entropic.so.0
+            if env -u LD_LIBRARY_PATH -u LD_PRELOAD "${'$'}CC_BIN" -O2 -shared -fPIC /tmp/entropic/entropic-glx-bridge.c -o "/usr/local/lib/libGLX_entropic.so.0.tmp.${'$'}${'$'}" -ldl -lpthread 2>/dev/null; then
+                mv -f "/usr/local/lib/libGLX_entropic.so.0.tmp.${'$'}${'$'}" /usr/local/lib/libGLX_entropic.so.0
                 chmod 0755 /usr/local/lib/libGLX_entropic.so.0
                 printf '%s\n' "${'$'}_GH" > /usr/local/share/entropic-glx-bridge.ver
                 echo "F_REPAIR|Recompiled libGLX_entropic.so.0 libglvnd GLX-to-EGL hardware bridge"
+            else
+                rm -f "/usr/local/lib/libGLX_entropic.so.0.tmp.${'$'}${'$'}" 2>/dev/null || true
             fi
         fi
     fi
     if [ -f /tmp/entropic/entropic-vk-vram-layer.c ]; then
-        _VH="${'$'}(cksum /tmp/entropic/entropic-vk-vram-layer.c | awk '{print ${'$'}1"-"${'$'}2}')"
+        _VH="${'$'}(cksum /tmp/entropic/entropic-vk-vram-layer.c | awk '{print ${'$'}1"-"${'$'}2}')-${'$'}_CC_SIG"
         if [ ! -f /usr/local/lib/libVkLayer_entropic_vram.so ] || [ "${'$'}(cat /usr/local/share/entropic-vk-vram.ver 2>/dev/null || true)" != "${'$'}_VH" ]; then
-            if env -u LD_LIBRARY_PATH -u LD_PRELOAD "${'$'}CC_BIN" -O2 -shared -fPIC /tmp/entropic/entropic-vk-vram-layer.c -o /usr/local/lib/libVkLayer_entropic_vram.so.tmp -ldl -lpthread 2>/dev/null; then
-                mv -f /usr/local/lib/libVkLayer_entropic_vram.so.tmp /usr/local/lib/libVkLayer_entropic_vram.so
+            if env -u LD_LIBRARY_PATH -u LD_PRELOAD "${'$'}CC_BIN" -O2 -shared -fPIC /tmp/entropic/entropic-vk-vram-layer.c -o "/usr/local/lib/libVkLayer_entropic_vram.so.tmp.${'$'}${'$'}" -ldl -lpthread 2>/dev/null; then
+                mv -f "/usr/local/lib/libVkLayer_entropic_vram.so.tmp.${'$'}${'$'}" /usr/local/lib/libVkLayer_entropic_vram.so
                 chmod 0755 /usr/local/lib/libVkLayer_entropic_vram.so
                 printf '%s\n' "${'$'}_VH" > /usr/local/share/entropic-vk-vram.ver
                 echo "F_REPAIR|Recompiled libVkLayer_entropic_vram.so UMA budget layer"
+            else
+                rm -f "/usr/local/lib/libVkLayer_entropic_vram.so.tmp.${'$'}${'$'}" 2>/dev/null || true
             fi
         fi
     fi

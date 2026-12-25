@@ -337,7 +337,16 @@ static void sub_vk_live_bytes(EntropicVramLedger *l, uint64_t freed) {
 
 static EntropicVramLedger *get_ledger(void) {
     pthread_once(&g_vk_fork_once, vk_layer_register_atfork);
-    if (g_ledger) return g_ledger;
+    EntropicVramLedger *cached = __atomic_load_n(&g_ledger, __ATOMIC_ACQUIRE);
+    if (cached) return cached;
+
+    pthread_mutex_lock(&g_mtx);
+    cached = __atomic_load_n(&g_ledger, __ATOMIC_RELAXED);
+    if (cached) {
+        pthread_mutex_unlock(&g_mtx);
+        return cached;
+    }
+
     const char *env_mb = getenv("ENTROPIC_VRAM_MB");
     if (env_mb && env_mb[0]) {
         unsigned long mb = strtoul(env_mb, NULL, 10);
@@ -347,22 +356,42 @@ static EntropicVramLedger *get_ledger(void) {
     g_strict_wall = (enf && strcmp(enf, "strict") == 0) ? 1 : 0;
 
     int fd = open(LEDGER_PATH, O_RDWR | O_CREAT | O_CLOEXEC, 0666);
-    if (fd < 0) return NULL;
+    if (fd < 0) {
+        pthread_mutex_unlock(&g_mtx);
+        return NULL;
+    }
+    struct flock fl;
+    memset(&fl, 0, sizeof(fl));
+    fl.l_type = F_WRLCK;
+    fl.l_whence = SEEK_SET;
+    (void)fcntl(fd, F_SETLKW, &fl);
+
     struct stat st;
     if (fstat(fd, &st) != 0 || (size_t)st.st_size < sizeof(EntropicVramLedger)) {
-        if (ftruncate(fd, (off_t)sizeof(EntropicVramLedger)) != 0) { close(fd); return NULL; }
+        if (ftruncate(fd, (off_t)sizeof(EntropicVramLedger)) != 0) {
+            close(fd);
+            pthread_mutex_unlock(&g_mtx);
+            return NULL;
+        }
     }
     void *m = mmap(NULL, sizeof(EntropicVramLedger), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-    close(fd);
-    if (m == MAP_FAILED) return NULL;
+    if (m == MAP_FAILED) {
+        close(fd);
+        pthread_mutex_unlock(&g_mtx);
+        return NULL;
+    }
     EntropicVramLedger *l = (EntropicVramLedger *)m;
     if (l->magic != LEDGER_MAGIC) {
         memset(l, 0, sizeof(*l));
-        l->magic = LEDGER_MAGIC;
         l->hard_cap_bytes = g_fallback_cap_bytes;
         atomic_store(&l->host_dynamic_budget, g_fallback_cap_bytes);
+        __atomic_store_n(&l->magic, LEDGER_MAGIC, __ATOMIC_RELEASE);
     }
-    g_ledger = l;
+    fl.l_type = F_UNLCK;
+    (void)fcntl(fd, F_SETLK, &fl);
+    close(fd);
+    __atomic_store_n(&g_ledger, l, __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&g_mtx);
     return l;
 }
 
@@ -499,15 +528,20 @@ static VkResult hook_vkAllocateMemory(
 
     uint64_t req = pInfo ? (uint64_t)pInfo->allocationSize : 0ull;
     EntropicVramLedger *l = get_ledger();
+    int pre_reserved = 0;
     if (g_strict_wall && l && req > 0) {
+        /* Reserve tentatively BEFORE calling driver to close concurrent-thread TOCTOU wall overshoot */
+        add_vk_live_bytes(l, req);
+        pre_reserved = 1;
         uint64_t hard = l->hard_cap_bytes ? l->hard_cap_bytes : g_fallback_cap_bytes;
         uint64_t used = current_usage(l);
-        if (used + req > hard) {
+        if (used > hard) {
+            sub_vk_live_bytes(l, req);
             static _Atomic int wall_logs = 0;
             if (atomic_fetch_add_explicit(&wall_logs, 1, memory_order_relaxed) < 3) {
                 fprintf(stderr, "[ENTROPIC:VRAM] Strict wall blocked %lluB (used=%lluMB / cap=%lluMB)\n",
                         (unsigned long long)req,
-                        (unsigned long long)(used / (1024ull * 1024ull)),
+                        (unsigned long long)((used > req ? used - req : 0ull) / (1024ull * 1024ull)),
                         (unsigned long long)(hard / (1024ull * 1024ull)));
             }
             return VK_ERROR_OUT_OF_DEVICE_MEMORY;
@@ -522,9 +556,13 @@ static VkResult hook_vkAllocateMemory(
         pthread_mutex_lock(&g_mtx);
         int tracked = track_alloc_locked(dev, *pMem, req);
         pthread_mutex_unlock(&g_mtx);
-        if (tracked && l) {
-            add_vk_live_bytes(l, req);
+        if (tracked) {
+            if (!pre_reserved && l) add_vk_live_bytes(l, req);
+        } else if (pre_reserved && l) {
+            sub_vk_live_bytes(l, req);
         }
+    } else if (pre_reserved && l) {
+        sub_vk_live_bytes(l, req);
     }
     return res;
 }
@@ -622,8 +660,9 @@ static void entropic_vk_layer_dtor(void) {
         g_alloc_cap = 0;
     }
     pthread_mutex_unlock(&g_mtx);
-    if (leaked > 0 && g_ledger) {
-        sub_vk_live_bytes(g_ledger, leaked);
+    EntropicVramLedger *l = __atomic_load_n(&g_ledger, __ATOMIC_ACQUIRE);
+    if (leaked > 0 && l) {
+        sub_vk_live_bytes(l, leaked);
     }
 }
 
@@ -664,6 +703,8 @@ static VkResult hook_vkCreateInstance(const void *pCreateInfo, const void *pAllo
 /* ==================== BI-DIRECTIONAL GLOVEBOX OUTBOUND FAULT TRAP ==================== */
 #define VK_EGBX_PATH        "/tmp/entropic/cube_glovebox.shm"
 #define VK_EGBX_MAGIC       0x45474258u
+#define VK_EGBX_VERSION     1u
+#define VK_EGBX_HASH_BUSY   0xFFFFFFFFu
 #define VK_EGBX_MAX_ENTRIES 64
 #define VK_EGBX_BIT_SYSMEM  (1u << 0)
 
@@ -696,7 +737,10 @@ static void vk_glovebox_report_fault(uint32_t fault_bit, uint32_t escalate_polic
     close(fd);
     if (m == MAP_FAILED) return;
     VkEgbxShm *gb = (VkEgbxShm *)m;
-    if (gb->magic != VK_EGBX_MAGIC) { munmap(m, sizeof(VkEgbxShm)); return; }
+    if (gb->magic != VK_EGBX_MAGIC || gb->version != VK_EGBX_VERSION) {
+        munmap(m, sizeof(VkEgbxShm));
+        return;
+    }
 
     char comm[16] = {0};
     int cfd = open("/proc/self/comm", O_RDONLY | O_CLOEXEC);
@@ -711,7 +755,7 @@ static void vk_glovebox_report_fault(uint32_t fault_bit, uint32_t escalate_polic
     if (!comm[0]) snprintf(comm, sizeof(comm), "pid_%d", (int)getpid());
     uint32_t h = 2166136261u;
     for (size_t i = 0; comm[i]; i++) { h ^= (uint32_t)(unsigned char)comm[i]; h *= 16777619u; }
-    if (h == 0u) h = 1u;
+    if (h == 0u || h == VK_EGBX_HASH_BUSY) h = 1u;
 
     int slot = -1;
     for (int i = 0; i < VK_EGBX_MAX_ENTRIES; i++) {
@@ -720,12 +764,21 @@ static void vk_glovebox_report_fault(uint32_t fault_bit, uint32_t escalate_polic
     if (slot < 0) {
         for (int i = 0; i < VK_EGBX_MAX_ENTRIES; i++) {
             uint32_t expected = 0u;
-            if (atomic_compare_exchange_strong_explicit(&gb->entries[i].comm_hash, &expected, h,
+            /* Claim slot via BUSY sentinel so concurrent readers never observe torn comm_name */
+            if (atomic_compare_exchange_strong_explicit(&gb->entries[i].comm_hash, &expected, VK_EGBX_HASH_BUSY,
                                                         memory_order_acq_rel, memory_order_relaxed)) {
                 memcpy(gb->entries[i].comm_name, comm, sizeof(gb->entries[i].comm_name));
+                atomic_store_explicit(&gb->entries[i].fault_mask, fault_bit, memory_order_relaxed);
+                atomic_store_explicit(&gb->entries[i].policy_mask, escalate_policy, memory_order_relaxed);
+                atomic_store_explicit(&gb->entries[i].fault_count, 1u, memory_order_relaxed);
+                atomic_store_explicit(&gb->entries[i].comm_hash, h, memory_order_release);
                 atomic_fetch_add_explicit(&gb->active_quarantines, 1u, memory_order_relaxed);
-                slot = i;
-                break;
+                struct timespec ts;
+                clock_gettime(CLOCK_REALTIME, &ts);
+                uint64_t now_ns = (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+                atomic_store_explicit(&gb->last_fault_ns, now_ns, memory_order_release);
+                munmap(m, sizeof(VkEgbxShm));
+                return;
             }
         }
     }

@@ -63,29 +63,7 @@ class AudioBridgeServer(
         val desiredBytes = ((sampleRate * 4L * bufferMs.coerceIn(30, 120)) / 1000L).toInt()
         val bufferBytes = maxOf(minBuf, desiredBytes)
 
-        val track = runCatching {
-            AudioTrack.Builder()
-                .setAudioAttributes(
-                    AudioAttributes.Builder()
-                        .setUsage(AudioAttributes.USAGE_MEDIA)
-                        .setContentType(AudioAttributes.CONTENT_TYPE_UNKNOWN)
-                        .build()
-                )
-                .setAudioFormat(
-                    AudioFormat.Builder()
-                        .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-                        .setSampleRate(sampleRate)
-                        .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
-                        .build()
-                )
-                .setBufferSizeInBytes(bufferBytes)
-                .setTransferMode(AudioTrack.MODE_STREAM)
-                .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
-                .build()
-        }.getOrElse { err ->
-            onLog("[AUDIO:ERR] AudioTrack init failed: ${err.message}")
-            return
-        }
+        val track = createAudioTrack(sampleRate, bufferBytes, onLog) ?: return
 
         val pipeFds = runCatching { Os.pipe() }.getOrNull()
         val myGen = generation.incrementAndGet()
@@ -102,6 +80,7 @@ class AudioBridgeServer(
             val chunk = ByteArray(4096)
             var fd: FileDescriptor? = null
             var playing = false
+            var consecutiveRebuilds = 0
             val wakeR = pipeFds?.getOrNull(0)
             try {
                 // O_RDWR | O_NONBLOCK opens FIFO immediately without blocking and avoids EOF spin when idle
@@ -146,7 +125,7 @@ class AudioBridgeServer(
                         }
                         if (n < 0) break
                         if (n > 0) {
-                            val activeTrack = synchronized(trackLock) {
+                            var activeTrack = synchronized(trackLock) {
                                 val t = audioTrack
                                 if (t == null || !running.get() || generation.get() != myGen) {
                                     null
@@ -165,9 +144,43 @@ class AudioBridgeServer(
                             while (off < n && running.get() && generation.get() == myGen) {
                                 val written = runCatching {
                                     activeTrack.write(chunk, off, n - off, AudioTrack.WRITE_BLOCKING)
-                                }.getOrDefault(-1)
-                                if (written <= 0) break
-                                off += written
+                                }.getOrDefault(AudioTrack.ERROR_DEAD_OBJECT)
+                                if (written > 0) {
+                                    off += written
+                                    consecutiveRebuilds = 0
+                                    continue
+                                }
+                                if (written == AudioTrack.ERROR_DEAD_OBJECT || written == AudioTrack.ERROR_INVALID_OPERATION) {
+                                    if (consecutiveRebuilds >= MAX_ROUTE_REBUILDS) {
+                                        onLog("[AUDIO:WARN] AudioTrack disconnected (err=$written); dropping chunk after $MAX_ROUTE_REBUILDS rebuild attempts.")
+                                        break
+                                    }
+                                    consecutiveRebuilds++
+                                    onLog("[AUDIO:ROUTE] AudioTrack disconnected (err=$written); rebuilding AAudio stream (attempt $consecutiveRebuilds/$MAX_ROUTE_REBUILDS)...")
+                                    val rebuilt = synchronized(trackLock) {
+                                        if (!running.get() || generation.get() != myGen) {
+                                            null
+                                        } else {
+                                            releaseTrackSafely(audioTrack)
+                                            audioTrack = null
+                                            val nt = createAudioTrack(sampleRate, bufferBytes, onLog)
+                                            if (nt != null) {
+                                                runCatching { nt.play() }
+                                                audioTrack = nt
+                                                playing = true
+                                            } else {
+                                                playing = false
+                                            }
+                                            nt
+                                        }
+                                    }
+                                    if (rebuilt != null) {
+                                        activeTrack = rebuilt
+                                        continue
+                                    }
+                                    try { Thread.sleep(100L) } catch (_: InterruptedException) { break }
+                                }
+                                break
                             }
                         }
                     }
@@ -195,6 +208,39 @@ class AudioBridgeServer(
         }
     }
 
+    private fun createAudioTrack(sampleRate: Int, bufferBytes: Int, onLog: (String) -> Unit): AudioTrack? =
+        runCatching {
+            AudioTrack.Builder()
+                .setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_MEDIA)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_UNKNOWN)
+                        .build()
+                )
+                .setAudioFormat(
+                    AudioFormat.Builder()
+                        .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                        .setSampleRate(sampleRate)
+                        .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
+                        .build()
+                )
+                .setBufferSizeInBytes(bufferBytes)
+                .setTransferMode(AudioTrack.MODE_STREAM)
+                .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
+                .build()
+        }.getOrElse { err ->
+            onLog("[AUDIO:ERR] AudioTrack init failed: ${err.message}")
+            null
+        }
+
+    private fun releaseTrackSafely(track: AudioTrack?) {
+        if (track == null) return
+        runCatching { track.pause() }
+        runCatching { track.flush() }
+        runCatching { track.stop() }
+        runCatching { track.release() }
+    }
+
     fun stop() {
         running.set(false)
         generation.incrementAndGet()
@@ -208,17 +254,14 @@ class AudioBridgeServer(
         readerJob?.cancel()
         readerJob = null
         synchronized(trackLock) {
-            runCatching {
-                audioTrack?.pause()
-                audioTrack?.flush()
-                audioTrack?.stop()
-                audioTrack?.release()
-            }
+            releaseTrackSafely(audioTrack)
             audioTrack = null
         }
     }
 
     companion object {
+        private const val MAX_ROUTE_REBUILDS = 5
+
         fun isFifo(file: File): Boolean = runCatching {
             OsConstants.S_ISFIFO(Os.lstat(file.absolutePath).st_mode)
         }.getOrDefault(false)

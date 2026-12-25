@@ -883,6 +883,8 @@ class RootfsManager(
             return originalExitCode
         }
 
+        val rootCanon = runCatching { destDir.canonicalPath }.getOrElse { destDir.absolutePath }.trimEnd('/')
+        val rootPrefix = "$rootCanon/"
         val unresolved = deniedPaths.toMutableSet()
         repeat(5) {
             if (unresolved.isEmpty()) return@repeat
@@ -894,8 +896,27 @@ class RootfsManager(
                 val destFile = File(destDir, linkRel)
                 val st = runCatching { Os.lstat(targetFile.absolutePath) }.getOrNull() ?: continue
 
+                // Reject any symlink-assisted path escape outside rootfs destDir
+                val targetParentCanon = runCatching { targetFile.parentFile?.canonicalPath }.getOrNull()
+                if (targetParentCanon == null || (targetParentCanon != rootCanon && !targetParentCanon.startsWith(rootPrefix))) {
+                    onLog("[EXTRACT:WARN] Blocked hardlink target escape outside rootfs: $targetRel")
+                    continue
+                }
+                if (OsConstants.S_ISREG(st.st_mode)) {
+                    val targetCanon = runCatching { targetFile.canonicalPath }.getOrNull()
+                    if (targetCanon == null || !targetCanon.startsWith(rootPrefix)) {
+                        onLog("[EXTRACT:WARN] Blocked regular-file target escape outside rootfs: $targetRel")
+                        continue
+                    }
+                }
+
                 destFile.parentFile?.let { parent ->
                     parent.mkdirs()
+                    val destParentCanon = runCatching { parent.canonicalPath }.getOrNull()
+                    if (destParentCanon == null || (destParentCanon != rootCanon && !destParentCanon.startsWith(rootPrefix))) {
+                        onLog("[EXTRACT:WARN] Blocked hardlink dest escape outside rootfs: $linkRel")
+                        continue
+                    }
                     runCatching {
                         val pSt = Os.lstat(parent.absolutePath)
                         if ((pSt.st_mode and 0x80) == 0) {

@@ -408,64 +408,82 @@ class CameraBridgeServer(private val context: Context) {
         writeStatus(STATUS_IDLE)
     }
 
-    @Synchronized
+    private val ringLock = Any()
+
     private fun ensureRingMapped(w: Int, h: Int) {
         val neededSlot = align4K(w * h * 2)
         val totalLen = DATA_OFFSET.toLong() + neededSlot.toLong() * RING_SLOTS
-        if (ringMap != null && curWidth == w && curHeight == h && slotBytes == neededSlot) return
-        closeRing()
-        curWidth = w
-        curHeight = h
-        slotBytes = neededSlot
-        if (scratchFrame.size < w * h * 2) scratchFrame = ByteArray(w * h * 2)
-        runCatching {
-            val f = ringFile
-            f.parentFile?.mkdirs()
-            val raf = RandomAccessFile(f, "rw")
-            raf.setLength(totalLen)
-            runCatching { Os.chmod(f.absolutePath, 0x1B6) }
-            val ch = raf.channel
-            val map = ch.map(FileChannel.MapMode.READ_WRITE, 0L, totalLen)
-            map.order(ByteOrder.LITTLE_ENDIAN)
-            map.putInt(OFF_MAGIC, RING_MAGIC)
-            map.putInt(OFF_VERSION, 1)
-            map.putInt(OFF_WIDTH, w)
-            map.putInt(OFF_HEIGHT, h)
-            map.putInt(OFF_STRIDE, w * 2)
-            map.putInt(OFF_FORMAT, FMT_YUYV)
-            map.putInt(OFF_SLOT_COUNT, RING_SLOTS)
-            map.putInt(OFF_SLOT_BYTES, neededSlot)
-            map.putInt(OFF_ACTIVE_SLOT, 0)
-            map.putInt(OFF_LENS, lensCode(preferredLens))
-            map.putLong(OFF_FRAME_SEQ, frameSeq)
-            map.putLong(OFF_TIMESTAMP_NS, SystemClock.elapsedRealtimeNanos())
-            map.putInt(OFF_STATUS, STATUS_IDLE)
-            ringRaf = raf
-            ringChannel = ch
-            ringMap = map
+        synchronized(ringLock) {
+            if (ringMap != null && curWidth == w && curHeight == h && slotBytes == neededSlot) return
+            curWidth = w
+            curHeight = h
+            slotBytes = neededSlot
+            if (scratchFrame.size < w * h * 2) scratchFrame = ByteArray(w * h * 2)
+            runCatching {
+                val f = ringFile
+                f.parentFile?.mkdirs()
+                // Atomic inode swap: write & initialize into a fresh temp file, then renameTo(cam.ring)
+                // so guest processes with the previous inode mapped NEVER hit SIGBUS on a lens/size shrink.
+                val tmp = File(f.parentFile, "${f.name}.tmp")
+                runCatching { tmp.delete() }
+                val raf = RandomAccessFile(tmp, "rw")
+                raf.setLength(totalLen)
+                runCatching { Os.chmod(tmp.absolutePath, 0x1B6) }
+                val ch = raf.channel
+                val map = ch.map(FileChannel.MapMode.READ_WRITE, 0L, totalLen)
+                map.order(ByteOrder.LITTLE_ENDIAN)
+                map.putInt(OFF_MAGIC, RING_MAGIC)
+                map.putInt(OFF_VERSION, 1)
+                map.putInt(OFF_WIDTH, w)
+                map.putInt(OFF_HEIGHT, h)
+                map.putInt(OFF_STRIDE, w * 2)
+                map.putInt(OFF_FORMAT, FMT_YUYV)
+                map.putInt(OFF_SLOT_COUNT, RING_SLOTS)
+                map.putInt(OFF_SLOT_BYTES, neededSlot)
+                map.putInt(OFF_ACTIVE_SLOT, 0)
+                map.putInt(OFF_LENS, lensCode(preferredLens))
+                map.putLong(OFF_FRAME_SEQ, frameSeq)
+                map.putLong(OFF_TIMESTAMP_NS, SystemClock.elapsedRealtimeNanos())
+                map.putInt(OFF_STATUS, STATUS_IDLE)
+                if (!tmp.renameTo(f)) {
+                    runCatching { ch.close() }
+                    runCatching { raf.close() }
+                    runCatching { tmp.delete() }
+                    return
+                }
+                val oldCh = ringChannel
+                val oldRaf = ringRaf
+                ringRaf = raf
+                ringChannel = ch
+                ringMap = map
+                nextSlot = 0
+                runCatching { oldCh?.close() }
+                runCatching { oldRaf?.close() }
+            }
         }
     }
 
-    @Synchronized
     private fun closeRing() {
-        ringMap = null
-        runCatching { ringChannel?.close() }
-        runCatching { ringRaf?.close() }
-        ringChannel = null
-        ringRaf = null
+        synchronized(ringLock) {
+            ringMap = null
+            runCatching { ringChannel?.close() }
+            runCatching { ringRaf?.close() }
+            ringChannel = null
+            ringRaf = null
+        }
     }
 
     private fun writeStatus(status: Int) {
-        val map = ringMap ?: return
-        map.putInt(OFF_LENS, lensCode(preferredLens))
-        map.putInt(OFF_STATUS, status)
+        synchronized(ringLock) {
+            val map = ringMap ?: return
+            map.putInt(OFF_LENS, lensCode(preferredLens))
+            map.putInt(OFF_STATUS, status)
+        }
     }
 
     private fun publishYuvImageAsYuyv(image: Image) {
-        val map = ringMap ?: return
         val w = image.width
         val h = image.height
-        if (w != curWidth || h != curHeight) return
         val planes = image.planes
         if (planes.size < 3) return
 
@@ -481,46 +499,52 @@ class CameraBridgeServer(private val context: Context) {
         val uCap = uBuf.limit()
         val vCap = vBuf.limit()
 
-        val out = scratchFrame
-        var dst = 0
-        val flipH = (preferredLens == "front")
-        for (row in 0 until h) {
-            val yRowOff = row * yRowStride
-            val uvRow = row shr 1
-            val uRowOff = uvRow * uRowStride
-            val vRowOff = uvRow * vRowStride
-            var x = 0
-            while (x < w - 1) {
-                val sx0 = if (flipH) (w - 1 - x) else x
-                val sx1 = if (flipH) (w - 2 - x) else (x + 1)
-                val uvCol = (if (flipH) sx1 else sx0) shr 1
-                val yi0 = yRowOff + sx0
-                val yi1 = yRowOff + sx1
-                val ui = uRowOff + uvCol * uPixStride
-                val vi = vRowOff + uvCol * vPixStride
-                out[dst] = if (yi0 < yCap) yBuf.get(yi0) else 0
-                out[dst + 1] = if (ui < uCap) uBuf.get(ui) else (-128).toByte()
-                out[dst + 2] = if (yi1 < yCap) yBuf.get(yi1) else 0
-                out[dst + 3] = if (vi < vCap) vBuf.get(vi) else (-128).toByte()
-                dst += 4
-                x += 2
+        synchronized(ringLock) {
+            val map = ringMap ?: return
+            if (w != curWidth || h != curHeight) return
+            val neededBytes = w * h * 2
+            if (scratchFrame.size < neededBytes) scratchFrame = ByteArray(neededBytes)
+            val out = scratchFrame
+            var dst = 0
+            val flipH = (preferredLens == "front")
+            for (row in 0 until h) {
+                val yRowOff = row * yRowStride
+                val uvRow = row shr 1
+                val uRowOff = uvRow * uRowStride
+                val vRowOff = uvRow * vRowStride
+                var x = 0
+                while (x < w - 1) {
+                    val sx0 = if (flipH) (w - 1 - x) else x
+                    val sx1 = if (flipH) (w - 2 - x) else (x + 1)
+                    val uvCol = (if (flipH) sx1 else sx0) shr 1
+                    val yi0 = yRowOff + sx0
+                    val yi1 = yRowOff + sx1
+                    val ui = uRowOff + uvCol * uPixStride
+                    val vi = vRowOff + uvCol * vPixStride
+                    out[dst] = if (yi0 < yCap) yBuf.get(yi0) else 0
+                    out[dst + 1] = if (ui < uCap) uBuf.get(ui) else (-128).toByte()
+                    out[dst + 2] = if (yi1 < yCap) yBuf.get(yi1) else 0
+                    out[dst + 3] = if (vi < vCap) vBuf.get(vi) else (-128).toByte()
+                    dst += 4
+                    x += 2
+                }
             }
+
+            val s = nextSlot
+            val slotOffset = DATA_OFFSET + s * slotBytes
+            val dup = map.duplicate()
+            dup.position(slotOffset)
+            dup.put(out, 0, neededBytes)
+
+            val seq = frameSeq + 1L
+            frameSeq = seq
+            nextSlot = (s + 1) % RING_SLOTS
+            map.putInt(OFF_ACTIVE_SLOT, s)
+            map.putInt(OFF_LENS, lensCode(preferredLens))
+            map.putLong(OFF_TIMESTAMP_NS, SystemClock.elapsedRealtimeNanos())
+            map.putInt(OFF_STATUS, STATUS_STREAMING)
+            map.putLong(OFF_FRAME_SEQ, seq)
         }
-
-        val s = nextSlot
-        val slotOffset = DATA_OFFSET + s * slotBytes
-        val dup = map.duplicate()
-        dup.position(slotOffset)
-        dup.put(out, 0, w * h * 2)
-
-        val seq = frameSeq + 1L
-        frameSeq = seq
-        nextSlot = (s + 1) % RING_SLOTS
-        map.putInt(OFF_ACTIVE_SLOT, s)
-        map.putInt(OFF_LENS, lensCode(preferredLens))
-        map.putLong(OFF_TIMESTAMP_NS, SystemClock.elapsedRealtimeNanos())
-        map.putInt(OFF_STATUS, STATUS_STREAMING)
-        map.putLong(OFF_FRAME_SEQ, seq)
     }
 
     private fun lensCode(lens: String): Int = when (lens) {
