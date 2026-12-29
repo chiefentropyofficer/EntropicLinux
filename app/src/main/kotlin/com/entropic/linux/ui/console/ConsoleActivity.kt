@@ -149,21 +149,6 @@ class ConsoleActivity : AppCompatActivity() {
 
     private lateinit var navBottomDivider: View
     private lateinit var navBottomBar: LinearLayout
-    private lateinit var btnBottomPermissions: LinearLayout
-    private lateinit var btnBottomDistros: LinearLayout
-    private lateinit var btnBottomShell: LinearLayout
-    private lateinit var btnBottomHardware: LinearLayout
-    private lateinit var btnBottomSettings: LinearLayout
-    private lateinit var ivBottomPermissions: ImageView
-    private lateinit var ivBottomDistros: ImageView
-    private lateinit var ivBottomShell: ImageView
-    private lateinit var ivBottomHardware: ImageView
-    private lateinit var ivBottomSettings: ImageView
-    private lateinit var tvBottomPermissions: TextView
-    private lateinit var tvBottomDistros: TextView
-    private lateinit var tvBottomShell: TextView
-    private lateinit var tvBottomHardware: TextView
-    private lateinit var tvBottomSettings: TextView
 
     private var latestSnapshot: AppUiSnapshot = AppUiSnapshot()
 
@@ -409,21 +394,6 @@ class ConsoleActivity : AppCompatActivity() {
 
         navBottomDivider = findViewById(R.id.navBottomDivider)
         navBottomBar = findViewById(R.id.navBottomBar)
-        btnBottomPermissions = findViewById(R.id.btnBottomPermissions)
-        btnBottomDistros = findViewById(R.id.btnBottomDistros)
-        btnBottomShell = findViewById(R.id.btnBottomShell)
-        btnBottomHardware = findViewById(R.id.btnBottomHardware)
-        btnBottomSettings = findViewById(R.id.btnBottomSettings)
-        ivBottomPermissions = findViewById(R.id.ivBottomPermissions)
-        ivBottomDistros = findViewById(R.id.ivBottomDistros)
-        ivBottomShell = findViewById(R.id.ivBottomShell)
-        ivBottomHardware = findViewById(R.id.ivBottomHardware)
-        ivBottomSettings = findViewById(R.id.ivBottomSettings)
-        tvBottomPermissions = findViewById(R.id.tvBottomPermissions)
-        tvBottomDistros = findViewById(R.id.tvBottomDistros)
-        tvBottomShell = findViewById(R.id.tvBottomShell)
-        tvBottomHardware = findViewById(R.id.tvBottomHardware)
-        tvBottomSettings = findViewById(R.id.tvBottomSettings)
 
         drawerScrim = findViewById(R.id.drawerScrim)
         navOverlayDrawer = findViewById(R.id.navOverlayDrawer)
@@ -658,11 +628,6 @@ class ConsoleActivity : AppCompatActivity() {
         btnRailHardware.setOnClickListener { switchTab(NavTab.HARDWARE) }
         btnRailSettings.setOnClickListener { switchTab(NavTab.SETTINGS) }
 
-        btnBottomPermissions.setOnClickListener { switchTab(NavTab.PERMISSIONS) }
-        btnBottomDistros.setOnClickListener { switchTab(NavTab.DISTROS) }
-        btnBottomShell.setOnClickListener { switchTab(NavTab.SHELL) }
-        btnBottomHardware.setOnClickListener { switchTab(NavTab.HARDWARE) }
-        btnBottomSettings.setOnClickListener { switchTab(NavTab.SETTINGS) }
 
         btnDrawerPermissions.setOnClickListener { switchTab(NavTab.PERMISSIONS); setDrawerOpen(false) }
         btnDrawerDistros.setOnClickListener { switchTab(NavTab.DISTROS); setDrawerOpen(false) }
@@ -897,7 +862,6 @@ class ConsoleActivity : AppCompatActivity() {
         tvGateMini.setTextColor(gateColor)
         btnRailPermissions.visibility = View.VISIBLE
         btnDrawerPermissions.visibility = View.VISIBLE
-        btnBottomPermissions.visibility = View.VISIBLE
 
         val gpuBrief = when {
             caps.kgslRw -> "Adreno GPU"
