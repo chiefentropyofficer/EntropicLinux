@@ -83,7 +83,8 @@ object EntropicNavBar {
                         val wash = GradientDrawable().apply { setColor(DatumTokens.SIGNAL_WASH) }
                         val tick = GradientDrawable().apply { setColor(DatumTokens.SIGNAL) }
                         background = LayerDrawable(arrayOf(wash, tick)).apply {
-                            setLayerInset(1, 0, 0, 0, DatumTokens.dp(context, BAR_HEIGHT_DP) - tickPx)
+                            setLayerGravity(1, Gravity.TOP or Gravity.FILL_HORIZONTAL)
+                            setLayerHeight(1, tickPx)
                         }
                     } else {
                         setBackgroundColor(Color.TRANSPARENT)

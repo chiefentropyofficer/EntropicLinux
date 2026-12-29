@@ -2219,6 +2219,22 @@ class ConsoleActivity : AppCompatActivity() {
                     bottomRuleColor = com.entropic.linux.ui.datum.DatumTokens.RULE
                 )
             } else null
+            if (nowOpen) {
+                val sv = paneSettings as? ScrollView
+                if (sv != null) {
+                    wrapper.post {
+                        val availH = sv.height - sv.paddingTop - sv.paddingBottom
+                        if (wrapper.height <= availH) {
+                            val bottomTarget = (sv.paddingTop + wrapper.bottom + sv.paddingBottom - sv.height).coerceAtLeast(0)
+                            if (bottomTarget > sv.scrollY) {
+                                sv.smoothScrollTo(0, bottomTarget)
+                            }
+                        } else {
+                            sv.smoothScrollTo(0, wrapper.top.coerceAtLeast(0))
+                        }
+                    }
+                }
+            }
         }
         wrapper.addView(headerRow)
         wrapper.addView(content)
