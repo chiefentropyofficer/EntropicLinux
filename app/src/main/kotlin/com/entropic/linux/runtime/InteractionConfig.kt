@@ -65,14 +65,14 @@ object AdaptiveInput {
  *  - Hardware mouse: right-click (BUTTON_SECONDARY / context-click) opens [onMenu] immediately,
  *    holding left-click suppresses Android's touch long-press menu (even for HID mice that spoof
  *    TOOL_TYPE_FINGER when FORCE_MOUSE is active or a physical mouse buttonState is present), and
- *    hovering swaps any flat GradientDrawable 1dp border to #00E5FF without animation.
+ *    hovering swaps any flat GradientDrawable 1dp border to #E05A2B without animation.
  */
 fun View.setAdaptiveMenuTrigger(onMenu: () -> Unit) {
     var lastPointerWasMouse = false
     var lastMenuAtMs = 0L
     val strokePx = (resources.displayMetrics.density).toInt().coerceAtLeast(1)
-    val restBorderColor = Color.parseColor("#233042")
-    val hoverBorderColor = Color.parseColor("#00E5FF")
+    val restBorderColor = Color.parseColor("#2A2D32")
+    val hoverBorderColor = Color.parseColor("#E05A2B")
 
     fun fireMenuOnce() {
         val now = android.os.SystemClock.uptimeMillis()

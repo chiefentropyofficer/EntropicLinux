@@ -1485,9 +1485,9 @@ EXPNLEOF
 EXDTEOF
 
                 cat << 'EXFCSS' > "${HOME}/.config/gtk-3.0/gtk.css" 2>/dev/null || true
-.xfce4-panel { background-color: #111924; color: #E2E8F0; border-bottom: 1px solid #1E2D40; }
-.xfce4-panel button { background: transparent; color: #E2E8F0; border: none; border-radius: 4px; padding: 2px 8px; }
-.xfce4-panel button:hover, .xfce4-panel button:checked { background-color: #1D3552; color: #00E5FF; }
+.xfce4-panel { background-color: #111214; color: #ECEAE4; border-bottom: 1px solid #2A2D32; }
+.xfce4-panel button { background: transparent; color: #ECEAE4; border: none; border-radius: 2px; padding: 2px 8px; }
+.xfce4-panel button:hover, .xfce4-panel button:checked { background-color: #22252A; color: #E05A2B; }
 EXFCSS
                 ;;
             mate)
