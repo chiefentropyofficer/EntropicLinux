@@ -527,7 +527,7 @@ class LandingActivity : AppCompatActivity() {
         val card = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            background = cardDrawable("#191B1E", if (isPaused) "#D4A14A" else "#E05A2B", 10)
+            background = cardDrawable("#191B1E", if (isPaused) "#D4A14A" else "#E05A2B", 2)
             setPadding(dp(16), dp(12), dp(14), dp(12))
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
                 bottomMargin = dp(8)
@@ -642,7 +642,7 @@ class LandingActivity : AppCompatActivity() {
             val emptyCard = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
                 gravity = Gravity.CENTER
-                background = cardDrawable("#191B1E", "#2A2D32", 8)
+                background = cardDrawable("#191B1E", "#2A2D32", 2)
                 setPadding(dp(20), dp(22), dp(20), dp(22))
                 layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
                 setOnClickListener { openConsole("DISTROS") }
@@ -788,7 +788,7 @@ class LandingActivity : AppCompatActivity() {
 
         val outer = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            background = cardDrawable("#191B1E", railColor, 8)
+            background = cardDrawable("#191B1E", railColor, 2)
             if (isUninstalling) alpha = 0.65f
             setOnClickListener { if (!isUninstalling) handleDistroTileTap(def) }
             setAdaptiveMenuTrigger { if (!isUninstalling) openDistroContextMenu(def, hydrant) }
@@ -1060,7 +1060,7 @@ class LandingActivity : AppCompatActivity() {
         val primary = unbuilt.firstOrNull { it.id == prefs.getGlobalSettings().activeDistroId } ?: unbuilt.first()
         val card = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            background = cardDrawable("#191B1E", "#E05A2B", 10)
+            background = cardDrawable("#191B1E", "#E05A2B", 2)
             setPadding(dp(14), dp(12), dp(14), dp(12))
         }
         card.addView(TextView(this).apply {
@@ -1149,7 +1149,7 @@ class LandingActivity : AppCompatActivity() {
     private fun miniBtn(label: String, bgHex: String, fgHex: String, onClick: () -> Unit): TextView = TextView(this).apply {
         text = label; textSize = 11.5f; setTypeface(null, Typeface.BOLD)
         setTextColor(Color.parseColor(fgHex))
-        background = cardDrawable(bgHex, bgHex, 10)
+        background = cardDrawable(bgHex, bgHex, 2)
         setPadding(dp(10), dp(6), dp(10), dp(6))
         layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { marginStart = dp(6) }
         setOnClickListener { onClick() }

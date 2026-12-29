@@ -1004,7 +1004,7 @@ class DesktopActivity : AppCompatActivity() {
                 EntropicUiCompanion.openEntropicUiDesktop(this)
             }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { marginEnd = (12 * d).toInt() })
         }
-        pBtns.addView(makeOverlayBtn("Shutdown", "#2A1A1A", "#C94A4A") { sendGracefulShutdown() })
+        pBtns.addView(makeOverlayBtn("Shutdown", "#191B1E", "#C94A4A") { sendGracefulShutdown() })
         pOverlay.addView(pTitle)
         pOverlay.addView(pDetail)
         pOverlay.addView(pBtns)
@@ -1186,8 +1186,8 @@ class DesktopActivity : AppCompatActivity() {
     }
 
     private fun refreshModifierColors() {
-        btnModCtrl?.setBackgroundColor(Color.parseColor(if (stickyCtrl) "#C8431A" else "#2A2D32"))
-        btnModAlt?.setBackgroundColor(Color.parseColor(if (stickyAlt) "#C8431A" else "#2A2D32"))
+        btnModCtrl?.setBackgroundColor(Color.parseColor(if (stickyCtrl) "#E05A2B" else "#2A2D32"))
+        btnModAlt?.setBackgroundColor(Color.parseColor(if (stickyAlt) "#E05A2B" else "#2A2D32"))
     }
 
     private fun clearStickyModifiers() {
@@ -1617,7 +1617,7 @@ class DesktopActivity : AppCompatActivity() {
                 minWidth = 0
                 minimumWidth = 0
                 setTextColor(Color.parseColor(txt))
-                background = flatHudDrawable(fill, stroke, 6)
+                background = flatHudDrawable(fill, stroke, 2)
                 setPadding((9 * d).toInt(), 0, (9 * d).toInt(), 0)
                 setOnClickListener {
                     toggleHud(forceHide = true)
@@ -1640,7 +1640,7 @@ class DesktopActivity : AppCompatActivity() {
             minWidth = 0
             minimumWidth = 0
             setTextColor(Color.parseColor("#9E9C94"))
-            background = flatHudDrawable("#191B1E", "#2A2D32", 6)
+            background = flatHudDrawable("#191B1E", "#2A2D32", 2)
             setPadding((9 * d).toInt(), 0, (9 * d).toInt(), 0)
             setOnClickListener { openNodeSwitcherDialog() }
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, (32 * d).toInt()).apply {
@@ -1653,11 +1653,11 @@ class DesktopActivity : AppCompatActivity() {
 
     private fun setupHudControls() {
         val d = resources.displayMetrics.density
-        desktopHudBar.background = flatHudDrawable("#111214", "#2A2D32", 8)
-        btnHudDpiCycle.background = flatHudDrawable("#191B1E", "#2A2D32", 6)
-        btnHudSafeReboot.background = flatHudDrawable("#191B1E", "#D4A14A", 6)
-        btnHudConsole.background = flatHudDrawable("#191B1E", "#2A2D32", 6)
-        btnHudShutdown.background = flatHudDrawable("#1E1414", "#C94A4A", 6)
+        desktopHudBar.background = flatHudDrawable("#111214", "#2A2D32", 2)
+        btnHudDpiCycle.background = flatHudDrawable("#191B1E", "#2A2D32", 2)
+        btnHudSafeReboot.background = flatHudDrawable("#191B1E", "#D4A14A", 2)
+        btnHudConsole.background = flatHudDrawable("#191B1E", "#2A2D32", 2)
+        btnHudShutdown.background = flatHudDrawable("#0A0B0C", "#C94A4A", 2)
 
         fun makeHudBtn(label: String, colorHex: String, strokeHex: String = "#2A2D32", onClick: () -> Unit): Button = Button(this).apply {
             text = label
@@ -1666,8 +1666,8 @@ class DesktopActivity : AppCompatActivity() {
             minWidth = 0
             minimumWidth = 0
             setTextColor(Color.parseColor(colorHex))
-            val idleBg = flatHudDrawable("#191B1E", strokeHex, 6)
-            val hoverBg = flatHudDrawable("#22252A", "#E05A2B", 6)
+            val idleBg = flatHudDrawable("#191B1E", strokeHex, 2)
+            val hoverBg = flatHudDrawable("#22252A", "#E05A2B", 2)
             EntropicUiCompanion.attachDesktopHover(this, idleBg, hoverBg)
             setPadding((10 * d).toInt(), 0, (10 * d).toInt(), 0)
             setOnClickListener { onClick() }

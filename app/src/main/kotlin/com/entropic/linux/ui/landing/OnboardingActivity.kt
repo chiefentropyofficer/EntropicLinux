@@ -96,7 +96,7 @@ class OnboardingActivity : AppCompatActivity() {
             textSize = 11.5f
             setTypeface(null, Typeface.BOLD)
             setTextColor(Color.parseColor("#ECEAE4"))
-            background = pillBg("#191B1E", "#2A2D32", 8)
+            background = pillBg("#191B1E", "#2A2D32", 2)
             setPadding(dp(10), dp(4), dp(10), dp(4))
         }
         stepDotsRow = LinearLayout(this).apply {
@@ -245,7 +245,7 @@ class OnboardingActivity : AppCompatActivity() {
             val selected = (s.touchMode == mode)
             val row = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
-                background = pillBg(if (selected) "#22252A" else "#111214", if (selected) "#E05A2B" else "#22252A", 14)
+                background = pillBg(if (selected) "#22252A" else "#111214", if (selected) "#E05A2B" else "#22252A", 2)
                 setPadding(dp(14), dp(10), dp(14), dp(10))
                 layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(8) }
                 setOnClickListener {
@@ -452,7 +452,7 @@ class OnboardingActivity : AppCompatActivity() {
 
     private fun cardBox() = LinearLayout(this).apply {
         orientation = LinearLayout.VERTICAL
-        background = pillBg("#191B1E", "#22252A", 18)
+        background = pillBg("#191B1E", "#22252A", 2)
         setPadding(dp(16), dp(14), dp(16), dp(14))
         layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(12) }
     }
@@ -460,7 +460,7 @@ class OnboardingActivity : AppCompatActivity() {
     private fun choiceCard(badge: String, badgeColor: String, title: String, detail: String, accentHex: String, onClick: () -> Unit): LinearLayout {
         return LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            background = pillBg("#191B1E", accentHex, 18)
+            background = pillBg("#191B1E", accentHex, 2)
             setPadding(dp(18), dp(16), dp(18), dp(16))
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(12) }
             setOnClickListener { onClick() }
@@ -483,7 +483,7 @@ class OnboardingActivity : AppCompatActivity() {
         textSize = 13.5f
         setTypeface(null, Typeface.BOLD)
         setTextColor(Color.parseColor(if (primary) "#0A0B0C" else "#ECEAE4"))
-        background = pillBg(if (primary) "#E05A2B" else "#22252A", if (primary) "#E05A2B" else "#474C54", 14)
+        background = pillBg(if (primary) "#E05A2B" else "#22252A", if (primary) "#E05A2B" else "#474C54", 2)
         setPadding(dp(16), dp(8), dp(16), dp(8))
         setOnClickListener { onClick() }
     }

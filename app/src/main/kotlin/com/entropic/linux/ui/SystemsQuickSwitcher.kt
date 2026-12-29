@@ -250,7 +250,7 @@ object SystemsQuickSwitcher {
                             ).apply { marginStart = dp(5) }
                         })
                     }
-                    row.addView(makeMiniBtn(activity, "Stop", "#1E1414", "#C94A4A", "#C94A4A") {
+                    row.addView(makeMiniBtn(activity, "Stop", "#0A0B0C", "#C94A4A", "#C94A4A") {
                         dismiss()
                         onStop(def.id)
                     }.apply {
