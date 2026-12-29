@@ -120,7 +120,7 @@ EEPLANK
     mkdir -p /usr/share/themes/Entropic-Dark/openbox-3 2>/dev/null || true
     cat << 'EOBTHEME' > /usr/share/themes/Entropic-Dark/openbox-3/themerc
 border.width: 1
-border.color: #253447
+border.color: #2A2D32
 padding.width: 8
 padding.height: 5
 window.handle.width: 2
@@ -128,60 +128,60 @@ window.client.padding.width: 0
 window.client.padding.height: 0
 window.label.text.justify: left
 window.active.title.bg: flat solid
-window.active.title.bg.color: #151E2B
+window.active.title.bg.color: #191B1E
 window.active.label.bg: parentrelative
-window.active.label.text.color: #F1F5F9
+window.active.label.text.color: #ECEAE4
 window.active.button.unpressed.bg: parentrelative
-window.active.button.unpressed.image.color: #CBD5E1
+window.active.button.unpressed.image.color: #9E9C94
 window.active.button.hover.bg: flat solid
-window.active.button.hover.bg.color: #233349
-window.active.button.hover.image.color: #00E5FF
+window.active.button.hover.bg.color: #22252A
+window.active.button.hover.image.color: #E05A2B
 window.active.button.pressed.bg: flat solid
-window.active.button.pressed.bg.color: #00E5FF
-window.active.button.pressed.image.color: #0B111A
+window.active.button.pressed.bg.color: #E05A2B
+window.active.button.pressed.image.color: #0A0B0C
 window.active.button.disabled.bg: parentrelative
-window.active.button.disabled.image.color: #475569
+window.active.button.disabled.image.color: #474C54
 window.active.handle.bg: flat solid
-window.active.handle.bg.color: #151E2B
+window.active.handle.bg.color: #191B1E
 window.active.grip.bg: flat solid
-window.active.grip.bg.color: #00E5FF
+window.active.grip.bg.color: #E05A2B
 window.inactive.title.bg: flat solid
-window.inactive.title.bg.color: #0F1520
+window.inactive.title.bg.color: #111214
 window.inactive.label.bg: parentrelative
-window.inactive.label.text.color: #64748B
+window.inactive.label.text.color: #63615A
 window.inactive.button.unpressed.bg: parentrelative
-window.inactive.button.unpressed.image.color: #64748B
+window.inactive.button.unpressed.image.color: #63615A
 window.inactive.handle.bg: flat solid
-window.inactive.handle.bg.color: #0F1520
+window.inactive.handle.bg.color: #111214
 window.inactive.grip.bg: flat solid
-window.inactive.grip.bg.color: #1E293B
+window.inactive.grip.bg.color: #2A2D32
 menu.border.width: 1
-menu.border.color: #253447
+menu.border.color: #2A2D32
 menu.title.bg: flat solid
-menu.title.bg.color: #151E2B
-menu.title.text.color: #00E5FF
+menu.title.bg.color: #191B1E
+menu.title.text.color: #E05A2B
 menu.items.bg: flat solid
-menu.items.bg.color: #101722
-menu.items.text.color: #E2E8F0
+menu.items.bg.color: #191B1E
+menu.items.text.color: #ECEAE4
 menu.items.active.bg: flat solid
-menu.items.active.bg.color: #1E324A
+menu.items.active.bg.color: #22252A
 menu.items.active.text.color: #FFFFFF
-menu.separator.color: #1E293B
+menu.separator.color: #2A2D32
 EOBTHEME
 
     # 4. Sleek dark XFWM4 theme (guaranteed dark modern frames on every XFCE distro, even without arc-theme)
     mkdir -p /usr/share/themes/Entropic-Dark/xfwm4 2>/dev/null || true
     cat << 'EXFWMRC' > /usr/share/themes/Entropic-Dark/xfwm4/themerc
-active_text_color=#F1F5F9
-inactive_text_color=#7C8BA1
-active_color_1=#151E2B
-active_hilight_1=#26384F
-active_shadow_1=#0D131D
-active_mid_1=#151E2B
-inactive_color_1=#0E141E
-inactive_hilight_1=#1B2738
-inactive_shadow_1=#090D14
-inactive_mid_1=#0E141E
+active_text_color=#ECEAE4
+inactive_text_color=#9E9C94
+active_color_1=#191B1E
+active_hilight_1=#2A2D32
+active_shadow_1=#0A0B0C
+active_mid_1=#191B1E
+inactive_color_1=#111214
+inactive_hilight_1=#22252A
+inactive_shadow_1=#0A0B0C
+inactive_mid_1=#111214
 title_horizontal_offset=8
 title_vertical_offset_active=0
 title_vertical_offset_inactive=0
@@ -201,16 +201,16 @@ EXFWMRC
 /* XPM */
 static char * x[] = {
 "1 28 3 1",
-"a c #00E5FF",
-"b c #151E2B",
-"c c #233349",
+"a c #E05A2B",
+"b c #191B1E",
+"c c #22252A",
 "a","b","b","b","b","b","b","b","b","b","b","b","b","b","b","b","b","b","b","b","b","b","b","b","b","b","b","c"};
 EXPM
         cat << 'EXPM' > "${_xdir}/${_t}-inactive.xpm"
 /* XPM */
 static char * x[] = {
 "1 28 2 1",
-"b c #0F1520",
+"b c #111214",
 "c c #1B2638",
 "b","b","b","b","b","b","b","b","b","b","b","b","b","b","b","b","b","b","b","b","b","b","b","b","b","b","b","c"};
 EXPM
@@ -221,14 +221,14 @@ EXPM
     done
     cat << 'EXPM' > "${_xdir}/left-active.xpm"
 /* XPM */
-static char * x[] = {"2 1 2 1","a c #25364C","b c #151E2B","ab"};
+static char * x[] = {"2 1 2 1","a c #25364C","b c #191B1E","ab"};
 EXPM
     cp -f "${_xdir}/left-active.xpm" "${_xdir}/right-active.xpm"
     cp -f "${_xdir}/left-active.xpm" "${_xdir}/bottom-left-active.xpm"
     cp -f "${_xdir}/left-active.xpm" "${_xdir}/bottom-right-active.xpm"
     cat << 'EXPM' > "${_xdir}/bottom-active.xpm"
 /* XPM */
-static char * x[] = {"1 2 2 1","a c #151E2B","b c #25364C","a","b"};
+static char * x[] = {"1 2 2 1","a c #191B1E","b c #25364C","a","b"};
 EXPM
     cp -f "${_xdir}/left-active.xpm" "${_xdir}/left-inactive.xpm"
     cp -f "${_xdir}/right-active.xpm" "${_xdir}/right-inactive.xpm"
@@ -240,7 +240,7 @@ EXPM
 /* XPM */
 static char * x[] = {
 "16 16 3 1",
-". c #151E2B",
+". c #191B1E",
 "r c #E11D48",
 "w c #FFFFFF",
 "................",
@@ -266,8 +266,8 @@ EXPM
 /* XPM */
 static char * x[] = {
 "16 16 2 1",
-". c #0F1520",
-"g c #64748B",
+". c #111214",
+"g c #63615A",
 "................","................","................","................",
 "....g......g....",".....g....g.....","......g..g......",".......gg.......",
 ".......gg.......","......g..g......",".....g....g.....","....g......g....",
@@ -277,8 +277,8 @@ EXPM
 /* XPM */
 static char * x[] = {
 "16 16 2 1",
-". c #151E2B",
-"w c #CBD5E1",
+". c #191B1E",
+"w c #9E9C94",
 "................","................","................","...wwwwwwwwww...",
 "...w........w...","...w........w...","...w........w...","...w........w...",
 "...w........w...","...w........w...","...w........w...","...w........w...",
@@ -293,8 +293,8 @@ EXPM
 /* XPM */
 static char * x[] = {
 "16 16 2 1",
-". c #0F1520",
-"g c #64748B",
+". c #111214",
+"g c #63615A",
 "................","................","................","...gggggggggg...",
 "...g........g...","...g........g...","...g........g...","...g........g...",
 "...g........g...","...g........g...","...g........g...","...g........g...",
@@ -305,8 +305,8 @@ EXPM
 /* XPM */
 static char * x[] = {
 "16 16 2 1",
-". c #151E2B",
-"w c #CBD5E1",
+". c #191B1E",
+"w c #9E9C94",
 "................","................","................","................",
 "................","................","................","................",
 "................","................","...wwwwwwwwww...","...wwwwwwwwww...",
@@ -318,8 +318,8 @@ EXPM
 /* XPM */
 static char * x[] = {
 "16 16 2 1",
-". c #0F1520",
-"g c #64748B",
+". c #111214",
+"g c #63615A",
 "................","................","................","................",
 "................","................","................","................",
 "................","................","...gggggggggg...","...gggggggggg...",
