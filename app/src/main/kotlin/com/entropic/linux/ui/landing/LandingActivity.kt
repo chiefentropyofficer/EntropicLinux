@@ -267,19 +267,31 @@ class LandingActivity : AppCompatActivity() {
         }
 
         // Band 1: Fixed-height flush edge-to-edge DATUM Top Spine (40dp)
+        // Reserves exact 40dp Home slot (INVISIBLE on Home) so Systems aligns identically across Home & Console
         val header = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setBackgroundColor(Color.parseColor("#111214"))
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(40))
         }
+        header.addView(View(this).apply {
+            visibility = View.INVISIBLE
+            layoutParams = LinearLayout.LayoutParams(dp(40), ViewGroup.LayoutParams.MATCH_PARENT)
+        })
+        header.addView(View(this).apply {
+            visibility = View.INVISIBLE
+            setBackgroundColor(Color.parseColor("#2A2D32"))
+        }, LinearLayout.LayoutParams(dp(1).coerceAtLeast(1), ViewGroup.LayoutParams.MATCH_PARENT))
         header.addView(TextView(this).apply {
                 text = "Systems"
                 textSize = 13f
                 typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
                 gravity = Gravity.CENTER_VERTICAL
+                isClickable = true
+                isFocusable = true
                 setPadding(dp(16), 0, dp(16), 0)
                 setTextColor(Color.parseColor("#ECEAE4"))
+                setOnClickListener { openConsole("DISTROS") }
         }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.MATCH_PARENT))
         header.addView(View(this).apply {
                 setBackgroundColor(Color.parseColor("#2A2D32"))
@@ -920,36 +932,37 @@ class LandingActivity : AppCompatActivity() {
     }
 
     private fun buildFlatUtilityBar(): LinearLayout {
-        val screenDp = resources.configuration.screenWidthDp
-        val wideDock = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE || screenDp >= 600
         val bar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            background = cardDrawable("#191B1E", "#2A2D32", 10)
-            setPadding(dp(6), dp(5), dp(6), dp(5))
+            gravity = Gravity.CENTER_VERTICAL
             layoutParams = LinearLayout.LayoutParams(
-                if (wideDock) dp(520) else ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
             )
         }
         val tabs = listOf(
+            "Setup" to "PERMISSIONS",
             "Systems" to "DISTROS",
             "Terminal" to "SHELL",
             "Health" to "HARDWARE",
             "Settings" to "SETTINGS"
         )
         tabs.forEachIndexed { idx, (title, target) ->
+            if (idx > 0) {
+                bar.addView(View(this).apply {
+                    setBackgroundColor(Color.parseColor("#2A2D32"))
+                }, LinearLayout.LayoutParams(dp(1).coerceAtLeast(1), ViewGroup.LayoutParams.MATCH_PARENT))
+            }
             bar.addView(TextView(this).apply {
-                    text = title
-                    textSize = 12f
-                    setTypeface(null, Typeface.BOLD)
-                    setTextColor(Color.parseColor("#ECEAE4"))
-                    gravity = Gravity.CENTER
-                    background = cardDrawable("#191B1E", "#2A2D32", 7)
-                    setPadding(dp(8), dp(9), dp(8), dp(9))
-                    layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
-                        if (idx < tabs.lastIndex) marginEnd = dp(6)
-                    }
-                    setOnClickListener { openConsole(target) }
+                text = title
+                textSize = 12.5f
+                typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+                setTextColor(Color.parseColor("#ECEAE4"))
+                gravity = Gravity.CENTER
+                isClickable = true
+                isFocusable = true
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f)
+                setOnClickListener { openConsole(target) }
             })
         }
         return bar

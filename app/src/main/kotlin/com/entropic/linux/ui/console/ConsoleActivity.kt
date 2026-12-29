@@ -2089,6 +2089,106 @@ class ConsoleActivity : AppCompatActivity() {
         }
     }
 
+    private val expandedSettingsSections = hashSetOf<String>()
+
+    private fun addCollapsibleSettingsSection(
+        parent: LinearLayout,
+        key: String,
+        title: String,
+        subtitle: String,
+        content: View
+    ) {
+        val isOpen = expandedSettingsSections.contains(key)
+        val wrapper = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = com.entropic.linux.ui.datum.DatumDrawables.hairlineBorder(
+                context = this@ConsoleActivity,
+                bgColor = if (isOpen) com.entropic.linux.ui.datum.DatumTokens.GROUND else android.graphics.Color.TRANSPARENT,
+                bottom = true,
+                ruleColor = com.entropic.linux.ui.datum.DatumTokens.RULE
+            )
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+        }
+
+        val headerRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(14), dp(11), dp(14), dp(11))
+            if (isOpen) {
+                background = com.entropic.linux.ui.datum.DatumDrawables.selectionRow(
+                    context = this@ConsoleActivity,
+                    bgColor = com.entropic.linux.ui.datum.DatumTokens.GROUND,
+                    signalWash = com.entropic.linux.ui.datum.DatumTokens.SIGNAL_WASH,
+                    signalColor = com.entropic.linux.ui.datum.DatumTokens.SIGNAL,
+                    bottomRuleColor = com.entropic.linux.ui.datum.DatumTokens.RULE
+                )
+            }
+        }
+        val arrowTv = TextView(this).apply {
+            text = if (isOpen) "▾" else "▸"
+            textSize = 13f
+            setTextColor(
+                if (isOpen) com.entropic.linux.ui.datum.DatumTokens.INK
+                else com.entropic.linux.ui.datum.DatumTokens.INK_SECONDARY
+            )
+            setPadding(0, 0, dp(10), 0)
+        }
+        val textCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        textCol.addView(TextView(this).apply {
+            text = title
+            textSize = 13.5f
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            setTextColor(
+                if (isOpen) com.entropic.linux.ui.datum.DatumTokens.INK
+                else com.entropic.linux.ui.datum.DatumTokens.INK_SECONDARY
+            )
+        })
+        if (subtitle.isNotBlank()) {
+            textCol.addView(TextView(this).apply {
+                text = subtitle
+                textSize = 11f
+                setTextColor(com.entropic.linux.ui.datum.DatumTokens.INK_MUTED)
+                maxLines = 1
+            })
+        }
+        headerRow.addView(arrowTv)
+        headerRow.addView(textCol)
+        content.visibility = if (isOpen) View.VISIBLE else View.GONE
+        headerRow.setOnClickListener {
+            val nowOpen = if (expandedSettingsSections.contains(key)) {
+                expandedSettingsSections.remove(key)
+                false
+            } else {
+                expandedSettingsSections.add(key)
+                true
+            }
+            content.visibility = if (nowOpen) View.VISIBLE else View.GONE
+            arrowTv.text = if (nowOpen) "▾" else "▸"
+            arrowTv.setTextColor(
+                if (nowOpen) com.entropic.linux.ui.datum.DatumTokens.INK
+                else com.entropic.linux.ui.datum.DatumTokens.INK_SECONDARY
+            )
+            headerRow.background = if (nowOpen) {
+                com.entropic.linux.ui.datum.DatumDrawables.selectionRow(
+                    context = this@ConsoleActivity,
+                    bgColor = com.entropic.linux.ui.datum.DatumTokens.GROUND,
+                    signalWash = com.entropic.linux.ui.datum.DatumTokens.SIGNAL_WASH,
+                    signalColor = com.entropic.linux.ui.datum.DatumTokens.SIGNAL,
+                    bottomRuleColor = com.entropic.linux.ui.datum.DatumTokens.RULE
+                )
+            } else null
+        }
+        wrapper.addView(headerRow)
+        wrapper.addView(content)
+        parent.addView(wrapper)
+    }
+
     private fun renderSettingsPane(caps: DeviceCaps) {
         val container = containerSettings
         container.removeAllViews()
@@ -2099,8 +2199,13 @@ class ConsoleActivity : AppCompatActivity() {
         val gates = hardwareProbe.evaluateGpuGates(caps, activeDef.mesaAbiKey, supervisor.vaultManager)
         val canUseUproot = supervisor.detectUprootRole() == UprootBinaryRole.CONTAINER_ENGINE
 
-        addInteractionAndRadioCard(container, caps)
-        addFolderMountsCard(container, activeDef, caps)
+        val interactionHost = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        addInteractionAndRadioCard(interactionHost, caps)
+        addCollapsibleSettingsSection(container, "interaction", "Controls & switches", "Touch mode, camera lens, wireless toggles", interactionHost)
+
+        val mountsHost = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        addFolderMountsCard(mountsHost, activeDef, caps)
+        addCollapsibleSettingsSection(container, "mounts", "Folder mounts", "Shared Android folders and log export path", mountsHost)
 
         val chamber = EliminationChamberStore.load(this, activeDef.id)
         val nativeProf = hardwareProbe.queryNativeDisplayProfile()
@@ -2214,7 +2319,7 @@ class ConsoleActivity : AppCompatActivity() {
                 triggerVaultPull(activeDef, "panvk")
             }
         )))
-        container.addView(gpuCard)
+        addCollapsibleSettingsSection(container, "gpu", "Graphics mode", "Pipeline auto-select, Adreno & Mali drivers", gpuCard)
 
         val tuneCard = makeCardLayout()
         tuneCard.addView(sectionHeader("Display & Casting Viewport"))
@@ -2352,7 +2457,7 @@ class ConsoleActivity : AppCompatActivity() {
                 prefs.updateDistroConfig(activeDef.id, activeDef.defaultDe) { it.copy(forceNativeResOnSoftware = checked) }
             }
         })
-        container.addView(tuneCard)
+        addCollapsibleSettingsSection(container, "tune", "Display & viewport", "Resolution, DPI, orientation, cast scale", tuneCard)
 
         val adapterCard = makeCardLayout()
         adapterCard.addView(sectionHeader("Hardware Conduit Adapter (Rubik's Cube)"))
@@ -2453,7 +2558,7 @@ class ConsoleActivity : AppCompatActivity() {
             }
         }
         adapterCard.addView(makeScrollableButtonRow(adapterBtns))
-        container.addView(adapterCard)
+        addCollapsibleSettingsSection(container, "adapter", "Hardware adapter", "Quick & advanced Conduit Cube calibration", adapterCard)
 
         val driverCard = makeCardLayout()
         driverCard.addView(sectionHeader("Display Driver & Elimination Chamber"))
@@ -2573,7 +2678,7 @@ class ConsoleActivity : AppCompatActivity() {
             refreshAllUi()
         }
         driverCard.addView(makeScrollableButtonRow(drvBtns))
-        container.addView(driverCard)
+        addCollapsibleSettingsSection(container, "driver", "Display driver", "Wayland/X11 transport & Elimination Chamber", driverCard)
 
         // Dedicated Forensics & Self-Healing Engine tucked cleanly inside Settings (targetable per distro, Kdenlive-agnostic)
         val installedDistros = catalog.allDistros().filter { def ->
@@ -2624,7 +2729,7 @@ class ConsoleActivity : AppCompatActivity() {
             exportSessionSnapshot(forensicsTarget)
         }
         forensicsCard.addView(makeScrollableButtonRow(forensicsBtns))
-        container.addView(forensicsCard)
+        addCollapsibleSettingsSection(container, "forensics", "Diagnostics & logs", "Capture traces, reports, health exports", forensicsCard)
 
         val vramCard = makeCardLayout()
         vramCard.addView(sectionHeader("Graphics Memory (VRAM) & GUI Skin"))
@@ -2719,7 +2824,7 @@ class ConsoleActivity : AppCompatActivity() {
             }
         }
         vramCard.addView(makeScrollableButtonRow(vramBtns))
-        container.addView(vramCard)
+        addCollapsibleSettingsSection(container, "vram", "Memory & VRAM", "UMA limits, shader cache, process caps", vramCard)
 
         val catalogCard = makeCardLayout()
         catalogCard.addView(sectionHeader("More Systems & Offline Files"))
@@ -2790,7 +2895,7 @@ class ConsoleActivity : AppCompatActivity() {
                 }
             }
         )))
-        container.addView(catalogCard)
+        addCollapsibleSettingsSection(container, "catalog", "Catalog & updates", "Distro registry, mirror sync, app updates", catalogCard)
     }
 
     private fun checkCrashTombstone() {
