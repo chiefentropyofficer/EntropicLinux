@@ -25,7 +25,7 @@
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
             android:fontFamily="monospace"
-            android:text="ENTROPIC :session ACTIVE (HEADLESS FALLBACK)"
+            android:text="Session active (headless fallback)"
             android:textColor="@color/entropic_cyan"
             android:textSize="14sp"
             android:textStyle="bold" />
@@ -54,7 +54,7 @@
             android:layout_height="4dp"
             android:layout_gravity="top|center_horizontal"
             android:layout_marginTop="5dp"
-            android:background="#475569" />
+            android:background="#474C54" />
     </FrameLayout>
 
     <LinearLayout
@@ -103,7 +103,7 @@
                     android:layout_height="wrap_content"
                     android:layout_marginEnd="10dp"
                     android:fontFamily="monospace"
-                    android:text="DEVUAN 6"
+                    android:text="Devuan 6"
                     android:textColor="@color/entropic_cyan"
                     android:textSize="11.5sp"
                     android:textStyle="bold" />
@@ -157,7 +157,7 @@
                     android:id="@+id/btnHudShutdown"
                     android:layout_width="wrap_content"
                     android:layout_height="32dp"
-                    android:background="#2A1218"
+                    android:background="#1E1414"
                     android:minWidth="0dp"
                     android:paddingHorizontal="10dp"
                     android:text="Shutdown"

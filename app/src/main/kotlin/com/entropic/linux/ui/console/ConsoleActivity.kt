@@ -1029,9 +1029,9 @@ class ConsoleActivity : AppCompatActivity() {
                 )
             )
             val bg = android.graphics.drawable.GradientDrawable().apply {
-                setColor(android.graphics.Color.parseColor(if (active) "#142430" else "#151A22"))
-                setStroke(dp(1), android.graphics.Color.parseColor(if (active) "#00E5FF" else "#2A3240"))
-                cornerRadius = dp(6).toFloat()
+                setColor(android.graphics.Color.parseColor(if (active) "#191B1E" else "#191B1E"))
+                setStroke(dp(1), android.graphics.Color.parseColor(if (active) "#E05A2B" else "#2A2D32"))
+                cornerRadius = dpF(2f)
             }
             background = bg
             setPadding(dp(10), dp(5), dp(10), dp(5))
@@ -1265,11 +1265,11 @@ class ConsoleActivity : AppCompatActivity() {
                 gravity = Gravity.CENTER_VERTICAL
             }
             val dotColor = when {
-                isUninstalling -> "#F59E0B"
-                isLiveNode && !isPausedNode -> "#00E5FF"
-                isPausedNode -> "#F59E0B"
-                deployed -> "#10B981"
-                else -> "#334155"
+                isUninstalling -> "#D4A14A"
+                isLiveNode && !isPausedNode -> "#E05A2B"
+                isPausedNode -> "#D4A14A"
+                deployed -> "#7DA678"
+                else -> "#474C54"
             }
             titleRow.addView(View(this).apply {
                 background = android.graphics.drawable.GradientDrawable().apply {

@@ -225,7 +225,7 @@ class DesktopActivity : AppCompatActivity() {
         sawLivePhaseThisLaunch = false
         userExplicitlyPaused = false
         shuttingDownThisDistro = false
-        window.decorView.setBackgroundColor(Color.parseColor("#0B0F14"))
+        window.decorView.setBackgroundColor(Color.parseColor("#111214"))
         setContentView(R.layout.activity_desktop)
 
         desktopSurfaceHost = findViewById(R.id.desktopSurfaceHost)
@@ -501,7 +501,7 @@ class DesktopActivity : AppCompatActivity() {
         } else {
             drawableToBitmap(def?.iconResId ?: R.drawable.ic_distro_devuan)
         }
-        val bg = Color.parseColor("#0B0F14")
+        val bg = Color.parseColor("#111214")
         @Suppress("DEPRECATION")
         val desc = ActivityManager.TaskDescription(label, bmp, bg)
         setTaskDescription(desc)
@@ -840,7 +840,7 @@ class DesktopActivity : AppCompatActivity() {
         if (activeLaunchMode == LaunchMode.HEADLESS_WEB) {
             val wv = WebView(this).apply {
                 setLayerType(View.LAYER_TYPE_HARDWARE, null)
-                setBackgroundColor(Color.parseColor("#0B0F14"))
+                setBackgroundColor(Color.parseColor("#111214"))
                 settings.apply {
                     javaScriptEnabled = true
                     domStorageEnabled = true
@@ -962,7 +962,7 @@ class DesktopActivity : AppCompatActivity() {
         val pOverlay = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER
-            setBackgroundColor(Color.parseColor("#D80B0F14"))
+            setBackgroundColor(Color.parseColor("#E6111214"))
             setPadding((28 * d).toInt(), (24 * d).toInt(), (28 * d).toInt(), (24 * d).toInt())
             visibility = View.GONE
             isClickable = true
@@ -972,13 +972,13 @@ class DesktopActivity : AppCompatActivity() {
             text = "${displayDistroName()} Suspended"
             textSize = 18f
             setTypeface(null, Typeface.BOLD)
-            setTextColor(Color.parseColor("#7CE8FF"))
+            setTextColor(Color.parseColor("#ECEAE4"))
             gravity = Gravity.CENTER
         }
         val pDetail = TextView(this).apply {
             text = "Open apps & RAM state are preserved at 0% CPU."
             textSize = 13f
-            setTextColor(Color.parseColor("#CBD5E1"))
+            setTextColor(Color.parseColor("#ECEAE4"))
             gravity = Gravity.CENTER
             setPadding(0, (8 * d).toInt(), 0, (18 * d).toInt())
         }
@@ -995,16 +995,16 @@ class DesktopActivity : AppCompatActivity() {
             setPadding((18 * d).toInt(), (8 * d).toInt(), (18 * d).toInt(), (8 * d).toInt())
             setOnClickListener { act() }
         }
-        pBtns.addView(makeOverlayBtn("Continue", "#00E5FF", "#0B0F14") { sendResume() },
+        pBtns.addView(makeOverlayBtn("Continue", "#E05A2B", "#111214") { sendResume() },
             LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { marginEnd = (12 * d).toInt() })
-        pBtns.addView(makeOverlayBtn("Manager", "#1E293B", "#E2E8F0") { openManager() },
+        pBtns.addView(makeOverlayBtn("Manager", "#22252A", "#ECEAE4") { openManager() },
             LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { marginEnd = (12 * d).toInt() })
         if (EntropicUiCompanion.isInstalled(this)) {
-            pBtns.addView(makeOverlayBtn("EntropicUI", "#0F2922", "#34D399") {
+            pBtns.addView(makeOverlayBtn("EntropicUI", "#191B1E", "#7DA678") {
                 EntropicUiCompanion.openEntropicUiDesktop(this)
             }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { marginEnd = (12 * d).toInt() })
         }
-        pBtns.addView(makeOverlayBtn("Shutdown", "#3B151E", "#FB7185") { sendGracefulShutdown() })
+        pBtns.addView(makeOverlayBtn("Shutdown", "#2A1A1A", "#C94A4A") { sendGracefulShutdown() })
         pOverlay.addView(pTitle)
         pOverlay.addView(pDetail)
         pOverlay.addView(pBtns)
@@ -1017,7 +1017,7 @@ class DesktopActivity : AppCompatActivity() {
         val modBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setBackgroundColor(Color.parseColor("#EE111822"))
+            setBackgroundColor(Color.parseColor("#191B1E"))
             setPadding((6 * d).toInt(), (4 * d).toInt(), (6 * d).toInt(), (4 * d).toInt())
             visibility = View.GONE
         }
@@ -1027,8 +1027,8 @@ class DesktopActivity : AppCompatActivity() {
             isAllCaps = false
             minWidth = 0
             minimumWidth = 0
-            setTextColor(Color.parseColor("#DCE8F5"))
-            setBackgroundColor(Color.parseColor("#223041"))
+            setTextColor(Color.parseColor("#ECEAE4"))
+            setBackgroundColor(Color.parseColor("#2A2D32"))
             setPadding((10 * d).toInt(), (2 * d).toInt(), (10 * d).toInt(), (2 * d).toInt())
             setOnClickListener { onClick() }
         }
@@ -1186,8 +1186,8 @@ class DesktopActivity : AppCompatActivity() {
     }
 
     private fun refreshModifierColors() {
-        btnModCtrl?.setBackgroundColor(Color.parseColor(if (stickyCtrl) "#0097A7" else "#223041"))
-        btnModAlt?.setBackgroundColor(Color.parseColor(if (stickyAlt) "#0097A7" else "#223041"))
+        btnModCtrl?.setBackgroundColor(Color.parseColor(if (stickyCtrl) "#C8431A" else "#2A2D32"))
+        btnModAlt?.setBackgroundColor(Color.parseColor(if (stickyAlt) "#C8431A" else "#2A2D32"))
     }
 
     private fun clearStickyModifiers() {
@@ -1232,7 +1232,7 @@ class DesktopActivity : AppCompatActivity() {
         val d = resources.displayMetrics.density
         val pill = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            setBackgroundColor(Color.parseColor("#F0121B26"))
+            setBackgroundColor(Color.parseColor("#191B1E"))
             setPadding((8 * d).toInt(), (6 * d).toInt(), (8 * d).toInt(), (6 * d).toInt())
         }
         fun addPillBtn(text: String, act: () -> Unit) {
@@ -1242,8 +1242,8 @@ class DesktopActivity : AppCompatActivity() {
                 isAllCaps = false
                 minWidth = 0
                 minimumWidth = 0
-                setTextColor(Color.parseColor("#8CEBFF"))
-                setBackgroundColor(Color.parseColor("#1D2A3A"))
+                setTextColor(Color.parseColor("#ECEAE4"))
+                setBackgroundColor(Color.parseColor("#22252A"))
                 setPadding((10 * d).toInt(), (4 * d).toInt(), (10 * d).toInt(), (4 * d).toInt())
                 setOnClickListener { hideOneHandPill(); act() }
             }
@@ -1559,7 +1559,7 @@ class DesktopActivity : AppCompatActivity() {
         displayBridge.setVramBudgetMb(vramMb)
     }
 
-    private fun flatHudDrawable(fillHex: String, strokeHex: String = "#233042", radiusDp: Int = 6): GradientDrawable {
+    private fun flatHudDrawable(fillHex: String, strokeHex: String = "#2A2D32", radiusDp: Int = 6): GradientDrawable {
         val d = resources.displayMetrics.density
         return GradientDrawable().apply {
             shape = GradientDrawable.RECTANGLE
@@ -1607,9 +1607,9 @@ class DesktopActivity : AppCompatActivity() {
                 ?: node.optString("distro_name", id)
             val shortName = fullName.substringBefore(" ").take(9)
             val isActive = (id == distroId && node.optString("phase") != EntropicSessionService.PHASE_PAUSED)
-            val fill = if (isActive) "#132934" else "#18212E"
-            val stroke = if (isActive) "#00E5FF" else "#F59E0B"
-            val txt = if (isActive) "#00E5FF" else "#F59E0B"
+            val fill = if (isActive) "#191B1E" else "#191B1E"
+            val stroke = if (isActive) "#E05A2B" else "#D4A14A"
+            val txt = if (isActive) "#E05A2B" else "#D4A14A"
             strip.addView(Button(this).apply {
                 text = "${if (isActive) "●" else "◐"} $shortName"
                 textSize = 11f
@@ -1639,8 +1639,8 @@ class DesktopActivity : AppCompatActivity() {
             isAllCaps = false
             minWidth = 0
             minimumWidth = 0
-            setTextColor(Color.parseColor("#8B9BB0"))
-            background = flatHudDrawable("#111720", "#233042", 6)
+            setTextColor(Color.parseColor("#9E9C94"))
+            background = flatHudDrawable("#191B1E", "#2A2D32", 6)
             setPadding((9 * d).toInt(), 0, (9 * d).toInt(), 0)
             setOnClickListener { openNodeSwitcherDialog() }
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, (32 * d).toInt()).apply {
@@ -1653,21 +1653,21 @@ class DesktopActivity : AppCompatActivity() {
 
     private fun setupHudControls() {
         val d = resources.displayMetrics.density
-        desktopHudBar.background = flatHudDrawable("#090D12", "#233042", 8)
-        btnHudDpiCycle.background = flatHudDrawable("#111720", "#233042", 6)
-        btnHudSafeReboot.background = flatHudDrawable("#111720", "#F59E0B", 6)
-        btnHudConsole.background = flatHudDrawable("#111720", "#233042", 6)
-        btnHudShutdown.background = flatHudDrawable("#2A1218", "#EF4444", 6)
+        desktopHudBar.background = flatHudDrawable("#111214", "#2A2D32", 8)
+        btnHudDpiCycle.background = flatHudDrawable("#191B1E", "#2A2D32", 6)
+        btnHudSafeReboot.background = flatHudDrawable("#191B1E", "#D4A14A", 6)
+        btnHudConsole.background = flatHudDrawable("#191B1E", "#2A2D32", 6)
+        btnHudShutdown.background = flatHudDrawable("#1E1414", "#C94A4A", 6)
 
-        fun makeHudBtn(label: String, colorHex: String, strokeHex: String = "#233042", onClick: () -> Unit): Button = Button(this).apply {
+        fun makeHudBtn(label: String, colorHex: String, strokeHex: String = "#2A2D32", onClick: () -> Unit): Button = Button(this).apply {
             text = label
             textSize = 11f
             isAllCaps = false
             minWidth = 0
             minimumWidth = 0
             setTextColor(Color.parseColor(colorHex))
-            val idleBg = flatHudDrawable("#111720", strokeHex, 6)
-            val hoverBg = flatHudDrawable("#1E2C3E", "#00E5FF", 6)
+            val idleBg = flatHudDrawable("#191B1E", strokeHex, 6)
+            val hoverBg = flatHudDrawable("#22252A", "#E05A2B", 6)
             EntropicUiCompanion.attachDesktopHover(this, idleBg, hoverBg)
             setPadding((10 * d).toInt(), 0, (10 * d).toInt(), 0)
             setOnClickListener { onClick() }
@@ -1684,37 +1684,37 @@ class DesktopActivity : AppCompatActivity() {
         desktopHudPrimaryRow.addView(nodesStrip)
         refreshHudNodeChips()
 
-        val kbBtn = makeHudBtn("KB", "#F1F5F9") { toggleHud(forceHide = true); toggleSoftKeyboard() }
+        val kbBtn = makeHudBtn("KB", "#ECEAE4") { toggleHud(forceHide = true); toggleSoftKeyboard() }
         desktopHudPrimaryRow.addView(kbBtn, hudLp())
         btnHudKb = kbBtn
 
         val inLabel = if (interaction.touchMode == TouchControlMode.TRACKPAD) "Pad" else "Touch"
-        val inBtn = makeHudBtn(inLabel, "#00E5FF") { togglePrimaryTouchMode() }.apply {
+        val inBtn = makeHudBtn(inLabel, "#E05A2B") { togglePrimaryTouchMode() }.apply {
             setAdaptiveMenuTrigger { openInteractionDialog() }
         }
         desktopHudPrimaryRow.addView(inBtn, hudLp())
         btnHudInput = inBtn
 
-        val clipBtn = makeHudBtn("Clip ⇄", "#10B981") { toggleHud(forceHide = true); smartSyncClipboard() }.apply {
+        val clipBtn = makeHudBtn("Clip ⇄", "#7DA678") { toggleHud(forceHide = true); smartSyncClipboard() }.apply {
             setAdaptiveMenuTrigger { openClipboardDialog() }
         }
         desktopHudPrimaryRow.addView(clipBtn, hudLp())
 
-        val pauseBtn = makeHudBtn("Suspend", "#F59E0B", "#F59E0B") {
+        val pauseBtn = makeHudBtn("Suspend", "#D4A14A", "#D4A14A") {
             if (currentPhase == EntropicSessionService.PHASE_PAUSED) sendResume() else sendPause()
         }
         desktopHudPrimaryRow.addView(pauseBtn, hudLp())
         btnHudPause = pauseBtn
 
         if (EntropicUiCompanion.isInstalled(this)) {
-            val homeBtn = makeHudBtn("Home", "#38BDF8", "#1D5C6B") {
+            val homeBtn = makeHudBtn("Home", "#E05A2B", "#474C54") {
                 toggleHud(forceHide = true)
                 EntropicUiCompanion.openEntropicUiDesktop(this)
             }
             desktopHudPrimaryRow.addView(homeBtn, hudLp())
         }
 
-        val moreBtn = makeHudBtn("⋯", "#8B9BB0") {
+        val moreBtn = makeHudBtn("⋯", "#9E9C94") {
             desktopHudSecondaryScroll.visibility =
                 if (desktopHudSecondaryScroll.visibility == View.VISIBLE) View.GONE else View.VISIBLE
         }
@@ -1723,13 +1723,13 @@ class DesktopActivity : AppCompatActivity() {
         // Tier 2: Secondary controls (Res + Orient + Cam inserted before DPI; Shutdown isolated on the right)
         val def0 = catalog.findById(distroId)
         val cfg0 = prefs.getDistroConfig(distroId, def0?.defaultDe ?: DesktopFlavor.XFCE)
-        val resBtn = makeHudBtn("${cfg0.displayWidth}×${cfg0.displayHeight}", "#00E5FF") {
+        val resBtn = makeHudBtn("${cfg0.displayWidth}×${cfg0.displayHeight}", "#E05A2B") {
             promptResolutionPicker()
         }
-        val orientBtn = makeHudBtn(if (cfg0.displayOrientation == "portrait") "Port" else "Land", "#00E5FF") {
+        val orientBtn = makeHudBtn(if (cfg0.displayOrientation == "portrait") "Port" else "Land", "#E05A2B") {
             promptOrientationToggle()
         }
-        val camBtn = makeHudBtn(formatCamLabel(interaction.cameraLens), "#8B9BB0") { cycleCameraLens() }
+        val camBtn = makeHudBtn(formatCamLabel(interaction.cameraLens), "#9E9C94") { cycleCameraLens() }
         val dpiIdx = desktopHudSecondaryRow.indexOfChild(btnHudDpiCycle).coerceAtLeast(1)
         desktopHudSecondaryRow.addView(resBtn, dpiIdx, hudLp())
         desktopHudSecondaryRow.addView(orientBtn, dpiIdx + 1, hudLp())

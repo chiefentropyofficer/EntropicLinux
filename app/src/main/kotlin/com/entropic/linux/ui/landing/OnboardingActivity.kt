@@ -77,7 +77,7 @@ class OnboardingActivity : AppCompatActivity() {
 
         rootContainer = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setBackgroundColor(Color.parseColor("#090D12"))
+            setBackgroundColor(Color.parseColor("#111214"))
         }
 
         val topBar = LinearLayout(this).apply {
@@ -86,17 +86,17 @@ class OnboardingActivity : AppCompatActivity() {
             setPadding(dp(20), dp(10), dp(20), dp(8))
         }
         topBar.addView(TextView(this).apply {
-            text = "ENTROPIC // SETUP"
+            text = "EntropicLinux setup"
             textSize = 14f
             setTypeface(null, Typeface.BOLD)
-            setTextColor(Color.parseColor("#00E5FF"))
+            setTextColor(Color.parseColor("#E05A2B"))
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         })
         tvStepPill = TextView(this).apply {
             textSize = 11.5f
             setTypeface(null, Typeface.BOLD)
-            setTextColor(Color.parseColor("#CBD5E1"))
-            background = pillBg("#111720", "#233042", 8)
+            setTextColor(Color.parseColor("#ECEAE4"))
+            background = pillBg("#191B1E", "#2A2D32", 8)
             setPadding(dp(10), dp(4), dp(10), dp(4))
         }
         stepDotsRow = LinearLayout(this).apply {
@@ -181,9 +181,9 @@ class OnboardingActivity : AppCompatActivity() {
                     setColor(
                         Color.parseColor(
                             when {
-                                i < activeDot -> "#10B981"
-                                i == activeDot -> "#00E5FF"
-                                else -> "#233042"
+                                i < activeDot -> "#7DA678"
+                                i == activeDot -> "#E05A2B"
+                                else -> "#2A2D32"
                             }
                         )
                     )
@@ -210,22 +210,22 @@ class OnboardingActivity : AppCompatActivity() {
 
         addResponsiveCards(listOf(
             choiceCard(
-                badge = "DEFAULT",
-                badgeColor = "#10B981",
+                badge = "Default",
+                badgeColor = "#7DA678",
                 title = "Quick",
                 detail = "Trackpad • Direct HWC • /sdcard",
-                accentHex = "#00E5FF"
+                accentHex = "#E05A2B"
             ) {
                 deepMode = false
                 step = 2
                 renderStep()
             },
             choiceCard(
-                badge = "CUSTOM",
-                badgeColor = "#38BDF8",
+                badge = "Custom",
+                badgeColor = "#E05A2B",
                 title = "Custom",
                 detail = "Pointer mode • Camera lens",
-                accentHex = "#233042"
+                accentHex = "#2A2D32"
             ) {
                 deepMode = true
                 step = 1
@@ -244,7 +244,7 @@ class OnboardingActivity : AppCompatActivity() {
             val selected = (s.touchMode == mode)
             val row = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
-                background = pillBg(if (selected) "#0E2A38" else "#0C121C", if (selected) "#00E5FF" else "#1E293B", 14)
+                background = pillBg(if (selected) "#22252A" else "#111214", if (selected) "#E05A2B" else "#22252A", 14)
                 setPadding(dp(14), dp(10), dp(14), dp(10))
                 layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(8) }
                 setOnClickListener {
@@ -256,12 +256,12 @@ class OnboardingActivity : AppCompatActivity() {
                 text = if (selected) "● ${mode.label}" else mode.label
                 textSize = 14f
                 setTypeface(null, Typeface.BOLD)
-                setTextColor(Color.parseColor(if (selected) "#00E5FF" else "#F1F5F9"))
+                setTextColor(Color.parseColor(if (selected) "#E05A2B" else "#ECEAE4"))
             })
             row.addView(TextView(this).apply {
                 text = mode.summary
                 textSize = 11.5f
-                setTextColor(Color.parseColor("#94A3B8"))
+                setTextColor(Color.parseColor("#9E9C94"))
             })
             modeCard.addView(row)
         }
@@ -297,7 +297,7 @@ class OnboardingActivity : AppCompatActivity() {
             hdr.addView(View(this).apply {
                 background = GradientDrawable().apply {
                     shape = GradientDrawable.OVAL
-                    setColor(Color.parseColor(if (item.granted) "#10B981" else if (item.required) "#F59E0B" else "#38BDF8"))
+                    setColor(Color.parseColor(if (item.granted) "#7DA678" else if (item.required) "#D4A14A" else "#E05A2B"))
                 }
                 layoutParams = LinearLayout.LayoutParams(dp(8), dp(8)).apply { marginEnd = dp(8) }
             })
@@ -305,7 +305,7 @@ class OnboardingActivity : AppCompatActivity() {
                 text = item.title
                 textSize = 13.5f
                 setTypeface(null, Typeface.BOLD)
-                setTextColor(Color.parseColor(if (item.granted) "#10B981" else "#F8FAFC"))
+                setTextColor(Color.parseColor(if (item.granted) "#7DA678" else "#ECEAE4"))
                 layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
             })
             if (item.granted) {
@@ -313,7 +313,7 @@ class OnboardingActivity : AppCompatActivity() {
                     text = "OK"
                     textSize = 10.5f
                     typeface = Typeface.MONOSPACE
-                    setTextColor(Color.parseColor("#10B981"))
+                    setTextColor(Color.parseColor("#7DA678"))
                 })
             }
             c.addView(hdr)
@@ -356,11 +356,11 @@ class OnboardingActivity : AppCompatActivity() {
         stepHost.addView(titleText("Logs"))
 
         stepHost.addView(choiceCard(
-            badge = "EXPORT",
-            badgeColor = "#00E5FF",
+            badge = "Export",
+            badgeColor = "#E05A2B",
             title = "Save to Folder",
             detail = "Export session logs to shared storage",
-            accentHex = "#00E5FF"
+            accentHex = "#E05A2B"
         ) {
             runCatching { logFolderLauncher.launch(null) }
                 .onFailure {
@@ -371,11 +371,11 @@ class OnboardingActivity : AppCompatActivity() {
         })
 
         stepHost.addView(choiceCard(
-            badge = "INTERNAL",
-            badgeColor = "#94A3B8",
+            badge = "Internal",
+            badgeColor = "#9E9C94",
             title = "App Storage Only",
             detail = "Minimal rolling internal log",
-            accentHex = "#334155"
+            accentHex = "#474C54"
         ) {
             prefs.updateGlobalSettings { it.copy(saveLogsEnabled = false, logFolderUri = "", logFolderPath = "") }
             step = 4
@@ -398,7 +398,7 @@ class OnboardingActivity : AppCompatActivity() {
         stepHost.addView(titleText("Ready"))
 
         val card = cardBox()
-        fun addRow(k: String, v: String, accent: String = "#F1F5F9") {
+        fun addRow(k: String, v: String, accent: String = "#ECEAE4") {
             card.addView(TextView(this).apply {
                 text = "$k: $v"
                 textSize = 13f
@@ -407,11 +407,11 @@ class OnboardingActivity : AppCompatActivity() {
             })
         }
         addRow("Device", "${caps.manufacturer} ${caps.model} (Android ${Build.VERSION.RELEASE})")
-        addRow("Graphics", gpuText, "#00E5FF")
+        addRow("Graphics", gpuText, "#E05A2B")
         addRow("Memory & Storage", String.format(Locale.US, "%.1f GB RAM • %.1f GB free", caps.totalRamGb, caps.freeStorageGb))
         addRow("Perf Cores", caps.perfCoreMask.ifBlank { "Auto" })
         val g = prefs.getGlobalSettings()
-        addRow("Log Saving", if (g.saveLogsEnabled) "On (${g.logFolderPath.ifBlank { "Selected Folder" }})" else "Off (Internal only)", "#10B981")
+        addRow("Log Saving", if (g.saveLogsEnabled) "On (${g.logFolderPath.ifBlank { "Selected Folder" }})" else "Off (Internal only)", "#7DA678")
         stepHost.addView(card)
 
         val finishBtn = actionPill("Enter Launchpad", true) {
@@ -434,23 +434,23 @@ class OnboardingActivity : AppCompatActivity() {
     }
 
     private fun titleText(t: String) = TextView(this).apply {
-        text = t; textSize = 22f; setTypeface(null, Typeface.BOLD); setTextColor(Color.parseColor("#F8FAFC"))
+        text = t; textSize = 22f; setTypeface(null, Typeface.BOLD); setTextColor(Color.parseColor("#ECEAE4"))
         setPadding(0, dp(4), 0, dp(6))
     }
 
     private fun subText(t: String) = TextView(this).apply {
-        text = t; textSize = 13.5f; setTextColor(Color.parseColor("#94A3B8"))
+        text = t; textSize = 13.5f; setTextColor(Color.parseColor("#9E9C94"))
         setPadding(0, 0, 0, dp(16))
     }
 
     private fun labelText(t: String) = TextView(this).apply {
-        text = t; textSize = 13.5f; setTypeface(null, Typeface.BOLD); setTextColor(Color.parseColor("#00E5FF"))
+        text = t; textSize = 13.5f; setTypeface(null, Typeface.BOLD); setTextColor(Color.parseColor("#E05A2B"))
         setPadding(0, 0, 0, dp(6))
     }
 
     private fun cardBox() = LinearLayout(this).apply {
         orientation = LinearLayout.VERTICAL
-        background = pillBg("#111824", "#1E2D42", 18)
+        background = pillBg("#191B1E", "#22252A", 18)
         setPadding(dp(16), dp(14), dp(16), dp(14))
         layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(12) }
     }
@@ -458,7 +458,7 @@ class OnboardingActivity : AppCompatActivity() {
     private fun choiceCard(badge: String, badgeColor: String, title: String, detail: String, accentHex: String, onClick: () -> Unit): LinearLayout {
         return LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            background = pillBg("#111824", accentHex, 18)
+            background = pillBg("#191B1E", accentHex, 18)
             setPadding(dp(18), dp(16), dp(18), dp(16))
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(12) }
             setOnClickListener { onClick() }
@@ -466,11 +466,11 @@ class OnboardingActivity : AppCompatActivity() {
                 text = badge; textSize = 10.5f; setTypeface(null, Typeface.BOLD); setTextColor(Color.parseColor(badgeColor))
             })
             addView(TextView(context).apply {
-                text = title; textSize = 17f; setTypeface(null, Typeface.BOLD); setTextColor(Color.parseColor("#F8FAFC"))
+                text = title; textSize = 17f; setTypeface(null, Typeface.BOLD); setTextColor(Color.parseColor("#ECEAE4"))
                 setPadding(0, dp(4), 0, dp(4))
             })
             addView(TextView(context).apply {
-                text = detail; textSize = 12.5f; setTextColor(Color.parseColor("#94A3B8"))
+                text = detail; textSize = 12.5f; setTextColor(Color.parseColor("#9E9C94"))
             })
         }
     }
@@ -480,8 +480,8 @@ class OnboardingActivity : AppCompatActivity() {
         gravity = Gravity.CENTER
         textSize = 13.5f
         setTypeface(null, Typeface.BOLD)
-        setTextColor(Color.parseColor(if (primary) "#080C12" else "#E2E8F0"))
-        background = pillBg(if (primary) "#00E5FF" else "#1A2536", if (primary) "#00E5FF" else "#2C3F5A", 14)
+        setTextColor(Color.parseColor(if (primary) "#0A0B0C" else "#ECEAE4"))
+        background = pillBg(if (primary) "#E05A2B" else "#22252A", if (primary) "#E05A2B" else "#474C54", 14)
         setPadding(dp(16), dp(8), dp(16), dp(8))
         setOnClickListener { onClick() }
     }

@@ -263,23 +263,23 @@ class LandingActivity : AppCompatActivity() {
     private fun buildShell() {
         rootLayout = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setBackgroundColor(Color.parseColor("#070B11"))
+            setBackgroundColor(Color.parseColor("#111214"))
         }
 
         // Slim Desktop OS Top Status Bar (feels like a workstation hypervisor, never a mobile header)
         val header = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setBackgroundColor(Color.parseColor("#0C121B"))
+            setBackgroundColor(Color.parseColor("#111214"))
             setPadding(dp(20), dp(10), dp(20), dp(10))
         }
         header.addView(TextView(this).apply {
-                text = "ENTROPIC WORKSTATION"
+                text = "Systems"
                 textSize = 13f
                 typeface = Typeface.MONOSPACE
                 setTypeface(Typeface.MONOSPACE, Typeface.BOLD)
-                letterSpacing = 0.08f
-                setTextColor(Color.parseColor("#F8FAFC"))
+                letterSpacing = 0f
+                setTextColor(Color.parseColor("#ECEAE4"))
         })
         headerQuickHost = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -295,7 +295,7 @@ class LandingActivity : AppCompatActivity() {
         tvTelemetry = TextView(this).apply {
             textSize = 11.5f
             typeface = Typeface.MONOSPACE
-            setTextColor(Color.parseColor("#00E5FF"))
+            setTextColor(Color.parseColor("#E05A2B"))
             setOnClickListener {
                 if (isPhantomCapUnlocked()) {
                     Toast.makeText(this@LandingActivity, "Child process restrictions disabled (96-process cap active)", Toast.LENGTH_SHORT).show()
@@ -321,7 +321,7 @@ class LandingActivity : AppCompatActivity() {
         header.addView(tvTelemetry)
         rootLayout.addView(header)
         rootLayout.addView(View(this).apply {
-                setBackgroundColor(Color.parseColor("#1B2838"))
+                setBackgroundColor(Color.parseColor("#2A2D32"))
                 layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(1))
         })
 
@@ -348,13 +348,13 @@ class LandingActivity : AppCompatActivity() {
 
         // Floating Desktop Taskbar Dock centered at bottom (breathing room on casting/external monitors)
         rootLayout.addView(View(this).apply {
-                setBackgroundColor(Color.parseColor("#182434"))
+                setBackgroundColor(Color.parseColor("#22252A"))
                 layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(1))
         })
         utilityBarHost = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
-            setBackgroundColor(Color.parseColor("#0A0F17"))
+            setBackgroundColor(Color.parseColor("#111214"))
             setPadding(dp(16), dp(8), dp(16), dp(8))
             addView(buildFlatUtilityBar())
         }
@@ -511,7 +511,7 @@ class LandingActivity : AppCompatActivity() {
         val card = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            background = cardDrawable("#101824", if (isPaused) "#F59E0B" else "#00E5FF", 10)
+            background = cardDrawable("#191B1E", if (isPaused) "#D4A14A" else "#E05A2B", 10)
             setPadding(dp(16), dp(12), dp(14), dp(12))
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
                 bottomMargin = dp(8)
@@ -522,12 +522,12 @@ class LandingActivity : AppCompatActivity() {
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
         val resTag = if (cfg != null) "${cfg.displayWidth}×${cfg.displayHeight}" else ""
-        val badge = if (isPaused) "SUSPENDED DESKTOP" else "LIVE DESKTOP VIEWPORT"
+        val badge = if (isPaused) "Suspended desktop" else "Live desktop viewport"
         infoCol.addView(TextView(this).apply {
                 text = "$badge  •  ${primary.distroName} (${primary.display})"
                 textSize = 12.5f
                 setTypeface(null, Typeface.BOLD)
-                setTextColor(Color.parseColor(if (isPaused) "#F59E0B" else "#00E5FF"))
+                setTextColor(Color.parseColor(if (isPaused) "#D4A14A" else "#E05A2B"))
         })
         val totalPids = liveHydrants.sumOf { it.pidCount }
         val totalMb = liveHydrants.sumOf { it.rssMb }
@@ -537,18 +537,18 @@ class LandingActivity : AppCompatActivity() {
                 text = "$resTag$rendPart$statsPart" + if (liveHydrants.size > 1) " • ${liveHydrants.size} nodes active" else ""
                 textSize = 11f
                 typeface = Typeface.MONOSPACE
-                setTextColor(Color.parseColor("#94A3B8"))
+                setTextColor(Color.parseColor("#9E9C94"))
                 setPadding(0, dp(3), 0, 0)
         })
         card.addView(infoCol)
 
         if (def != null) {
-            card.addView(miniBtn(if (isPaused) "Resume" else "Open Display", "#00E5FF", "#071018") {
+            card.addView(miniBtn(if (isPaused) "Resume" else "Open Display", "#E05A2B", "#0A0B0C") {
                     launchDistroDirect(def)
             })
         }
         if (!isPaused) {
-            card.addView(miniBtn("Suspend", "#182436", "#F59E0B") {
+            card.addView(miniBtn("Suspend", "#22252A", "#D4A14A") {
                     startService(Intent(this, EntropicSessionService::class.java).apply {
                             action = EntropicContracts.ACTION_SUSPEND_NODE
                             putExtra(EntropicContracts.EXTRA_DISTRO_ID, primary.distroId)
@@ -560,7 +560,7 @@ class LandingActivity : AppCompatActivity() {
                     }
             })
         }
-        card.addView(miniBtn(if (liveHydrants.size > 1) "Stop All" else "Stop", "#2A1218", "#EF4444") {
+        card.addView(miniBtn(if (liveHydrants.size > 1) "Stop All" else "Stop", "#1E1414", "#C94A4A") {
                 startService(Intent(this, EntropicSessionService::class.java).apply {
                         if (liveHydrants.size > 1) {
                             action = EntropicContracts.ACTION_SHUTDOWN_ALL
@@ -590,10 +590,10 @@ class LandingActivity : AppCompatActivity() {
             setPadding(0, 0, 0, dp(8))
         }
         headerRow.addView(TextView(this).apply {
-                text = "SYSTEMS"
+                text = "Systems"
                 textSize = 11f
                 setTypeface(Typeface.MONOSPACE, Typeface.BOLD)
-                setTextColor(Color.parseColor("#55657A"))
+                setTextColor(Color.parseColor("#63615A"))
                 layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         })
         // Minimal visual indicator dots only — zero coaching text or hold tooltips
@@ -601,7 +601,7 @@ class LandingActivity : AppCompatActivity() {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
-        listOf("#00E5FF", "#F59E0B", "#10B981").forEachIndexed { idx, hex ->
+        listOf("#E05A2B", "#D4A14A", "#7DA678").forEachIndexed { idx, hex ->
             legend.addView(View(this).apply {
                     background = GradientDrawable().apply {
                         shape = GradientDrawable.OVAL
@@ -625,18 +625,18 @@ class LandingActivity : AppCompatActivity() {
             val emptyCard = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
                 gravity = Gravity.CENTER
-                background = cardDrawable("#111720", "#233042", 8)
+                background = cardDrawable("#191B1E", "#2A2D32", 8)
                 setPadding(dp(20), dp(22), dp(20), dp(22))
                 layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
                 setOnClickListener { openConsole("DISTROS") }
             }
             emptyCard.addView(TextView(this).apply {
                     text = "No Linux System Installed"
-                    textSize = 14.5f; setTypeface(null, Typeface.BOLD); setTextColor(Color.parseColor("#F1F5F9")); gravity = Gravity.CENTER
+                    textSize = 14.5f; setTypeface(null, Typeface.BOLD); setTextColor(Color.parseColor("#ECEAE4")); gravity = Gravity.CENTER
             })
             emptyCard.addView(TextView(this).apply {
                     text = "Tap to open Systems and deploy Devuan, Debian, Ubuntu, or Kali."
-                    textSize = 12f; setTextColor(Color.parseColor("#8B9BB0")); gravity = Gravity.CENTER; setPadding(0, dp(4), 0, 0)
+                    textSize = 12f; setTextColor(Color.parseColor("#9E9C94")); gravity = Gravity.CENTER; setPadding(0, dp(4), 0, 0)
             })
             section.addView(emptyCard)
             return section
@@ -763,15 +763,15 @@ class LandingActivity : AppCompatActivity() {
         val isPaused = hydrant?.phase == EntropicSessionService.PHASE_PAUSED
         val isRunning = hydrant != null && !isPaused
         val railColor = when {
-            isUninstalling -> "#F59E0B"
-            isRunning -> "#00E5FF"
-            isPaused -> "#F59E0B"
-            else -> "#233042"
+            isUninstalling -> "#D4A14A"
+            isRunning -> "#E05A2B"
+            isPaused -> "#D4A14A"
+            else -> "#2A2D32"
         }
 
         val outer = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            background = cardDrawable("#111720", railColor, 8)
+            background = cardDrawable("#191B1E", railColor, 8)
             if (isUninstalling) alpha = 0.65f
             setOnClickListener { if (!isUninstalling) handleDistroTileTap(def) }
             setAdaptiveMenuTrigger { if (!isUninstalling) openDistroContextMenu(def, hydrant) }
@@ -808,7 +808,7 @@ class LandingActivity : AppCompatActivity() {
                 text = label
                 textSize = 13f
                 setTypeface(null, Typeface.BOLD)
-                setTextColor(Color.parseColor("#F1F5F9"))
+                setTextColor(Color.parseColor("#ECEAE4"))
                 maxLines = 1
         })
         val savedAdapter = ConduitAdapterStore.loadPrimary(this, def.id)
@@ -816,7 +816,7 @@ class LandingActivity : AppCompatActivity() {
         val metaText = when {
             isUninstalling -> "UNINSTALLING…"
             hydrant != null && hydrant.pidCount > 0 ->
-            "${if (isRunning) "LIVE" else "SUSP"} ${hydrant.display} • ${hydrant.pidCount}p/${hydrant.rssMb}M"
+            "${if (isRunning) "Live" else "SUSP"} ${hydrant.display} • ${hydrant.pidCount}p/${hydrant.rssMb}M"
             isRunning -> "LIVE ${hydrant?.display.orEmpty()} • $guiLabel"
             isPaused -> "SUSPENDED ${hydrant?.display.orEmpty()}"
             savedAdapter != null -> {
@@ -830,9 +830,9 @@ class LandingActivity : AppCompatActivity() {
                 textSize = 10f
                 typeface = Typeface.MONOSPACE
                 setTextColor(Color.parseColor(when {
-                            isUninstalling || isPaused -> "#F59E0B"
-                            isRunning -> "#00E5FF"
-                            else -> "#8B9BB0"
+                            isUninstalling || isPaused -> "#D4A14A"
+                            isRunning -> "#E05A2B"
+                            else -> "#9E9C94"
                 }))
                 maxLines = 1
         })
@@ -841,7 +841,7 @@ class LandingActivity : AppCompatActivity() {
                 text = "⋮"
                 textSize = 16f
                 setTypeface(null, Typeface.BOLD)
-                setTextColor(Color.parseColor("#8B9BB0"))
+                setTextColor(Color.parseColor("#9E9C94"))
                 gravity = Gravity.CENTER
                 setPadding(dp(8), dp(2), dp(2), dp(2))
                 setOnClickListener { openDistroContextMenu(def, hydrant) }
@@ -855,7 +855,7 @@ class LandingActivity : AppCompatActivity() {
                 setPadding(0, dp(8), 0, 0)
             }
             if (isRunning) {
-                actions.addView(miniBtn("Suspend", "#18212E", "#F59E0B") {
+                actions.addView(miniBtn("Suspend", "#191B1E", "#D4A14A") {
                         startService(Intent(this, EntropicSessionService::class.java).apply {
                                 action = EntropicContracts.ACTION_SUSPEND_NODE
                                 putExtra(EntropicContracts.EXTRA_DISTRO_ID, def.id)
@@ -867,7 +867,7 @@ class LandingActivity : AppCompatActivity() {
                         }
                 })
             }
-            actions.addView(miniBtn("Stop", "#2A1218", "#EF4444") {
+            actions.addView(miniBtn("Stop", "#1E1414", "#C94A4A") {
                     startService(Intent(this, EntropicSessionService::class.java).apply {
                             action = EntropicContracts.ACTION_GRACEFUL_SHUTDOWN
                             putExtra(EntropicContracts.EXTRA_DISTRO_ID, def.id)
@@ -892,7 +892,7 @@ class LandingActivity : AppCompatActivity() {
         val wideDock = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE || screenDp >= 600
         val bar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            background = cardDrawable("#111824", "#24354C", 10)
+            background = cardDrawable("#191B1E", "#2A2D32", 10)
             setPadding(dp(6), dp(5), dp(6), dp(5))
             layoutParams = LinearLayout.LayoutParams(
                 if (wideDock) dp(520) else ViewGroup.LayoutParams.MATCH_PARENT,
@@ -910,9 +910,9 @@ class LandingActivity : AppCompatActivity() {
                     text = title
                     textSize = 12f
                     setTypeface(null, Typeface.BOLD)
-                    setTextColor(Color.parseColor("#E2E8F0"))
+                    setTextColor(Color.parseColor("#ECEAE4"))
                     gravity = Gravity.CENTER
-                    background = cardDrawable("#182231", "#25364C", 7)
+                    background = cardDrawable("#191B1E", "#2A2D32", 7)
                     setPadding(dp(8), dp(9), dp(8), dp(9))
                     layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
                         if (idx < tabs.lastIndex) marginEnd = dp(6)
@@ -1061,30 +1061,30 @@ class LandingActivity : AppCompatActivity() {
         val primary = unbuilt.firstOrNull { it.id == prefs.getGlobalSettings().activeDistroId } ?: unbuilt.first()
         val card = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            background = cardDrawable("#151C28", "#00E5FF", 10)
+            background = cardDrawable("#191B1E", "#E05A2B", 10)
             setPadding(dp(14), dp(12), dp(14), dp(12))
         }
         card.addView(TextView(this).apply {
-                text = "FIRST-LAUNCH HARDWARE ADAPTER SETUP"
+                text = "First-launch hardware adapter setup"
                 textSize = 11.5f
                 setTypeface(Typeface.MONOSPACE, Typeface.BOLD)
-                setTextColor(Color.parseColor("#00E5FF"))
+                setTextColor(Color.parseColor("#E05A2B"))
         })
         val names = unbuilt.joinToString(", ") { it.displayName }
         card.addView(TextView(this).apply {
                 text = "Build a silicon-verified Primary Conduit Adapter for $names to unlock peak GPU speed & Glovebox quirk isolation."
                 textSize = 12f
-                setTextColor(Color.parseColor("#CBD5E1"))
+                setTextColor(Color.parseColor("#ECEAE4"))
                 setPadding(0, dp(4), 0, dp(10))
         })
         val row = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.END
         }
-        row.addView(miniBtn("Advanced Build", "#162436", "#CBD5E1") {
+        row.addView(miniBtn("Advanced Build", "#22252A", "#ECEAE4") {
                 openAdapterBuilderInConsole(primary.id, "advanced")
         })
-        row.addView(miniBtn("Quick Build", "#00E5FF", "#081018") {
+        row.addView(miniBtn("Quick Build", "#E05A2B", "#0A0B0C") {
                 openAdapterBuilderInConsole(primary.id, "first_launch")
         })
         card.addView(row)

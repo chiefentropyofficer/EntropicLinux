@@ -82,7 +82,7 @@ object AdapterBuilderDialog {
 
         val root = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
-            setBackgroundColor(Color.parseColor("#090D12"))
+            setBackgroundColor(Color.parseColor("#111214"))
             setPadding(dp(14), dp(12), dp(14), dp(12))
         }
 
@@ -97,23 +97,23 @@ object AdapterBuilderDialog {
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
         titleCol.addView(TextView(activity).apply {
-            text = "CONDUIT CUBE // ADAPTER BUILDER"
+            text = "Adapter builder"
             textSize = 13f
             setTypeface(null, Typeface.BOLD)
-            setTextColor(Color.parseColor("#00E5FF"))
+            setTextColor(Color.parseColor("#E05A2B"))
         })
         titleCol.addView(TextView(activity).apply {
             text = "${distro.displayName} • ${buildMode.uppercase(Locale.US)}"
             textSize = 11.5f
-            setTextColor(Color.parseColor("#94A3B8"))
+            setTextColor(Color.parseColor("#9E9C94"))
         })
         hdrRow.addView(titleCol)
         val badgeTv = TextView(activity).apply {
-            text = "PROBING"
+            text = "Probing"
             textSize = 10.5f
             setTypeface(null, Typeface.BOLD)
-            setTextColor(Color.parseColor("#0B0F14"))
-            background = pill(activity, "#00E5FF", "#00E5FF", 6)
+            setTextColor(Color.parseColor("#111214"))
+            background = pill(activity, "#E05A2B", "#E05A2B", 6)
             setPadding(dp(8), dp(3), dp(8), dp(3))
         }
         hdrRow.addView(badgeTv)
@@ -122,19 +122,19 @@ object AdapterBuilderDialog {
         // Live 320x180 GPU GFX Test Display Panel
         val gfxCard = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
-            background = pill(activity, "#04070B", "#1E2D40", 8)
+            background = pill(activity, "#0A0B0C", "#22252A", 8)
             setPadding(dp(6), dp(6), dp(6), dp(6))
         }
         val ivGfx = ImageView(activity).apply {
             scaleType = ImageView.ScaleType.FIT_CENTER
-            setBackgroundColor(Color.parseColor("#060A10"))
+            setBackgroundColor(Color.parseColor("#0A0B0C"))
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(136))
         }
         val tvGfxMeta = TextView(activity).apply {
             text = "Waiting for live GPU micro-kernel frame (320×180)..."
             textSize = 10.5f
             typeface = Typeface.MONOSPACE
-            setTextColor(Color.parseColor("#7CE8FF"))
+            setTextColor(Color.parseColor("#ECEAE4"))
             setPadding(dp(4), dp(4), dp(4), 0)
         }
         gfxCard.addView(ivGfx)
@@ -159,8 +159,8 @@ object AdapterBuilderDialog {
                 textSize = 10f
                 setTypeface(null, Typeface.BOLD)
                 gravity = Gravity.CENTER
-                setTextColor(Color.parseColor("#94A3B8"))
-                background = pill(activity, "#141D2A", "#243449", 5)
+                setTextColor(Color.parseColor("#9E9C94"))
+                background = pill(activity, "#191B1E", "#2A2D32", 5)
                 setPadding(dp(7), dp(4), dp(7), dp(4))
                 layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
                     marginEnd = dp(4)
@@ -178,7 +178,7 @@ object AdapterBuilderDialog {
 
         // Live Constructor Shell Console
         val shellScroll = ScrollView(activity).apply {
-            background = pill(activity, "#05080D", "#1E293B", 6)
+            background = pill(activity, "#0A0B0C", "#22252A", 6)
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(132)).apply {
                 bottomMargin = dp(8)
             }
@@ -186,7 +186,7 @@ object AdapterBuilderDialog {
         val tvShell = TextView(activity).apply {
             textSize = 10f
             typeface = Typeface.MONOSPACE
-            setTextColor(Color.parseColor("#CBD5E1"))
+            setTextColor(Color.parseColor("#ECEAE4"))
             setPadding(dp(8), dp(6), dp(8), dp(6))
             text = "[INIT] Preparing reductionist hardware probe...\n"
         }
@@ -196,14 +196,14 @@ object AdapterBuilderDialog {
         // Outcome Evaluation Scorecard (hidden until completion)
         val scorePanel = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
-            background = pill(activity, "#0E1724", "#1F334B", 8)
+            background = pill(activity, "#111214", "#2A2D32", 8)
             setPadding(dp(10), dp(8), dp(10), dp(8))
             visibility = View.GONE
         }
         val tvScoreHeadline = TextView(activity).apply {
             textSize = 14f
             setTypeface(null, Typeface.BOLD)
-            setTextColor(Color.parseColor("#10B981"))
+            setTextColor(Color.parseColor("#7DA678"))
         }
         val pbScore = ProgressBar(activity, null, android.R.attr.progressBarStyleHorizontal).apply {
             max = 100
@@ -215,7 +215,7 @@ object AdapterBuilderDialog {
         val tvScoreBreakdown = TextView(activity).apply {
             textSize = 10.5f
             typeface = Typeface.MONOSPACE
-            setTextColor(Color.parseColor("#CBD5E1"))
+            setTextColor(Color.parseColor("#ECEAE4"))
         }
         scorePanel.addView(tvScoreHeadline)
         scorePanel.addView(pbScore)
@@ -277,28 +277,28 @@ object AdapterBuilderDialog {
                                 when (upd.state) {
                                     "testing" -> {
                                         pillView.text = "${upd.slot.shortTag}…"
-                                        pillView.setTextColor(Color.parseColor("#00E5FF"))
-                                        pillView.background = pill(activity, "#102838", "#00E5FF", 5)
+                                        pillView.setTextColor(Color.parseColor("#E05A2B"))
+                                        pillView.background = pill(activity, "#191B1E", "#E05A2B", 5)
                                     }
                                     "passed" -> {
                                         pillView.text = "${upd.slot.shortTag} ✓"
-                                        pillView.setTextColor(Color.parseColor("#10B981"))
-                                        pillView.background = pill(activity, "#0D2920", "#10B981", 5)
+                                        pillView.setTextColor(Color.parseColor("#7DA678"))
+                                        pillView.background = pill(activity, "#191B1E", "#7DA678", 5)
                                     }
                                     "quarantined" -> {
                                         pillView.text = "${upd.slot.shortTag} ⛨"
-                                        pillView.setTextColor(Color.parseColor("#F59E0B"))
-                                        pillView.background = pill(activity, "#2C200B", "#F59E0B", 5)
+                                        pillView.setTextColor(Color.parseColor("#D4A14A"))
+                                        pillView.background = pill(activity, "#191B1E", "#D4A14A", 5)
                                     }
                                     "backtrack" -> {
                                         pillView.text = "${upd.slot.shortTag} ↺"
-                                        pillView.setTextColor(Color.parseColor("#F59E0B"))
-                                        pillView.background = pill(activity, "#291D0D", "#F59E0B", 5)
+                                        pillView.setTextColor(Color.parseColor("#D4A14A"))
+                                        pillView.background = pill(activity, "#191B1E", "#D4A14A", 5)
                                     }
                                     else -> {
                                         pillView.text = "${upd.slot.shortTag} ✕"
-                                        pillView.setTextColor(Color.parseColor("#EF4444"))
-                                        pillView.background = pill(activity, "#2E1217", "#EF4444", 5)
+                                        pillView.setTextColor(Color.parseColor("#C94A4A"))
+                                        pillView.background = pill(activity, "#1E1414", "#C94A4A", 5)
                                     }
                                 }
                             }
@@ -308,7 +308,7 @@ object AdapterBuilderDialog {
                                 if (activity.isFinishing || activity.isDestroyed || !dlg.isShowing) return@runOnUiThread
                                 ivGfx.setImageBitmap(frame.bitmap)
                                 val tag = if (frame.passed) "PASS" else "FAIL"
-                                tvGfxMeta.setTextColor(Color.parseColor(if (frame.passed) "#10B981" else "#FB7185"))
+                                tvGfxMeta.setTextColor(Color.parseColor(if (frame.passed) "#7DA678" else "#C94A4A"))
                                 tvGfxMeta.text = "${frame.kernelId} • ${frame.renderer.take(36)} • ${frame.latencyMs}ms • CRC ${frame.crcHex} • $tag"
                             }
                         }
@@ -331,8 +331,8 @@ object AdapterBuilderDialog {
                         )
                     }
                     // Phase 3: Automatically run Post-Adapter Elimination Chamber to verify surviving pipes/drivers/native-res
-                    badgeTv.text = "CHAMBER"
-                    badgeTv.background = pill(activity, "#F59E0B", "#F59E0B", 6)
+                    badgeTv.text = "Chamber"
+                    badgeTv.background = pill(activity, "#D4A14A", "#D4A14A", 6)
                     val chamberReport: EliminationChamberReport? = runCatching {
                         val runner = EliminationChamberRunner(activity, supervisor, synthGenerator)
                         runner.runChamber(
@@ -363,10 +363,10 @@ object AdapterBuilderDialog {
                         )
                     }
 
-                    badgeTv.text = "SEALED ${ad.scorecard.percentage}%"
-                    badgeTv.background = pill(activity, "#10B981", "#10B981", 6)
+                    badgeTv.text = "Sealed ${ad.scorecard.percentage}%"
+                    badgeTv.background = pill(activity, "#7DA678", "#7DA678", 6)
                     scorePanel.visibility = View.VISIBLE
-                    tvScoreHeadline.setTextColor(Color.parseColor(if (ad.scorecard.percentage >= 75) "#10B981" else "#F59E0B"))
+                    tvScoreHeadline.setTextColor(Color.parseColor(if (ad.scorecard.percentage >= 75) "#7DA678" else "#D4A14A"))
                     tvScoreHeadline.text = "Score: ${ad.scorecard.actualTotal} / ${ad.scorecard.potentialTotal} (${ad.scorecard.percentage}% of Silicon Potential)"
                     pbScore.progress = ad.scorecard.percentage
                     tvScoreBreakdown.text = buildString {
@@ -387,11 +387,11 @@ object AdapterBuilderDialog {
                     posBtn.text = "Done (Blueprint + Chamber Saved)"
                     posBtn.isEnabled = true
                 } else {
-                    badgeTv.text = "FAILED"
+                    badgeTv.text = "Failed"
                     badgeTv.setTextColor(Color.WHITE)
-                    badgeTv.background = pill(activity, "#EF4444", "#EF4444", 6)
+                    badgeTv.background = pill(activity, "#C94A4A", "#C94A4A", 6)
                     scorePanel.visibility = View.VISIBLE
-                    tvScoreHeadline.setTextColor(Color.parseColor("#EF4444"))
+                    tvScoreHeadline.setTextColor(Color.parseColor("#C94A4A"))
                     tvScoreHeadline.text = "Build Unsuccessful — Prior Primary Preserved"
                     pbScore.progress = 0
                     tvScoreBreakdown.text = outcome.summary
@@ -476,22 +476,22 @@ object AdapterBuilderDialog {
 
         val root = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
-            setBackgroundColor(Color.parseColor("#090D12"))
+            setBackgroundColor(Color.parseColor("#111214"))
             setPadding(dp(14), dp(12), dp(14), dp(12))
         }
 
         root.addView(TextView(activity).apply {
-            text = "ADVANCED ADAPTER WORKBENCH"
+            text = "Advanced workbench"
             textSize = 13.5f
             setTypeface(null, Typeface.BOLD)
-            setTextColor(Color.parseColor("#00E5FF"))
+            setTextColor(Color.parseColor("#E05A2B"))
         })
         root.addView(TextView(activity).apply {
             text = vec.compactSummary() + "\nARM64 HWCAP=${vec.arm64HwcapHex} • L1d=${vec.l1dKb}KB L2=${vec.l2Kb}KB L3=${vec.l3Kb}KB • VK=${vec.vkApiHex}"
             textSize = 10.5f
             typeface = Typeface.MONOSPACE
-            setTextColor(Color.parseColor("#94A3B8"))
-            background = pill(activity, "#101824", "#223349", 6)
+            setTextColor(Color.parseColor("#9E9C94"))
+            background = pill(activity, "#191B1E", "#2A2D32", 6)
             setPadding(dp(8), dp(6), dp(8), dp(6))
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
                 topMargin = dp(6)
@@ -517,7 +517,7 @@ object AdapterBuilderDialog {
             text = "Bi-Directional Glovebox Quarantine (Per-Executable)"
             textSize = 12f
             setTypeface(null, Typeface.BOLD)
-            setTextColor(Color.parseColor("#F59E0B"))
+            setTextColor(Color.parseColor("#D4A14A"))
             setPadding(0, dp(10), 0, dp(4))
         })
         val gloveboxHost = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
@@ -551,13 +551,13 @@ object AdapterBuilderDialog {
             }
             if (explicitErrors.isEmpty()) {
                 tvConflict.text = "✓ Constructors aligned — Auto-Builder will test & verify pixels"
-                tvConflict.setTextColor(Color.parseColor("#10B981"))
-                tvConflict.background = pill(activity, "#0C261E", "#10B981", 6)
+                tvConflict.setTextColor(Color.parseColor("#7DA678"))
+                tvConflict.background = pill(activity, "#191B1E", "#7DA678", 6)
                 buildBtnRef?.isEnabled = true
             } else {
                 tvConflict.text = "✕ " + explicitErrors.joinToString("\n✕ ")
-                tvConflict.setTextColor(Color.parseColor("#FB7185"))
-                tvConflict.background = pill(activity, "#2D1218", "#EF4444", 6)
+                tvConflict.setTextColor(Color.parseColor("#C94A4A"))
+                tvConflict.background = pill(activity, "#1E1414", "#C94A4A", 6)
                 buildBtnRef?.isEnabled = false
             }
         }
@@ -578,7 +578,7 @@ object AdapterBuilderDialog {
                 val row = LinearLayout(activity).apply {
                     orientation = LinearLayout.HORIZONTAL
                     gravity = Gravity.CENTER_VERTICAL
-                    background = pill(activity, "#111824", "#223247", 6)
+                    background = pill(activity, "#191B1E", "#2A2D32", 6)
                     setPadding(dp(10), dp(7), dp(8), dp(7))
                     layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
                         bottomMargin = dp(5)
@@ -592,12 +592,12 @@ object AdapterBuilderDialog {
                     text = "[${slot.index}] ${slot.label}"
                     textSize = 11.5f
                     setTypeface(null, Typeface.BOLD)
-                    setTextColor(Color.parseColor("#E2E8F0"))
+                    setTextColor(Color.parseColor("#ECEAE4"))
                 })
                 info.addView(TextView(activity).apply {
                     text = currentLabel
                     textSize = 10.5f
-                    setTextColor(Color.parseColor(if (pinId != null) "#00E5FF" else "#94A3B8"))
+                    setTextColor(Color.parseColor(if (pinId != null) "#E05A2B" else "#9E9C94"))
                 })
                 row.addView(info)
 
@@ -607,8 +607,8 @@ object AdapterBuilderDialog {
                     textSize = 11f
                     minWidth = 0
                     minimumWidth = 0
-                    setTextColor(Color.parseColor("#00E5FF"))
-                    background = pill(activity, "#162436", "#2B425E", 6)
+                    setTextColor(Color.parseColor("#E05A2B"))
+                    background = pill(activity, "#22252A", "#474C54", 6)
                     setPadding(dp(10), dp(4), dp(10), dp(4))
                     setOnClickListener {
                         openSlotEditor(activity, slot, cands, pinned, banned) {
@@ -628,7 +628,7 @@ object AdapterBuilderDialog {
                 val row = LinearLayout(activity).apply {
                     orientation = LinearLayout.HORIZONTAL
                     gravity = Gravity.CENTER_VERTICAL
-                    background = pill(activity, "#1C170D", "#5A4315", 6)
+                    background = pill(activity, "#191B1E", "#474C54", 6)
                     setPadding(dp(8), dp(5), dp(8), dp(5))
                     layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
                         bottomMargin = dp(4)
@@ -639,15 +639,15 @@ object AdapterBuilderDialog {
                     text = "⛨ ${entry.commName} → ${GloveboxBits.describeMask(entry.policyMask)}$faultTag"
                     textSize = 10.5f
                     typeface = Typeface.MONOSPACE
-                    setTextColor(Color.parseColor("#FCD34D"))
+                    setTextColor(Color.parseColor("#D4A14A"))
                     layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
                 })
                 row.addView(Button(activity).apply {
                     text = "✕"
                     textSize = 10.5f
                     minWidth = 0; minimumWidth = 0
-                    setTextColor(Color.parseColor("#FB7185"))
-                    background = pill(activity, "#2A1217", "#5A212B", 5)
+                    setTextColor(Color.parseColor("#C94A4A"))
+                    background = pill(activity, "#1E1414", "#C94A4A", 5)
                     setPadding(dp(8), dp(2), dp(8), dp(2))
                     setOnClickListener {
                         customGlovebox.removeAt(idx)
@@ -660,8 +660,8 @@ object AdapterBuilderDialog {
                 text = "+ Add Scoped Glovebox Rule"
                 isAllCaps = false
                 textSize = 11f
-                setTextColor(Color.parseColor("#F59E0B"))
-                background = pill(activity, "#161B24", "#473715", 6)
+                setTextColor(Color.parseColor("#D4A14A"))
+                background = pill(activity, "#191B1E", "#474C54", 6)
                 setOnClickListener {
                     openAddGloveboxRuleDialog(activity) { rule ->
                         customGlovebox.removeAll { it.commName == rule.commName }
@@ -725,7 +725,7 @@ object AdapterBuilderDialog {
         box.addView(TextView(activity).apply {
             text = "Uncheck constructors to remove them from the Auto-Builder pool, or tap Pin to force a specific constructor."
             textSize = 11.5f
-            setTextColor(Color.parseColor("#94A3B8"))
+            setTextColor(Color.parseColor("#9E9C94"))
             setPadding(0, 0, 0, dp(8))
         })
 
@@ -825,7 +825,7 @@ object AdapterBuilderDialog {
         val d = context.resources.displayMetrics.density
         return GradientDrawable().apply {
             shape = GradientDrawable.RECTANGLE
-            cornerRadius = radiusDp * d
+            cornerRadius = radiusDp.coerceIn(0, 2) * d
             setColor(Color.parseColor(fillHex))
             setStroke((1 * d).toInt().coerceAtLeast(1), Color.parseColor(strokeHex))
         }

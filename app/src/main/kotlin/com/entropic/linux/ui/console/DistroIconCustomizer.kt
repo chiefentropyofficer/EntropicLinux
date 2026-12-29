@@ -105,7 +105,7 @@ object DistroIconCustomizer {
         val statusTv = TextView(activity).apply {
             text = "Tap any online icon below to apply it, or paste a direct PNG URL."
             textSize = 11.5f
-            setTextColor(Color.parseColor("#94A3B8"))
+            setTextColor(Color.parseColor("#9E9C94"))
             setPadding(0, dp(6), 0, dp(6))
         }
         root.addView(statusTv)
@@ -126,7 +126,7 @@ object DistroIconCustomizer {
                 orientation = LinearLayout.VERTICAL
                 gravity = Gravity.CENTER
                 setPadding(dp(8), dp(6), dp(8), dp(6))
-                setBackgroundColor(Color.parseColor("#141D29"))
+                setBackgroundColor(Color.parseColor("#191B1E"))
                 layoutParams = LinearLayout.LayoutParams(dp(74), dp(80)).apply { marginEnd = dp(8) }
                 setOnClickListener {
                     selectedBitmap = bmp
@@ -145,7 +145,7 @@ object DistroIconCustomizer {
                 text = label.take(10)
                 textSize = 10f
                 maxLines = 1
-                setTextColor(Color.parseColor("#CBD5E1"))
+                setTextColor(Color.parseColor("#ECEAE4"))
             })
             resultsRow.addView(tile)
         }

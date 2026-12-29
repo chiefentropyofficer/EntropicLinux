@@ -75,12 +75,18 @@ object SystemsQuickSwitcher {
         val card = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(14), dp(12), dp(14), dp(12))
-            background = GradientDrawable().apply {
-                setColor(Color.parseColor("#F50D141F"))
-                cornerRadius = dpF(14f)
-                setStroke(dp(1), Color.parseColor("#24364D"))
-            }
-            elevation = dpF(18f)
+            background = com.entropic.linux.ui.datum.DatumDrawables.hairlineBorder(
+                context = activity,
+                bgColor = com.entropic.linux.ui.datum.DatumTokens.PLATE,
+                top = false,
+                bottom = true,
+                left = true,
+                right = true,
+                ruleColor = com.entropic.linux.ui.datum.DatumTokens.RULE_ACTIVE,
+                freeCornerBottomLeftDp = com.entropic.linux.ui.datum.DatumTokens.RADIUS_WELL_DP,
+                freeCornerBottomRightDp = com.entropic.linux.ui.datum.DatumTokens.RADIUS_WELL_DP
+            )
+            elevation = 0f
         }
 
         // Header
@@ -93,12 +99,12 @@ object SystemsQuickSwitcher {
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
         titleCol.addView(TextView(activity).apply {
-            text = "LINUX SYSTEMS"
+            text = "Linux systems"
             textSize = 11.5f
             typeface = Typeface.MONOSPACE
             setTypeface(Typeface.MONOSPACE, Typeface.BOLD)
-            letterSpacing = 0.08f
-            setTextColor(Color.parseColor("#00E5FF"))
+            letterSpacing = 0f
+            setTextColor(Color.parseColor("#E05A2B"))
         })
         titleCol.addView(TextView(activity).apply {
             val parts = buildList {
@@ -108,7 +114,7 @@ object SystemsQuickSwitcher {
             }
             text = parts.joinToString(" • ")
             textSize = 11f
-            setTextColor(Color.parseColor("#94A3B8"))
+            setTextColor(Color.parseColor("#9E9C94"))
         })
         header.addView(titleCol)
 
@@ -117,12 +123,12 @@ object SystemsQuickSwitcher {
                 text = "EntropicUI"
                 textSize = 10f
                 setTypeface(null, Typeface.BOLD)
-                setTextColor(Color.parseColor("#22C55E"))
+                setTextColor(Color.parseColor("#7DA678"))
                 setPadding(dp(8), dp(3), dp(8), dp(3))
                 background = GradientDrawable().apply {
-                    setColor(Color.parseColor("#1A22C55E"))
-                    cornerRadius = dpF(8f)
-                    setStroke(dp(1), Color.parseColor("#6622C55E"))
+                    setColor(Color.parseColor("#247DA678"))
+                    cornerRadius = dpF(2f)
+                    setStroke(dp(1), Color.parseColor("#667DA678"))
                 }
             })
         }
@@ -133,7 +139,7 @@ object SystemsQuickSwitcher {
             card.addView(TextView(activity).apply {
                 text = "No Linux distributions installed yet. Open Systems to deploy your first workstation."
                 textSize = 12f
-                setTextColor(Color.parseColor("#94A3B8"))
+                setTextColor(Color.parseColor("#9E9C94"))
                 setPadding(0, dp(14), 0, dp(12))
             })
         } else {
@@ -148,24 +154,24 @@ object SystemsQuickSwitcher {
                 val displayName = cfg.customLabel.ifBlank { def.displayName }
 
                 val rowIdle = GradientDrawable().apply {
-                    setColor(Color.parseColor(if (isCurrent) "#162436" else "#101926"))
-                    cornerRadius = dpF(10f)
+                    setColor(Color.parseColor(if (isCurrent) "#22252A" else "#191B1E"))
+                    cornerRadius = dpF(2f)
                     setStroke(
                         dp(1),
                         Color.parseColor(
                             when {
-                                isRunning -> "#22C55E"
-                                isPaused -> "#F59E0B"
-                                isCurrent -> "#00E5FF"
-                                else -> "#1E2D40"
+                                isRunning -> "#7DA678"
+                                isPaused -> "#D4A14A"
+                                isCurrent -> "#E05A2B"
+                                else -> "#22252A"
                             }
                         )
                     )
                 }
                 val rowHover = GradientDrawable().apply {
-                    setColor(Color.parseColor("#182A40"))
-                    cornerRadius = dpF(10f)
-                    setStroke(dp(1), Color.parseColor("#00E5FF"))
+                    setColor(Color.parseColor("#22252A"))
+                    cornerRadius = dpF(2f)
+                    setStroke(dp(1), Color.parseColor("#E05A2B"))
                 }
 
                 val row = LinearLayout(activity).apply {
@@ -189,9 +195,9 @@ object SystemsQuickSwitcher {
                         setColor(
                             Color.parseColor(
                                 when {
-                                    isRunning -> "#22C55E"
-                                    isPaused -> "#F59E0B"
-                                    else -> "#475569"
+                                    isRunning -> "#7DA678"
+                                    isPaused -> "#D4A14A"
+                                    else -> "#474C54"
                                 }
                             )
                         )
@@ -208,15 +214,15 @@ object SystemsQuickSwitcher {
                     text = displayName
                     textSize = 13f
                     setTypeface(null, Typeface.BOLD)
-                    setTextColor(Color.parseColor("#F1F5F9"))
+                    setTextColor(Color.parseColor("#ECEAE4"))
                     maxLines = 1
                     ellipsize = TextUtils.TruncateAt.END
                 })
                 val metaParts = buildList {
                     when {
-                        isRunning -> add("LIVE")
-                        isPaused -> add("SUSPENDED")
-                        else -> add("READY")
+                        isRunning -> add("Live")
+                        isPaused -> add("Suspended")
+                        else -> add("Ready")
                     }
                     add(if (cfg.guiTier == GuiTier.FAT) "FatGUI" else "ThinGUI")
                     if (hyd != null && hyd.rssMb > 0L) add("${hyd.rssMb} MB")
@@ -229,9 +235,9 @@ object SystemsQuickSwitcher {
                     setTextColor(
                         Color.parseColor(
                             when {
-                                isRunning -> "#86EFAC"
-                                isPaused -> "#FCD34D"
-                                else -> "#94A3B8"
+                                isRunning -> "#7DA678"
+                                isPaused -> "#D4A14A"
+                                else -> "#9E9C94"
                             }
                         )
                     )
@@ -243,7 +249,7 @@ object SystemsQuickSwitcher {
                 // Quick actions
                 if (isRunning || isPaused) {
                     if (isRunning) {
-                        row.addView(makeMiniBtn(activity, "Pause", "#1E293B", "#FCD34D", "#78531A") {
+                        row.addView(makeMiniBtn(activity, "Pause", "#22252A", "#D4A14A", "#D4A14A") {
                             dismiss()
                             onSuspend(def.id)
                         }.apply {
@@ -252,7 +258,7 @@ object SystemsQuickSwitcher {
                             ).apply { marginStart = dp(5) }
                         })
                     }
-                    row.addView(makeMiniBtn(activity, "Stop", "#2A1218", "#FB7185", "#7F1D32") {
+                    row.addView(makeMiniBtn(activity, "Stop", "#1E1414", "#C94A4A", "#C94A4A") {
                         dismiss()
                         onStop(def.id)
                     }.apply {
@@ -261,7 +267,7 @@ object SystemsQuickSwitcher {
                         ).apply { marginStart = dp(5) }
                     })
                 } else {
-                    row.addView(makeMiniBtn(activity, "2D", "#152030", "#94A3B8", "#2B3D54") {
+                    row.addView(makeMiniBtn(activity, "2D", "#22252A", "#9E9C94", "#474C54") {
                         dismiss()
                         onLaunch(def.id, true)
                     }.apply {
@@ -275,9 +281,9 @@ object SystemsQuickSwitcher {
                     makeMiniBtn(
                         activity,
                         if (isRunning || isPaused) "Open" else "Launch",
-                        "#0D3542",
-                        "#00E5FF",
-                        "#00B4D8"
+                        "#22252A",
+                        "#E05A2B",
+                        "#E05A2B"
                     ) {
                         dismiss()
                         onLaunch(def.id, false)
@@ -319,7 +325,7 @@ object SystemsQuickSwitcher {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
             ).apply { topMargin = dp(12) }
         }
-        footer.addView(makeMiniBtn(activity, "Manage Systems", "#152030", "#E2E8F0", "#2A3B52") {
+        footer.addView(makeMiniBtn(activity, "Manage Systems", "#22252A", "#ECEAE4", "#2A2D32") {
             dismiss()
             onOpenManage(currentDistroId)
         }.apply {
@@ -329,7 +335,7 @@ object SystemsQuickSwitcher {
         })
 
         if (uiInstalled) {
-            footer.addView(makeMiniBtn(activity, "EntropicUI Home", "#0F2922", "#34D399", "#10B981") {
+            footer.addView(makeMiniBtn(activity, "EntropicUI Home", "#191B1E", "#7DA678", "#7DA678") {
                 dismiss()
                 if (!EntropicUiCompanion.openEntropicUiDesktop(activity)) {
                     Toast.makeText(activity, "Unable to open EntropicUI", Toast.LENGTH_SHORT).show()
@@ -354,8 +360,8 @@ object SystemsQuickSwitcher {
 
         val loc = IntArray(2)
         anchor.getLocationOnScreen(loc)
-        val xOff = (loc[0] + anchor.width - popupW).coerceIn(dp(8), (dm.widthPixels - popupW - dp(8)).coerceAtLeast(dp(8)))
-        val yOff = (loc[1] + anchor.height + dp(6)).coerceAtMost((dm.heightPixels - dp(120)).coerceAtLeast(dp(8)))
+        val xOff = (loc[0] + anchor.width - popupW).coerceIn(0, (dm.widthPixels - popupW).coerceAtLeast(0))
+        val yOff = (loc[1] + anchor.height + dp(1)).coerceAtMost((dm.heightPixels - dp(120)).coerceAtLeast(0))
         popup.showAtLocation(activity.window.decorView, Gravity.NO_GRAVITY, xOff, yOff)
     }
 
@@ -376,21 +382,21 @@ object SystemsQuickSwitcher {
             else -> "Systems ▾"
         }
         val idleBg = GradientDrawable().apply {
-            setColor(Color.parseColor(if (hasLive) "#1A22C55E" else "#121C2A"))
-            cornerRadius = dpF(8f)
-            setStroke(dp(1), Color.parseColor(if (hasLive) "#22C55E" else "#26384E"))
+            setColor(Color.parseColor(if (hasLive) "#247DA678" else "#191B1E"))
+            cornerRadius = dpF(2f)
+            setStroke(dp(1), Color.parseColor(if (hasLive) "#7DA678" else "#2A2D32"))
         }
         val hoverBg = GradientDrawable().apply {
-            setColor(Color.parseColor("#24354B"))
-            cornerRadius = dpF(8f)
-            setStroke(dp(1), Color.parseColor("#00E5FF"))
+            setColor(Color.parseColor("#2A2D32"))
+            cornerRadius = dpF(2f)
+            setStroke(dp(1), Color.parseColor("#E05A2B"))
         }
         return TextView(context).apply {
             text = label
             textSize = 11.5f
             typeface = Typeface.MONOSPACE
             setTypeface(Typeface.MONOSPACE, Typeface.BOLD)
-            setTextColor(Color.parseColor(if (hasLive) "#4ADE80" else "#CBD5E1"))
+            setTextColor(Color.parseColor(if (hasLive) "#7DA678" else "#ECEAE4"))
             setPadding(dp(10), dp(5), dp(10), dp(5))
             EntropicUiCompanion.attachDesktopHover(this, idleBg, hoverBg)
             setOnClickListener { onClick(it) }
@@ -403,21 +409,21 @@ object SystemsQuickSwitcher {
         fun dpF(v: Float): Float = v * d
 
         val idleBg = GradientDrawable().apply {
-            setColor(Color.parseColor("#0F242B"))
-            cornerRadius = dpF(8f)
-            setStroke(dp(1), Color.parseColor("#1D5C6B"))
+            setColor(Color.parseColor("#191B1E"))
+            cornerRadius = dpF(2f)
+            setStroke(dp(1), Color.parseColor("#474C54"))
         }
         val hoverBg = GradientDrawable().apply {
-            setColor(Color.parseColor("#143B47"))
-            cornerRadius = dpF(8f)
-            setStroke(dp(1), Color.parseColor("#00E5FF"))
+            setColor(Color.parseColor("#2A2D32"))
+            cornerRadius = dpF(2f)
+            setStroke(dp(1), Color.parseColor("#E05A2B"))
         }
         return TextView(context).apply {
             text = "EntropicUI"
             textSize = 11.5f
             typeface = Typeface.MONOSPACE
             setTypeface(Typeface.MONOSPACE, Typeface.BOLD)
-            setTextColor(Color.parseColor("#38BDF8"))
+            setTextColor(Color.parseColor("#E05A2B"))
             setPadding(dp(10), dp(5), dp(10), dp(5))
             EntropicUiCompanion.attachDesktopHover(this, idleBg, hoverBg)
             setOnClickListener { onClick() }
@@ -438,13 +444,13 @@ object SystemsQuickSwitcher {
 
         val idle = GradientDrawable().apply {
             setColor(Color.parseColor(bgHex))
-            cornerRadius = dpF(7f)
+            cornerRadius = dpF(2f)
             setStroke(dp(1), Color.parseColor(strokeHex))
         }
         val hover = GradientDrawable().apply {
-            setColor(Color.parseColor("#21344A"))
-            cornerRadius = dpF(7f)
-            setStroke(dp(1), Color.parseColor("#00E5FF"))
+            setColor(Color.parseColor("#2A2D32"))
+            cornerRadius = dpF(2f)
+            setStroke(dp(1), Color.parseColor("#E05A2B"))
         }
         return TextView(context).apply {
             text = label

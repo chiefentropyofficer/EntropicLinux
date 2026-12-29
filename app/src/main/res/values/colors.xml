@@ -1,19 +1,37 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <color name="entropic_bg">#090D12</color>
-    <color name="entropic_surface">#111720</color>
-    <color name="entropic_surface_elevated">#18212E</color>
-    <color name="entropic_border">#233042</color>
+    <!-- Canonical ENTROPIC // DATUM Graphite Matte palette -->
+    <color name="datum_ground">#111214</color>
+    <color name="datum_well">#0A0B0C</color>
+    <color name="datum_plate">#191B1E</color>
+    <color name="datum_plate_hover">#22252A</color>
+    <color name="datum_rule">#2A2D32</color>
+    <color name="datum_rule_active">#474C54</color>
+    <color name="datum_ink">#ECEAE4</color>
+    <color name="datum_ink_secondary">#9E9C94</color>
+    <color name="datum_ink_muted">#63615A</color>
+    <color name="datum_signal">#E05A2B</color>
+    <color name="datum_signal_wash">#24E05A2B</color>
+    <color name="datum_proven">#7DA678</color>
+    <color name="datum_caution">#D4A14A</color>
+    <color name="datum_stop">#C94A4A</color>
+    <color name="datum_hud_ground">#111214</color>
 
-    <color name="entropic_cyan">#00E5FF</color>
-    <color name="entropic_cyan_dim">#3300E5FF</color>
-    <color name="entropic_amber">#F59E0B</color>
-    <color name="entropic_amber_dim">#33F59E0B</color>
+    <!-- Legacy aliases mapped directly to DATUM tokens for XML stability -->
+    <color name="entropic_bg">@color/datum_ground</color>
+    <color name="entropic_surface">@color/datum_plate</color>
+    <color name="entropic_surface_elevated">@color/datum_plate_hover</color>
+    <color name="entropic_border">@color/datum_rule</color>
 
-    <color name="entropic_emerald">#10B981</color>
-    <color name="entropic_crimson">#EF4444</color>
-    <color name="entropic_text_primary">#F1F5F9</color>
-    <color name="entropic_text_secondary">#8B9BB0</color>
-    <color name="entropic_text_muted">#55657A</color>
-    <color name="entropic_shell_bg">#070A0E</color>
+    <color name="entropic_cyan">@color/datum_signal</color>
+    <color name="entropic_cyan_dim">@color/datum_signal_wash</color>
+    <color name="entropic_amber">@color/datum_caution</color>
+    <color name="entropic_amber_dim">#24D4A14A</color>
+
+    <color name="entropic_emerald">@color/datum_proven</color>
+    <color name="entropic_crimson">@color/datum_stop</color>
+    <color name="entropic_text_primary">@color/datum_ink</color>
+    <color name="entropic_text_secondary">@color/datum_ink_secondary</color>
+    <color name="entropic_text_muted">@color/datum_ink_muted</color>
+    <color name="entropic_shell_bg">@color/datum_well</color>
 </resources>
