@@ -6,7 +6,6 @@ import android.graphics.Color
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.LayerDrawable
 import android.view.Gravity
-import android.view.View
 import android.view.ViewGroup
 import android.widget.ImageView
 import android.widget.LinearLayout
@@ -18,9 +17,9 @@ import com.entropic.linux.R
  * in BOTH portrait and landscape.
  *
  * Guarantees:
- * - Identical slot order, labels, and ic_nav_* icons on every screen.
+ * - Identical labels and ic_nav_* icons on every screen.
  * - Setup is always VISIBLE (never hidden conditionally).
- * - Home is INVISIBLE (not GONE) on LandingActivity so the other 5 slots never shift.
+ * - Home is omitted on LandingActivity so the 5 remaining slots distribute evenly and center across the bar.
  */
 enum class EntropicNavSlot(
     val label: String,
@@ -62,7 +61,7 @@ object EntropicNavBar {
         val tickPx = DatumTokens.dpF(context, DatumTokens.TICK_STROKE_DP).toInt().coerceAtLeast(2)
 
         for (slot in EntropicNavSlot.entries) {
-            val isHiddenHome = isHomeScreen && slot == EntropicNavSlot.HOME
+            if (isHomeScreen && slot == EntropicNavSlot.HOME) continue
             val isActive = !isHomeScreen && slot == activeSlot
             val tint = if (isActive) DatumTokens.SIGNAL else DatumTokens.INK_SECONDARY
 
@@ -70,27 +69,19 @@ object EntropicNavBar {
                 orientation = LinearLayout.VERTICAL
                 gravity = Gravity.CENTER
                 layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f)
-
-                if (isHiddenHome) {
-                    // Occupies exact same 1/6 slot width as Home on Console so nothing shifts
-                    visibility = View.INVISIBLE
-                    isClickable = false
-                    isFocusable = false
-                } else {
-                    isClickable = true
-                    isFocusable = true
-                    if (isActive) {
-                        val wash = GradientDrawable().apply { setColor(DatumTokens.SIGNAL_WASH) }
-                        val tick = GradientDrawable().apply { setColor(DatumTokens.SIGNAL) }
-                        background = LayerDrawable(arrayOf(wash, tick)).apply {
-                            setLayerGravity(1, Gravity.TOP or Gravity.FILL_HORIZONTAL)
-                            setLayerHeight(1, tickPx)
-                        }
-                    } else {
-                        setBackgroundColor(Color.TRANSPARENT)
+                isClickable = true
+                isFocusable = true
+                if (isActive) {
+                    val wash = GradientDrawable().apply { setColor(DatumTokens.SIGNAL_WASH) }
+                    val tick = GradientDrawable().apply { setColor(DatumTokens.SIGNAL) }
+                    background = LayerDrawable(arrayOf(wash, tick)).apply {
+                        setLayerGravity(1, Gravity.TOP or Gravity.FILL_HORIZONTAL)
+                        setLayerHeight(1, tickPx)
                     }
-                    setOnClickListener { onSelect(slot) }
+                } else {
+                    setBackgroundColor(Color.TRANSPARENT)
                 }
+                setOnClickListener { onSelect(slot) }
             }
 
             val icon = ImageView(context).apply {
