@@ -1031,7 +1031,7 @@ class ConsoleActivity : AppCompatActivity() {
             val bg = android.graphics.drawable.GradientDrawable().apply {
                 setColor(android.graphics.Color.parseColor(if (active) "#191B1E" else "#191B1E"))
                 setStroke(dp(1), android.graphics.Color.parseColor(if (active) "#E05A2B" else "#2A2D32"))
-                cornerRadius = dpF(2f)
+                cornerRadius = dp(2).toFloat()
             }
             background = bg
             setPadding(dp(10), dp(5), dp(10), dp(5))
