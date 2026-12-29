@@ -538,17 +538,53 @@ class ConsoleActivity : AppCompatActivity() {
         }
     }
 
+    private fun renderSharedBottomNav() {
+        val activeSlot = when (activeTab) {
+            NavTab.PERMISSIONS -> com.entropic.linux.ui.datum.EntropicNavSlot.SETUP
+            NavTab.DISTROS -> com.entropic.linux.ui.datum.EntropicNavSlot.SYSTEMS
+            NavTab.SHELL -> com.entropic.linux.ui.datum.EntropicNavSlot.TERMINAL
+            NavTab.HARDWARE -> com.entropic.linux.ui.datum.EntropicNavSlot.CHECK
+            NavTab.SETTINGS -> com.entropic.linux.ui.datum.EntropicNavSlot.SETTINGS
+        }
+        navBottomBar.setPadding(0, 0, 0, 0)
+        val lp = navBottomBar.layoutParams
+        val targetH = dp(com.entropic.linux.ui.datum.EntropicNavBar.BAR_HEIGHT_DP)
+        if (lp != null && lp.height != targetH) {
+            lp.height = targetH
+            navBottomBar.layoutParams = lp
+        }
+        navBottomBar.removeAllViews()
+        navBottomBar.addView(
+            com.entropic.linux.ui.datum.EntropicNavBar.build(
+                context = this,
+                activeSlot = activeSlot,
+                isHomeScreen = false
+            ) { slot ->
+                when (slot) {
+                    com.entropic.linux.ui.datum.EntropicNavSlot.HOME -> finish()
+                    com.entropic.linux.ui.datum.EntropicNavSlot.SETUP -> switchTab(NavTab.PERMISSIONS)
+                    com.entropic.linux.ui.datum.EntropicNavSlot.SYSTEMS -> switchTab(NavTab.DISTROS)
+                    com.entropic.linux.ui.datum.EntropicNavSlot.TERMINAL -> switchTab(NavTab.SHELL)
+                    com.entropic.linux.ui.datum.EntropicNavSlot.CHECK -> switchTab(NavTab.HARDWARE)
+                    com.entropic.linux.ui.datum.EntropicNavSlot.SETTINGS -> switchTab(NavTab.SETTINGS)
+                }
+            }
+        )
+    }
+
     private fun applyOrientationChrome() {
         val desktopMode = isLandscape()
-        topTelemetryBar.minimumHeight = if (desktopMode) dp(42) else dp(48)
-        navIconRail.visibility = if (desktopMode) View.VISIBLE else View.GONE
-        navRailDivider.visibility = if (desktopMode) View.VISIBLE else View.GONE
-        navBottomBar.visibility = if (desktopMode) View.GONE else View.VISIBLE
-        navBottomDivider.visibility = if (desktopMode) View.GONE else View.VISIBLE
+        topTelemetryBar.minimumHeight = if (desktopMode) dp(40) else dp(40)
+        // Enforce identical 6-slot icon+text bottom strip across BOTH portrait and landscape
+        navIconRail.visibility = View.GONE
+        navRailDivider.visibility = View.GONE
+        navBottomBar.visibility = View.VISIBLE
+        navBottomDivider.visibility = View.GONE
+        renderSharedBottomNav()
 
         // Desktop Casting breathing room: center content inside a calm workstation measure (<=1080dp) on wide displays
         val screenDp = resources.configuration.screenWidthDp
-        val contentAvailDp = if (desktopMode) (screenDp - 184).coerceAtLeast(360) else screenDp
+        val contentAvailDp = screenDp
         val maxMeasureDp = 1080
         val extraSideDp = ((contentAvailDp - maxMeasureDp) / 2).coerceAtLeast(0)
         val padH = dp((if (desktopMode) 28 else 14) + extraSideDp)
@@ -715,6 +751,7 @@ class ConsoleActivity : AppCompatActivity() {
             iconAndLabel.second.setTextColor(if (selected) cyan else muted)
             iconAndLabel.second.setTypeface(null, if (selected) Typeface.BOLD else Typeface.NORMAL)
         }
+        renderSharedBottomNav()
     }
 
     private fun setupShellControls() {
@@ -872,10 +909,9 @@ class ConsoleActivity : AppCompatActivity() {
             else -> "${readiness.missingRequiredCount}M"
         }
         tvGateMini.setTextColor(gateColor)
-        val showPermTab = !readiness.allRequiredGranted || activeTab == NavTab.PERMISSIONS
-        btnRailPermissions.visibility = if (showPermTab) View.VISIBLE else View.GONE
-        btnDrawerPermissions.visibility = if (showPermTab) View.VISIBLE else View.GONE
-        btnBottomPermissions.visibility = if (showPermTab) View.VISIBLE else View.GONE
+        btnRailPermissions.visibility = View.VISIBLE
+        btnDrawerPermissions.visibility = View.VISIBLE
+        btnBottomPermissions.visibility = View.VISIBLE
 
         val gpuBrief = when {
             caps.kgslRw -> "Adreno GPU"

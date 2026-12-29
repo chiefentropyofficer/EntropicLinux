@@ -267,35 +267,12 @@ class LandingActivity : AppCompatActivity() {
         }
 
         // Band 1: Fixed-height flush edge-to-edge DATUM Top Spine (40dp)
-        // Reserves exact 40dp Home slot (INVISIBLE on Home) so Systems aligns identically across Home & Console
         val header = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setBackgroundColor(Color.parseColor("#111214"))
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(40))
         }
-        header.addView(View(this).apply {
-            visibility = View.INVISIBLE
-            layoutParams = LinearLayout.LayoutParams(dp(40), ViewGroup.LayoutParams.MATCH_PARENT)
-        })
-        header.addView(View(this).apply {
-            visibility = View.INVISIBLE
-            setBackgroundColor(Color.parseColor("#2A2D32"))
-        }, LinearLayout.LayoutParams(dp(1).coerceAtLeast(1), ViewGroup.LayoutParams.MATCH_PARENT))
-        header.addView(TextView(this).apply {
-                text = "Systems"
-                textSize = 13f
-                typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-                gravity = Gravity.CENTER_VERTICAL
-                isClickable = true
-                isFocusable = true
-                setPadding(dp(16), 0, dp(16), 0)
-                setTextColor(Color.parseColor("#ECEAE4"))
-                setOnClickListener { openConsole("DISTROS") }
-        }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.MATCH_PARENT))
-        header.addView(View(this).apply {
-                setBackgroundColor(Color.parseColor("#2A2D32"))
-        }, LinearLayout.LayoutParams(dp(1).coerceAtLeast(1), ViewGroup.LayoutParams.MATCH_PARENT))
         headerQuickHost = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -392,19 +369,14 @@ class LandingActivity : AppCompatActivity() {
         }
         rootLayout.addView(stageWrapper, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
 
-        // Band 3: Flush full-width edge strip (44dp) sealed under continuous 1dp top hairline
-        rootLayout.addView(View(this).apply {
-                setBackgroundColor(Color.parseColor("#2A2D32"))
-                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(1).coerceAtLeast(1))
-        })
+        // Band 3: Shared 6-slot icon+text EntropicNavBar (identical across Home/Console, portrait/landscape)
         utilityBarHost = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setBackgroundColor(Color.parseColor("#111214"))
-            setPadding(dp(8), 0, dp(8), 0)
+            setBackgroundColor(Color.parseColor("#191B1E"))
             addView(buildFlatUtilityBar())
         }
-        rootLayout.addView(utilityBarHost, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(44)))
+        rootLayout.addView(utilityBarHost, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(56)))
 
         ViewCompat.setOnApplyWindowInsetsListener(rootLayout) { v, insets ->
             val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout())
@@ -932,40 +904,20 @@ class LandingActivity : AppCompatActivity() {
     }
 
     private fun buildFlatUtilityBar(): LinearLayout {
-        val bar = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.MATCH_PARENT
-            )
-        }
-        val tabs = listOf(
-            "Setup" to "PERMISSIONS",
-            "Systems" to "DISTROS",
-            "Terminal" to "SHELL",
-            "Health" to "HARDWARE",
-            "Settings" to "SETTINGS"
-        )
-        tabs.forEachIndexed { idx, (title, target) ->
-            if (idx > 0) {
-                bar.addView(View(this).apply {
-                    setBackgroundColor(Color.parseColor("#2A2D32"))
-                }, LinearLayout.LayoutParams(dp(1).coerceAtLeast(1), ViewGroup.LayoutParams.MATCH_PARENT))
+        return com.entropic.linux.ui.datum.EntropicNavBar.build(
+            context = this,
+            activeSlot = com.entropic.linux.ui.datum.EntropicNavSlot.HOME,
+            isHomeScreen = true
+        ) { slot ->
+            when (slot) {
+                com.entropic.linux.ui.datum.EntropicNavSlot.HOME -> Unit
+                com.entropic.linux.ui.datum.EntropicNavSlot.SETUP -> openConsole("PERMISSIONS")
+                com.entropic.linux.ui.datum.EntropicNavSlot.SYSTEMS -> openConsole("DISTROS")
+                com.entropic.linux.ui.datum.EntropicNavSlot.TERMINAL -> openConsole("SHELL")
+                com.entropic.linux.ui.datum.EntropicNavSlot.CHECK -> openConsole("HARDWARE")
+                com.entropic.linux.ui.datum.EntropicNavSlot.SETTINGS -> openConsole("SETTINGS")
             }
-            bar.addView(TextView(this).apply {
-                text = title
-                textSize = 12.5f
-                typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-                setTextColor(Color.parseColor("#ECEAE4"))
-                gravity = Gravity.CENTER
-                isClickable = true
-                isFocusable = true
-                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f)
-                setOnClickListener { openConsole(target) }
-            })
         }
-        return bar
     }
 
     private fun handleDistroTileTap(def: DistroDefinition) {
