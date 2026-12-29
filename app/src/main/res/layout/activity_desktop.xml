@@ -14,10 +14,10 @@
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
         android:layout_gravity="center"
-        android:background="@color/entropic_surface"
+        android:background="@color/datum_hud_ground"
         android:gravity="center"
         android:orientation="vertical"
-        android:padding="24dp"
+        android:padding="20dp"
         android:visibility="gone">
 
         <TextView
@@ -26,146 +26,165 @@
             android:layout_height="wrap_content"
             android:fontFamily="monospace"
             android:text="Session active (headless fallback)"
-            android:textColor="@color/entropic_cyan"
-            android:textSize="14sp"
-            android:textStyle="bold" />
+            android:textColor="@color/datum_ink"
+            android:textSize="13sp" />
 
         <TextView
             android:id="@+id/tvFallbackDetail"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
-            android:layout_marginTop="8dp"
+            android:layout_marginTop="6dp"
             android:fontFamily="monospace"
-            android:textColor="@color/entropic_text_secondary"
-            android:textSize="12sp" />
+            android:textColor="@color/datum_ink_secondary"
+            android:textSize="11.5sp" />
     </LinearLayout>
 
     <FrameLayout
         android:id="@+id/hudTriggerZone"
         android:layout_width="64dp"
-        android:layout_height="28dp"
+        android:layout_height="24dp"
         android:layout_gravity="top|end"
-        android:layout_marginEnd="14dp"
+        android:layout_marginEnd="12dp"
         android:clickable="true"
         android:focusable="false">
 
         <View
-            android:layout_width="36dp"
-            android:layout_height="4dp"
+            android:layout_width="32dp"
+            android:layout_height="2dp"
             android:layout_gravity="top|center_horizontal"
-            android:layout_marginTop="5dp"
-            android:background="#474C54" />
+            android:layout_marginTop="4dp"
+            android:background="@color/datum_rule_active" />
     </FrameLayout>
 
+    <!-- Flush edge-welded 32dp dark-locked DATUM HUD strip (0dp corners, 0dp outer margin) -->
     <LinearLayout
         android:id="@+id/desktopHudBar"
-        android:layout_width="wrap_content"
+        android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:layout_gravity="top|center_horizontal"
-        android:layout_marginTop="8dp"
-        android:layout_marginHorizontal="8dp"
-        android:background="@color/entropic_bg"
+        android:layout_gravity="top"
+        android:background="@color/datum_hud_ground"
         android:orientation="vertical"
-        android:padding="6dp"
         android:visibility="gone">
 
         <HorizontalScrollView
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
+            android:layout_width="match_parent"
+            android:layout_height="32dp"
             android:scrollbars="none">
 
             <LinearLayout
                 android:id="@+id/desktopHudPrimaryRow"
                 android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
+                android:layout_height="match_parent"
                 android:gravity="center_vertical"
-                android:orientation="horizontal" />
+                android:orientation="horizontal"
+                android:paddingHorizontal="6dp" />
         </HorizontalScrollView>
+
+        <View
+            android:layout_width="match_parent"
+            android:layout_height="1dp"
+            android:background="@color/datum_rule" />
 
         <HorizontalScrollView
             android:id="@+id/desktopHudSecondaryScroll"
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="6dp"
+            android:layout_width="match_parent"
+            android:layout_height="32dp"
             android:scrollbars="none"
             android:visibility="gone">
 
             <LinearLayout
                 android:id="@+id/desktopHudSecondaryRow"
                 android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
+                android:layout_height="match_parent"
                 android:gravity="center_vertical"
-                android:orientation="horizontal">
+                android:orientation="horizontal"
+                android:paddingHorizontal="8dp">
 
                 <TextView
                     android:id="@+id/tvHudDistro"
                     android:layout_width="wrap_content"
-                    android:layout_height="wrap_content"
-                    android:layout_marginEnd="10dp"
+                    android:layout_height="match_parent"
+                    android:gravity="center_vertical"
+                    android:paddingHorizontal="8dp"
                     android:fontFamily="monospace"
                     android:text="Devuan 6"
-                    android:textColor="@color/entropic_cyan"
-                    android:textSize="11.5sp"
-                    android:textStyle="bold" />
+                    android:textColor="@color/datum_ink"
+                    android:textSize="11.5sp" />
+
+                <View
+                    android:layout_width="1dp"
+                    android:layout_height="match_parent"
+                    android:background="@color/datum_rule" />
 
                 <Button
                     android:id="@+id/btnHudDpiCycle"
                     android:layout_width="wrap_content"
-                    android:layout_height="32dp"
-                    android:layout_marginEnd="6dp"
-                    android:background="@color/entropic_surface"
+                    android:layout_height="match_parent"
+                    android:background="@android:color/transparent"
                     android:minWidth="0dp"
                     android:paddingHorizontal="10dp"
                     android:text="DPI: 120"
                     android:textAllCaps="false"
-                    android:textColor="@color/entropic_text_primary"
-                    android:textSize="11sp" />
-
-                <Button
-                    android:id="@+id/btnHudSafeReboot"
-                    android:layout_width="wrap_content"
-                    android:layout_height="32dp"
-                    android:layout_marginEnd="6dp"
-                    android:background="@color/entropic_surface"
-                    android:minWidth="0dp"
-                    android:paddingHorizontal="10dp"
-                    android:text="Safe 2D"
-                    android:textAllCaps="false"
-                    android:textColor="@color/entropic_amber"
-                    android:textSize="11sp" />
-
-                <Button
-                    android:id="@+id/btnHudConsole"
-                    android:layout_width="wrap_content"
-                    android:layout_height="32dp"
-                    android:layout_marginEnd="10dp"
-                    android:background="@color/entropic_surface"
-                    android:minWidth="0dp"
-                    android:paddingHorizontal="10dp"
-                    android:text="Console"
-                    android:textAllCaps="false"
-                    android:textColor="@color/entropic_text_primary"
+                    android:textColor="@color/datum_ink_secondary"
                     android:textSize="11sp" />
 
                 <View
                     android:layout_width="1dp"
-                    android:layout_height="20dp"
-                    android:layout_marginEnd="10dp"
-                    android:background="@color/entropic_border" />
+                    android:layout_height="match_parent"
+                    android:background="@color/datum_rule" />
+
+                <Button
+                    android:id="@+id/btnHudSafeReboot"
+                    android:layout_width="wrap_content"
+                    android:layout_height="match_parent"
+                    android:background="@android:color/transparent"
+                    android:minWidth="0dp"
+                    android:paddingHorizontal="10dp"
+                    android:text="Safe 2D"
+                    android:textAllCaps="false"
+                    android:textColor="@color/datum_ink_secondary"
+                    android:textSize="11sp" />
+
+                <View
+                    android:layout_width="1dp"
+                    android:layout_height="match_parent"
+                    android:background="@color/datum_rule" />
+
+                <Button
+                    android:id="@+id/btnHudConsole"
+                    android:layout_width="wrap_content"
+                    android:layout_height="match_parent"
+                    android:background="@android:color/transparent"
+                    android:minWidth="0dp"
+                    android:paddingHorizontal="10dp"
+                    android:text="Console"
+                    android:textAllCaps="false"
+                    android:textColor="@color/datum_ink_secondary"
+                    android:textSize="11sp" />
+
+                <View
+                    android:layout_width="1dp"
+                    android:layout_height="match_parent"
+                    android:background="@color/datum_rule" />
 
                 <Button
                     android:id="@+id/btnHudShutdown"
                     android:layout_width="wrap_content"
-                    android:layout_height="32dp"
-                    android:background="#1E1414"
+                    android:layout_height="match_parent"
+                    android:background="@android:color/transparent"
                     android:minWidth="0dp"
-                    android:paddingHorizontal="10dp"
+                    android:paddingHorizontal="12dp"
                     android:text="Shutdown"
                     android:textAllCaps="false"
-                    android:textColor="@color/entropic_crimson"
+                    android:textColor="@color/datum_stop"
                     android:textSize="11sp" />
             </LinearLayout>
         </HorizontalScrollView>
+
+        <View
+            android:layout_width="match_parent"
+            android:layout_height="1dp"
+            android:background="@color/datum_rule" />
     </LinearLayout>
 
 </FrameLayout>

@@ -1,30 +1,41 @@
 <?xml version="1.0" encoding="utf-8"?>
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
-    xmlns:aapt="http://schemas.android.com/aapt"
     android:width="108dp"
     android:height="108dp"
     android:viewportWidth="108"
     android:viewportHeight="108">
+    <!-- Signal vermilion active tick on spine seam (offset right of EntropicUI's tick) -->
+    <path
+        android:fillColor="#E05A2B"
+        android:pathData="M46,31.5h18v3h-18z" />
+    <!-- 2:1 Rule-of-Thirds workspace plates (exact match to EntropicUI lattice) -->
+    <path
+        android:fillColor="#191B1E"
+        android:strokeColor="#474C54"
+        android:strokeWidth="1.5"
+        android:pathData="M24,41h38v43h-38z" />
+    <path
+        android:fillColor="#191B1E"
+        android:strokeColor="#2A2D32"
+        android:strokeWidth="1.5"
+        android:pathData="M67,41h17v19h-17z" />
+    <path
+        android:fillColor="#111214"
+        android:strokeColor="#2A2D32"
+        android:strokeWidth="1.5"
+        android:pathData="M67,65h17v19h-17z" />
+    <!-- Crisp sharp-cornered Linux prompt mark (>_) etched inside the 2/3 focal plate -->
     <path
         android:fillColor="#00000000"
-        android:pathData="M18,74 C42,74 44,34 90,34"
-        android:strokeLineCap="round"
-        android:strokeWidth="6.0">
-        <aapt:attr name="android:strokeColor">
-            <gradient
-                android:endX="90"
-                android:endY="34"
-                android:startX="18"
-                android:startY="74"
-                android:type="linear">
-                <item android:color="#00E5FF" android:offset="0.0" />
-                <item android:color="#7EE8A6" android:offset="0.5" />
-                <item android:color="#FF9E00" android:offset="1.0" />
-            </gradient>
-        </aapt:attr>
-    </path>
-    <path android:fillColor="#00000000" android:pathData="M27,31 L37,38 L27,45" android:strokeColor="#F1F5F9" android:strokeLineCap="round" android:strokeLineJoin="round" android:strokeWidth="3.2" />
-    <path android:fillColor="#00000000" android:pathData="M41,45 L51,45" android:strokeColor="#00E5FF" android:strokeLineCap="round" android:strokeWidth="3.2" />
-    <path android:fillColor="#161E28" android:pathData="M68,68 m-8,0 a8,8 0 1,0 16,0 a8,8 0 1,0 -16,0" android:strokeColor="#FF9E00" android:strokeWidth="2.4" />
-    <path android:fillColor="#FF9E00" android:pathData="M68,68 m-3,0 a3,3 0 1,0 6,0 a3,3 0 1,0 -6,0" />
+        android:strokeColor="#ECEAE4"
+        android:strokeWidth="2.8"
+        android:strokeLineCap="square"
+        android:strokeLineJoin="miter"
+        android:pathData="M32,56 L42,62.5 L32,69" />
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#ECEAE4"
+        android:strokeWidth="2.8"
+        android:strokeLineCap="square"
+        android:pathData="M45,69 L54,69" />
 </vector>

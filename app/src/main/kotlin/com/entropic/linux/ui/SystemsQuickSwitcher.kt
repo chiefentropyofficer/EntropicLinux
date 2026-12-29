@@ -153,57 +153,49 @@ object SystemsQuickSwitcher {
                 val isCurrent = def.id == currentDistroId
                 val displayName = cfg.customLabel.ifBlank { def.displayName }
 
-                val rowIdle = GradientDrawable().apply {
-                    setColor(Color.parseColor(if (isCurrent) "#22252A" else "#191B1E"))
-                    cornerRadius = dpF(2f)
-                    setStroke(
-                        dp(1),
-                        Color.parseColor(
-                            when {
-                                isRunning -> "#7DA678"
-                                isPaused -> "#D4A14A"
-                                isCurrent -> "#E05A2B"
-                                else -> "#22252A"
-                            }
-                        )
+                val statusTick = when {
+                    isRunning -> com.entropic.linux.ui.datum.DatumTokens.PROVEN
+                    isPaused -> com.entropic.linux.ui.datum.DatumTokens.CAUTION
+                    isCurrent -> com.entropic.linux.ui.datum.DatumTokens.SIGNAL
+                    else -> Color.TRANSPARENT
+                }
+                val rowIdle = if (statusTick != Color.TRANSPARENT) {
+                    com.entropic.linux.ui.datum.DatumDrawables.selectionRow(
+                        context = activity,
+                        bgColor = com.entropic.linux.ui.datum.DatumTokens.PLATE,
+                        signalWash = if (isCurrent) com.entropic.linux.ui.datum.DatumTokens.SIGNAL_WASH else Color.TRANSPARENT,
+                        signalColor = statusTick,
+                        bottomRuleColor = com.entropic.linux.ui.datum.DatumTokens.RULE
+                    )
+                } else {
+                    com.entropic.linux.ui.datum.DatumDrawables.hairlineBorder(
+                        context = activity,
+                        bgColor = Color.TRANSPARENT,
+                        bottom = true,
+                        ruleColor = com.entropic.linux.ui.datum.DatumTokens.RULE
                     )
                 }
-                val rowHover = GradientDrawable().apply {
-                    setColor(Color.parseColor("#22252A"))
-                    cornerRadius = dpF(2f)
-                    setStroke(dp(1), Color.parseColor("#E05A2B"))
-                }
+                val rowHover = com.entropic.linux.ui.datum.DatumDrawables.selectionRow(
+                    context = activity,
+                    bgColor = com.entropic.linux.ui.datum.DatumTokens.PLATE_HOVER,
+                    signalWash = com.entropic.linux.ui.datum.DatumTokens.SIGNAL_WASH,
+                    signalColor = if (statusTick != Color.TRANSPARENT) statusTick else com.entropic.linux.ui.datum.DatumTokens.SIGNAL,
+                    bottomRuleColor = com.entropic.linux.ui.datum.DatumTokens.RULE
+                )
 
                 val row = LinearLayout(activity).apply {
                     orientation = LinearLayout.HORIZONTAL
                     gravity = Gravity.CENTER_VERTICAL
-                    setPadding(dp(10), dp(9), dp(8), dp(9))
+                    setPadding(dp(12), dp(10), dp(10), dp(10))
                     layoutParams = LinearLayout.LayoutParams(
                         ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
-                    ).apply { topMargin = dp(7) }
+                    )
                     setOnClickListener {
                         dismiss()
                         onLaunch(def.id, false)
                     }
                 }
                 EntropicUiCompanion.attachDesktopHover(row, rowIdle, rowHover)
-
-                // Status dot
-                row.addView(View(activity).apply {
-                    background = GradientDrawable().apply {
-                        shape = GradientDrawable.OVAL
-                        setColor(
-                            Color.parseColor(
-                                when {
-                                    isRunning -> "#7DA678"
-                                    isPaused -> "#D4A14A"
-                                    else -> "#474C54"
-                                }
-                            )
-                        )
-                    }
-                    layoutParams = LinearLayout.LayoutParams(dp(8), dp(8)).apply { marginEnd = dp(9) }
-                })
 
                 // Info column
                 val infoCol = LinearLayout(activity).apply {

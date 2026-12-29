@@ -401,6 +401,7 @@ object AdapterBuilderDialog {
             }
         }
         dlg.setOnDismissListener { buildJob?.cancel() }
+        com.entropic.linux.ui.datum.DatumAnchors.anchorDialogBelowSpine(dlg, activity, widthMode = 2)
         dlg.show()
     }
 
@@ -705,6 +706,7 @@ object AdapterBuilderDialog {
                 )
             }
         }
+        com.entropic.linux.ui.datum.DatumAnchors.anchorDialogBelowSpine(dlg, activity, widthMode = 2)
         dlg.show()
     }
 

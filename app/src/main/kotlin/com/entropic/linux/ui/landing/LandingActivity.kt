@@ -266,42 +266,53 @@ class LandingActivity : AppCompatActivity() {
             setBackgroundColor(Color.parseColor("#111214"))
         }
 
-        // Slim Desktop OS Top Status Bar (feels like a workstation hypervisor, never a mobile header)
+        // Band 1: Fixed-height flush edge-to-edge DATUM Top Spine (40dp)
         val header = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setBackgroundColor(Color.parseColor("#111214"))
-            setPadding(dp(20), dp(10), dp(20), dp(10))
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(40))
         }
         header.addView(TextView(this).apply {
                 text = "Systems"
                 textSize = 13f
-                typeface = Typeface.MONOSPACE
-                setTypeface(Typeface.MONOSPACE, Typeface.BOLD)
-                letterSpacing = 0f
+                typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(16), 0, dp(16), 0)
                 setTextColor(Color.parseColor("#ECEAE4"))
-        })
+        }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        header.addView(View(this).apply {
+                setBackgroundColor(Color.parseColor("#2A2D32"))
+        }, LinearLayout.LayoutParams(dp(1).coerceAtLeast(1), ViewGroup.LayoutParams.MATCH_PARENT))
         headerQuickHost = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(12), 0, dp(12), 0)
             layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply { marginStart = dp(12) }
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.MATCH_PARENT
+            )
         }
         header.addView(headerQuickHost)
         header.addView(View(this).apply {
                 layoutParams = LinearLayout.LayoutParams(0, 1, 1f)
         })
+        header.addView(View(this).apply {
+                setBackgroundColor(Color.parseColor("#2A2D32"))
+        }, LinearLayout.LayoutParams(dp(1).coerceAtLeast(1), ViewGroup.LayoutParams.MATCH_PARENT))
         tvTelemetry = TextView(this).apply {
-            textSize = 11.5f
+            textSize = 11f
             typeface = Typeface.MONOSPACE
-            setTextColor(Color.parseColor("#E05A2B"))
+            fontFeatureSettings = "tnum"
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(14), 0, dp(14), 0)
+            // Neutral ink_secondary when idle (never vermilion signal inflation)
+            setTextColor(Color.parseColor("#9E9C94"))
             setOnClickListener {
                 if (isPhantomCapUnlocked()) {
                     Toast.makeText(this@LandingActivity, "Child process restrictions disabled (96-process cap active)", Toast.LENGTH_SHORT).show()
                 } else {
                     AlertDialog.Builder(this@LandingActivity)
-                    .setTitle("Unlock 3+ Concurrent Linux Distros")
+                    .setTitle("Unlock 3+ concurrent Linux distros")
                     .setMessage(
                         "Android limits background child processes to 32 by default (Entropic safe cap: 24).\n\n" +
                         "Enable 'Disable child process restrictions' in Developer Options to automatically unlock 96 concurrent child processes."
@@ -318,47 +329,70 @@ class LandingActivity : AppCompatActivity() {
                 }
             }
         }
-        header.addView(tvTelemetry)
+        header.addView(tvTelemetry, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.MATCH_PARENT
+        ))
         rootLayout.addView(header)
         rootLayout.addView(View(this).apply {
                 setBackgroundColor(Color.parseColor("#2A2D32"))
-                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(1))
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(1).coerceAtLeast(1))
         })
 
+        // Band 2: Compartmentalized 2:1 Rule-of-Thirds Stage (left 2/3 distros : right 1/3 active session inspector)
         sessionBarHost = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER_HORIZONTAL
+            gravity = Gravity.TOP
+            setBackgroundColor(Color.parseColor("#191B1E"))
         }
 
         bodyHost = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER_HORIZONTAL
+            gravity = Gravity.TOP
         }
-        val stageWrapper = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER_HORIZONTAL
-            addView(sessionBarHost, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
-            addView(bodyHost, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
-        }
-        val scroll = ScrollView(this).apply {
-            isFillViewport = true
-            addView(stageWrapper)
-        }
-        rootLayout.addView(scroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
 
-        // Floating Desktop Taskbar Dock centered at bottom (breathing room on casting/external monitors)
+        val isWideStage = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE ||
+            resources.configuration.screenWidthDp >= 600
+
+        val bodyScroll = ScrollView(this).apply {
+            isFillViewport = true
+            addView(bodyHost)
+        }
+        val sessionScroll = ScrollView(this).apply {
+            isFillViewport = true
+            addView(sessionBarHost)
+        }
+
+        val stageWrapper = LinearLayout(this).apply {
+            orientation = if (isWideStage) LinearLayout.HORIZONTAL else LinearLayout.VERTICAL
+            if (isWideStage) {
+                addView(bodyScroll, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 2f))
+                addView(View(this@LandingActivity).apply {
+                    setBackgroundColor(Color.parseColor("#2A2D32"))
+                }, LinearLayout.LayoutParams(dp(1).coerceAtLeast(1), ViewGroup.LayoutParams.MATCH_PARENT))
+                addView(sessionScroll, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f))
+            } else {
+                addView(sessionScroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+                addView(View(this@LandingActivity).apply {
+                    setBackgroundColor(Color.parseColor("#2A2D32"))
+                }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(1).coerceAtLeast(1)))
+                addView(bodyScroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+            }
+        }
+        rootLayout.addView(stageWrapper, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+
+        // Band 3: Flush full-width edge strip (44dp) sealed under continuous 1dp top hairline
         rootLayout.addView(View(this).apply {
-                setBackgroundColor(Color.parseColor("#22252A"))
-                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(1))
+                setBackgroundColor(Color.parseColor("#2A2D32"))
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(1).coerceAtLeast(1))
         })
         utilityBarHost = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER
+            gravity = Gravity.CENTER_VERTICAL
             setBackgroundColor(Color.parseColor("#111214"))
-            setPadding(dp(16), dp(8), dp(16), dp(8))
+            setPadding(dp(8), 0, dp(8), 0)
             addView(buildFlatUtilityBar())
         }
-        rootLayout.addView(utilityBarHost, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        rootLayout.addView(utilityBarHost, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(44)))
 
         ViewCompat.setOnApplyWindowInsetsListener(rootLayout) { v, insets ->
             val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout())
@@ -371,11 +405,9 @@ class LandingActivity : AppCompatActivity() {
     private fun applyDesktopStagePadding() {
         val screenDp = resources.configuration.screenWidthDp
         val desktopWide = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE || screenDp >= 600
-        val maxMeasureDp = 1080
-        val extraSideDp = ((screenDp - maxMeasureDp) / 2).coerceAtLeast(0)
-        val padH = dp((if (desktopWide) 32 else 18) + extraSideDp)
-        sessionBarHost.setPadding(padH, dp(if (desktopWide) 18 else 12), padH, dp(4))
-        bodyHost.setPadding(padH, dp(if (desktopWide) 12 else 8), padH, dp(28))
+        val padH = dp(if (desktopWide) 20 else 14)
+        sessionBarHost.setPadding(dp(16), dp(14), dp(16), dp(20))
+        bodyHost.setPadding(padH, dp(14), padH, dp(24))
         utilityBarHost.removeAllViews()
         utilityBarHost.addView(buildFlatUtilityBar())
     }
