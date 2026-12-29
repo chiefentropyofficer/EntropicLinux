@@ -1559,11 +1559,11 @@ class DesktopActivity : AppCompatActivity() {
         displayBridge.setVramBudgetMb(vramMb)
     }
 
-    private fun flatHudDrawable(fillHex: String, strokeHex: String = "#2A2D32", radiusDp: Int = 6): GradientDrawable {
+    private fun flatHudDrawable(fillHex: String, strokeHex: String = "#2A2D32", radiusDp: Int = 2): GradientDrawable {
         val d = resources.displayMetrics.density
         return GradientDrawable().apply {
             shape = GradientDrawable.RECTANGLE
-            cornerRadius = radiusDp * d
+            cornerRadius = radiusDp.coerceIn(0, 2) * d
             setColor(Color.parseColor(fillHex))
             setStroke((1 * d).toInt().coerceAtLeast(1), Color.parseColor(strokeHex))
         }

@@ -564,7 +564,7 @@ class LandingActivity : AppCompatActivity() {
             })
         }
         if (!isPaused) {
-            card.addView(miniBtn("Suspend", "#22252A", "#D4A14A") {
+            card.addView(miniBtn("Suspend", "#191B1E", "#D4A14A") {
                     startService(Intent(this, EntropicSessionService::class.java).apply {
                             action = EntropicContracts.ACTION_SUSPEND_NODE
                             putExtra(EntropicContracts.EXTRA_DISTRO_ID, primary.distroId)
@@ -576,7 +576,7 @@ class LandingActivity : AppCompatActivity() {
                     }
             })
         }
-        card.addView(miniBtn(if (liveHydrants.size > 1) "Stop All" else "Stop", "#1E1414", "#C94A4A") {
+        card.addView(miniBtn(if (liveHydrants.size > 1) "Stop All" else "Stop", "#0A0B0C", "#C94A4A") {
                 startService(Intent(this, EntropicSessionService::class.java).apply {
                         if (liveHydrants.size > 1) {
                             action = EntropicContracts.ACTION_SHUTDOWN_ALL
@@ -620,7 +620,8 @@ class LandingActivity : AppCompatActivity() {
         listOf("#E05A2B", "#D4A14A", "#7DA678").forEachIndexed { idx, hex ->
             legend.addView(View(this).apply {
                     background = GradientDrawable().apply {
-                        shape = GradientDrawable.OVAL
+                        shape = GradientDrawable.RECTANGLE
+                        cornerRadius = dp(1).toFloat()
                         setColor(Color.parseColor(hex))
                     }
                     layoutParams = LinearLayout.LayoutParams(dp(7), dp(7)).apply {
@@ -828,21 +829,22 @@ class LandingActivity : AppCompatActivity() {
                 maxLines = 1
         })
         val savedAdapter = ConduitAdapterStore.loadPrimary(this, def.id)
-        val guiLabel = cfg.guiTier.wireValue.uppercase()
+        val guiLabel = cfg.guiTier.wireValue.replaceFirstChar { it.uppercase() }
         val metaText = when {
-            isUninstalling -> "UNINSTALLING…"
+            isUninstalling -> "Uninstalling…"
             hydrant != null && hydrant.pidCount > 0 ->
-            "${if (isRunning) "Live" else "SUSP"} ${hydrant.display} • ${hydrant.pidCount}p/${hydrant.rssMb}M"
-            isRunning -> "LIVE ${hydrant?.display.orEmpty()} • $guiLabel"
-            isPaused -> "SUSPENDED ${hydrant?.display.orEmpty()}"
+            "${if (isRunning) "Live" else "Paused"} ${hydrant.display} • ${hydrant.pidCount}p/${hydrant.rssMb}M"
+            isRunning -> "Live ${hydrant?.display.orEmpty()} • $guiLabel"
+            isPaused -> "Paused ${hydrant?.display.orEmpty()}"
             savedAdapter != null -> {
                 val gbTag = if (savedAdapter.gloveboxEntries.isNotEmpty() || savedAdapter.gloveboxGlobalMask != 0) " ⛨" else ""
-                "CUBE ${savedAdapter.scorecard.percentage}%$gbTag • $guiLabel • ${cfg.displayWidth}×${cfg.displayHeight}"
+                "Cube ${savedAdapter.scorecard.percentage}%$gbTag • $guiLabel • ${cfg.displayWidth}×${cfg.displayHeight}"
             }
-            else -> "$guiLabel • ${cfg.deFlavor.wireValue.uppercase()} • ${cfg.displayWidth}×${cfg.displayHeight}"
+            else -> "$guiLabel • ${cfg.deFlavor.wireValue} • ${cfg.displayWidth}×${cfg.displayHeight}"
         }
         titleCol.addView(TextView(this).apply {
                 text = metaText
+                fontFeatureSettings = "tnum"
                 textSize = 10f
                 typeface = Typeface.MONOSPACE
                 setTextColor(Color.parseColor(when {
@@ -883,7 +885,7 @@ class LandingActivity : AppCompatActivity() {
                         }
                 })
             }
-            actions.addView(miniBtn("Stop", "#1E1414", "#C94A4A") {
+            actions.addView(miniBtn("Stop", "#0A0B0C", "#C94A4A") {
                     startService(Intent(this, EntropicSessionService::class.java).apply {
                             action = EntropicContracts.ACTION_GRACEFUL_SHUTDOWN
                             putExtra(EntropicContracts.EXTRA_DISTRO_ID, def.id)
@@ -1078,7 +1080,7 @@ class LandingActivity : AppCompatActivity() {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.END
         }
-        row.addView(miniBtn("Advanced Build", "#22252A", "#ECEAE4") {
+        row.addView(miniBtn("Advanced Build", "#191B1E", "#ECEAE4") {
                 openAdapterBuilderInConsole(primary.id, "advanced")
         })
         row.addView(miniBtn("Quick Build", "#E05A2B", "#0A0B0C") {
@@ -1155,7 +1157,7 @@ class LandingActivity : AppCompatActivity() {
 
     private fun cardDrawable(fillHex: String, strokeHex: String, radiusDp: Int) = GradientDrawable().apply {
         shape = GradientDrawable.RECTANGLE
-        cornerRadius = dp(radiusDp).toFloat()
+        cornerRadius = dp(radiusDp.coerceIn(0, 2)).toFloat()
         setColor(Color.parseColor(fillHex))
         setStroke(dp(1), Color.parseColor(strokeHex))
     }

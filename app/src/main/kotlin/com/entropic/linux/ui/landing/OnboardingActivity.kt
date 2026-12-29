@@ -177,7 +177,8 @@ class OnboardingActivity : AppCompatActivity() {
         for (i in 0 until 4) {
             val dot = View(this).apply {
                 background = GradientDrawable().apply {
-                    shape = GradientDrawable.OVAL
+                    shape = GradientDrawable.RECTANGLE
+                    cornerRadius = dp(1).toFloat()
                     setColor(
                         Color.parseColor(
                             when {
@@ -296,7 +297,8 @@ class OnboardingActivity : AppCompatActivity() {
             }
             hdr.addView(View(this).apply {
                 background = GradientDrawable().apply {
-                    shape = GradientDrawable.OVAL
+                    shape = GradientDrawable.RECTANGLE
+                    cornerRadius = dp(1).toFloat()
                     setColor(Color.parseColor(if (item.granted) "#7DA678" else if (item.required) "#D4A14A" else "#E05A2B"))
                 }
                 layoutParams = LinearLayout.LayoutParams(dp(8), dp(8)).apply { marginEnd = dp(8) }
@@ -497,7 +499,7 @@ class OnboardingActivity : AppCompatActivity() {
 
     private fun pillBg(fillHex: String, strokeHex: String, radiusDp: Int) = GradientDrawable().apply {
         shape = GradientDrawable.RECTANGLE
-        cornerRadius = dp(radiusDp).toFloat()
+        cornerRadius = dp(radiusDp.coerceIn(0, 2)).toFloat()
         setColor(Color.parseColor(fillHex))
         setStroke(dp(1), Color.parseColor(strokeHex))
     }

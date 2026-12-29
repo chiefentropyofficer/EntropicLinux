@@ -103,7 +103,7 @@ object AdapterBuilderDialog {
             setTextColor(Color.parseColor("#E05A2B"))
         })
         titleCol.addView(TextView(activity).apply {
-            text = "${distro.displayName} • ${buildMode.uppercase(Locale.US)}"
+            text = "${distro.displayName} • ${buildMode.replaceFirstChar { it.uppercase(Locale.US) }}"
             textSize = 11.5f
             setTextColor(Color.parseColor("#9E9C94"))
         })

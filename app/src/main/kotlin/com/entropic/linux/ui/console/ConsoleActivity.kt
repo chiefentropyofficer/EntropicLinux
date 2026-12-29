@@ -737,20 +737,6 @@ class ConsoleActivity : AppCompatActivity() {
             btn.iconTint = ColorStateList.valueOf(if (selected) cyan else muted)
         }
 
-        val bottomTriples = listOf(
-            Triple(NavTab.PERMISSIONS, btnBottomPermissions, ivBottomPermissions to tvBottomPermissions),
-            Triple(NavTab.DISTROS, btnBottomDistros, ivBottomDistros to tvBottomDistros),
-            Triple(NavTab.SHELL, btnBottomShell, ivBottomShell to tvBottomShell),
-            Triple(NavTab.HARDWARE, btnBottomHardware, ivBottomHardware to tvBottomHardware),
-            Triple(NavTab.SETTINGS, btnBottomSettings, ivBottomSettings to tvBottomSettings)
-        )
-        for ((tab, itemView, iconAndLabel) in bottomTriples) {
-            val selected = (tab == activeTab)
-            itemView.setBackgroundResource(if (selected) R.drawable.bg_rail_active else 0)
-            iconAndLabel.first.imageTintList = ColorStateList.valueOf(if (selected) cyan else muted)
-            iconAndLabel.second.setTextColor(if (selected) cyan else muted)
-            iconAndLabel.second.setTypeface(null, if (selected) Typeface.BOLD else Typeface.NORMAL)
-        }
         renderSharedBottomNav()
     }
 
@@ -1309,7 +1295,8 @@ class ConsoleActivity : AppCompatActivity() {
             }
             titleRow.addView(View(this).apply {
                 background = android.graphics.drawable.GradientDrawable().apply {
-                    shape = android.graphics.drawable.GradientDrawable.OVAL
+                    shape = android.graphics.drawable.GradientDrawable.RECTANGLE
+                    cornerRadius = dp(1).toFloat()
                     setColor(Color.parseColor(dotColor))
                 }
                 layoutParams = LinearLayout.LayoutParams(dp(8), dp(8)).apply { marginEnd = dp(6) }
@@ -1323,7 +1310,7 @@ class ConsoleActivity : AppCompatActivity() {
             })
             metaCol.addView(titleRow)
             metaCol.addView(TextView(this).apply {
-                val guiTag = if (deployed) cfg.guiTier.wireValue.uppercase() else if (def.supportsFatGui) "FAT+THIN" else "THIN"
+                val guiTag = if (deployed) cfg.guiTier.wireValue.replaceFirstChar { it.uppercase() } else if (def.supportsFatGui) "Fat+Thin" else "Thin"
                 val stackTag = "${def.initSystem} • ${def.pkgManager} • ${def.libc} • $guiTag"
                 text = when {
                     isUninstalling -> "Uninstalling ${def.displayName}… removing rootfs & runtime state"
@@ -1502,7 +1489,7 @@ class ConsoleActivity : AppCompatActivity() {
         val b = AlertDialog.Builder(this)
             .setTitle("Free Up Storage Space")
             .setMessage(
-                "${def.displayName} (${tier.wireValue.uppercase()} GUI) requires ${audit.formatGb(audit.requiredBytes)}, " +
+                "${def.displayName} (${tier.wireValue.replaceFirstChar { it.uppercase() }} GUI) requires ${audit.formatGb(audit.requiredBytes)}, " +
                     "but only ${audit.formatGb(audit.freeBytes)} is free (short by ${audit.formatGb(audit.deficitBytes)}).\n\n" +
                     "Reclaimable EntropicLinux package/download caches: ${audit.formatGb(audit.reclaimableBytes)}."
             )
@@ -2401,7 +2388,7 @@ class ConsoleActivity : AppCompatActivity() {
         val isCast1610 = activeCfg.displayWidth == 1920 && activeCfg.displayHeight == 1200
         val isNative = activeCfg.displayWidth == nativeProf.safeWidth && activeCfg.displayHeight == nativeProf.safeHeight
         tuneCard.addView(makeScrollableButtonRow(listOf(
-            makeActionButton("Desktop: ${activeCfg.deFlavor.wireValue.uppercase()}", BtnTone.TONAL) {
+            makeActionButton("Desktop: ${activeCfg.deFlavor.wireValue}", BtnTone.TONAL) {
                 val values = DesktopFlavor.entries
                 val next = values[(values.indexOf(activeCfg.deFlavor) + 1) % values.size]
                 prefs.updateDistroConfig(activeDef.id, activeDef.defaultDe) { it.copy(deFlavor = next) }
@@ -2815,7 +2802,7 @@ class ConsoleActivity : AppCompatActivity() {
             for (rung in com.entropic.linux.runtime.VramBudgetPolicy.RUNGS_MB) {
                 val tag = when {
                     rung > vramPlan.maxSafeVramMb -> "$rung MB  [Locked — exceeds safe RAM cap]"
-                    rung < vramPlan.guiFloorMb -> "$rung MB  [Below ${activeCfg.guiTier.wireValue.uppercase()} GUI floor]"
+                    rung < vramPlan.guiFloorMb -> "$rung MB  [Below ${activeCfg.guiTier.wireValue.replaceFirstChar { it.uppercase() }} GUI floor]"
                     else -> "$rung MB"
                 }
                 choices += tag to rung
@@ -2830,7 +2817,7 @@ class ConsoleActivity : AppCompatActivity() {
                         return@setSingleChoiceItems
                     }
                     if (chosenMb > 0 && chosenMb < vramPlan.guiFloorMb) {
-                        Toast.makeText(this, "Minimum for ${activeCfg.guiTier.wireValue.uppercase()} GUI is ${vramPlan.guiFloorMb} MB.", Toast.LENGTH_LONG).show()
+                        Toast.makeText(this, "Minimum for ${activeCfg.guiTier.wireValue.replaceFirstChar { it.uppercase() }} GUI is ${vramPlan.guiFloorMb} MB.", Toast.LENGTH_LONG).show()
                         return@setSingleChoiceItems
                     }
                     prefs.updateDistroConfig(activeDef.id, activeDef.defaultDe) { it.copy(vramBudgetMb = chosenMb) }
@@ -3017,7 +3004,7 @@ class ConsoleActivity : AppCompatActivity() {
             minimumWidth = 0
             minHeight = dp(38)
             minimumHeight = dp(38)
-            cornerRadius = dp(10)
+            cornerRadius = dp(2)
             setPadding(dp(12), dp(6), dp(12), dp(6))
             when (tone) {
                 BtnTone.PRIMARY -> {
@@ -3140,7 +3127,7 @@ class ConsoleActivity : AppCompatActivity() {
         val card = makeCardLayout()
         card.addView(sectionHeader("Interaction, Camera & Radio Pass-Through"))
         card.addView(TextView(this).apply {
-            text = "Pointer: ${s.touchMode.label} • Speed: ${String.format(Locale.US, "%.2fx", s.trackpadSensitivity)} • Webcam: ${s.cameraLens.uppercase(Locale.US)}"
+            text = "Pointer: ${s.touchMode.label} • Speed: ${String.format(Locale.US, "%.2fx", s.trackpadSensitivity)} • Webcam: ${s.cameraLens.replaceFirstChar { it.uppercase(Locale.US) }}"
             setTextColor(ContextCompat.getColor(context, R.color.entropic_text_secondary))
             textSize = 12f
             setPadding(0, 0, 0, dp(6))
@@ -3171,7 +3158,7 @@ class ConsoleActivity : AppCompatActivity() {
                 InteractionStore.save(this, s.copy(trackpadSensitivity = next))
                 renderSettingsPane(caps)
             },
-            makeActionButton("Cam: ${s.cameraLens.uppercase(Locale.US)}", BtnTone.TONAL) {
+            makeActionButton("Cam: ${s.cameraLens.replaceFirstChar { it.uppercase(Locale.US) }}", BtnTone.TONAL) {
                 val nextLens = when (s.cameraLens) { "front" -> "back"; "back" -> "off"; else -> "front" }
                 InteractionStore.save(this, s.copy(cameraLens = nextLens))
                 val activeId = prefs.getGlobalSettings().activeDistroId
