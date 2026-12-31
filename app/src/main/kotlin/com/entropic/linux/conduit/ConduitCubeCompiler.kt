@@ -581,7 +581,7 @@ class ConduitCubeCompiler(
     /**
      * Clones the device's verified Master Silicon Blueprint and adapts ONLY distro-specific
      * parameters (libc boundary, mesaAbiKey vault paths, DisplayDriver WSI slot, VRAM budget)
-     before saving & assigning it as that distro's Primary Adapter (< 3 ms, zero container boot).
+     * before saving & assigning it as that distro's Primary Adapter (< 3 ms, zero container boot).
      */
     fun cloneFromBlueprint(
         blueprint: ResolvedConduitAdapter,
