@@ -344,6 +344,10 @@ class ConduitCubeCompiler(
             envSet.forEach { (k, v) ->
                 if (!v.contains(' ') && !v.contains('\n')) {
                     cmd.append(" SET:").append(k).append('=').append(v)
+                } else {
+                    // The bench worker's line protocol tokenizes on spaces — such values cannot be
+                    // transported. Never drop them silently: the probe must be loud about it.
+                    log("[BENCH:WARN] Micro-kernel env '$k' dropped (value contains whitespace/newline; line protocol cannot transport it)")
                 }
             }
             // Stage glvnd egl_vendor.d dynamically for K5 hardware X11 test when proxy exists
@@ -577,7 +581,7 @@ class ConduitCubeCompiler(
     /**
      * Clones the device's verified Master Silicon Blueprint and adapts ONLY distro-specific
      * parameters (libc boundary, mesaAbiKey vault paths, DisplayDriver WSI slot, VRAM budget)
-     * before saving & assigning it as that distro's Primary Adapter (< 3 ms, zero container boot).
+     before saving & assigning it as that distro's Primary Adapter (< 3 ms, zero container boot).
      */
     fun cloneFromBlueprint(
         blueprint: ResolvedConduitAdapter,
