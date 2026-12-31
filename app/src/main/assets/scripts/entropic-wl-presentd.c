@@ -207,6 +207,7 @@ typedef enum {
     SHEET_BATTERY,
     SHEET_NOTIFICATIONS,
     SHEET_SESSION,
+    SHEET_SETTINGS,
     SHEET_MULTITASKING
 } DatumSheet;
 
@@ -640,6 +641,15 @@ typedef struct {
     NotifRule  rules[MAX_NOTIF_RULES];
     int        rule_n;
     uint64_t   toast_expire_ns;
+    int        dbus_fd;
+    uint32_t   dbus_serial;
+    uint8_t    dbuf[65536];
+    size_t     dbuf_n;
+    time_t     dbus_retry;
+    bool       dbus_spawned;
+    char       settings_query[64];
+    int        settings_query_len;
+    int        settings_scroll;
 
     /* Headless snapshot proof state */
     bool       snapshot_mode;
@@ -1005,6 +1015,225 @@ static void push_notification(Comp *g, const char *title, const char *body, bool
 static void wl_trim_crlf(char *s) {
     size_t l = strlen(s);
     while (l > 0 && (s[l - 1] == '\n' || s[l - 1] == '\r')) s[--l] = '\0';
+}
+
+/* ==================== D-BUS org.freedesktop.Notifications LISTENER ==================== */
+typedef struct { uint8_t d[2048]; size_t n; } DbusMB;
+static uint32_t dbus_u32(const uint8_t *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+static bool dbus_write_all(int fd, const void *buf, size_t n) {
+    const uint8_t *p = (const uint8_t *)buf;
+    while (n > 0) {
+        ssize_t w = write(fd, p, n);
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (w == 0) return false;
+        p += (size_t)w;
+        n -= (size_t)w;
+    }
+    return true;
+}
+static void mb_al(DbusMB *m, size_t a) { while ((m->n % a) && m->n < sizeof(m->d)) m->d[m->n++] = 0; }
+static void mb_b(DbusMB *m, uint8_t v) { if (m->n < sizeof(m->d)) m->d[m->n++] = v; }
+static void mb_u32(DbusMB *m, uint32_t v) { mb_al(m, 4); for (int i = 0; i < 4; i++) mb_b(m, (uint8_t)(v >> (8 * i))); }
+static void mb_str(DbusMB *m, const char *s) { size_t l = strlen(s); mb_u32(m, (uint32_t)l); for (size_t i = 0; i <= l; i++) mb_b(m, (uint8_t)s[i]); }
+static void mb_sig(DbusMB *m, const char *s) { size_t l = strlen(s); mb_b(m, (uint8_t)l); for (size_t i = 0; i <= l; i++) mb_b(m, (uint8_t)s[i]); }
+static void mb_f_str(DbusMB *f, uint8_t code, char type, const char *v) {
+    mb_al(f, 8); mb_b(f, code); char sg[2] = { type, 0 }; mb_sig(f, sg);
+    if (type == 'g') mb_sig(f, v); else mb_str(f, v);
+}
+static void mb_f_u32(DbusMB *f, uint8_t code, uint32_t v) { mb_al(f, 8); mb_b(f, code); mb_sig(f, "u"); mb_u32(f, v); }
+
+static void dbus_send(Comp *g, uint8_t type, uint32_t reply_serial, const char *dest, const char *path,
+                      const char *iface, const char *member, const char *errname, const char *sig, const DbusMB *body) {
+    if (g->dbus_fd < 0) return;
+    DbusMB f; f.n = 0;
+    if (path) mb_f_str(&f, 1, 'o', path);
+    if (iface) mb_f_str(&f, 2, 's', iface);
+    if (member) mb_f_str(&f, 3, 's', member);
+    if (errname) mb_f_str(&f, 4, 's', errname);
+    if (type >= 2) mb_f_u32(&f, 5, reply_serial);
+    if (dest) mb_f_str(&f, 6, 's', dest);
+    if (sig && sig[0]) mb_f_str(&f, 8, 'g', sig);
+    uint8_t out[4300]; size_t n = 0;
+    uint32_t bl = body ? (uint32_t)body->n : 0, ser = ++g->dbus_serial, fl = (uint32_t)f.n;
+    out[n++] = 'l'; out[n++] = type; out[n++] = 0; out[n++] = 1;
+    for (int i = 0; i < 4; i++) out[n++] = (uint8_t)(bl >> (8 * i));
+    for (int i = 0; i < 4; i++) out[n++] = (uint8_t)(ser >> (8 * i));
+    for (int i = 0; i < 4; i++) out[n++] = (uint8_t)(fl >> (8 * i));
+    memcpy(out + n, f.d, f.n); n += f.n;
+    while (n % 8) out[n++] = 0;
+    if (body) { memcpy(out + n, body->d, body->n); n += body->n; }
+    if (!dbus_write_all(g->dbus_fd, out, n)) { close(g->dbus_fd); g->dbus_fd = -1; }
+}
+
+static bool dbus_connect(Comp *g) {
+    char addr[256] = {0};
+    const char *e = getenv("DBUS_SESSION_BUS_ADDRESS");
+    if (e && *e) snprintf(addr, sizeof(addr), "%s", e);
+    else {
+        char p[96]; snprintf(p, sizeof(p), "/run/user/%u/bus", (unsigned)getuid());
+        if (access(p, F_OK) == 0) snprintf(addr, sizeof(addr), "unix:path=%s", p);
+        else if (!g->dbus_spawned && access("/usr/bin/dbus-daemon", X_OK) == 0) {
+            g->dbus_spawned = true;
+            FILE *fp = popen("dbus-daemon --session --fork --print-address 2>/dev/null", "r");
+            if (fp) { if (fgets(addr, sizeof(addr), fp)) wl_trim_crlf(addr); pclose(fp); }
+            if (addr[0]) setenv("DBUS_SESSION_BUS_ADDRESS", addr, 1);
+        }
+    }
+    if (!addr[0]) return false;
+    char *c = strchr(addr, ','); if (c) *c = 0;
+    struct sockaddr_un sa; memset(&sa, 0, sizeof(sa)); sa.sun_family = AF_UNIX;
+    socklen_t len;
+    if (!strncmp(addr, "unix:path=", 10)) {
+        snprintf(sa.sun_path, sizeof(sa.sun_path), "%.*s", (int)(sizeof(sa.sun_path) - 1), addr + 10);
+        len = (socklen_t)sizeof(sa);
+    } else if (!strncmp(addr, "unix:abstract=", 14)) {
+        size_t l = strlen(addr + 14);
+        if (l > sizeof(sa.sun_path) - 2) return false;
+        memcpy(sa.sun_path + 1, addr + 14, l);
+        len = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + 1 + l);
+    } else return false;
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) return false;
+    struct timeval tv = { 1, 0 };
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    if (connect(fd, (struct sockaddr *)&sa, len) != 0) { close(fd); return false; }
+    char uid[16], hex[40]; snprintf(uid, sizeof(uid), "%u", (unsigned)getuid());
+    size_t hl = 0; for (size_t i = 0; uid[i]; i++) hl += (size_t)snprintf(hex + hl, sizeof(hex) - hl, "%02x", (unsigned char)uid[i]);
+    char au[128]; size_t an = (size_t)snprintf(au + 1, sizeof(au) - 1, "AUTH EXTERNAL %s\r\n", hex); au[0] = 0;
+    if (!dbus_write_all(fd, au, an + 1)) { close(fd); return false; }
+    char rb[128]; size_t rn = 0;
+    while (rn < sizeof(rb) - 1) {
+        char ch; ssize_t r = read(fd, &ch, 1);
+        if (r <= 0) break;
+        rb[rn++] = ch;
+        if (rn >= 2 && rb[rn - 2] == '\r' && rb[rn - 1] == '\n') break;
+    }
+    rb[rn] = 0;
+    if (strncmp(rb, "OK", 2) != 0 || !dbus_write_all(fd, "BEGIN\r\n", 7)) { close(fd); return false; }
+    int fl = fcntl(fd, F_GETFL, 0);
+    if (fl >= 0) fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+    g->dbus_fd = fd; g->dbus_serial = 0; g->dbuf_n = 0;
+    dbus_send(g, 1, 0, "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "Hello", NULL, NULL, NULL);
+    DbusMB b; b.n = 0; mb_str(&b, "org.freedesktop.Notifications"); mb_u32(&b, 4u);
+    dbus_send(g, 1, 0, "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "RequestName", NULL, "su", &b);
+    return g->dbus_fd >= 0;
+}
+
+typedef struct { const uint8_t *d; size_t n, o; bool bad; } DbusRD;
+static void rd_al(DbusRD *r, size_t a) { r->o = (r->o + a - 1) & ~(a - 1); }
+static uint32_t rd_u32(DbusRD *r) {
+    rd_al(r, 4);
+    if (r->o + 4 > r->n) { r->bad = true; return 0; }
+    uint32_t v = dbus_u32(r->d + r->o); r->o += 4; return v;
+}
+static void rd_str(DbusRD *r, char *out, size_t cap) {
+    uint32_t l = rd_u32(r);
+    if (r->bad || r->o + l + 1 > r->n) { r->bad = true; if (cap) out[0] = 0; return; }
+    snprintf(out, cap, "%.*s", (int)(l < cap - 1 ? l : cap - 1), (const char *)r->d + r->o);
+    r->o += l + 1;
+}
+
+static void dbus_handle_msg(Comp *g, const uint8_t *m, size_t total, size_t hdr_end, uint32_t flen, uint8_t type, uint8_t flags, uint32_t serial) {
+    if (type != 1) return;
+    char member[48] = "", iface[64] = "", sender[64] = "";
+    size_t o = 16, fend = 16 + flen;
+    while (o < fend && o < total) {
+        o = (o + 7) & ~(size_t)7; if (o >= fend) break;
+        uint8_t code = m[o++]; if (o >= total) break;
+        uint8_t sl = m[o++]; if (o + sl + 1 > total) break;
+        char vs = (char)m[o]; o += sl + 1;
+        if (vs == 's' || vs == 'o') {
+            o = (o + 3) & ~(size_t)3; if (o + 4 > total) break;
+            uint32_t l = dbus_u32(m + o); o += 4; if (o + l + 1 > total) break;
+            if (code == 3) snprintf(member, sizeof(member), "%.*s", (int)(l < sizeof(member) - 1 ? l : sizeof(member) - 1), (const char *)m + o);
+            else if (code == 2) snprintf(iface, sizeof(iface), "%.*s", (int)(l < sizeof(iface) - 1 ? l : sizeof(iface) - 1), (const char *)m + o);
+            else if (code == 7) snprintf(sender, sizeof(sender), "%.*s", (int)(l < sizeof(sender) - 1 ? l : sizeof(sender) - 1), (const char *)m + o);
+            o += l + 1;
+        } else if (vs == 'g') { uint8_t l = m[o++]; o += (size_t)l + 1; }
+        else if (vs == 'u') { o = (o + 3) & ~(size_t)3; o += 4; }
+        else break;
+    }
+    bool want_reply = !(flags & 1);
+    DbusRD r = { m + hdr_end, total - hdr_end, 0, false };
+    DbusMB b; b.n = 0;
+    if (!strcmp(member, "Notify")) {
+        char app[48], icon[8], sum[96], body[200];
+        rd_str(&r, app, sizeof(app));
+        uint32_t rep = rd_u32(&r);
+        rd_str(&r, icon, sizeof(icon));
+        rd_str(&r, sum, sizeof(sum));
+        rd_str(&r, body, sizeof(body));
+        uint32_t al = rd_u32(&r); r.o += al;
+        int urgency = 1;
+        uint32_t dl = rd_u32(&r);
+        if (!r.bad) {
+            rd_al(&r, 8);
+            size_t dend = r.o + dl;
+            while (!r.bad && r.o < dend && dend <= r.n) {
+                rd_al(&r, 8);
+                char key[32]; rd_str(&r, key, sizeof(key));
+                if (r.bad || r.o >= r.n) break;
+                uint8_t sl = r.d[r.o++]; char vs = (char)r.d[r.o]; r.o += sl + 1;
+                if (vs == 'y') { if (r.o < r.n) { if (!strcmp(key, "urgency")) urgency = r.d[r.o]; r.o++; } }
+                else if (vs == 'b' || vs == 'i' || vs == 'u') rd_u32(&r);
+                else if (vs == 's') { char tmp[8]; rd_str(&r, tmp, sizeof(tmp)); }
+                else break;
+            }
+        }
+        uint32_t id = push_notification_pkg_r(g, rep, sum[0] ? sum : app, body, true, urgency, app[0] ? app : NULL);
+        if (want_reply) { mb_u32(&b, id); dbus_send(g, 2, serial, sender, NULL, NULL, NULL, NULL, "u", &b); }
+    } else if (!strcmp(member, "GetCapabilities")) {
+        DbusMB arr; arr.n = 0; mb_str(&arr, "body"); mb_str(&arr, "persistence");
+        mb_u32(&b, (uint32_t)arr.n); memcpy(b.d + b.n, arr.d, arr.n); b.n += arr.n;
+        if (want_reply) dbus_send(g, 2, serial, sender, NULL, NULL, NULL, NULL, "as", &b);
+    } else if (!strcmp(member, "GetServerInformation")) {
+        mb_str(&b, "Entropic Datum"); mb_str(&b, "Entropic"); mb_str(&b, "1.0"); mb_str(&b, "1.2");
+        if (want_reply) dbus_send(g, 2, serial, sender, NULL, NULL, NULL, NULL, "ssss", &b);
+    } else if (!strcmp(member, "CloseNotification")) {
+        uint32_t id = rd_u32(&r);
+        for (int i = 0; i < g->notif_count; i++) {
+            if (g->notifs[i].id == id) {
+                memmove(&g->notifs[i], &g->notifs[i + 1], sizeof(NotifItem) * (size_t)(g->notif_count - i - 1));
+                g->notif_count--;
+                break;
+            }
+        }
+        mark_dirty_full(g);
+        if (want_reply) dbus_send(g, 2, serial, sender, NULL, NULL, NULL, NULL, NULL, NULL);
+    } else if (!strcmp(iface, "org.freedesktop.DBus.Peer")) {
+        if (want_reply) dbus_send(g, 2, serial, sender, NULL, NULL, NULL, NULL, NULL, NULL);
+    } else if (want_reply) {
+        dbus_send(g, 3, serial, sender, NULL, NULL, NULL, "org.freedesktop.DBus.Error.UnknownMethod", NULL, NULL);
+    }
+}
+
+static void dbus_pump(Comp *g) {
+    if (g->dbus_fd < 0) return;
+    uint8_t dtmp[4096];
+    size_t dspace = g->dbuf_n < sizeof(g->dbuf) ? sizeof(g->dbuf) - g->dbuf_n : 0;
+    if (dspace == 0) { g->dbuf_n = 0; dspace = sizeof(g->dbuf); }
+    if (dspace > sizeof(dtmp)) dspace = sizeof(dtmp);
+    ssize_t n = read(g->dbus_fd, dtmp, dspace);
+    if (n == 0 || (n < 0 && errno != EAGAIN && errno != EINTR)) { close(g->dbus_fd); g->dbus_fd = -1; return; }
+    if (n > 0) { memcpy(g->dbuf + g->dbuf_n, dtmp, (size_t)n); g->dbuf_n += (size_t)n; }
+    while (g->dbuf_n >= 16) {
+        const uint8_t *m = g->dbuf;
+        uint32_t bl = dbus_u32(m + 4), ser = dbus_u32(m + 8), fl = dbus_u32(m + 12);
+        size_t hdr_end = (16 + (size_t)fl + 7) & ~(size_t)7;
+        size_t total = hdr_end + bl;
+        if (total > sizeof(g->dbuf)) { g->dbuf_n = 0; break; }
+        if (g->dbuf_n < total) break;
+        dbus_handle_msg(g, m, total, hdr_end, fl, m[1], m[2], ser);
+        if (g->dbus_fd < 0) { g->dbuf_n = 0; return; }
+        memmove(g->dbuf, g->dbuf + total, g->dbuf_n - total);
+        g->dbuf_n -= total;
+    }
 }
 
 /* Read one line safely into buf, discarding any overflow before the next newline. */
@@ -2852,6 +3081,112 @@ static void draw_plank_dock(Comp *g, const DatumMetrics *m) {
 }
 
 /* Applications Menu: welded under Applications, 1/3 width (320-420dp; 100% < 600dp) */
+/* ---- Settings sheet (right-welded 1/3) with semantic search ---- */
+static const char *const k_wl_syn[][14] = {
+    { "wifi", "wi-fi", "internet", "network", "wireless", "connection", "ethernet", "online", "offline", NULL },
+    { "sound", "volume", "audio", "speaker", "music", "mute", "loud", "quiet", "headphones", NULL },
+    { "dark", "light", "theme", "appearance", "color", "colour", "night", "paper", "graphite", "mode", "look", NULL },
+    { "alerts", "alert", "notification", "notifications", "notify", "dnd", "disturb", "silence", "silent", "banner", "popup", "toast", NULL },
+    { "power", "battery", "shutdown", "sleep", "suspend", "energy", "charge", "restart", "reboot", "logout", "lock", NULL },
+    { "display", "scale", "resolution", "dpi", "zoom", "size", "screen", "monitor", "bigger", "smaller", "density", NULL },
+    { "dock", "taskbar", "panel", "launcher", "autohide", "hide", "bar", NULL },
+    { "apps", "applications", "grid", "tiles", "columns", "icons", "default", NULL },
+};
+#define WL_N_SYN ((int)(sizeof(k_wl_syn) / sizeof(k_wl_syn[0])))
+
+static const struct { const char *title; const char *kw; const char *sub; } k_wl_settings_builtin[] = {
+    { "Theme", "dark light mode appearance color paper graphite night", "Datum Graphite / Drafting Paper" },
+    { "Scale", "display zoom size density dpi resolution bigger smaller", "Interface scale" },
+    { "Dock", "taskbar launcher autohide hide panel overlap", "Auto-hide behaviour" },
+    { "Notifications", "alerts do not disturb dnd silence mute banner popup toast", "Notification centre & rules" },
+    { "Network", "wifi wi-fi internet wireless connection ethernet", "Network status" },
+    { "Sound", "volume audio speaker mute music", "Volume and mute" },
+    { "Battery", "power charge energy thermal", "Battery status" },
+    { "Session", "shutdown restart reboot sleep suspend lock logout", "Lock, sleep, restart" },
+};
+#define WL_N_BUILTIN ((int)(sizeof(k_wl_settings_builtin) / sizeof(k_wl_settings_builtin[0])))
+
+static int wl_settings_tok_score(const char *title, const char *text, const char *tok) {
+    int sc = 0;
+    if (strcasestr(title, tok)) sc += 6;
+    if (strcasestr(text, tok)) sc += 3;
+    for (int grp = 0; grp < WL_N_SYN; grp++) {
+        bool in = false;
+        for (int k = 0; k < 14 && k_wl_syn[grp][k]; k++) {
+            if (strcasecmp(k_wl_syn[grp][k], tok) == 0 ||
+                (strlen(tok) >= 3 && strcasestr(k_wl_syn[grp][k], tok) == k_wl_syn[grp][k])) {
+                in = true;
+                break;
+            }
+        }
+        if (!in) continue;
+        for (int k = 0; k < 14 && k_wl_syn[grp][k]; k++) {
+            if (strcasestr(title, k_wl_syn[grp][k])) sc += 4;
+            else if (strcasestr(text, k_wl_syn[grp][k])) sc += 1;
+        }
+    }
+    return sc;
+}
+
+static void draw_settings_sheet(Comp *g, const DatumMetrics *m) {
+    const DatumPalette *pal = datum_palette(g->is_paper);
+    const DatumFontAtlas *f0 = datum_font_select(0, m->use_tv_font ? 1 : 0);
+    const DatumFontAtlas *f1 = datum_font_select(1, m->use_tv_font ? 1 : 0);
+    int32_t sw = m->is_narrow ? m->field_w : (m->field_w / 3);
+    int32_t min_sw = dpx(g, 300);
+    if (!m->is_narrow && sw < min_sw) sw = min_sw;
+    if (sw > m->field_w) sw = m->field_w;
+    RectI sr = { m->field_x + m->field_w - sw, m->spine_bottom, sw, m->field_h };
+    uint32_t bl_mask = m->is_narrow ? 0u : 0x4u;
+
+    fill_round_rect_mask(g, sr.x, sr.y, sr.w, sr.h, m->r_well, bl_mask, pal->plate);
+    if (!m->is_narrow) {
+        fill_rect(g, sr.x, sr.y, m->rule_w, sr.h, pal->rule_active);
+    }
+
+    int32_t pad = dpx(g, 12);
+    int32_t hdr_h = dpx(g, g->is_tv ? 34 : 28);
+    draw_text_atlas(g, f1, sr.x + pad, text_center_baseline(f1, sr.y + pad / 2, hdr_h), "Settings", pal->ink, sr.w - pad * 2);
+
+    int32_t search_h = dpx(g, g->is_tv ? 42 : 34);
+    RectI sb = { sr.x + pad, sr.y + pad / 2 + hdr_h + dpx(g, 4), sr.w - pad * 2, search_h };
+    fill_round_rect_mask(g, sb.x, sb.y, sb.w, sb.h, m->r_well, 0xFu, pal->well);
+    draw_rect_outline(g, sb.x, sb.y, sb.w, sb.h, pal->rule_active);
+    if (g->settings_query[0]) {
+        draw_text_atlas(g, f1, sb.x + dpx(g, 10), text_center_baseline(f1, sb.y, sb.h), g->settings_query, pal->ink, sb.w - dpx(g, 24));
+    } else {
+        draw_text_atlas(g, f0, sb.x + dpx(g, 10), text_center_baseline(f0, sb.y, sb.h), "Search settings...", pal->ink_secondary, sb.w - dpx(g, 24));
+    }
+
+    int32_t y = sb.y + sb.h + dpx(g, 10);
+    int32_t row_h = dpx(g, g->is_tv ? 50 : 44);
+    char toks[6][32];
+    int nt = 0;
+    if (g->settings_query[0]) {
+        char q[64];
+        snprintf(q, sizeof(q), "%s", g->settings_query);
+        for (char *t = strtok(q, " "); t && nt < 6; t = strtok(NULL, " ")) {
+            snprintf(toks[nt++], sizeof(toks[0]), "%s", t);
+        }
+    }
+
+    for (int i = 0; i < WL_N_BUILTIN; i++) {
+        if (nt > 0) {
+            char hay[256];
+            snprintf(hay, sizeof(hay), "%s %s", k_wl_settings_builtin[i].kw, k_wl_settings_builtin[i].sub);
+            int sc = 0;
+            for (int t = 0; t < nt; t++) sc += wl_settings_tok_score(k_wl_settings_builtin[i].title, hay, toks[t]);
+            if (sc <= 0) continue;
+        }
+        if (y + row_h > sr.y + sr.h - pad) break;
+        fill_rect(g, sr.x + pad, y, sr.w - pad * 2, row_h - dpx(g, 4), pal->plate_hover);
+        fill_rect(g, sr.x + pad, y + row_h - dpx(g, 4) - m->rule_w, sr.w - pad * 2, m->rule_w, pal->rule);
+        draw_text_atlas(g, f1, sr.x + pad + dpx(g, 10), y + dpx(g, 16), k_wl_settings_builtin[i].title, pal->ink, sr.w - pad * 2 - dpx(g, 20));
+        draw_text_atlas(g, f0, sr.x + pad + dpx(g, 10), y + dpx(g, 32), k_wl_settings_builtin[i].sub, pal->ink_secondary, sr.w - pad * 2 - dpx(g, 20));
+        y += row_h;
+    }
+}
+
 static void draw_apps_sheet(Comp *g, const DatumMetrics *m) {
     const DatumPalette *pal = datum_palette(g->is_paper);
     const DatumFontAtlas *f0 = datum_font_select(0, m->use_tv_font ? 1 : 0);
@@ -3480,6 +3815,7 @@ static void compose_desktop_scene(Comp *g) {
             /* Scrim sits strictly below Wingpanel (y >= spine_bottom) */
             fill_rect(g, m.field_x, m.spine_bottom, m.field_w, m.field_h, pal->scrim);
             if (g->active_sheet == SHEET_APPS) draw_apps_sheet(g, &m);
+            else if (g->active_sheet == SHEET_SETTINGS) draw_settings_sheet(g, &m);
             else draw_indicator_popover(g, &m);
         }
     }
@@ -6034,19 +6370,25 @@ int main(int argc, char **argv) {
     datum_init_default_dock(g);
     push_notification(g, "Entropic Datum ready", "Wayland session active", false);
     g->unread_notifs = 0; /* Keep initial spine clean until new events arrive */
+    g->dbus_fd = -1;
+    dbus_connect(g);
     mark_dirty_full(g);
-    wlog("READY %ux%u@%dHz density=%.2f tv=%d theme=%s mode=%s apps=%d hwc=%s wl=%s",
+    wlog("READY %ux%u@%dHz density=%.2f tv=%d theme=%s mode=%s apps=%d hwc=%s wl=%s dbus=%d",
          g->fb_w, g->fb_h, g->refresh_hz, g->ui_density, g->is_tv ? 1 : 0,
          g->is_paper ? "paper" : "graphite",
          g->dmabuf_enabled ? "WAYLAND_DMABUF" : "WAYLAND_SHM",
-         g->app_count, g->hwc_sock_path, g->wl_sock_path);
+         g->app_count, g->hwc_sock_path, g->wl_sock_path, g->dbus_fd >= 0 ? 1 : 0);
 
     while (g_running) {
         datum_tick_timers(g);
         spool_scan(g);
         present_frame_if_ready(g, false);
+        if (g->dbus_fd < 0 && time(NULL) - g->dbus_retry >= 15) {
+            g->dbus_retry = time(NULL);
+            dbus_connect(g);
+        }
 
-        struct pollfd pfds[3 + WL_MAX_CLIENTS];
+        struct pollfd pfds[4 + WL_MAX_CLIENTS];
         int pmap[WL_MAX_CLIENTS];
         int nfds = 0;
 
@@ -6060,6 +6402,12 @@ int main(int argc, char **argv) {
         if (g->hwc_fd >= 0) {
             hwc_cli_idx = nfds;
             pfds[nfds].fd = g->hwc_fd; pfds[nfds].events = POLLIN; pfds[nfds].revents = 0; nfds++;
+        }
+
+        int dbus_idx = -1;
+        if (g->dbus_fd >= 0) {
+            dbus_idx = nfds;
+            pfds[nfds].fd = g->dbus_fd; pfds[nfds].events = POLLIN; pfds[nfds].revents = 0; nfds++;
         }
 
         int wl_start = nfds;
@@ -6076,6 +6424,10 @@ int main(int argc, char **argv) {
         int timeout_ms = compute_idle_poll_timeout_ms(g);
         int pr = poll(pfds, (nfds_t)nfds, timeout_ms);
         if (pr <= 0) continue;
+
+        if (dbus_idx >= 0 && (pfds[dbus_idx].revents & (POLLIN | POLLHUP | POLLERR))) {
+            dbus_pump(g);
+        }
 
         /* Accept Android libentropic_hwc.so display connection */
         if (pfds[hwc_acc_idx].revents & POLLIN) {
@@ -6204,6 +6556,7 @@ int main(int argc, char **argv) {
     }
 
     for (int i = 0; i < WL_MAX_CLIENTS; i++) wl_close_client(g, i);
+    if (g->dbus_fd >= 0) close(g->dbus_fd);
     if (g->hwc_fd >= 0) close(g->hwc_fd);
     if (g->hwc_listen_fd >= 0) close(g->hwc_listen_fd);
     if (g->wl_listen_fd >= 0) close(g->wl_listen_fd);
