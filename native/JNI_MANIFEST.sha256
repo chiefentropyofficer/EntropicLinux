@@ -1,5 +1,5 @@
-b632e3fe5fbdd6d60ce20ec2215e8a83a320cfe0f1b83ae786760f09de143f2b  app/src/main/cpp/entropic_hwc.c
-4cdecb3dd2fa704b72daa1b5714c72048b0517834bb43795cb62970e38847f59  app/src/main/cpp/entropic_wl.c
+22d240c0367ad8f03b22c34eed77adb89d7bc6098142d541974fe142a62cfe6d  app/src/main/cpp/entropic_hwc.c
+46a7b0386679b2d43d611dbe24a795389d58cd7f3232f380e2007e334d0e3e19  app/src/main/cpp/entropic_wl.c
 7b4c28c23201befc2349901c67c85825de3367ba47de3879ea038b628a6be960  app/src/main/jniLibs/arm64-v8a/libentropic_hwc.so
 dfec3c5d1e68a518c289cc3edf396808f195d48c4d402976e6b5079b1b15c7e9  app/src/main/jniLibs/arm64-v8a/libentropic_wl.so
 5d970cda91871c361fe1bb0b4602d9d7ab8571f7fa7c6231d8c67db4cf84d40a  app/src/main/jniLibs/arm64-v8a/libbsdtar.so
