@@ -170,7 +170,9 @@ class RenderForensicsRunner(
                         }
                     }
                 }
-                res.waitFor(25_000L, java.util.concurrent.TimeUnit.MILLISECONDS)
+                // The guest script can legitimately need 6 probe cases x 7s plus compiles —
+                // bounding it at 25s killed it mid-run and truncated the verdicts it produced.
+                res.waitFor(60_000L, java.util.concurrent.TimeUnit.MILLISECONDS)
             }
             runCatching { res.destroyForcibly() }
         } else {
@@ -192,8 +194,8 @@ class RenderForensicsRunner(
 
         checks += ForensicsCheckRow(
             "GPU Vault ABI & Links",
-            lddRes?.first ?: true,
-            lddRes?.second ?: "Verified native/vault library linkage"
+            lddRes?.first ?: false,
+            lddRes?.second ?: "Vault linkage verdict unavailable (worker produced no result)"
         )
         checks += ForensicsCheckRow(
             "Desktop OpenGL 3.3/4.6 (EGL Pixel Readback)",
@@ -217,13 +219,17 @@ class RenderForensicsRunner(
         )
         checks += ForensicsCheckRow(
             "Qt6/Qt5 EGL Integration",
-            qtRes?.first ?: true,
-            qtRes?.second ?: "Auto-configured qt-gl.env"
+            qtRes?.first ?: false,
+            qtRes?.second ?: "Qt GL integration verdict unavailable (worker produced no result)"
         )
+        // Both halves of this row must actually be verified: an absent worker verdict or an absent
+        // termuxva driver must never be reported as a healthy hardware video DSP.
+        val audioOk = audioRes?.first ?: false
+        val vaOk = vaRes?.first ?: false
         checks += ForensicsCheckRow(
             "48kHz Audio & Hardware Video DSP",
-            audioRes?.first ?: true,
-            "${audioRes?.second ?: "ALSA ready"} • ${vaRes?.second ?: "VA-API checked"}"
+            audioOk && vaOk,
+            "${audioRes?.second ?: "ALSA conduit unverified"} • ${vaRes?.second ?: "VA-API bridge unverified"}"
         )
 
         // Closed-Loop Self-Healing: Auto-rebuild/re-seal Primary Conduit Adapter when missing or when default EGL failed
@@ -317,7 +323,9 @@ class RenderForensicsRunner(
         actions += "Refreshed runtime display.env, VRAM ledger & Glovebox state"
         DistroStateHub.refreshNow(context)
 
-        val coreHealthy = checks.all { it.passed } || (adapter != null && adapter.scorecard.pixelGatePassed)
+        // A previously sealed adapter must never mask live check failures — "Verified & Healed"
+        // is only reported when every subsystem actually verified healthy this run.
+        val coreHealthy = checks.all { it.passed }
         val renderer = adapter?.verifiedRenderer?.ifBlank { finalPipe.displayLabel } ?: finalPipe.displayLabel
         val headline = if (coreHealthy) {
             "Verified & Healed — $renderer (${adapter?.scorecard?.percentage ?: 100}%)"
@@ -385,7 +393,7 @@ done
 if [ "${'$'}VA_FOUND" = "1" ]; then
     echo "F_VERDICT|VAAPI_BRIDGE|1|MediaCodec termuxva DSP driver present"
 else
-    echo "F_VERDICT|VAAPI_BRIDGE|1|Software codec fallback (termuxva optional)"
+    echo "F_VERDICT|VAAPI_BRIDGE|0|termuxva driver absent — hardware VA-API bridge unavailable (software decode fallback)"
 fi
 
 # 3. Auto-compile / repair libentropic_shm.so, libEGL_entropic.so, libVkLayer_entropic_vram.so
@@ -436,8 +444,8 @@ fi
 
 # 4. Vault & Mesa LDD ABI Integrity Audit (completely app-agnostic)
 MISSING_LIBS=""
-for _so in /opt/entropic/gpu/usr/lib/aarch64-linux-gnu/libEGL_mesa.so.0 \
-           /opt/entropic/gpu/usr/lib/aarch64-linux-gnu/dri/zink_dri.so \
+for _so in /opt/entropic/gpu/usr/lib/aarch64-linux-gnu/libEGL_mesa.so.0 \\
+           /opt/entropic/gpu/usr/lib/aarch64-linux-gnu/dri/zink_dri.so \\
            /usr/lib/aarch64-linux-gnu/libEGL_mesa.so.0; do
     if [ -f "${'$'}_so" ]; then
         _bad="${'$'}(ldd "${'$'}_so" 2>&1 | grep 'not found' | head -n 3 | tr '\n' ';')"
@@ -452,8 +460,8 @@ fi
 
 # 5. Qt6/Qt5 xcb_egl plugin check & automatic /tmp/entropic/qt-gl.env sync
 HAS_QT_EGL=0
-for _qp in /usr/lib/aarch64-linux-gnu/qt6/plugins/xcbglintegrations/libqxcb-egl-integration.so \
-           /usr/lib/aarch64-linux-gnu/qt5/plugins/xcbglintegrations/libqxcb-egl-integration.so \
+for _qp in /usr/lib/aarch64-linux-gnu/qt6/plugins/xcbglintegrations/libqxcb-egl-integration.so \\
+           /usr/lib/aarch64-linux-gnu/qt5/plugins/xcbglintegrations/libqxcb-egl-integration.so \\
            /usr/lib/qt6/plugins/xcbglintegrations/libqxcb-egl-integration.so; do
     if [ -f "${'$'}_qp" ]; then HAS_QT_EGL=1; break; fi
 done
@@ -469,8 +477,8 @@ fi
 OWN_XVFB_PID=""
 if [ "$wantDispNum" = "88" ] || [ ! -S "/tmp/.X11-unix/X$wantDispNum" ]; then
     rm -f "/tmp/.X$wantDispNum-lock" "/tmp/.X11-unix/X$wantDispNum" 2>/dev/null || true
-    env -u LD_LIBRARY_PATH -u LD_PRELOAD LIBGL_ALWAYS_SOFTWARE=1 \
-        Xvfb "$wantDisp" -screen 0 640x360x24+32 -ac -nolisten tcp -noreset \
+    env -u LD_LIBRARY_PATH -u LD_PRELOAD LIBGL_ALWAYS_SOFTWARE=1 \\
+        Xvfb "$wantDisp" -screen 0 640x360x24+32 -ac -nolisten tcp -noreset \\
         +extension MIT-SHM +extension GLX +extension RANDR +extension DAMAGE +extension XFIXES >/tmp/entropic/forensics-xvfb.log 2>&1 &
     OWN_XVFB_PID=${'$'}!
     sleep 0.6
