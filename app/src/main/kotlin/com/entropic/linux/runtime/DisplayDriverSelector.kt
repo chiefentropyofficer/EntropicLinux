@@ -66,30 +66,19 @@ object DisplayDriverSelector {
 
         val chamber = com.entropic.linux.conduit.EliminationChamberStore.load(context, distro.id)
 
-        // Preflight-check explicitly locked drivers against live hardware/chamber capabilities and reassign if incompatible
+        // If user explicitly locked a non-AUTO driver, respect it unless eliminated by the on-device chamber
         if (cfg.displayDriver != DisplayDriver.AUTO) {
             val chamberBlocked = chamber != null && !chamber.isDriverSupported(cfg.displayDriver)
-            val missingWaylandHwc = cfg.displayDriver.isWayland && (!hwcLoaded || !hasAsurface)
-            val missingDmabuf = cfg.displayDriver == DisplayDriver.WAYLAND_DMABUF &&
-                (!hasHostDmabuf || effectivePipe == GpuPipe.SOFTWARE)
-            val missingGpuForZink = cfg.displayDriver == DisplayDriver.X11_ZINK_HWC &&
-                effectivePipe == GpuPipe.SOFTWARE
             val forced = when {
                 chamberBlocked -> chamber?.bestSurvivingDriver(preferX11ForDesktop = cfg.guiTier != com.entropic.linux.data.GuiTier.ENTROPIC)
-                    ?: if (effectivePipe == GpuPipe.SOFTWARE) DisplayDriver.X11_SW_HWC else DisplayDriver.X11_ZINK_HWC
-                missingWaylandHwc -> if (effectivePipe == GpuPipe.SOFTWARE) DisplayDriver.X11_SW_HWC else DisplayDriver.X11_ZINK_HWC
-                missingDmabuf -> if (effectivePipe != GpuPipe.SOFTWARE && chamberAllows(DisplayDriver.X11_ZINK_HWC)) {
-                    DisplayDriver.X11_ZINK_HWC
-                } else {
-                    DisplayDriver.WAYLAND_SHM
-                }
-                missingGpuForZink -> DisplayDriver.X11_SW_HWC
+                    ?: DisplayDriver.X11_ZINK_HWC
+                cfg.displayDriver.isWayland && !hwcLoaded -> DisplayDriver.WEBVIEW_FLOOR
                 else -> cfg.displayDriver
             }
-            val msg = if (forced != cfg.displayDriver) {
-                "Preflight reassigned ${cfg.displayDriver.displayLabel} -> ${forced.displayLabel} (pipe=${effectivePipe.wireValue}, hwc=$hwcLoaded, dmabuf=$hasHostDmabuf)"
+            val msg = if (chamberBlocked) {
+                "Elimination Chamber stepped ${cfg.displayDriver.displayLabel} -> ${forced.displayLabel}"
             } else {
-                "Preflight verified: ${forced.displayLabel} (pipe=${effectivePipe.wireValue}, hwc=$hwcLoaded, dmabuf=$hasHostDmabuf)"
+                "Manual lock: ${forced.displayLabel} (hwcLoaded=$hwcLoaded, dmabufExport=$hasHostDmabuf)"
             }
             onLog("[DRIVER:PROBE] $msg")
             return DisplayDriverScorecard(forced, 1.0, vkCaps, hasGuestWayland, hasGuestXwayland, hasGuestXvfb, msg)
