@@ -1643,7 +1643,59 @@ EPLANKEOF
         if [ -n "$_sync_bin" ]; then
             sh "$_sync_bin" --home "$HOME" --tier entropic --de "$DE_FLAVOR" || true
         fi
-        printf '[ENTROPIC:GUI] tier=entropic de=%s datum=%s (X11 base fallback)\n' "$DE_FLAVOR" "${ENTROPIC_DATUM_THEME:-graphite}"
+        ENTROPIC_X11_SHELL_BIN=""
+        _x11_prebuilt="${ENTROPIC_DATUM_ROOT:-/opt/entropic/datum}/bin/entropic-x11-shell"
+        _x11_bin="/usr/local/bin/entropic-x11-shell"
+        _x11_src="/tmp/entropic/entropic-x11-shell.c"
+        _x11_ver="/usr/local/share/entropic-x11-shell.ver"
+        if [ -x "$_x11_prebuilt" ]; then
+            ENTROPIC_X11_SHELL_BIN="$_x11_prebuilt"
+        elif [ -f "$_x11_src" ]; then
+            _x11_cc=""
+            command -v gcc >/dev/null 2>&1 && _x11_cc="gcc"
+            [ -z "$_x11_cc" ] && command -v clang >/dev/null 2>&1 && _x11_cc="clang"
+            [ -z "$_x11_cc" ] && command -v cc >/dev/null 2>&1 && _x11_cc="cc"
+            if [ -z "$_x11_cc" ] && [ ! -x "$_x11_bin" ]; then
+                if command -v apt-get >/dev/null 2>&1; then
+                    export DEBIAN_FRONTEND=noninteractive
+                    apt-get update -y >/dev/null 2>&1 || true
+                    apt-get -o Dpkg::Options::=--force-unsafe-io install -y --no-install-recommends gcc libc6-dev >/dev/null 2>&1 || true
+                elif command -v apk >/dev/null 2>&1; then
+                    apk add --no-cache gcc musl-dev >/dev/null 2>&1 || true
+                elif command -v pacman >/dev/null 2>&1; then
+                    pacman -Sy --noconfirm --needed gcc >/dev/null 2>&1 || true
+                fi
+                command -v gcc >/dev/null 2>&1 && _x11_cc="gcc"
+                [ -z "$_x11_cc" ] && command -v clang >/dev/null 2>&1 && _x11_cc="clang"
+                [ -z "$_x11_cc" ] && command -v cc >/dev/null 2>&1 && _x11_cc="cc"
+            fi
+            if [ -n "$_x11_cc" ]; then
+                mkdir -p /usr/local/bin /usr/local/share 2>/dev/null || true
+                _x11_ch="$(cksum "$_x11_src" | awk '{print $1"-"$2}')"
+                if [ ! -x "$_x11_bin" ] || [ "$(cat "$_x11_ver" 2>/dev/null || true)" != "$_x11_ch" ]; then
+                    printf '[ENTROPIC:DATUM-X11] Compiling entropic-x11-shell (pure C11, zero external -dev deps)...\n'
+                    _x11_inc="${ENTROPIC_DATUM_ROOT:-/opt/entropic/datum}/include"
+                    if env -u LD_LIBRARY_PATH -u LD_PRELOAD "$_x11_cc" -std=c11 -O2 -Wall -Wextra -I"$_x11_inc" "$_x11_src" \
+                        -o "${_x11_bin}.tmp.$$" -lm -lpthread >/tmp/entropic/x11-shell-build.log 2>&1; then
+                        mv -f "${_x11_bin}.tmp.$$" "$_x11_bin"
+                        chmod 0755 "$_x11_bin"
+                        printf '%s\n' "$_x11_ch" > "$_x11_ver"
+                    else
+                        printf '[ENTROPIC:DATUM-X11:WARN] entropic-x11-shell compile failed (see x11-shell-build.log)\n'
+                        rm -f "${_x11_bin}.tmp.$$" 2>/dev/null || true
+                    fi
+                fi
+            fi
+            [ -x "$_x11_bin" ] && ENTROPIC_X11_SHELL_BIN="$_x11_bin"
+        fi
+        if [ -n "$ENTROPIC_X11_SHELL_BIN" ]; then
+            export ENTROPIC_X11_SHELL_BIN
+            export XDG_CURRENT_DESKTOP="DATUM"
+            export DESKTOP_SESSION="datum"
+            printf '[ENTROPIC:GUI] tier=entropic de=%s datum=%s (DATUM X11 split: %s)\n' "$DE_FLAVOR" "${ENTROPIC_DATUM_THEME:-graphite}" "$ENTROPIC_X11_SHELL_BIN"
+        else
+            printf '[ENTROPIC:GUI] tier=entropic de=%s datum=%s (X11 base fallback — entropic-x11-shell unavailable)\n' "$DE_FLAVOR" "${ENTROPIC_DATUM_THEME:-graphite}"
+        fi
         ;;
     thin|*)
         unset ENTROPIC_FAT_DOCK ENTROPIC_PLANK_CUSTOM ENTROPIC_EXTRA_GTK3_CSS
@@ -1718,6 +1770,10 @@ case "$DE_FLAVOR" in
     mate) SESSION_CMD="mate-session" ;;
     *)    SESSION_CMD="startxfce4" ;;
 esac
+if [ "${ENTROPIC_GUI_TIER:-thin}" = "entropic" ] && [ -n "${ENTROPIC_X11_SHELL_BIN:-}" ] && [ -x "${ENTROPIC_X11_SHELL_BIN:-}" ]; then
+    SESSION_CMD="$ENTROPIC_X11_SHELL_BIN"
+    printf '[ENTROPIC:DATUM-X11] Launching DATUM Pantheon X11 split: %s\n' "$SESSION_CMD"
+fi
 if [ "${ENTROPIC_GUI_TIER:-thin}" = "fat" ] && [ "${ENTROPIC_GUI_WM_SAFE:-1}" = "0" ] && [ -n "${ENTROPIC_PREFERRED_WM:-}" ]; then
     case "$ENTROPIC_PREFERRED_WM" in
         cinnamon2d)

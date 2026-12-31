@@ -9,7 +9,16 @@ entropic_distro_prepare() {
         export DESKTOP_SESSION="datum"
         export NO_AT_BRIDGE=1
         unset LIBGL_DRI3_DISABLE
-        printf '[ENTROPIC:HOOK:devuan_excalibur] DATUM Wayland profile ready (skipped X11/XFCE overrides)\n'
+        printf '[ENTROPIC:HOOK:devuan_excalibur] DATUM Wayland split ready (skipped X11/XFCE overrides)\n'
+        return 0
+    fi
+    if [ "${ENTROPIC_GUI_TIER:-}" = "entropic" ]; then
+        export XDG_SESSION_TYPE="x11"
+        export XDG_CURRENT_DESKTOP="DATUM"
+        export DESKTOP_SESSION="datum"
+        export NO_AT_BRIDGE=1
+        export LIBGL_DRI3_DISABLE=1
+        printf '[ENTROPIC:HOOK:devuan_excalibur] DATUM X11 split ready (skipped XFCE overrides)\n'
         return 0
     fi
 
@@ -55,6 +64,9 @@ EOF
 }
 
 entropic_distro_watchdog() {
+    if [ "${ENTROPIC_GUI_TIER:-}" = "entropic" ]; then
+        return 0
+    fi
     _w=0
     while [ "$_w" -lt 4 ]; do
         sleep 2
