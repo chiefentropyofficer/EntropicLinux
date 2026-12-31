@@ -116,6 +116,8 @@ typedef struct {
     char exec[256];
     char category[48];
     bool is_terminal;
+    char comment[96];
+    char keywords[96];
 } AppEntry;
 
 typedef struct {
@@ -167,6 +169,13 @@ typedef enum { Z_APPS = 1, Z_OVERVIEW, Z_WS, Z_NET, Z_SND, Z_BAT, Z_NOT, Z_SET, 
 typedef struct { int kind; int arg; int32_t x, w; } Zone;
 typedef struct { char left[48]; char right[72]; char cmd[160]; } PopRow;
 typedef struct { int32_t x, y, w, h; int ws; uint32_t wid; } OvRect;
+
+#define MAX_NOTIFS 64
+#define MAX_RULES  24
+#define MAX_SRES   24
+typedef struct { uint32_t id; char app[48]; char summary[96]; char body[200]; int urgency; time_t when; bool read; } Notif;
+typedef struct { char app[48]; int mode; } NotifRule;
+typedef struct { char title[80]; char sub[96]; int kind; int arg; int score; } SRes;
 
 typedef struct {
     int fd;
@@ -287,6 +296,35 @@ typedef struct {
     /* Window resize */
     uint32_t rs_frame;
     int rs_edges;
+    /* Notifications */
+    Notif notes[MAX_NOTIFS];
+    int note_n;
+    uint32_t note_next;
+    bool dnd;
+    NotifRule rules[MAX_RULES];
+    int rule_n;
+    int dbus_fd;
+    uint32_t dbus_serial;
+    uint8_t dbuf[16384];
+    size_t dbuf_n;
+    time_t dbus_retry;
+    bool dbus_spawned;
+    SurfaceWin ncw;
+    bool nc_open;
+    int nc_tab;
+    int nc_scroll;
+    SurfaceWin toast;
+    long toast_until;
+    bool toast_pending;
+    int toast_idx;
+    /* Unified settings search */
+    char sq[64];
+    size_t sq_len;
+    SRes sres[MAX_SRES];
+    int sres_n;
+    /* Drawer */
+    int app_press;
+    bool list_mode;
     int32_t rs_rx, rs_ry, rs_x, rs_y, rs_w, rs_h;
 } ShellState;
 
@@ -295,6 +333,9 @@ static void toggle_sheet(ShellState *st, bool open);
 static void set_client_frame_geometry(ShellState *st, ClientWin *cw, int32_t fx, int32_t fy, int32_t cw_w, int32_t cw_h);
 static void mark_all_titles_dirty(ShellState *st);
 static void reconcile_workspaces(ShellState *st);
+static void close_nc(ShellState *st);
+static void render_nc(ShellState *st);
+static void render_toast(ShellState *st);
 static void toggle_client_maximize(ShellState *st, ClientWin *cw);
 static void layout_dock_window(ShellState *st);
 static void load_apps(ShellState *st);
@@ -929,6 +970,127 @@ static void fb_vector_icon(SurfaceWin *s, int32_t cx, int32_t cy, int32_t sz, XI
     }
 }
 
+/* ==================== VECTOR GLYPHS (always vector, never text) ==================== */
+
+typedef enum { G_WIFI = 1, G_SPEAKER, G_BATTERY, G_BELL, G_GEAR, G_POWER, G_OVERVIEW, G_APPS, G_SEARCH,
+               G_CHEV, G_GRID, G_LIST, G_TRASH, G_MOON } GlyphKind;
+
+static float g_sin(float x) {
+    const float PI = 3.14159265f;
+    while (x > PI) x -= 2.0f * PI;
+    while (x < -PI) x += 2.0f * PI;
+    float x2 = x * x;
+    return x * (1.0f - x2 / 6.0f * (1.0f - x2 / 20.0f * (1.0f - x2 / 42.0f * (1.0f - x2 / 72.0f))));
+}
+static float g_cos(float x) { return g_sin(x + 1.57079633f); }
+
+/* Arc in screen space; angles in degrees, 0 = +x, counter-clockwise visually (y inverted). */
+static void fb_arc(SurfaceWin *s, int32_t cx, int32_t cy, float r, float a0, float a1, int32_t t, uint32_t c) {
+    const float D2R = 0.01745329f;
+    int steps = (int)((a1 - a0) / 12.0f);
+    if (steps < 3) steps = 3;
+    int32_t px = 0, py = 0;
+    for (int i = 0; i <= steps; i++) {
+        float a = (a0 + (a1 - a0) * (float)i / (float)steps) * D2R;
+        int32_t x = cx + (int32_t)(r * g_cos(a) + (g_cos(a) >= 0 ? 0.5f : -0.5f));
+        int32_t y = cy - (int32_t)(r * g_sin(a) + (g_sin(a) >= 0 ? 0.5f : -0.5f));
+        if (i > 0) fb_line_thick(s, px, py, x, y, t, c);
+        px = x; py = y;
+    }
+}
+
+/* value: battery percent (0..100) or 1 for muted speaker / 1 for slashed wifi (offline) / 1 for slashed bell (DND). */
+static void fb_glyph(SurfaceWin *s, int32_t cx, int32_t cy, int32_t sz, GlyphKind kind, uint32_t c, int value) {
+    int32_t t = sz / 12; if (t < 1) t = 1;
+    int32_t h = sz / 2;
+    switch (kind) {
+    case G_WIFI: {
+        int32_t by = cy + h * 3 / 5;
+        for (int i = 1; i <= 3; i++) fb_arc(s, cx, by, (float)(sz * i) / 4.2f, 45, 135, t, c);
+        fb_rect(s, cx - t, by - t, t * 2, t * 2, c);
+        if (value) fb_line_thick(s, cx - h, cy + h, cx + h, cy - h, t, c);
+        break; }
+    case G_SPEAKER: {
+        int32_t bx = cx - h, q = sz / 5;
+        fb_rect_outline(s, bx, cy - q, q + 1, q * 2, c);
+        fb_line_thick(s, bx + q, cy - q, bx + q * 2 + 2, cy - h + 1, t, c);
+        fb_line_thick(s, bx + q, cy + q, bx + q * 2 + 2, cy + h - 1, t, c);
+        fb_line_thick(s, bx + q * 2 + 2, cy - h + 1, bx + q * 2 + 2, cy + h - 1, t, c);
+        if (value) { fb_line_thick(s, cx + q, cy - q, cx + h, cy + q, t, c); fb_line_thick(s, cx + h, cy - q, cx + q, cy + q, t, c); }
+        else { fb_arc(s, bx + q * 2, cy, (float)sz / 4.0f, -50, 50, t, c); fb_arc(s, bx + q * 2, cy, (float)sz / 2.6f, -50, 50, t, c); }
+        break; }
+    case G_BATTERY: {
+        int32_t bw = sz, bh = sz * 5 / 10, x0 = cx - bw / 2 - t, y0 = cy - bh / 2;
+        fb_rect_outline_thick(s, x0, y0, bw, bh, t, c);
+        fb_rect(s, x0 + bw, cy - bh / 5, t * 2, bh * 2 / 5, c);
+        int32_t inner = bw - t * 4;
+        int pct = value < 0 ? 0 : (value > 100 ? 100 : value);
+        if (pct > 0) fb_rect(s, x0 + t * 2, y0 + t * 2, inner * pct / 100 > 0 ? inner * pct / 100 : 1, bh - t * 4, c);
+        break; }
+    case G_BELL: {
+        fb_arc(s, cx, cy - h / 6, (float)sz / 3.2f, 0, 180, t, c);
+        int32_t r = sz * 10 / 32;
+        fb_line_thick(s, cx - r, cy - h / 6, cx - r - t * 2, cy + h / 2, t, c);
+        fb_line_thick(s, cx + r, cy - h / 6, cx + r + t * 2, cy + h / 2, t, c);
+        fb_line_thick(s, cx - r - t * 2, cy + h / 2, cx + r + t * 2, cy + h / 2, t, c);
+        fb_rect(s, cx - t * 2, cy + h / 2 + t + 1, t * 4, t * 2, c);
+        if (value) fb_line_thick(s, cx - h, cy + h, cx + h, cy - h, t, c);
+        break; }
+    case G_GEAR: {
+        float ro = (float)sz / 2.0f, ri = ro * 0.72f;
+        const float D2R = 0.01745329f;
+        for (int i = 0; i < 8; i++) {
+            float a = (float)(i * 45) * D2R;
+            fb_line_thick(s, cx + (int32_t)(ri * g_cos(a)), cy - (int32_t)(ri * g_sin(a)),
+                          cx + (int32_t)(ro * g_cos(a)), cy - (int32_t)(ro * g_sin(a)), t + 1, c);
+        }
+        fb_arc(s, cx, cy, ri, 0, 360, t, c);
+        fb_arc(s, cx, cy, ro * 0.3f, 0, 360, t, c);
+        break; }
+    case G_POWER:
+        fb_arc(s, cx, cy + t, (float)sz / 2.4f, 120, 420, t, c);
+        fb_line_thick(s, cx, cy - h, cx, cy - 1, t, c);
+        break;
+    case G_OVERVIEW: {
+        int32_t b = sz * 4 / 10, g = sz / 6;
+        fb_rect_outline(s, cx - b - g / 2, cy - b - g / 2, b, b, c);
+        fb_rect_outline(s, cx + g / 2, cy - b - g / 2, b, b, c);
+        fb_rect_outline(s, cx - b - g / 2, cy + g / 2, b, b, c);
+        fb_rect_outline(s, cx + g / 2, cy + g / 2, b, b, c);
+        break; }
+    case G_APPS: {
+        int32_t d = sz / 5; if (d < 2) d = 2;
+        int32_t step = sz / 3;
+        for (int r = -1; r <= 1; r++) for (int q = -1; q <= 1; q++) fb_rect(s, cx + q * step - d / 2, cy + r * step - d / 2, d, d, c);
+        break; }
+    case G_SEARCH:
+        fb_arc(s, cx - t, cy - t, (float)sz / 3.0f, 0, 360, t, c);
+        fb_line_thick(s, cx + sz / 4, cy + sz / 4, cx + h, cy + h, t + 1, c);
+        break;
+    case G_CHEV:
+        fb_line_thick(s, cx - h / 3, cy - h / 2, cx + h / 3, cy, t, c);
+        fb_line_thick(s, cx + h / 3, cy, cx - h / 3, cy + h / 2, t, c);
+        break;
+    case G_GRID: {
+        int32_t b = sz * 4 / 10, g = sz / 6;
+        fb_rect(s, cx - b - g / 2, cy - b - g / 2, b, b, c); fb_rect(s, cx + g / 2, cy - b - g / 2, b, b, c);
+        fb_rect(s, cx - b - g / 2, cy + g / 2, b, b, c);     fb_rect(s, cx + g / 2, cy + g / 2, b, b, c);
+        break; }
+    case G_LIST:
+        for (int i = -1; i <= 1; i++) { fb_rect(s, cx - h, cy + i * (sz / 3) - t / 2, sz / 6 + 1, t + 1, c); fb_rect(s, cx - h + sz / 4, cy + i * (sz / 3) - t / 2, sz * 3 / 4 - sz / 4, t, c); }
+        break;
+    case G_TRASH:
+        fb_rect_outline(s, cx - h * 2 / 3, cy - h / 3, h * 4 / 3, h + h / 3, c);
+        fb_rect(s, cx - h, cy - h / 3 - t, h * 2, t, c);
+        fb_rect(s, cx - h / 3, cy - h / 3 - t * 3, h * 2 / 3, t * 2, c);
+        break;
+    case G_MOON:
+        fb_arc(s, cx, cy, (float)sz / 2.6f, 60, 330, t, c);
+        fb_arc(s, cx + sz / 6, cy - sz / 8, (float)sz / 3.2f, 70, 250, t, c);
+        break;
+    }
+}
+
 static void fb_text(SurfaceWin *s, const DatumFontAtlas *font, int32_t x, int32_t baseline_y,
                     const char *utf8, uint32_t fg, int32_t max_w) {
     if (!font || !utf8) return;
@@ -998,7 +1160,7 @@ static void scan_desktop_dir(ShellState *st, const char *dir_path) {
         if (!f) continue;
 
         bool in_entry = false, no_display = false, is_app = false, is_term = false;
-        char name[96] = {0}, exec[256] = {0}, cat[48] = {0};
+        char name[96] = {0}, exec[256] = {0}, cat[48] = {0}, cmt[96] = {0}, kws[96] = {0};
         char line[512];
         while (fgets(line, sizeof(line), f)) {
             trim_crlf(line);
@@ -1012,6 +1174,8 @@ static void scan_desktop_dir(ShellState *st, const char *dir_path) {
             else if (strncmp(line, "Exec=", 5) == 0 && !exec[0]) snprintf(exec, sizeof(exec), "%.*s", (int)sizeof(exec) - 1, line + 5);
             else if (strncmp(line, "NoDisplay=true", 14) == 0 || strncmp(line, "Hidden=true", 11) == 0) no_display = true;
             else if (strncmp(line, "Terminal=true", 13) == 0) is_term = true;
+            else if (strncmp(line, "Comment=", 8) == 0 && !cmt[0]) snprintf(cmt, sizeof(cmt), "%.*s", (int)sizeof(cmt) - 1, line + 8);
+            else if (strncmp(line, "Keywords=", 9) == 0 && !kws[0]) snprintf(kws, sizeof(kws), "%.*s", (int)sizeof(kws) - 1, line + 9);
             else if (strncmp(line, "Categories=", 11) == 0 && !cat[0]) snprintf(cat, sizeof(cat), "%.*s", (int)sizeof(cat) - 1, line + 11);
         }
         fclose(f);
@@ -1030,6 +1194,8 @@ static void scan_desktop_dir(ShellState *st, const char *dir_path) {
         snprintf(a->exec, sizeof(a->exec), "%s", exec);
         snprintf(a->category, sizeof(a->category), "%s", cat);
         a->is_terminal = is_term;
+        snprintf(a->comment, sizeof(a->comment), "%s", cmt);
+        snprintf(a->keywords, sizeof(a->keywords), "%s", kws);
     }
     closedir(d);
 }
@@ -1280,6 +1446,255 @@ static void refresh_stats(ShellState *st) {
     }
 }
 
+/* ==================== NOTIFICATION SOURCE (org.freedesktop.Notifications + spool) ==================== */
+
+static long now_ms(void) {
+    struct timeval tv;
+    gettimeofday(&tv, NULL);
+    return (long)(tv.tv_sec * 1000L + tv.tv_usec / 1000L);
+}
+
+static int rule_mode(const ShellState *st, const char *app) {
+    for (int i = 0; i < st->rule_n; i++) if (strcasecmp(st->rules[i].app, app) == 0) return st->rules[i].mode;
+    return 0;
+}
+
+static void rule_set(ShellState *st, const char *app, int mode) {
+    for (int i = 0; i < st->rule_n; i++) if (strcasecmp(st->rules[i].app, app) == 0) { st->rules[i].mode = mode; return; }
+    if (st->rule_n < MAX_RULES) {
+        snprintf(st->rules[st->rule_n].app, sizeof(st->rules[0].app), "%s", app);
+        st->rules[st->rule_n++].mode = mode;
+    }
+}
+
+static const char *rule_label(int mode) {
+    switch (mode) { case 1: return "Urgent only"; case 2: return "Silent"; case 3: return "Blocked"; }
+    return "All alerts";
+}
+
+static int unread_count(const ShellState *st) {
+    int n = 0;
+    for (int i = 0; i < st->note_n; i++) if (!st->notes[i].read) n++;
+    return n;
+}
+
+static uint32_t notify_post(ShellState *st, const char *app, uint32_t replaces, const char *summary, const char *body, int urgency) {
+    if (!app || !app[0]) app = "System";
+    int mode = rule_mode(st, app);
+    uint32_t id = replaces ? replaces : st->note_next++;
+    if (mode == 3) return id; /* permanently silenced: never stored, never shown */
+    Notif *n = NULL;
+    if (replaces) for (int i = 0; i < st->note_n; i++) if (st->notes[i].id == replaces) { n = &st->notes[i]; break; }
+    if (!n) {
+        if (st->note_n >= MAX_NOTIFS) { memmove(&st->notes[0], &st->notes[1], sizeof(Notif) * (MAX_NOTIFS - 1)); st->note_n--; }
+        n = &st->notes[st->note_n++];
+    }
+    memset(n, 0, sizeof(*n));
+    n->id = id; n->urgency = urgency; n->when = time(NULL);
+    snprintf(n->app, sizeof(n->app), "%s", app);
+    snprintf(n->summary, sizeof(n->summary), "%s", summary ? summary : "");
+    snprintf(n->body, sizeof(n->body), "%s", body ? body : "");
+    bool toast = !st->dnd && (mode == 0 || (mode == 1 && urgency == 2));
+    if (toast) { st->toast_pending = true; st->toast_idx = (int)(n - st->notes); }
+    st->panel.dirty = true;
+    st->ncw.dirty = true;
+    return id;
+}
+
+/* --- minimal D-Bus wire encoder/decoder --- */
+typedef struct { uint8_t d[2048]; size_t n; } MB;
+static void mb_al(MB *m, size_t a) { while (m->n % a && m->n < sizeof(m->d)) m->d[m->n++] = 0; }
+static void mb_b(MB *m, uint8_t v) { if (m->n < sizeof(m->d)) m->d[m->n++] = v; }
+static void mb_u32(MB *m, uint32_t v) { mb_al(m, 4); for (int i = 0; i < 4; i++) mb_b(m, (uint8_t)(v >> (8 * i))); }
+static void mb_str(MB *m, const char *s) { size_t l = strlen(s); mb_u32(m, (uint32_t)l); for (size_t i = 0; i <= l; i++) mb_b(m, (uint8_t)s[i]); }
+static void mb_sig(MB *m, const char *s) { size_t l = strlen(s); mb_b(m, (uint8_t)l); for (size_t i = 0; i <= l; i++) mb_b(m, (uint8_t)s[i]); }
+static void mb_f_str(MB *f, uint8_t code, char type, const char *v) {
+    mb_al(f, 8); mb_b(f, code); char sg[2] = { type, 0 }; mb_sig(f, sg);
+    if (type == 'g') mb_sig(f, v); else mb_str(f, v);
+}
+static void mb_f_u32(MB *f, uint8_t code, uint32_t v) { mb_al(f, 8); mb_b(f, code); mb_sig(f, "u"); mb_u32(f, v); }
+
+static void dbus_send(ShellState *st, uint8_t type, uint32_t reply_serial, const char *dest, const char *path,
+                      const char *iface, const char *member, const char *errname, const char *sig, const MB *body) {
+    MB f; f.n = 0;
+    if (path) mb_f_str(&f, 1, 'o', path);
+    if (iface) mb_f_str(&f, 2, 's', iface);
+    if (member) mb_f_str(&f, 3, 's', member);
+    if (errname) mb_f_str(&f, 4, 's', errname);
+    if (type >= 2) mb_f_u32(&f, 5, reply_serial);
+    if (dest) mb_f_str(&f, 6, 's', dest);
+    if (sig && sig[0]) mb_f_str(&f, 8, 'g', sig);
+    uint8_t out[4300]; size_t n = 0;
+    uint32_t bl = body ? (uint32_t)body->n : 0, ser = ++st->dbus_serial, fl = (uint32_t)f.n;
+    out[n++] = 'l'; out[n++] = type; out[n++] = 0; out[n++] = 1;
+    for (int i = 0; i < 4; i++) out[n++] = (uint8_t)(bl >> (8 * i));
+    for (int i = 0; i < 4; i++) out[n++] = (uint8_t)(ser >> (8 * i));
+    for (int i = 0; i < 4; i++) out[n++] = (uint8_t)(fl >> (8 * i));
+    memcpy(out + n, f.d, f.n); n += f.n;
+    while (n % 8) out[n++] = 0;
+    if (body) { memcpy(out + n, body->d, body->n); n += body->n; }
+    if (!write_all(st->dbus_fd, out, n)) { close(st->dbus_fd); st->dbus_fd = -1; }
+}
+
+static bool dbus_connect(ShellState *st) {
+    char addr[256] = {0};
+    const char *e = getenv("DBUS_SESSION_BUS_ADDRESS");
+    if (e && *e) snprintf(addr, sizeof(addr), "%s", e);
+    else {
+        char p[96]; snprintf(p, sizeof(p), "/run/user/%u/bus", (unsigned)getuid());
+        if (access(p, F_OK) == 0) snprintf(addr, sizeof(addr), "unix:path=%s", p);
+        else if (!st->dbus_spawned && access("/usr/bin/dbus-daemon", X_OK) == 0) {
+            st->dbus_spawned = true;
+            FILE *fp = popen("dbus-daemon --session --fork --print-address 2>/dev/null", "r");
+            if (fp) { if (fgets(addr, sizeof(addr), fp)) trim_crlf(addr); pclose(fp); }
+            if (addr[0]) setenv("DBUS_SESSION_BUS_ADDRESS", addr, 1); /* so launched apps (Firefox) find us */
+        }
+    }
+    if (!addr[0]) return false;
+    char *c = strchr(addr, ','); if (c) *c = 0;
+    struct sockaddr_un sa; memset(&sa, 0, sizeof(sa)); sa.sun_family = AF_UNIX;
+    socklen_t len;
+    if (!strncmp(addr, "unix:path=", 10)) { snprintf(sa.sun_path, sizeof(sa.sun_path), "%s", addr + 10); len = sizeof(sa); }
+    else if (!strncmp(addr, "unix:abstract=", 14)) { size_t l = strlen(addr + 14); if (l > sizeof(sa.sun_path) - 2) return false; memcpy(sa.sun_path + 1, addr + 14, l); len = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + 1 + l); }
+    else return false;
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) return false;
+    struct timeval tv = { 1, 0 };
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    if (connect(fd, (struct sockaddr *)&sa, len) != 0) { close(fd); return false; }
+    char uid[16], hex[40]; snprintf(uid, sizeof(uid), "%u", (unsigned)getuid());
+    size_t hl = 0; for (size_t i = 0; uid[i]; i++) hl += (size_t)snprintf(hex + hl, sizeof(hex) - hl, "%02x", (unsigned char)uid[i]);
+    char au[128]; size_t an = (size_t)snprintf(au + 1, sizeof(au) - 1, "AUTH EXTERNAL %s\r\n", hex); au[0] = 0;
+    if (!write_all(fd, au, an + 1)) { close(fd); return false; }
+    char rb[128]; size_t rn = 0;
+    while (rn < sizeof(rb) - 1) { char ch; ssize_t r = read(fd, &ch, 1); if (r <= 0) break; rb[rn++] = ch; if (rn >= 2 && rb[rn - 2] == '\r' && rb[rn - 1] == '\n') break; }
+    rb[rn] = 0;
+    if (strncmp(rb, "OK", 2) != 0 || !write_all(fd, "BEGIN\r\n", 7)) { close(fd); return false; }
+    int fl = fcntl(fd, F_GETFL, 0); fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+    st->dbus_fd = fd; st->dbus_serial = 0; st->dbuf_n = 0;
+    dbus_send(st, 1, 0, "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "Hello", NULL, NULL, NULL);
+    MB b; b.n = 0; mb_str(&b, "org.freedesktop.Notifications"); mb_u32(&b, 4u);
+    dbus_send(st, 1, 0, "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "RequestName", NULL, "su", &b);
+    return st->dbus_fd >= 0;
+}
+
+typedef struct { const uint8_t *d; size_t n, o; bool bad; } RD;
+static void rd_al(RD *r, size_t a) { r->o = (r->o + a - 1) & ~(a - 1); }
+static uint32_t rd_u32(RD *r) { rd_al(r, 4); if (r->o + 4 > r->n) { r->bad = true; return 0; } uint32_t v = u32(r->d + r->o); r->o += 4; return v; }
+static void rd_str(RD *r, char *out, size_t cap) {
+    uint32_t l = rd_u32(r);
+    if (r->bad || r->o + l + 1 > r->n) { r->bad = true; if (cap) out[0] = 0; return; }
+    snprintf(out, cap, "%.*s", (int)(l < cap - 1 ? l : cap - 1), (const char *)r->d + r->o);
+    r->o += l + 1;
+}
+
+static void dbus_handle_msg(ShellState *st, const uint8_t *m, size_t total, size_t hdr_end, uint32_t flen, uint8_t type, uint8_t flags, uint32_t serial) {
+    if (type != 1) return;
+    char member[48] = "", iface[64] = "", sender[64] = "";
+    size_t o = 16, fend = 16 + flen;
+    while (o < fend && o < total) {
+        o = (o + 7) & ~(size_t)7; if (o >= fend) break;
+        uint8_t code = m[o++]; if (o >= total) break;
+        uint8_t sl = m[o++]; if (o + sl + 1 > total) break;
+        char vs = (char)m[o]; o += sl + 1;
+        if (vs == 's' || vs == 'o') {
+            o = (o + 3) & ~(size_t)3; if (o + 4 > total) break;
+            uint32_t l = u32(m + o); o += 4; if (o + l + 1 > total) break;
+            if (code == 3) snprintf(member, sizeof(member), "%.*s", (int)(l < sizeof(member) - 1 ? l : sizeof(member) - 1), (const char *)m + o);
+            else if (code == 2) snprintf(iface, sizeof(iface), "%.*s", (int)(l < sizeof(iface) - 1 ? l : sizeof(iface) - 1), (const char *)m + o);
+            else if (code == 7) snprintf(sender, sizeof(sender), "%.*s", (int)(l < sizeof(sender) - 1 ? l : sizeof(sender) - 1), (const char *)m + o);
+            o += l + 1;
+        } else if (vs == 'g') { uint8_t l = m[o++]; o += (size_t)l + 1; }
+        else if (vs == 'u') { o = (o + 3) & ~(size_t)3; o += 4; }
+        else break;
+    }
+    bool want_reply = !(flags & 1);
+    RD r = { m + hdr_end, total - hdr_end, 0, false };
+    MB b; b.n = 0;
+    if (!strcmp(member, "Notify")) {
+        char app[48], icon[8], sum[96], body[200];
+        rd_str(&r, app, sizeof(app));
+        uint32_t rep = rd_u32(&r);
+        rd_str(&r, icon, sizeof(icon));
+        rd_str(&r, sum, sizeof(sum));
+        rd_str(&r, body, sizeof(body));
+        uint32_t al = rd_u32(&r); r.o += al;
+        int urgency = 1;
+        uint32_t dl = rd_u32(&r);
+        if (!r.bad) {
+            rd_al(&r, 8);
+            size_t dend = r.o + dl;
+            while (!r.bad && r.o < dend && dend <= r.n) {
+                rd_al(&r, 8);
+                char key[32]; rd_str(&r, key, sizeof(key));
+                if (r.bad || r.o >= r.n) break;
+                uint8_t sl = r.d[r.o++]; char vs = (char)r.d[r.o]; r.o += sl + 1;
+                if (vs == 'y') { if (r.o < r.n) { if (!strcmp(key, "urgency")) urgency = r.d[r.o]; r.o++; } }
+                else if (vs == 'b' || vs == 'i' || vs == 'u') rd_u32(&r);
+                else if (vs == 's') { char tmp[8]; rd_str(&r, tmp, sizeof(tmp)); }
+                else break;
+            }
+        }
+        uint32_t id = notify_post(st, app, rep, sum, body, urgency);
+        if (want_reply) { mb_u32(&b, id); dbus_send(st, 2, serial, sender, NULL, NULL, NULL, NULL, "u", &b); }
+    } else if (!strcmp(member, "GetCapabilities")) {
+        MB arr; arr.n = 0; mb_str(&arr, "body"); mb_str(&arr, "persistence");
+        mb_u32(&b, (uint32_t)arr.n); memcpy(b.d + b.n, arr.d, arr.n); b.n += arr.n;
+        if (want_reply) dbus_send(st, 2, serial, sender, NULL, NULL, NULL, NULL, "as", &b);
+    } else if (!strcmp(member, "GetServerInformation")) {
+        mb_str(&b, "Entropic Datum"); mb_str(&b, "Entropic"); mb_str(&b, "1.0"); mb_str(&b, "1.2");
+        if (want_reply) dbus_send(st, 2, serial, sender, NULL, NULL, NULL, NULL, "ssss", &b);
+    } else if (!strcmp(member, "CloseNotification")) {
+        uint32_t id = rd_u32(&r);
+        for (int i = 0; i < st->note_n; i++) if (st->notes[i].id == id) { memmove(&st->notes[i], &st->notes[i + 1], sizeof(Notif) * (size_t)(st->note_n - i - 1)); st->note_n--; break; }
+        st->panel.dirty = true; st->ncw.dirty = true;
+        if (want_reply) dbus_send(st, 2, serial, sender, NULL, NULL, NULL, NULL, NULL, NULL);
+    } else if (!strcmp(iface, "org.freedesktop.DBus.Peer")) {
+        if (want_reply) dbus_send(st, 2, serial, sender, NULL, NULL, NULL, NULL, NULL, NULL);
+    } else if (want_reply) {
+        dbus_send(st, 3, serial, sender, NULL, NULL, NULL, "org.freedesktop.DBus.Error.UnknownMethod", NULL, NULL);
+    }
+}
+
+static void dbus_pump(ShellState *st) {
+    if (st->dbus_fd < 0) return;
+    ssize_t n = read(st->dbus_fd, st->dbuf + st->dbuf_n, sizeof(st->dbuf) - st->dbuf_n);
+    if (n == 0 || (n < 0 && errno != EAGAIN && errno != EINTR)) { close(st->dbus_fd); st->dbus_fd = -1; return; }
+    if (n > 0) st->dbuf_n += (size_t)n;
+    while (st->dbuf_n >= 16) {
+        const uint8_t *m = st->dbuf;
+        uint32_t bl = u32(m + 4), ser = u32(m + 8), fl = u32(m + 12);
+        size_t hdr_end = (16 + (size_t)fl + 7) & ~(size_t)7;
+        size_t total = hdr_end + bl;
+        if (total > sizeof(st->dbuf)) { st->dbuf_n = 0; break; }
+        if (st->dbuf_n < total) break;
+        dbus_handle_msg(st, m, total, hdr_end, fl, m[1], m[2], ser);
+        if (st->dbus_fd < 0) { st->dbuf_n = 0; return; }
+        memmove(st->dbuf, st->dbuf + total, st->dbuf_n - total);
+        st->dbuf_n -= total;
+    }
+}
+
+/* Spool fallback: any process may drop /tmp/entropic/notify/<name> = app\nsummary\nbody\nurgency(0-2) */
+static void spool_scan(ShellState *st) {
+    DIR *d = opendir("/tmp/entropic/notify");
+    if (!d) return;
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL) {
+        if (de->d_name[0] == '.') continue;
+        char p[320]; snprintf(p, sizeof(p), "/tmp/entropic/notify/%s", de->d_name);
+        FILE *f = fopen(p, "r");
+        if (!f) continue;
+        char a[48] = "", s[96] = "", b[200] = "", u[8] = "1";
+        if (fgets(a, sizeof(a), f)) { trim_crlf(a); if (fgets(s, sizeof(s), f)) { trim_crlf(s); if (fgets(b, sizeof(b), f)) { trim_crlf(b); if (fgets(u, sizeof(u), f)) trim_crlf(u); } } }
+        fclose(f);
+        unlink(p);
+        notify_post(st, a, 0, s, b, atoi(u));
+    }
+    closedir(d);
+}
+
 static bool zone_active(const ShellState *st, const Zone *z) {
     switch (z->kind) {
     case Z_APPS: return st->sheet_open;
@@ -1288,7 +1703,7 @@ static bool zone_active(const ShellState *st, const Zone *z) {
     case Z_NET: return st->pop_kind == 1;
     case Z_SND: return st->pop_kind == 2;
     case Z_BAT: return st->pop_kind == 3;
-    case Z_NOT: return st->pop_kind == 4;
+    case Z_NOT: return st->nc_open;
     case Z_PWR: return st->pop_kind == 5;
     case Z_SET: return st->set_open;
     }
@@ -1301,27 +1716,30 @@ static void render_panel(ShellState *st) {
     const DatumPalette *p = st->pal;
     int32_t rule = datum_dp_px(DATUM_RULE_STROKE_DP, st->density);
     int32_t tick = datum_dp_px(DATUM_TICK_STROKE_DP, st->density);
-    int32_t pad_x = datum_dp_px(14, st->density);
+    int32_t pad_x = datum_dp_px(12, st->density);
     int32_t tk_in = datum_dp_px(9, st->density);
+    int32_t gsz = datum_dp_px(st->is_tv ? 20 : 16, st->density);
+    int32_t gap = datum_dp_px(6, st->density);
     int32_t base_y = (s->h + st->f_t1->ascent - st->f_t1->descent) / 2;
     int32_t c_base = (s->h + st->f_t0->ascent - st->f_t0->descent) / 2;
+    int32_t cyc = (s->h - rule) / 2;
 
     fb_fill(s, p->plate);
     fb_rect(s, 0, s->h - rule, s->w, rule, p->rule);
     st->zone_count = 0;
 
-    /* ---- Left group: Applications | workspaces | Overview ---- */
+    /* ---- Left group: [apps glyph] Applications | workspaces | [overview glyph] Overview ---- */
     int32_t x = 0;
     struct { int kind; int arg; char lbl[32]; int32_t w; } L[16];
     int ln = 0;
     L[ln].kind = Z_APPS; L[ln].arg = 0; snprintf(L[ln].lbl, sizeof(L[ln].lbl), "Applications");
-    L[ln].w = datum_font_measure_utf8(st->f_t1, L[ln].lbl) + pad_x * 2; ln++;
+    L[ln].w = pad_x * 2 + gsz + gap + datum_font_measure_utf8(st->f_t1, L[ln].lbl); ln++;
     for (int w = 1; w <= st->ws_count && ln < 14; w++) {
         L[ln].kind = Z_WS; L[ln].arg = w; snprintf(L[ln].lbl, sizeof(L[ln].lbl), "%d", w);
         L[ln].w = datum_dp_px(28, st->density); ln++;
     }
     L[ln].kind = Z_OVERVIEW; L[ln].arg = 0; snprintf(L[ln].lbl, sizeof(L[ln].lbl), "Overview");
-    L[ln].w = datum_font_measure_utf8(st->f_t1, L[ln].lbl) + pad_x * 2; ln++;
+    L[ln].w = pad_x * 2 + gsz + gap + datum_font_measure_utf8(st->f_t1, L[ln].lbl); ln++;
     for (int i = 0; i < ln; i++) {
         Zone z = { L[i].kind, L[i].arg, x, L[i].w };
         if (st->zone_count < MAX_ZONES) st->zones[st->zone_count++] = z;
@@ -1333,9 +1751,13 @@ static void render_panel(ShellState *st) {
         } else if (zi == st->hover_zone) {
             fb_rect(s, x, 0, L[i].w, s->h - rule, p->plate_hover);
         }
-        const DatumFontAtlas *f = (z.kind == Z_WS) ? st->f_t0 : st->f_t1;
-        int32_t tw = datum_font_measure_utf8(f, L[i].lbl);
-        fb_text(s, f, x + (L[i].w - tw) / 2, z.kind == Z_WS ? c_base : base_y, L[i].lbl, p->ink, L[i].w);
+        if (z.kind == Z_WS) {
+            int32_t tw = datum_font_measure_utf8(st->f_t0, L[i].lbl);
+            fb_text(s, st->f_t0, x + (L[i].w - tw) / 2, c_base, L[i].lbl, p->ink, L[i].w);
+        } else {
+            fb_glyph(s, x + pad_x + gsz / 2, cyc, gsz, z.kind == Z_APPS ? G_APPS : G_OVERVIEW, p->ink, 0);
+            fb_text(s, st->f_t1, x + pad_x + gsz + gap, base_y, L[i].lbl, p->ink, L[i].w);
+        }
         x += L[i].w;
         fb_rect(s, x - rule, tk_in, rule, s->h - tk_in * 2, p->rule);
     }
@@ -1350,24 +1772,29 @@ static void render_panel(ShellState *st) {
     int32_t cw = datum_font_measure_utf8(st->f_t0, clock_buf);
     fb_text(s, st->f_t0, (s->w - cw) / 2, c_base, clock_buf, p->ink, cw + 4);
 
-    /* ---- Right group (laid out right-to-left): Network | Sound | Battery+temp | Notifications | Settings | Power ---- */
-    char net_l[16], snd_l[24], bat_l[40];
-    snprintf(net_l, sizeof(net_l), "%s", st->net_online ? "Wi-Fi" : "Offline");
-    if (st->vol_pct < 0) snprintf(snd_l, sizeof(snd_l), "Vol --");
-    else if (st->vol_muted) snprintf(snd_l, sizeof(snd_l), "Muted");
-    else snprintf(snd_l, sizeof(snd_l), "Vol %d%%", st->vol_pct);
-    if (st->bat_pct >= 0) {
-        if (st->show_temp && st->temp_c > 0)
-            snprintf(bat_l, sizeof(bat_l), "%s%d%% \xC2\xB7 %d\xC2\xB0""C", st->bat_chg ? "+" : "", st->bat_pct, st->temp_c);
-        else snprintf(bat_l, sizeof(bat_l), "%s%d%%", st->bat_chg ? "+" : "", st->bat_pct);
-    } else if (st->show_temp && st->temp_c > 0) snprintf(bat_l, sizeof(bat_l), "AC \xC2\xB7 %d\xC2\xB0""C", st->temp_c);
-    else snprintf(bat_l, sizeof(bat_l), "AC");
-    struct { int kind; const char *lbl; } R[] = {
-        { Z_NET, net_l }, { Z_SND, snd_l }, { Z_BAT, bat_l }, { Z_NOT, "Alerts" }, { Z_SET, "Settings" }, { Z_PWR, "Power" },
+    /* ---- Right group (right-to-left): vector glyph + optional tabular value ---- */
+    char snd_v[16] = "", bat_v[40] = "", not_v[8] = "";
+    if (st->vol_pct >= 0 && !st->vol_muted) snprintf(snd_v, sizeof(snd_v), "%d%%", st->vol_pct);
+    if (st->bat_pct >= 0) snprintf(bat_v, sizeof(bat_v), "%d%%", st->bat_pct);
+    if (st->show_temp && st->temp_c > 0) {
+        size_t l = strlen(bat_v);
+        snprintf(bat_v + l, sizeof(bat_v) - l, "%s%d\xC2\xB0""C", l ? " \xC2\xB7 " : "", st->temp_c);
+    }
+    int unread = unread_count(st);
+    if (unread > 0) snprintf(not_v, sizeof(not_v), "%d", unread > 99 ? 99 : unread);
+    struct { int kind; GlyphKind g; const char *val; int gv; uint32_t col; } R[] = {
+        { Z_NET, G_WIFI, "", st->net_online ? 0 : 1, st->net_online ? p->ink : p->caution },
+        { Z_SND, G_SPEAKER, snd_v, (st->vol_muted || st->vol_pct < 0) ? 1 : 0, p->ink },
+        { Z_BAT, G_BATTERY, bat_v, st->bat_pct < 0 ? 100 : st->bat_pct,
+          (st->bat_pct >= 0 && st->bat_pct <= 15 && !st->bat_chg) ? p->stop : p->ink },
+        { Z_NOT, G_BELL, not_v, st->dnd ? 1 : 0, st->dnd ? p->ink_secondary : p->ink },
+        { Z_SET, G_GEAR, "", 0, p->ink },
+        { Z_PWR, G_POWER, "", 0, p->ink },
     };
     int32_t rx = s->w;
     for (int i = (int)(sizeof(R) / sizeof(R[0])) - 1; i >= 0; i--) {
-        int32_t w = datum_font_measure_utf8(st->f_t0, R[i].lbl) + pad_x * 2;
+        int32_t vw = R[i].val[0] ? datum_font_measure_utf8(st->f_t0, R[i].val) + gap : 0;
+        int32_t w = pad_x * 2 + gsz + vw;
         rx -= w;
         Zone z = { R[i].kind, 0, rx, w };
         if (st->zone_count < MAX_ZONES) st->zones[st->zone_count++] = z;
@@ -1378,10 +1805,8 @@ static void render_panel(ShellState *st) {
         } else if (zi == st->hover_zone) {
             fb_rect(s, rx, 0, w, s->h - rule, p->plate_hover);
         }
-        uint32_t col = p->ink;
-        if (R[i].kind == Z_NET && !st->net_online) col = p->caution;
-        else if (R[i].kind == Z_BAT && st->bat_pct >= 0 && st->bat_pct <= 15 && !st->bat_chg) col = p->stop;
-        fb_text(s, st->f_t0, rx + pad_x, c_base, R[i].lbl, col, w);
+        fb_glyph(s, rx + pad_x + gsz / 2, cyc, gsz, R[i].g, R[i].col, R[i].gv);
+        if (R[i].val[0]) fb_text(s, st->f_t0, rx + pad_x + gsz + gap, c_base, R[i].val, R[i].col, vw);
         fb_rect(s, rx, tk_in, rule, s->h - tk_in * 2, p->rule);
     }
 
@@ -1460,6 +1885,8 @@ static void sheet_layout(const ShellState *st, SheetL *L) {
     if (cols < 2) cols = 2;
     if (cols > 8) cols = 8;
     L->cols = cols;
+    if (st->list_mode) { cols = 1; L->cell_h = datum_dp_px(36, d); }
+    L->cols = cols;
     L->cell_w = L->grid_w / cols;
     L->vis_rows = L->grid_h / L->cell_h;
     if (L->vis_rows < 1) L->vis_rows = 1;
@@ -1528,8 +1955,9 @@ static void save_config(const ShellState *st) {
     snprintf(path, sizeof(path), "%s/x11-shell.conf", dir);
     FILE *f = fopen(path, "w");
     if (!f) return;
-    fprintf(f, "theme=%s\nscale=%.2f\nautohide=%d\ntemp=%d\ncols=%d\n", st->is_paper ? "paper" : "graphite",
-            (double)st->density, st->dock_autohide ? 1 : 0, st->show_temp ? 1 : 0, st->cols_pref);
+    fprintf(f, "theme=%s\nscale=%.2f\nautohide=%d\ntemp=%d\ncols=%d\ndnd=%d\nlist=%d\n", st->is_paper ? "paper" : "graphite",
+            (double)st->density, st->dock_autohide ? 1 : 0, st->show_temp ? 1 : 0, st->cols_pref, st->dnd ? 1 : 0, st->list_mode ? 1 : 0);
+    for (int i = 0; i < st->rule_n; i++) fprintf(f, "rule=%s|%d\n", st->rules[i].app, st->rules[i].mode);
     for (int i = 0; i < st->pin_n; i++) fprintf(f, "pin=%s\n", st->pin_names[i]);
     fclose(f);
 }
@@ -1621,8 +2049,9 @@ static void render_sheet(ShellState *st) {
     char shown[80];
     if (st->search_len > 0) snprintf(shown, sizeof(shown), "%s_", st->search);
     else snprintf(shown, sizeof(shown), "Search apps & Linux systems...");
-    fb_text(s, st->f_t1, sx + datum_dp_px(10, st->density), L.sb_y + (L.sb_h + st->f_t1->ascent - st->f_t1->descent) / 2,
-            shown, st->search_len ? p->ink : p->ink_secondary, sw - 20);
+    fb_glyph(s, sx + datum_dp_px(14, st->density), L.sb_y + L.sb_h / 2, datum_dp_px(14, st->density), G_SEARCH, p->ink_secondary, 0);
+    fb_text(s, st->f_t1, sx + datum_dp_px(30, st->density), L.sb_y + (L.sb_h + st->f_t1->ascent - st->f_t1->descent) / 2,
+            shown, st->search_len ? p->ink : p->ink_secondary, sw - 40);
 
     /* Category chips */
     for (int i = 0; i < 7; i++) {
@@ -1633,6 +2062,16 @@ static void render_sheet(ShellState *st) {
         fb_rect_outline(s, cx, L.chip_y, cw, L.chip_h, act ? p->signal : p->rule);
         fb_text(s, st->f_t0, cx + datum_dp_px(8, st->density), L.chip_y + (L.chip_h + t0b) / 2, k_cats[i],
                 act ? p->ink : p->ink_secondary, cw);
+    }
+
+    {   /* Grid | List switch (vector) */
+        int32_t bsz = L.chip_h, bx = s->w - pad - bsz * 2;
+        for (int k = 0; k < 2; k++) {
+            bool act = (k == 1) == st->list_mode;
+            if (act) fb_rect_blend(s, bx + k * bsz, L.chip_y, bsz, L.chip_h, p->signal_wash);
+            fb_rect_outline(s, bx + k * bsz, L.chip_y, bsz, L.chip_h, act ? p->signal : p->rule);
+            fb_glyph(s, bx + k * bsz + bsz / 2, L.chip_y + L.chip_h / 2, bsz * 5 / 8, k ? G_LIST : G_GRID, act ? p->ink : p->ink_secondary, 0);
+        }
     }
 
     /* Left 1/4 sidebar: Pinned + Places */
@@ -1659,8 +2098,14 @@ static void render_sheet(ShellState *st) {
         int32_t cyc = L.grid_y + row * L.cell_h;
         if (i == st->hover_app) fb_rect(s, cx + 2, cyc + 2, L.cell_w - 4, L.cell_h - 4, p->plate_hover);
         const AppEntry *a = &st->apps[st->filtered[i]];
-        fb_vector_icon(s, cx + L.cell_w / 2, cyc + L.cell_h / 2 - datum_dp_px(10, st->density), g_icon_sz,
-                       classify_app_icon(a->name, a->exec), p->ink);
+        XIconKind ik = classify_app_icon(a->name, a->exec);
+        if (st->list_mode) {
+            fb_vector_icon(s, cx + datum_dp_px(18, st->density), cyc + L.cell_h / 2, datum_dp_px(16, st->density), ik, p->ink);
+            fb_text(s, st->f_t1, cx + datum_dp_px(38, st->density), cyc + (L.cell_h + st->f_t1->ascent - st->f_t1->descent) / 2, a->name, p->ink, L.cell_w - datum_dp_px(50, st->density));
+            fb_rect(s, cx, cyc + L.cell_h - rule, L.cell_w, rule, p->rule);
+            continue;
+        }
+        fb_vector_icon(s, cx + L.cell_w / 2, cyc + L.cell_h / 2 - datum_dp_px(10, st->density), g_icon_sz, ik, p->ink);
         int32_t tw = datum_font_measure_utf8(st->f_t0, a->name);
         int32_t max_tw = L.cell_w - datum_dp_px(10, st->density);
         int32_t tx = cx + (L.cell_w - (tw < max_tw ? tw : max_tw)) / 2;
@@ -1718,13 +2163,14 @@ static void raise_overlays(ShellState *st) {
     if (st->scrim_mapped) x_raise_window(&st->x, st->scrim_wid);
     if (st->sheet_open) x_raise_window(&st->x, st->sheet.wid);
     if (st->set_open) x_raise_window(&st->x, st->setw.wid);
+    if (st->nc_open) x_raise_window(&st->x, st->ncw.wid);
     if (st->pop_kind) x_raise_window(&st->x, st->pop.wid);
     if (st->ov_open) x_raise_window(&st->x, st->ov.wid);
     if (!st->dock_hidden) x_raise_window(&st->x, st->dock.wid);
 }
 
 static void scrim_sync(ShellState *st) {
-    bool need = st->sheet_open || st->pop_kind || st->set_open;
+    bool need = st->sheet_open || st->pop_kind || st->set_open || st->nc_open;
     if (need && !st->scrim_mapped) {
         uint32_t v[4] = { 0, (uint32_t)st->panel_h, (uint32_t)st->x.scr_w, (uint32_t)(st->x.scr_h - st->panel_h) };
         x_configure_window(&st->x, st->scrim_wid, X_CFG_X | X_CFG_Y | X_CFG_WIDTH | X_CFG_HEIGHT, v, 4);
@@ -1775,6 +2221,7 @@ static void close_overlays(ShellState *st) {
     close_popover(st);
     close_settings(st);
     close_overview(st);
+    close_nc(st);
 }
 
 static void pop_row(ShellState *st, const char *l, const char *r, const char *cmd) {
@@ -1857,6 +2304,7 @@ static void open_popover(ShellState *st, int kind, int32_t anchor_right) {
     if (st->sheet_open) toggle_sheet(st, false);
     close_settings(st);
     close_overview(st);
+    close_nc(st);
     if (kind == 2 || kind == 3 || kind == 1) refresh_stats(st);
     st->pop_kind = kind;
     build_popover_rows(st);
@@ -1879,7 +2327,7 @@ static void apply_theme(ShellState *st) {
     x_change_attrs(&st->x, st->x.root, X_CW_BACK_PIXEL, &v, 1);
     x_clear_window(&st->x, st->x.root);
     uint32_t pl = st->pal->plate;
-    SurfaceWin *all[] = { &st->panel, &st->dock, &st->sheet, &st->pop, &st->setw, &st->ov };
+    SurfaceWin *all[] = { &st->panel, &st->dock, &st->sheet, &st->pop, &st->setw, &st->ov, &st->ncw, &st->toast };
     for (size_t i = 0; i < sizeof(all) / sizeof(all[0]); i++) { x_change_attrs(&st->x, all[i]->wid, X_CW_BACK_PIXEL, &pl, 1); all[i]->dirty = true; }
     for (int i = 0; i < st->win_count; i++) if (st->wins[i].frame_wid) x_change_attrs(&st->x, st->wins[i].frame_wid, X_CW_BACK_PIXEL, &pl, 1);
     mark_all_titles_dirty(st);
@@ -1912,8 +2360,99 @@ static void apply_density(ShellState *st, float d) {
     st->panel.dirty = true;
 }
 
-/* ---- Settings sheet (right-welded 1/3) ---- */
-#define SET_ROWS 5
+/* ---- Settings sheet (right-welded 1/3) with unified semantic search ---- */
+#define SET_ROWS 6
+
+static const char *const k_syn[][14] = {
+    { "wifi", "wi-fi", "internet", "network", "wireless", "connection", "ethernet", "online", "offline", NULL },
+    { "sound", "volume", "audio", "speaker", "music", "mute", "loud", "quiet", "headphones", NULL },
+    { "dark", "light", "theme", "appearance", "color", "colour", "night", "paper", "graphite", "mode", "look", NULL },
+    { "alerts", "alert", "notification", "notifications", "notify", "dnd", "disturb", "silence", "silent", "banner", "popup", "toast", NULL },
+    { "power", "battery", "shutdown", "sleep", "suspend", "energy", "charge", "restart", "reboot", "logout", "lock", NULL },
+    { "display", "scale", "resolution", "dpi", "zoom", "size", "screen", "monitor", "bigger", "smaller", "density", NULL },
+    { "keyboard", "shortcut", "shortcuts", "keys", "typing", "layout", "input", NULL },
+    { "mouse", "touchpad", "pointer", "cursor", "trackpad", "click", NULL },
+    { "bluetooth", "pair", "pairing", "headset", NULL },
+    { "dock", "taskbar", "panel", "launcher", "autohide", "hide", "bar", NULL },
+    { "apps", "applications", "grid", "tiles", "columns", "icons", "default", NULL },
+    { "printer", "print", "printing", "scanner", NULL },
+    { "user", "account", "password", "login", "users", NULL },
+    { "language", "locale", "region", "time", "date", "clock", "timezone", NULL },
+};
+#define N_SYN ((int)(sizeof(k_syn) / sizeof(k_syn[0])))
+
+static const struct { const char *title; const char *kw; const char *sub; } k_builtin[] = {
+    { "Theme", "dark light mode appearance color paper graphite night", "Datum Graphite / Drafting Paper" },
+    { "Scale", "display zoom size density dpi resolution bigger smaller", "Interface scale" },
+    { "Dock", "taskbar launcher autohide hide panel overlap", "Auto-hide behaviour" },
+    { "Status tray", "temperature battery clock indicators spine", "Top spine indicators" },
+    { "Grid & tiles", "apps columns layout icons launcher", "App drawer columns" },
+    { "Notifications", "alerts do not disturb dnd silence mute banner popup toast firefox", "Notification centre" },
+    { "Network", "wifi wi-fi internet wireless connection ethernet", "Network status" },
+    { "Sound", "volume audio speaker mute music", "Volume and mute" },
+    { "Battery & temperature", "power charge energy thermal", "Battery status" },
+    { "Session & power", "shutdown restart reboot sleep suspend lock logout", "Lock, sleep, restart" },
+};
+#define N_BUILTIN ((int)(sizeof(k_builtin) / sizeof(k_builtin[0])))
+
+static int tok_score(const char *title, const char *text, const char *tok) {
+    int sc = 0;
+    if (strcasestr(title, tok)) sc += 6;
+    if (strcasestr(text, tok)) sc += 3;
+    for (int g = 0; g < N_SYN; g++) {
+        bool in = false;
+        for (int k = 0; k < 14 && k_syn[g][k]; k++) if (strcasecmp(k_syn[g][k], tok) == 0 || (strlen(tok) >= 3 && strcasestr(k_syn[g][k], tok) == k_syn[g][k])) { in = true; break; }
+        if (!in) continue;
+        for (int k = 0; k < 14 && k_syn[g][k]; k++) {
+            if (strcasestr(title, k_syn[g][k])) sc += 4;
+            else if (strcasestr(text, k_syn[g][k])) sc += 1;
+        }
+    }
+    return sc;
+}
+
+static bool app_is_settings(const AppEntry *a) {
+    return strcasestr(a->category, "Settings") || strcasestr(a->category, "DesktopSettings") ||
+           strcasestr(a->name, "Settings") || strcasestr(a->name, "Preferences") || strcasestr(a->name, "Configuration") ||
+           strcasestr(a->exec, "settings") || strcasestr(a->exec, "nm-connection") || strcasestr(a->exec, "pavucontrol");
+}
+
+static void settings_search(ShellState *st) {
+    st->sres_n = 0;
+    if (st->sq_len == 0) return;
+    char toks[6][32]; int nt = 0;
+    char q[64]; snprintf(q, sizeof(q), "%s", st->sq);
+    for (char *t = strtok(q, " "); t && nt < 6; t = strtok(NULL, " ")) snprintf(toks[nt++], sizeof(toks[0]), "%s", t);
+    for (int pass = 0; pass < 2; pass++) {
+        int lim = pass == 0 ? N_BUILTIN : st->app_count;
+        for (int i = 0; i < lim; i++) {
+            const char *title, *text; char buf[400];
+            if (pass == 0) { title = k_builtin[i].title; snprintf(buf, sizeof(buf), "%s %s", k_builtin[i].kw, k_builtin[i].sub); }
+            else {
+                const AppEntry *a = &st->apps[i];
+                if (!app_is_settings(a)) continue;
+                title = a->name; snprintf(buf, sizeof(buf), "%s %s %s", a->comment, a->keywords, a->category);
+            }
+            text = buf;
+            int sc = 0;
+            for (int t = 0; t < nt; t++) sc += tok_score(title, text, toks[t]);
+            if (sc <= 0) continue;
+            if (pass == 1) sc -= 1; /* prefer built-in EntropicUI controls on ties */
+            SRes r; memset(&r, 0, sizeof(r));
+            snprintf(r.title, sizeof(r.title), "%s", title);
+            snprintf(r.sub, sizeof(r.sub), "%s", pass == 0 ? k_builtin[i].sub : (st->apps[i].comment[0] ? st->apps[i].comment : "System settings"));
+            r.kind = pass; r.arg = i; r.score = sc;
+            int pos;
+            if (st->sres_n < MAX_SRES) pos = st->sres_n++;
+            else if (sc > st->sres[MAX_SRES - 1].score) pos = MAX_SRES - 1;
+            else continue;
+            st->sres[pos] = r;
+            while (pos > 0 && st->sres[pos - 1].score < st->sres[pos].score) { SRes tmp = st->sres[pos - 1]; st->sres[pos - 1] = st->sres[pos]; st->sres[pos] = tmp; pos--; }
+        }
+    }
+}
+
+static void toggle_nc(ShellState *st);
 
 static void set_row_text(const ShellState *st, int i, char *label, size_t ln, char *val, size_t vn) {
     switch (i) {
@@ -1921,8 +2460,17 @@ static void set_row_text(const ShellState *st, int i, char *label, size_t ln, ch
     case 1: snprintf(label, ln, "Scale"); snprintf(val, vn, "%.2fx", (double)st->density); break;
     case 2: snprintf(label, ln, "Dock"); snprintf(val, vn, "%s", st->dock_autohide ? "Auto-hide on overlap" : "Always visible"); break;
     case 3: snprintf(label, ln, "Status tray"); snprintf(val, vn, "Temperature %s", st->show_temp ? "on" : "off"); break;
-    default: snprintf(label, ln, "Grid & tiles"); if (st->cols_pref) snprintf(val, vn, "%d columns", st->cols_pref); else snprintf(val, vn, "Auto"); break;
+    case 4: snprintf(label, ln, "Grid & tiles"); if (st->cols_pref) snprintf(val, vn, "%d columns", st->cols_pref); else snprintf(val, vn, "Auto"); break;
+    default: snprintf(label, ln, "Notifications"); snprintf(val, vn, "%s", st->dnd ? "Do not disturb" : "On"); break;
     }
+}
+
+static void set_metrics(const ShellState *st, int32_t *hdr, int32_t *well_y, int32_t *well_h, int32_t *rows_y, int32_t *row) {
+    *hdr = datum_dp_px(60, st->density);
+    *well_y = *hdr + datum_dp_px(10, st->density);
+    *well_h = datum_dp_px(32, st->density);
+    *rows_y = *well_y + *well_h + datum_dp_px(10, st->density);
+    *row = datum_dp_px(44, st->density);
 }
 
 static void render_settings(ShellState *st) {
@@ -1931,26 +2479,43 @@ static void render_settings(ShellState *st) {
     const DatumPalette *p = st->pal;
     int32_t rule = datum_dp_px(DATUM_RULE_STROKE_DP, st->density);
     int32_t pad = datum_dp_px(16, st->density);
-    int32_t hdr = datum_dp_px(60, st->density), row = datum_dp_px(44, st->density);
+    int32_t hdr, wy, wh, ry, row; set_metrics(st, &hdr, &wy, &wh, &ry, &row);
     int32_t t0b = st->f_t0->ascent - st->f_t0->descent;
+    int32_t gsz = datum_dp_px(14, st->density);
     fb_fill(s, p->plate);
     fb_rect(s, 0, 0, rule, s->h, p->rule_active);
     fb_text(s, st->f_t1, pad, hdr / 2 - datum_dp_px(2, st->density), "EntropicUI", p->ink, s->w - pad * 4);
     char sub[96];
     snprintf(sub, sizeof(sub), "Linux \xC2\xB7 %.1f:1 \xC2\xB7 %s", (double)st->x.scr_w / (double)st->x.scr_h, st->is_paper ? "Drafting Paper" : "Datum Graphite");
     fb_text(s, st->f_t0, pad, hdr - datum_dp_px(12, st->density), sub, p->ink_secondary, s->w - pad * 2);
-    int32_t bw = datum_dp_px(36, st->density);
-    fb_text(s, st->f_t1, s->w - bw / 2 - datum_dp_px(6, st->density), hdr / 2 + datum_dp_px(4, st->density), "x", p->ink_secondary, bw);
+    fb_icon_close(s, s->w - datum_dp_px(24, st->density), hdr / 2, datum_dp_px(10, st->density), p->ink_secondary);
     fb_rect(s, 0, hdr - rule, s->w, rule, p->rule);
-    for (int i = 0; i < SET_ROWS; i++) {
-        char l[40], v[56];
-        set_row_text(st, i, l, sizeof(l), v, sizeof(v));
-        int32_t y = hdr + i * row, ty = y + (row + t0b) / 2;
-        fb_text(s, st->f_t0, pad, ty, l, p->ink, s->w / 2);
+
+    /* Search well with vector magnifier */
+    fb_rect(s, pad, wy, s->w - pad * 2, wh, p->well);
+    fb_rect_outline(s, pad, wy, s->w - pad * 2, wh, st->sq_len ? p->signal : p->rule);
+    fb_glyph(s, pad + datum_dp_px(14, st->density), wy + wh / 2, gsz, G_SEARCH, p->ink_secondary, 0);
+    char shown[80];
+    if (st->sq_len) snprintf(shown, sizeof(shown), "%s_", st->sq); else snprintf(shown, sizeof(shown), "Search settings...");
+    fb_text(s, st->f_t1, pad + datum_dp_px(30, st->density), wy + (wh + st->f_t1->ascent - st->f_t1->descent) / 2,
+            shown, st->sq_len ? p->ink : p->ink_secondary, s->w - pad * 2 - 40);
+
+    int n = st->sq_len ? st->sres_n : SET_ROWS;
+    if (st->sq_len && n == 0) fb_text(s, st->f_t0, pad, ry + row / 2 + t0b / 2, "No matching settings", p->ink_muted, s->w - pad * 2);
+    for (int i = 0; i < n; i++) {
+        int32_t y = ry + i * row;
+        if (y + row > s->h) break;
+        char l[80], v[96];
+        if (st->sq_len) {
+            snprintf(l, sizeof(l), "%s", st->sres[i].title);
+            snprintf(v, sizeof(v), "%s", st->sres[i].kind ? "System" : "EntropicUI");
+        } else set_row_text(st, i, l, sizeof(l), v, sizeof(v));
+        int32_t ty = y + (row + t0b) / 2;
+        int32_t chev = datum_dp_px(16, st->density);
         int32_t vw = datum_font_measure_utf8(st->f_t0, v);
-        int32_t chev = datum_dp_px(14, st->density);
+        fb_text(s, st->f_t0, pad, ty, l, p->ink, s->w - pad * 2 - vw - chev - 8);
         fb_text(s, st->f_t0, s->w - pad - chev - vw, ty, v, p->ink_secondary, vw + 4);
-        fb_text(s, st->f_t0, s->w - pad - chev + datum_dp_px(4, st->density), ty, ">", p->ink_muted, chev);
+        fb_glyph(s, s->w - pad - chev / 2 + 2, y + row / 2, chev, G_CHEV, p->ink_muted, 0);
         fb_rect(s, 0, y + row - rule, s->w, rule, p->rule);
     }
     x_put_image_chunked(&st->x, s->wid, s->pixels, s->w, s->h);
@@ -1962,25 +2527,24 @@ static void toggle_settings(ShellState *st) {
     if (st->sheet_open) toggle_sheet(st, false);
     close_popover(st);
     close_overview(st);
+    close_nc(st);
     int32_t w = st->x.scr_w / 3;
     int32_t mn = datum_dp_px(320, st->density);
     if (w < mn) w = mn;
     if (w > st->x.scr_w) w = st->x.scr_w;
     st->set_open = true;
+    st->sq[0] = 0; st->sq_len = 0; st->sres_n = 0;
     surf_resize(st, &st->setw, st->x.scr_w - w, st->panel_h, w, st->x.scr_h - st->panel_h - st->dock_h);
     x_map_window(&st->x, st->setw.wid);
     scrim_sync(st);
     raise_overlays(st);
+    x_set_input_focus(&st->x, st->setw.wid);
     render_settings(st);
     slide_in(st, &st->setw, +1);
     st->panel.dirty = true;
 }
 
-static void settings_click(ShellState *st, int32_t ex, int32_t ey) {
-    int32_t hdr = datum_dp_px(60, st->density), row = datum_dp_px(44, st->density);
-    if (ey < hdr) { if (ex >= st->setw.w - datum_dp_px(48, st->density)) close_settings(st); return; }
-    int i = (ey - hdr) / row;
-    if (i < 0 || i >= SET_ROWS) return;
+static void settings_run_builtin(ShellState *st, int i) {
     switch (i) {
     case 0: st->is_paper = !st->is_paper; apply_theme(st); break;
     case 1: {
@@ -1996,11 +2560,33 @@ static void settings_click(ShellState *st, int32_t ex, int32_t ey) {
         break; }
     case 2: st->dock_autohide = !st->dock_autohide; update_dock_visibility(st); break;
     case 3: st->show_temp = !st->show_temp; st->panel.dirty = true; break;
-    default: { int c = st->cols_pref; c = (c == 0) ? 3 : (c >= 6 ? 0 : c + 1); st->cols_pref = c; st->sheet.dirty = true; break; }
+    case 4: { int c = st->cols_pref; c = (c == 0) ? 3 : (c >= 6 ? 0 : c + 1); st->cols_pref = c; st->sheet.dirty = true; break; }
+    case 5: close_settings(st); toggle_nc(st); return;
+    case 6: close_settings(st); open_popover(st, 1, st->x.scr_w - datum_dp_px(150, st->density)); return;
+    case 7: close_settings(st); open_popover(st, 2, st->x.scr_w - datum_dp_px(110, st->density)); return;
+    case 8: close_settings(st); open_popover(st, 3, st->x.scr_w - datum_dp_px(70, st->density)); return;
+    default: close_settings(st); open_popover(st, 5, st->x.scr_w); return;
     }
     st->setw.dirty = true;
     st->panel.dirty = true;
     save_config(st);
+}
+
+static void settings_run_result(ShellState *st, int i) {
+    if (i < 0 || i >= st->sres_n) return;
+    SRes r = st->sres[i];
+    if (r.kind == 0) settings_run_builtin(st, r.arg);
+    else { close_settings(st); launch_app_noted(st, r.arg); }
+}
+
+static void settings_click(ShellState *st, int32_t ex, int32_t ey) {
+    int32_t hdr, wy, wh, ry, row; set_metrics(st, &hdr, &wy, &wh, &ry, &row);
+    if (ey < hdr) { if (ex >= st->setw.w - datum_dp_px(48, st->density)) close_settings(st); return; }
+    if (ey < ry) return;
+    int i = (ey - ry) / row;
+    if (st->sq_len) { settings_run_result(st, i); return; }
+    if (i < 0 || i >= SET_ROWS) return;
+    settings_run_builtin(st, i);
 }
 
 /* ---- Workspaces & Multitasking view ---- */
@@ -2087,6 +2673,7 @@ static void toggle_overview(ShellState *st) {
     if (st->sheet_open) toggle_sheet(st, false);
     close_popover(st);
     close_settings(st);
+    close_nc(st);
     reconcile_workspaces(st);
     st->ov_open = true;
     surf_resize(st, &st->ov, 0, st->panel_h, st->x.scr_w, st->x.scr_h - st->panel_h);
@@ -2124,6 +2711,219 @@ static void ov_click(ShellState *st, int32_t ex, int32_t ey, uint8_t btn) {
         return;
     }
     close_overview(st);
+}
+
+/* ---- Notification centre (right-welded) + toast banner ---- */
+static const char *const k_known_apps[] = { "Firefox", "Thunderbird", "Chromium", "Brave", "Telegram", "Discord", "System" };
+
+static int nc_app_list(const ShellState *st, char names[][48], int cap) {
+    int n = 0;
+    for (size_t i = 0; i < sizeof(k_known_apps) / sizeof(k_known_apps[0]) && n < cap; i++) snprintf(names[n++], 48, "%s", k_known_apps[i]);
+    for (int i = 0; i < st->rule_n && n < cap; i++) {
+        bool dup = false; for (int k = 0; k < n; k++) if (!strcasecmp(names[k], st->rules[i].app)) dup = true;
+        if (!dup) snprintf(names[n++], 48, "%s", st->rules[i].app);
+    }
+    for (int i = 0; i < st->note_n && n < cap; i++) {
+        bool dup = false; for (int k = 0; k < n; k++) if (!strcasecmp(names[k], st->notes[i].app)) dup = true;
+        if (!dup) snprintf(names[n++], 48, "%s", st->notes[i].app);
+    }
+    return n;
+}
+
+typedef struct { int32_t hdr, tab_y, tab_h, ctl_y, ctl_h, list_y, item_h, pad; } NcL;
+static void nc_layout(const ShellState *st, NcL *L) {
+    float d = st->density;
+    L->pad = datum_dp_px(14, d); L->hdr = datum_dp_px(48, d);
+    L->tab_y = L->hdr + datum_dp_px(8, d); L->tab_h = datum_dp_px(26, d);
+    L->ctl_y = L->tab_y + L->tab_h + datum_dp_px(8, d); L->ctl_h = datum_dp_px(28, d);
+    L->list_y = L->ctl_y + L->ctl_h + datum_dp_px(10, d);
+    L->item_h = datum_dp_px(st->nc_tab == 0 ? 66 : 44, d);
+}
+
+static void nc_chip(ShellState *st, int32_t x, int32_t y, int32_t w, int32_t h, bool act, GlyphKind g, const char *lbl) {
+    SurfaceWin *s = &st->ncw; const DatumPalette *p = st->pal;
+    int32_t t0b = st->f_t0->ascent - st->f_t0->descent;
+    if (act) fb_rect_blend(s, x, y, w, h, p->signal_wash);
+    fb_rect_outline(s, x, y, w, h, act ? p->signal : p->rule);
+    int32_t tx = x + datum_dp_px(8, st->density);
+    if (g) { fb_glyph(s, tx + datum_dp_px(6, st->density), y + h / 2, datum_dp_px(12, st->density), g, act ? p->ink : p->ink_secondary, 0); tx += datum_dp_px(18, st->density); }
+    fb_text(s, st->f_t0, tx, y + (h + t0b) / 2, lbl, act ? p->ink : p->ink_secondary, w);
+}
+
+static int32_t nc_chip_w(const ShellState *st, const char *lbl, bool glyph) {
+    return datum_font_measure_utf8(st->f_t0, lbl) + datum_dp_px(16, st->density) + (glyph ? datum_dp_px(18, st->density) : 0);
+}
+
+static void render_nc(ShellState *st) {
+    SurfaceWin *s = &st->ncw;
+    if (!s->pixels || !st->nc_open) return;
+    const DatumPalette *p = st->pal;
+    int32_t rule = datum_dp_px(DATUM_RULE_STROKE_DP, st->density);
+    NcL L; nc_layout(st, &L);
+    int32_t t0b = st->f_t0->ascent - st->f_t0->descent;
+    int32_t pad = L.pad;
+    fb_fill(s, p->plate);
+    fb_rect(s, 0, 0, rule, s->h, p->rule_active);
+    fb_glyph(s, pad + datum_dp_px(8, st->density), L.hdr / 2, datum_dp_px(16, st->density), G_BELL, p->ink, st->dnd);
+    fb_text(s, st->f_t1, pad + datum_dp_px(26, st->density), (L.hdr + st->f_t1->ascent - st->f_t1->descent) / 2, "Notifications", p->ink, s->w - pad * 4);
+    fb_icon_close(s, s->w - datum_dp_px(24, st->density), L.hdr / 2, datum_dp_px(10, st->density), p->ink_secondary);
+    fb_rect(s, 0, L.hdr - rule, s->w, rule, p->rule);
+
+    int32_t x = pad;
+    int32_t w0 = nc_chip_w(st, "Inbox", false), w1 = nc_chip_w(st, "Apps", false);
+    nc_chip(st, x, L.tab_y, w0, L.tab_h, st->nc_tab == 0, 0, "Inbox"); x += w0 + datum_dp_px(6, st->density);
+    nc_chip(st, x, L.tab_y, w1, L.tab_h, st->nc_tab == 1, 0, "Apps");
+
+    if (st->nc_tab == 0) {
+        int32_t cw0 = nc_chip_w(st, "Clear all", true), cw1 = nc_chip_w(st, "Do not disturb", true);
+        nc_chip(st, pad, L.ctl_y, cw0, L.ctl_h, false, G_TRASH, "Clear all");
+        nc_chip(st, pad + cw0 + datum_dp_px(6, st->density), L.ctl_y, cw1, L.ctl_h, st->dnd, G_MOON, "Do not disturb");
+        if (st->note_n == 0) fb_text(s, st->f_t0, pad, L.list_y + L.item_h / 2, "No notifications", p->ink_muted, s->w - pad * 2);
+        for (int k = 0; k < st->note_n; k++) {
+            int idx = st->note_n - 1 - k - st->nc_scroll;
+            if (idx < 0) break;
+            int32_t y = L.list_y + k * L.item_h;
+            if (y + L.item_h > s->h) break;
+            const Notif *n = &st->notes[idx];
+            char top[120], tm[16]; struct tm t; localtime_r(&n->when, &t); strftime(tm, sizeof(tm), "%H:%M", &t);
+            snprintf(top, sizeof(top), "%s \xC2\xB7 %s", n->app, rule_label(rule_mode(st, n->app)));
+            int32_t tmw = datum_font_measure_utf8(st->f_t0, tm);
+            int32_t xr = s->w - pad - datum_dp_px(14, st->density);
+            fb_text(s, st->f_t0, pad, y + datum_dp_px(16, st->density), top, p->ink_secondary, xr - tmw - pad * 2);
+            fb_text(s, st->f_t0, xr - tmw - datum_dp_px(8, st->density), y + datum_dp_px(16, st->density), tm, p->ink_muted, tmw + 4);
+            fb_icon_close(s, xr + datum_dp_px(2, st->density), y + datum_dp_px(11, st->density), datum_dp_px(8, st->density), p->ink_secondary);
+            fb_text(s, st->f_t1, pad, y + datum_dp_px(36, st->density), n->summary, n->urgency == 2 ? p->stop : p->ink, s->w - pad * 2);
+            fb_text(s, st->f_t0, pad, y + datum_dp_px(54, st->density), n->body, p->ink_secondary, s->w - pad * 2);
+            fb_rect(s, 0, y + L.item_h - rule, s->w, rule, p->rule);
+        }
+    } else {
+        fb_text(s, st->f_t0, pad, L.ctl_y + (L.ctl_h + t0b) / 2, "Alert for... (click to cycle; Blocked = permanently silenced)", p->ink_muted, s->w - pad * 2);
+        char names[24][48]; int n = nc_app_list(st, names, 24);
+        for (int i = 0; i < n; i++) {
+            int32_t y = L.list_y + i * L.item_h;
+            if (y + L.item_h > s->h) break;
+            const char *lab = rule_label(rule_mode(st, names[i]));
+            int32_t lw = datum_font_measure_utf8(st->f_t0, lab), chev = datum_dp_px(16, st->density);
+            int32_t ty = y + (L.item_h + t0b) / 2;
+            fb_text(s, st->f_t0, pad, ty, names[i], p->ink, s->w / 2);
+            fb_text(s, st->f_t0, s->w - pad - chev - lw, ty, lab, rule_mode(st, names[i]) == 3 ? p->stop : p->ink_secondary, lw + 4);
+            fb_glyph(s, s->w - pad - chev / 2 + 2, y + L.item_h / 2, chev, G_CHEV, p->ink_muted, 0);
+            fb_rect(s, 0, y + L.item_h - rule, s->w, rule, p->rule);
+        }
+    }
+    x_put_image_chunked(&st->x, s->wid, s->pixels, s->w, s->h);
+    s->dirty = false;
+}
+
+static void close_nc(ShellState *st) {
+    if (!st->nc_open) return;
+    st->nc_open = false;
+    x_unmap_window(&st->x, st->ncw.wid);
+    scrim_sync(st);
+    st->panel.dirty = true;
+}
+
+static void toggle_nc(ShellState *st) {
+    if (st->nc_open) { close_nc(st); return; }
+    if (st->sheet_open) toggle_sheet(st, false);
+    close_popover(st); close_settings(st); close_overview(st);
+    int32_t w = st->x.scr_w / 3, mn = datum_dp_px(340, st->density);
+    if (w < mn) w = mn;
+    if (w > st->x.scr_w) w = st->x.scr_w;
+    st->nc_open = true; st->nc_tab = 0; st->nc_scroll = 0;
+    for (int i = 0; i < st->note_n; i++) st->notes[i].read = true;
+    surf_resize(st, &st->ncw, st->x.scr_w - w, st->panel_h, w, st->x.scr_h - st->panel_h - st->dock_h);
+    x_map_window(&st->x, st->ncw.wid);
+    scrim_sync(st);
+    raise_overlays(st);
+    render_nc(st);
+    slide_in(st, &st->ncw, +1);
+    st->panel.dirty = true;
+}
+
+static void nc_click(ShellState *st, int32_t ex, int32_t ey, uint8_t btn) {
+    NcL L; nc_layout(st, &L);
+    if (btn == 4 || btn == 5) {
+        st->nc_scroll += (btn == 5) ? 1 : -1;
+        if (st->nc_scroll < 0) st->nc_scroll = 0;
+        if (st->nc_scroll > st->note_n - 1) st->nc_scroll = st->note_n > 0 ? st->note_n - 1 : 0;
+        st->ncw.dirty = true;
+        return;
+    }
+    int32_t pad = L.pad;
+    if (ey < L.hdr) { if (ex >= st->ncw.w - datum_dp_px(48, st->density)) close_nc(st); return; }
+    if (ey >= L.tab_y && ey < L.tab_y + L.tab_h) {
+        int32_t w0 = nc_chip_w(st, "Inbox", false), w1 = nc_chip_w(st, "Apps", false);
+        if (ex >= pad && ex < pad + w0) { st->nc_tab = 0; st->nc_scroll = 0; }
+        else if (ex >= pad + w0 + datum_dp_px(6, st->density) && ex < pad + w0 + datum_dp_px(6, st->density) + w1) st->nc_tab = 1;
+        st->ncw.dirty = true;
+        return;
+    }
+    if (st->nc_tab == 0) {
+        if (ey >= L.ctl_y && ey < L.ctl_y + L.ctl_h) {
+            int32_t cw0 = nc_chip_w(st, "Clear all", true);
+            if (ex >= pad && ex < pad + cw0) { st->note_n = 0; st->nc_scroll = 0; }
+            else if (ex >= pad + cw0 + datum_dp_px(6, st->density)) { st->dnd = !st->dnd; save_config(st); }
+            st->ncw.dirty = true; st->panel.dirty = true;
+            return;
+        }
+        if (ey >= L.list_y) {
+            int k = (ey - L.list_y) / L.item_h;
+            int idx = st->note_n - 1 - k - st->nc_scroll;
+            if (idx < 0 || idx >= st->note_n) return;
+            int32_t yin = (ey - L.list_y) % L.item_h;
+            if (ex >= st->ncw.w - pad - datum_dp_px(22, st->density) && yin < datum_dp_px(24, st->density)) {
+                memmove(&st->notes[idx], &st->notes[idx + 1], sizeof(Notif) * (size_t)(st->note_n - idx - 1));
+                st->note_n--;
+            } else if (yin < datum_dp_px(24, st->density)) {
+                char app[48]; snprintf(app, sizeof(app), "%s", st->notes[idx].app);
+                rule_set(st, app, (rule_mode(st, app) + 1) % 4);
+                if (rule_mode(st, app) == 3) { /* permanently silenced: also purge existing */
+                    for (int i = st->note_n - 1; i >= 0; i--) if (!strcasecmp(st->notes[i].app, app)) { memmove(&st->notes[i], &st->notes[i + 1], sizeof(Notif) * (size_t)(st->note_n - i - 1)); st->note_n--; }
+                }
+                save_config(st);
+            }
+            st->ncw.dirty = true; st->panel.dirty = true;
+        }
+    } else if (ey >= L.list_y) {
+        char names[24][48]; int n = nc_app_list(st, names, 24);
+        int i = (ey - L.list_y) / L.item_h;
+        if (i >= 0 && i < n) { rule_set(st, names[i], (rule_mode(st, names[i]) + 1) % 4); save_config(st); st->ncw.dirty = true; }
+    }
+}
+
+static void render_toast(ShellState *st) {
+    SurfaceWin *s = &st->toast;
+    if (!s->pixels || st->toast_idx < 0 || st->toast_idx >= st->note_n) return;
+    const Notif *n = &st->notes[st->toast_idx];
+    const DatumPalette *p = st->pal;
+    int32_t rule = datum_dp_px(DATUM_RULE_STROKE_DP, st->density), pad = datum_dp_px(12, st->density);
+    fb_fill(s, p->plate);
+    fb_rect_outline(s, 0, 0, s->w, s->h, n->urgency == 2 ? p->stop : p->rule_active);
+    fb_rect(s, 0, 0, datum_dp_px(DATUM_TICK_STROKE_DP, st->density), s->h, p->signal);
+    fb_glyph(s, pad + datum_dp_px(6, st->density), datum_dp_px(16, st->density), datum_dp_px(12, st->density), G_BELL, p->ink_secondary, 0);
+    fb_text(s, st->f_t0, pad + datum_dp_px(20, st->density), datum_dp_px(20, st->density), n->app, p->ink_secondary, s->w - pad * 2);
+    fb_text(s, st->f_t1, pad, datum_dp_px(40, st->density), n->summary, p->ink, s->w - pad * 2);
+    fb_text(s, st->f_t0, pad, datum_dp_px(58, st->density), n->body, p->ink_secondary, s->w - pad * 2);
+    (void)rule;
+    x_put_image_chunked(&st->x, s->wid, s->pixels, s->w, s->h);
+    s->dirty = false;
+}
+
+static void toast_show(ShellState *st) {
+    st->toast_pending = false;
+    int32_t w = datum_dp_px(340, st->density), h = datum_dp_px(70, st->density);
+    surf_resize(st, &st->toast, st->x.scr_w - w - datum_dp_px(8, st->density), st->panel_h + datum_dp_px(8, st->density), w, h);
+    x_map_window(&st->x, st->toast.wid);
+    x_raise_window(&st->x, st->toast.wid);
+    render_toast(st);
+    st->toast_until = now_ms() + 5000;
+}
+
+static void toast_hide(ShellState *st) {
+    if (!st->toast_until) return;
+    st->toast_until = 0;
+    x_unmap_window(&st->x, st->toast.wid);
 }
 
 /* ---- Dock auto-hide ---- */
@@ -2179,6 +2979,7 @@ static void toggle_sheet(ShellState *st, bool open) {
         close_popover(st);
         close_settings(st);
         close_overview(st);
+        close_nc(st);
         st->search[0] = '\0';
         st->search_len = 0;
         st->cat = 0;
@@ -2222,7 +3023,7 @@ static ClientWin *find_win_by_frame(ShellState *st, uint32_t frame_wid) {
 
 static bool is_shell_win(const ShellState *st, uint32_t wid) {
     if (wid == st->panel.wid || wid == st->dock.wid || wid == st->sheet.wid || wid == st->pop.wid ||
-        wid == st->setw.wid || wid == st->ov.wid || wid == st->scrim_wid || wid == st->edge_wid) return true;
+        wid == st->setw.wid || wid == st->ov.wid || wid == st->ncw.wid || wid == st->toast.wid || wid == st->scrim_wid || wid == st->edge_wid) return true;
     for (int i = 0; i < st->win_count; i++) {
         if (st->wins[i].frame_wid == wid) return true;
     }
@@ -2460,7 +3261,7 @@ static void zone_click(ShellState *st, const Zone *z) {
     case Z_NET: open_popover(st, 1, z->x + z->w); break;
     case Z_SND: open_popover(st, 2, z->x + z->w); break;
     case Z_BAT: open_popover(st, 3, z->x + z->w); break;
-    case Z_NOT: open_popover(st, 4, z->x + z->w); break;
+    case Z_NOT: toggle_nc(st); break;
     case Z_PWR: open_popover(st, 5, z->x + z->w); break;
     case Z_SET: toggle_settings(st); break;
     }
@@ -2522,6 +3323,8 @@ static void handle_sheet_press(ShellState *st, int16_t ex, int16_t ey, uint8_t b
         return;
     }
     if (ey >= L.chip_y && ey < L.chip_y + L.chip_h) {
+        int32_t bsz = L.chip_h, bx = st->sheet.w - L.pad - bsz * 2;
+        if (ex >= bx) { st->list_mode = (ex >= bx + bsz); st->app_scroll = 0; st->sheet.dirty = true; save_config(st); return; }
         for (int i = 0; i < 7; i++) {
             int32_t w; int32_t x = chip_pos(st, &L, i, &w);
             if (ex >= x && ex < x + w) { st->cat = i; refilter_cat(st); return; }
@@ -2555,8 +3358,7 @@ static void handle_sheet_press(ShellState *st, int16_t ex, int16_t ey, uint8_t b
         if (idx >= 0 && idx < st->filtered_count) {
             int ai = st->filtered[idx];
             if (btn == 3) { pin_toggle(st, st->apps[ai].name); return; }
-            toggle_sheet(st, false);
-            launch_app_noted(st, ai);
+            st->app_press = ai; /* launch or pin-to-dock decided on release */
         }
     }
 }
@@ -2588,6 +3390,8 @@ static void handle_button_press(ShellState *st, uint32_t wid, int16_t ex, int16_
         return;
     }
     if (wid == st->setw.wid && st->set_open) { settings_click(st, ex, ey); return; }
+    if (wid == st->ncw.wid && st->nc_open) { nc_click(st, ex, ey, btn); return; }
+    if (wid == st->toast.wid) { toast_hide(st); toggle_nc(st); return; }
     if (wid == st->dock.wid) {
         int i = dock_slot_at(st, ex, ey);
         if (i < 0) return;
@@ -2619,6 +3423,7 @@ static void handle_button_press(ShellState *st, uint32_t wid, int16_t ex, int16_
         if (ex < g) edges |= 1;
         if (ex >= fw - g) edges |= 2;
         if (ey >= fh - g) edges |= 8;
+        if (ey >= 0 && ey < st->frame_border) edges |= 4;
         bool in_btn = (ey >= 0 && ey < th && ex >= fw - btn_w * 3 && ex < fw - g);
         if (in_btn) {
             if (ex >= fw - btn_w) x_kill_client(&st->x, cw->wid);
@@ -2669,6 +3474,19 @@ static void handle_button_release(ShellState *st, uint32_t wid, int16_t ex, int1
             }
         }
     }
+    if (wid == st->sheet.wid && st->app_press >= 0) {
+        int ai = st->app_press;
+        st->app_press = -1;
+        if (rx >= st->dock.x && rx < st->dock.x + st->dock.w && ry >= st->x.scr_h - st->dock_h) {
+            if (!pin_has(st, st->apps[ai].name)) pin_toggle(st, st->apps[ai].name);
+        } else {
+            SheetL L; sheet_layout(st, &L);
+            if (ey >= L.grid_y && ex >= L.grid_x && ex < L.grid_x + L.cell_w * L.cols) {
+                int idx = ((ey - L.grid_y) / L.cell_h + st->app_scroll) * L.cols + (ex - L.grid_x) / L.cell_w;
+                if (idx >= 0 && idx < st->filtered_count && st->filtered[idx] == ai) { toggle_sheet(st, false); launch_app_noted(st, ai); }
+            }
+        }
+    }
     st->rs_frame = 0;
     if (st->drag_frame_wid != 0) {
         ClientWin *dcw = find_win_by_frame(st, st->drag_frame_wid);
@@ -2688,12 +3506,13 @@ static void handle_motion(ShellState *st, uint32_t wid, int16_t ex, int16_t ey, 
         ClientWin *r = find_win_by_frame(st, st->rs_frame);
         if (r && !r->maximized) {
             int32_t dx = rx - st->rs_rx, dy = ry - st->rs_ry;
-            int32_t nx = st->rs_x, nw = st->rs_w, nh = st->rs_h;
+            int32_t nx = st->rs_x, ny = st->rs_y, nw = st->rs_w, nh = st->rs_h;
             if (st->rs_edges & 2) nw = st->rs_w + dx;
             if (st->rs_edges & 1) { nw = st->rs_w - dx; nx = st->rs_x + dx; if (nw < 120) { nx -= 120 - nw; nw = 120; } }
             if (st->rs_edges & 8) nh = st->rs_h + dy;
+            if (st->rs_edges & 4) { nh = st->rs_h - dy; ny = st->rs_y + dy; if (nh < 80) { ny -= 80 - nh; nh = 80; } }
             r->snap = 0;
-            set_client_frame_geometry(st, r, nx, st->rs_y, nw, nh);
+            set_client_frame_geometry(st, r, nx, ny, nw, nh);
         }
         return;
     }
@@ -2753,6 +3572,14 @@ static void handle_key(ShellState *st, uint8_t kc, uint16_t state) {
         if (kc == 114) { switch_ws(st, st->cur_ws + 1); return; }
     }
     if (kc == 9) { close_overlays(st); return; }
+    if (st->set_open && !(state & 0x0C)) {
+        if (kc == 22) { if (st->sq_len > 0) st->sq[--st->sq_len] = '\0'; }
+        else if (kc == 36) { settings_run_result(st, 0); return; }
+        else { char c = key_to_char(kc); if (!c || st->sq_len + 1 >= sizeof(st->sq)) return; st->sq[st->sq_len++] = c; st->sq[st->sq_len] = '\0'; }
+        settings_search(st);
+        st->setw.dirty = true;
+        return;
+    }
     if (!st->sheet_open || (state & 0x0C)) return;
     if (kc == 22) {
         if (st->search_len > 0) st->search[--st->search_len] = '\0';
@@ -2785,6 +3612,8 @@ static void handle_event(ShellState *st, const uint8_t *ev) {
         else if (wid == st->pop.wid) st->pop.dirty = true;
         else if (wid == st->setw.wid) st->setw.dirty = true;
         else if (wid == st->ov.wid) st->ov.dirty = true;
+        else if (wid == st->ncw.wid) st->ncw.dirty = true;
+        else if (wid == st->toast.wid) st->toast.dirty = true;
         else {
             ClientWin *cw = find_win_by_frame(st, wid);
             if (cw) cw->title_dirty = true;
@@ -2934,6 +3763,9 @@ static void load_config(ShellState *st, bool *have_theme, float *scale) {
         else if (!strncmp(line, "autohide=", 9)) st->dock_autohide = atoi(line + 9) != 0;
         else if (!strncmp(line, "temp=", 5)) st->show_temp = atoi(line + 5) != 0;
         else if (!strncmp(line, "cols=", 5)) st->cols_pref = atoi(line + 5);
+        else if (!strncmp(line, "dnd=", 4)) st->dnd = atoi(line + 4) != 0;
+        else if (!strncmp(line, "list=", 5)) st->list_mode = atoi(line + 5) != 0;
+        else if (!strncmp(line, "rule=", 5)) { char *bar = strrchr(line + 5, '|'); if (bar) { *bar = 0; rule_set(st, line + 5, atoi(bar + 1)); } }
         else if (!strncmp(line, "pin=", 4) && st->pin_n < MAX_PINS) snprintf(st->pin_names[st->pin_n++], sizeof(st->pin_names[0]), "%s", line + 4);
     }
     fclose(f);
@@ -2975,6 +3807,10 @@ int main(int argc, char **argv) {
     st.dock_autohide = true;
     st.show_temp = true;
     st.dock_press = -1;
+    st.dbus_fd = -1;
+    st.note_next = 1;
+    st.app_press = -1;
+    st.toast_idx = -1;
     st.hover_zone = -1;
     st.cur_ws = 1;
     st.ws_count = 2;
@@ -3056,15 +3892,18 @@ int main(int argc, char **argv) {
     st.sheet.h = st.x.scr_h - st.panel_h;
     st.sheet.pixels = (uint32_t *)calloc((size_t)st.sheet.w * (size_t)st.sheet.h, sizeof(uint32_t));
     st.sheet.wid = x_create_window(&st.x, st.sheet.x, st.sheet.y, st.sheet.w, st.sheet.h, st.pal->plate, true,
-                                   X_MASK_EXPOSURE | X_MASK_BUTTON_PRESS | X_MASK_POINTER_MOTION | X_MASK_KEY_PRESS);
+                                   X_MASK_EXPOSURE | X_MASK_BUTTON_PRESS | X_MASK_BUTTON_RELEASE | X_MASK_POINTER_MOTION | X_MASK_KEY_PRESS);
 
     /* Popover, settings, overview, scrim and dock-return edge */
     st.pop.wid = x_create_window(&st.x, 0, st.panel_h, 10, 10, st.pal->plate, true, X_MASK_EXPOSURE | X_MASK_BUTTON_PRESS);
-    st.setw.wid = x_create_window(&st.x, 0, st.panel_h, 10, 10, st.pal->plate, true, X_MASK_EXPOSURE | X_MASK_BUTTON_PRESS);
+    st.setw.wid = x_create_window(&st.x, 0, st.panel_h, 10, 10, st.pal->plate, true, X_MASK_EXPOSURE | X_MASK_BUTTON_PRESS | X_MASK_KEY_PRESS);
     st.ov.wid = x_create_window(&st.x, 0, st.panel_h, 10, 10, st.pal->ground, true, X_MASK_EXPOSURE | X_MASK_BUTTON_PRESS | X_MASK_KEY_PRESS);
     st.scrim_wid = x_create_input_window(&st.x, 0, st.panel_h, st.x.scr_w, st.x.scr_h - st.panel_h, X_MASK_BUTTON_PRESS);
     st.edge_wid = x_create_input_window(&st.x, st.dock.x, st.x.scr_h - 2, st.dock.w, 2, X_MASK_ENTER_WINDOW | X_MASK_POINTER_MOTION);
+    st.ncw.wid = x_create_window(&st.x, 0, st.panel_h, 10, 10, st.pal->plate, true, X_MASK_EXPOSURE | X_MASK_BUTTON_PRESS);
+    st.toast.wid = x_create_window(&st.x, 0, st.panel_h, 10, 10, st.pal->plate, true, X_MASK_EXPOSURE | X_MASK_BUTTON_PRESS);
     st.panel.dirty = true;
+    dbus_connect(&st);
 
     /* WM shortcuts: Super+Arrows snap, Super+Shift thirds, Super+Down overview, Ctrl+Alt+Left/Right workspaces */
     {
@@ -3085,16 +3924,26 @@ int main(int argc, char **argv) {
         if (st.pop_kind && st.pop.dirty) render_popover(&st);
         if (st.set_open && st.setw.dirty) render_settings(&st);
         if (st.ov_open && st.ov.dirty) render_overview(&st);
+        if (st.nc_open && st.ncw.dirty) render_nc(&st);
+        if (st.toast_pending) toast_show(&st);
+        if (st.toast_until && now_ms() >= st.toast_until) toast_hide(&st);
         for (int i = 0; i < st.win_count; i++) {
             if (st.wins[i].frame_wid != 0 && st.wins[i].title_dirty && st.wins[i].mapped && !st.wins[i].minimized) {
                 render_client_titlebar(&st, &st.wins[i]);
             }
         }
 
-        struct pollfd pfd = { .fd = st.x.fd, .events = POLLIN };
+        struct pollfd pfds[2] = { { .fd = st.x.fd, .events = POLLIN }, { .fd = st.dbus_fd, .events = POLLIN } };
+        struct pollfd pfd = pfds[0];
         int to = ms_until_next_minute();
         if (to > 15000) to = 15000;
-        int pr = poll(&pfd, 1, to);
+        if (st.toast_until) { long rem = st.toast_until - now_ms(); if (rem < 20) rem = 20; if (rem < to) to = (int)rem; }
+        if (to > 2000) to = 2000; /* spool scan cadence */
+        int pr = poll(pfds, 2, to);
+        pfd = pfds[0];
+        if (pr > 0 && st.dbus_fd >= 0 && (pfds[1].revents & (POLLIN | POLLHUP | POLLERR))) dbus_pump(&st);
+        spool_scan(&st);
+        if (st.dbus_fd < 0 && time(NULL) - st.dbus_retry >= 15) { st.dbus_retry = time(NULL); dbus_connect(&st); }
         if (pr < 0) {
             if (errno == EINTR) continue;
             break;
