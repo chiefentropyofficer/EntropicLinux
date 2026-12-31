@@ -344,6 +344,8 @@ class EliminationChamberRunner(
 
         val kgslIcd = if (hasKgslVault) vm.findIcdJsonPath(distro.mesaAbiKey, "kgsl", listOf("freedreno", "turnip")).orEmpty() else ""
         val (kgslLib, kgslDri) = if (hasKgslVault) vm.buildGuestLibPaths(distro.mesaAbiKey, "kgsl") else ("" to "")
+        val panvkIcd = if (hasPanvkVault) vm.findIcdJsonPath(distro.mesaAbiKey, "panvk", listOf("panfrost", "panvk")).orEmpty() else ""
+        val (panvkLib, panvkDri) = if (hasPanvkVault) vm.buildGuestLibPaths(distro.mesaAbiKey, "panvk") else ("" to "")
 
         val turnipAlreadyVerified = sealedAdapter != null &&
             sealedAdapter.resolvedGpuPipe == GpuPipe.TURNIP_ZINK &&
@@ -377,6 +379,9 @@ class EliminationChamberRunner(
                 kgslLib = kgslLib,
                 kgslDri = kgslDri,
                 kgslIcd = kgslIcd,
+                panvkLib = panvkLib,
+                panvkDri = panvkDri,
+                panvkIcd = panvkIcd,
                 nativeW = nativeProf.safeWidth,
                 nativeH = nativeProf.safeHeight
             )
@@ -384,7 +389,7 @@ class EliminationChamberRunner(
                 supervisor.startBenchWorkerProcess(
                     distroId = distro.id,
                     rootfsDir = rootfs,
-                    engine = RuntimeEngine.PROOT,
+                    engine = cfg.runtimeEngine,
                     synth = synth,
                     activePipe = basePipe,
                     abiKey = distro.mesaAbiKey,
@@ -590,6 +595,9 @@ class EliminationChamberRunner(
         kgslLib: String,
         kgslDri: String,
         kgslIcd: String,
+        panvkLib: String,
+        panvkDri: String,
+        panvkIcd: String,
         nativeW: Int,
         nativeH: Int
     ): String = """
@@ -606,7 +614,7 @@ if command -v Xvfb >/dev/null 2>&1; then
     rm -f /tmp/.X87-lock /tmp/.X11-unix/X87 /tmp/entropic/chamber_fb/Xvfb_screen0 2>/dev/null || true
     mkdir -p /tmp/entropic/chamber_fb 2>/dev/null || true
     env -u LD_LIBRARY_PATH -u LD_PRELOAD LIBGL_ALWAYS_SOFTWARE=1 \
-        Xvfb :87 -screen 0 ${nativeW}x${nativeH}x24+32 -fbdir /tmp/entropic/chamber_fb -ac -nolisten tcp >/dev/null 2>&1 &
+        Xvfb :87 -screen 0 ${'$'}{nativeW}x${'$'}{nativeH}x24+32 -fbdir /tmp/entropic/chamber_fb -ac -nolisten tcp >/dev/null 2>&1 &
     XP=${'$'}!
     W=0
     while [ "${'$'}W" -lt 25 ]; do
@@ -698,14 +706,14 @@ if [ -f /usr/local/lib/libEGL_entropic.so ]; then
     printf '{\n  "file_format_version" : "1.0.0",\n  "ICD" : { "library_path" : "/usr/local/lib/libEGL_entropic.so" }\n}\n' > /tmp/entropic/egl_vendor.d/50_mesa.json
     EGL_VDIR="/tmp/entropic/egl_vendor.d"
 fi
-if [ "${'$'}XVFB_OK" = "1" ] && [ -x "${'$'}PROBE_BIN" ] && ( [ "${if (testTurnip) "1" else "0"}" = "1" ] || [ "${if (testFreedreno) "1" else "0"}" = "1" ] ); then
+if [ "${'$'}XVFB_OK" = "1" ] && [ -x "${'$'}PROBE_BIN" ] && ( [ "${if (testTurnip) "1" else "0"}" = "1" ] || [ "${if (testFreedreno) "1" else "0"}" = "1" ] || [ "${if (testPanvk) "1" else "0"}" = "1" ] ); then
     rm -f /tmp/.X86-lock /tmp/.X11-unix/X86 2>/dev/null || true
     env -u LD_LIBRARY_PATH -u LD_PRELOAD LIBGL_ALWAYS_SOFTWARE=1 \
         Xvfb :86 -screen 0 320x180x24+32 -ac -nolisten tcp >/dev/null 2>&1 &
     GP=${'$'}!
     sleep 0.35
     if [ "${if (testTurnip) "1" else "0"}" = "1" ]; then
-        OUT="${'$'}(timeout 5 env DISPLAY=:86 ${'$'}{EGL_VDIR:+__EGL_VENDOR_LIBRARY_DIRS="${'$'}EGL_VDIR"} ENTROPIC_EGL_PRESENT=1 LD_LIBRARY_PATH='${kgslLib.replace("'", "'\"'\"'")}' LIBGL_DRIVERS_PATH='${kgslDri.replace("'", "'\"'\"'")}' VK_ICD_FILENAMES='${kgslIcd.replace("'", "'\"'\"'")}' VK_DRIVER_FILES='${kgslIcd.replace("'", "'\"'\"'")}' MESA_LOADER_DRIVER_OVERRIDE=zink GALLIUM_DRIVER=zink TU_DEBUG=noconform LIBGL_DRI3_DISABLE=1 "${'$'}PROBE_BIN" --egl 2>&1 || true)"
+        OUT="${'$'}(timeout 5 env DISPLAY=:86 ${'$'}{EGL_VDIR:+__EGL_VENDOR_LIBRARY_DIRS="${'$'}EGL_VDIR"} ENTROPIC_EGL_PRESENT=1 LD_LIBRARY_PATH='${kgslLib.replace("'", "'\"'\"")}' LIBGL_DRIVERS_PATH='${kgslDri.replace("'", "'\"'\"")}' VK_ICD_FILENAMES='${kgslIcd.replace("'", "'\"'\"")}' VK_DRIVER_FILES='${kgslIcd.replace("'", "'\"'\"")}' MESA_LOADER_DRIVER_OVERRIDE=zink GALLIUM_DRIVER=zink TU_DEBUG=noconform LIBGL_DRI3_DISABLE=1 "${'$'}PROBE_BIN" --egl 2>&1 || true)"
         REND="${'$'}(printf '%s\n' "${'$'}OUT" | sed -n 's/.*GL_RENDERER=\[\([^]]*\)\].*/\1/p' | head -n 1)"
         PX_OK=0; printf '%s\n' "${'$'}OUT" | grep -q 'PASS_PIXEL_VISIBLE' && PX_OK=1
         if [ "${'$'}PX_OK" = "1" ] && printf '%s' "${'$'}REND" | grep -qiE 'turnip|zink|adreno' && ! printf '%s' "${'$'}REND" | grep -qiE 'llvmpipe|softpipe|swrast'; then
@@ -715,13 +723,23 @@ if [ "${'$'}XVFB_OK" = "1" ] && [ -x "${'$'}PROBE_BIN" ] && ( [ "${if (testTurni
         fi
     fi
     if [ "${if (testFreedreno) "1" else "0"}" = "1" ]; then
-        OUT="${'$'}(timeout 5 env DISPLAY=:86 ${'$'}{EGL_VDIR:+__EGL_VENDOR_LIBRARY_DIRS="${'$'}EGL_VDIR"} ENTROPIC_EGL_PRESENT=1 LD_LIBRARY_PATH='${kgslLib.replace("'", "'\"'\"'")}' LIBGL_DRIVERS_PATH='${kgslDri.replace("'", "'\"'\"'")}' MESA_LOADER_DRIVER_OVERRIDE=kgsl GALLIUM_DRIVER=freedreno LIBGL_DRI3_DISABLE=1 "${'$'}PROBE_BIN" --egl 2>&1 || true)"
+        OUT="${'$'}(timeout 5 env DISPLAY=:86 ${'$'}{EGL_VDIR:+__EGL_VENDOR_LIBRARY_DIRS="${'$'}EGL_VDIR"} ENTROPIC_EGL_PRESENT=1 LD_LIBRARY_PATH='${kgslLib.replace("'", "'\"'\"")}' LIBGL_DRIVERS_PATH='${kgslDri.replace("'", "'\"'\"")}' MESA_LOADER_DRIVER_OVERRIDE=kgsl GALLIUM_DRIVER=freedreno LIBGL_DRI3_DISABLE=1 "${'$'}PROBE_BIN" --egl 2>&1 || true)"
         REND="${'$'}(printf '%s\n' "${'$'}OUT" | sed -n 's/.*GL_RENDERER=\[\([^]]*\)\].*/\1/p' | head -n 1)"
         PX_OK=0; printf '%s\n' "${'$'}OUT" | grep -q 'PASS_PIXEL_VISIBLE' && PX_OK=1
         if [ "${'$'}PX_OK" = "1" ] && printf '%s' "${'$'}REND" | grep -qiE 'freedreno|adreno|fd[5678]' && ! printf '%s' "${'$'}REND" | grep -qiE 'llvmpipe|softpipe|swrast|zink'; then
             echo "CHAMBER|PIPE|freedreno|1|${'$'}REND;;Live Direct Freedreno EGL pixel readback verified"
         else
             echo "CHAMBER|PIPE|freedreno|0|${'$'}{REND:-none};;Direct Freedreno unsupported or fell back (px=${'$'}PX_OK, rend=${'$'}{REND:-none})"
+        fi
+    fi
+    if [ "${if (testPanvk) "1" else "0"}" = "1" ]; then
+        OUT="${'$'}(timeout 5 env DISPLAY=:86 ${'$'}{EGL_VDIR:+__EGL_VENDOR_LIBRARY_DIRS="${'$'}EGLVDIR}" ENTROPIC_EGL_PRESENT=1 LD_LIBRARY_PATH='${panvkLib.replace("'", "'\"'\"")}' LIBGL_DRIVERS_PATH='${panvkDri.replace("'", "'\"'\"")}' VK_ICD_FILENAMES='${panvkIcd.replace("'", "'\"'\"")}' VK_DRIVER_FILES='${panvkIcd.replace("'", "'\"'\"")}' MESA_LOADER_DRIVER_OVERRIDE=zink GALLIUM_DRIVER=zink LIBGL_DRI3_DISABLE=1 "${'$'}PROBE_BIN" --egl 2>&1 || true)"
+        REND="${'$'}(printf '%s\n' "${'$'}OUT" | sed -n 's/.*GL_RENDERER=\[\([^]]*\)\].*/\1/p' | head -n 1)"
+        PX_OK=0; printf '%s\n' "${'$'}OUT" | grep -q 'PASS_PIXEL_VISIBLE' && PX_OK=1
+        if [ "${'$'}PX_OK" = "1" ] && printf '%s' "${'$'}REND" | grep -qiE 'panvk|zink|panfrost|mali' && ! printf '%s' "${'$'}REND" | grep -qiE 'llvmpipe|softpipe|swrast'; then
+            echo "CHAMBER|PIPE|panvk_zink|1|${'$'}REND;;Live EGL PanVK+Zink pixel readback verified"
+        else
+            echo "CHAMBER|PIPE|panvk_zink|0|${'$'}{REND:-none};;PanVK+Zink failed pixel/HW check (px=${'$'}PX_OK, rend=${'$'}{REND:-none})"
         fi
     fi
     kill -TERM "${'$'}GP" 2>/dev/null || true
