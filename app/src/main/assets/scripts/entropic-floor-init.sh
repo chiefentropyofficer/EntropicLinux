@@ -554,7 +554,7 @@ EFATPNG
         log_info "Fat GUI verification: gtk=${_f_gtk} icons=${_f_ico} font=${_f_font} plank=$(command -v plank || echo missing)"
         ;;
     entropic)
-        log_stage "5/5" "Layering Entropic GUI (DATUM Pantheon + Wayland tools) over ${DE_FLAVOR} base"
+        log_stage "5/5" "Layering Entropic Datum over ${DE_FLAVOR} base"
         entropic_install_datum_extras
         _sync_bin=""
         [ -f /tmp/entropic/entropic-theme-sync.sh ] && _sync_bin="/tmp/entropic/entropic-theme-sync.sh"

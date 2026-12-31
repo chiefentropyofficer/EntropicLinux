@@ -736,7 +736,7 @@ class LandingActivity : AppCompatActivity() {
             })
         }
         if (cfg.guiTier != GuiTier.ENTROPIC) {
-            items += "Switch to Entropic GUI (Default · DATUM Pantheon)" to {
+            items += "Switch to Entropic Datum" to {
                 openApplyGuiTierInConsole(def.id, GuiTier.ENTROPIC.wireValue)
             }
         }

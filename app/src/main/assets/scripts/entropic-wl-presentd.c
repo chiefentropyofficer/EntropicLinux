@@ -1943,14 +1943,20 @@ static void draw_icon_close(Comp *g, int32_t cx, int32_t cy, int32_t sz, uint32_
     draw_line_px(g, cx + r, cy - r, cx - r, cy + r, col);
 }
 
+static void draw_icon_min(Comp *g, int32_t cx, int32_t cy, int32_t sz, uint32_t col) {
+    int32_t r = sz / 2;
+    fill_rect(g, cx - r, cy + r - 1, r * 2 + 1, 1, col);
+}
+
 static void draw_icon_max(Comp *g, int32_t cx, int32_t cy, int32_t sz, uint32_t col, bool maximized) {
     int32_t r = sz / 2;
     if (!maximized) {
         draw_rect_outline(g, cx - r, cy - r, r * 2 + 1, r * 2 + 1, col);
     } else {
-        draw_rect_outline(g, cx - r, cy - r + 2, r * 2 - 1, r * 2 - 1, col);
-        fill_rect(g, cx - r + 2, cy - r, r * 2 - 1, 1, col);
-        fill_rect(g, cx + r, cy - r, 1, r * 2 - 1, col);
+        /* Shift to half-size square when maximized to emphasize minimize/restore */
+        int32_t hr = (r + 1) / 2;
+        if (hr < 2) hr = 2;
+        draw_rect_outline(g, cx - hr, cy - hr + 1, hr * 2 + 1, hr * 2 + 1, col);
     }
 }
 
@@ -2525,34 +2531,41 @@ static void composite_surface_and_subsurfaces(Comp *g, int ci, int si, int32_t b
 }
 
 /* ==================== PART B3 PANTHEON-UNDER-DATUM RENDERERS ==================== */
-/* Pantheon SSD Frame: Close LEFT, Title CENTERED, Maximise RIGHT, on plate, zero shadow */
+/* Entropic Datum SSD Frame: Title centered/left, Minimize (_), Maximise (□ / half-size), Close (×) at TOP RIGHT */
 static void draw_ssd_frame_box(Comp *g, const DatumMetrics *m, int32_t x, int32_t y, int32_t w, int32_t h, const char *title, bool active, bool maximized) {
     const DatumPalette *pal = datum_palette(g->is_paper);
     const DatumFontAtlas *f1 = datum_font_select(1, m->use_tv_font ? 1 : 0);
     int32_t ty = y - m->titlebar_h;
     int32_t tw = (w < dpx(g, 140)) ? dpx(g, 140) : w;
     uint32_t border = active ? pal->rule_active : pal->rule;
+    uint32_t icon_col = active ? pal->ink_secondary : pal->ink_muted;
 
     /* Plate titlebar + 1px bottom hairline + outer 1px seam */
     fill_rect(g, x, ty, tw, m->titlebar_h, pal->plate);
     fill_rect(g, x, y - m->rule_w, tw, m->rule_w, pal->rule);
     draw_rect_outline(g, x - m->rule_w, ty - m->rule_w, tw + 2 * m->rule_w, h + m->titlebar_h + 2 * m->rule_w, border);
 
-    /* Close button at LEFT (separated by 1px hairline) */
     int32_t btn_w = m->titlebar_h;
-    fill_rect(g, x + btn_w, ty, m->rule_w, m->titlebar_h - m->rule_w, pal->rule);
-    draw_icon_close(g, x + btn_w / 2, ty + m->titlebar_h / 2, dpx(g, g->is_tv ? 10 : 8), active ? pal->ink_secondary : pal->ink_muted);
+    int32_t icon_sz = dpx(g, g->is_tv ? 10 : 8);
+    int32_t cy = ty + m->titlebar_h / 2;
 
-    /* Maximise button at RIGHT (separated by 1px hairline) */
+    /* Top-right controls: [ _ ] [ □ ] [ × ] */
+    fill_rect(g, x + tw - btn_w * 3 - m->rule_w, ty, m->rule_w, m->titlebar_h - m->rule_w, pal->rule);
+    draw_icon_min(g, x + tw - btn_w * 3 + btn_w / 2, cy, icon_sz, icon_col);
+
+    fill_rect(g, x + tw - btn_w * 2 - m->rule_w, ty, m->rule_w, m->titlebar_h - m->rule_w, pal->rule);
+    draw_icon_max(g, x + tw - btn_w * 2 + btn_w / 2, cy, icon_sz, icon_col, maximized);
+
     fill_rect(g, x + tw - btn_w - m->rule_w, ty, m->rule_w, m->titlebar_h - m->rule_w, pal->rule);
-    draw_icon_max(g, x + tw - btn_w / 2, ty + m->titlebar_h / 2, dpx(g, g->is_tv ? 10 : 8), active ? pal->ink_secondary : pal->ink_muted, maximized);
+    draw_icon_close(g, x + tw - btn_w / 2, cy, icon_sz, icon_col);
 
-    /* Centred title */
+    /* Title (clamped away from the 3 right-edge buttons) */
     const char *lbl = (title && title[0]) ? title : "Window";
-    int32_t max_tw = tw - btn_w * 2 - dpx(g, 16);
+    int32_t max_tw = tw - btn_w * 3 - dpx(g, 16);
+    if (max_tw < 20) max_tw = 20;
     int32_t text_w = datum_font_measure_utf8(f1, lbl);
-    int32_t tx = x + (tw - ((text_w < max_tw) ? text_w : max_tw)) / 2;
-    if (tx < x + btn_w + dpx(g, 8)) tx = x + btn_w + dpx(g, 8);
+    int32_t tx = x + (tw - btn_w * 3 - ((text_w < max_tw) ? text_w : max_tw)) / 2;
+    if (tx < x + dpx(g, 10)) tx = x + dpx(g, 10);
     draw_text_atlas(g, f1, tx, text_center_baseline(f1, ty, m->titlebar_h), lbl, active ? pal->ink : pal->ink_secondary, max_tw);
 }
 
@@ -4211,14 +4224,19 @@ static bool handle_shell_click(Comp *g, int32_t btn, bool down) {
                     open_window_ctx_menu(g, ci, si, px, py);
                     return true;
                 }
-                /* Pantheon layout: Close on LEFT */
-                if (px >= s->x && px < s->x + m.titlebar_h) {
+                /* Entropic Datum layout: [ _ ] [ □ ] [ × ] at TOP RIGHT */
+                if (px >= s->x + tw - m.titlebar_h && px < s->x + tw) {
                     wl_send_msg(g, ci, s->xdg_toplevel_id, 1 /* close */, NULL, 0, -1);
                     return true;
                 }
-                /* Pantheon layout: Maximise / Restore on RIGHT */
-                if (px >= s->x + tw - m.titlebar_h && px < s->x + tw) {
+                if (px >= s->x + tw - m.titlebar_h * 2 && px < s->x + tw - m.titlebar_h) {
                     snap_toplevel_window(g, ci, si, s->is_maximized ? SNAP_NONE : SNAP_MAX);
+                    return true;
+                }
+                if (px >= s->x + tw - m.titlebar_h * 3 && px < s->x + tw - m.titlebar_h * 2) {
+                    s->is_minimized = true;
+                    wl_set_keyboard_focus(g, -1, -1);
+                    mark_dirty_full(g);
                     return true;
                 }
                 /* Titlebar drag to move (or drag down out of maximised) */
@@ -5858,7 +5876,7 @@ int main(int argc, char **argv) {
 
     populate_launcher_apps(g);
     datum_init_default_dock(g);
-    push_notification(g, "DATUM shell ready", "Pantheon layout on Wayland HWC", false);
+    push_notification(g, "Entropic Datum ready", "Wayland session active", false);
     g->unread_notifs = 0; /* Keep initial spine clean until new events arrive */
     mark_dirty_full(g);
     wlog("READY %ux%u@%dHz density=%.2f tv=%d theme=%s mode=%s apps=%d hwc=%s wl=%s",

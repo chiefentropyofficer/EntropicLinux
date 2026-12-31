@@ -121,7 +121,7 @@ data class FolderMountRule(
 }
 
 enum class GuiTier(val wireValue: String, val displayLabel: String, val shortBadge: String) {
-    ENTROPIC("entropic", "Entropic GUI (Default · DATUM Pantheon)", "Entropic GUI"),
+    ENTROPIC("entropic", "Entropic Datum", "Entropic Datum"),
     THIN("thin", "Thin GUI (Fast Lightweight)", "Thin GUI"),
     FAT("fat", "Fat GUI (Beautified Full Desktop)", "Fat GUI");
 

@@ -1340,7 +1340,7 @@ class ConsoleActivity : AppCompatActivity() {
                     val hasSnap = rootfsManager.snapshotFileFor(def.id).isFile
                     val actions = mutableListOf<Pair<String, () -> Unit>>()
                     if (cfg.guiTier != GuiTier.ENTROPIC) {
-                        actions += "Switch to Entropic GUI (Default · DATUM Pantheon)" to { applyGuiTierForDistro(def, GuiTier.ENTROPIC) }
+                        actions += "Switch to Entropic Datum" to { applyGuiTierForDistro(def, GuiTier.ENTROPIC) }
                     }
                     if (cfg.guiTier != GuiTier.THIN) {
                         actions += "Switch to Thin GUI (Fast lightweight)" to { applyGuiTierForDistro(def, GuiTier.THIN) }
@@ -1399,7 +1399,7 @@ class ConsoleActivity : AppCompatActivity() {
         val elig = com.entropic.linux.runtime.GuiTierSelector.evaluate(caps, def)
         val fatLabel = def.fatDeLabel.ifBlank { "Beautified full desktop" }
         val tierOptions = mutableListOf<Pair<String, GuiTier>>()
-        tierOptions += "Entropic GUI (Default · DATUM Pantheon on ${def.defaultDe.displayLabel}, Auto ${elig.defaultEntropicVramMb} MB VRAM)" to GuiTier.ENTROPIC
+        tierOptions += "Entropic Datum (on ${def.defaultDe.displayLabel}, Auto ${elig.defaultEntropicVramMb} MB VRAM)" to GuiTier.ENTROPIC
         tierOptions += "Thin GUI (Fast lightweight ${def.defaultDe.displayLabel}, Auto ${elig.defaultThinVramMb} MB VRAM)" to GuiTier.THIN
         if (elig.fatClassAEligible) {
             val classTag = if (elig.fatClassBEligible) "Class B" else "Class A safe"
@@ -2772,7 +2772,7 @@ class ConsoleActivity : AppCompatActivity() {
         )
         vramCard.addView(TextView(this).apply {
             val skinTag = when (activeCfg.guiTier) {
-                com.entropic.linux.data.GuiTier.ENTROPIC -> "Entropic GUI (DATUM Pantheon · Wayland)"
+                com.entropic.linux.data.GuiTier.ENTROPIC -> "Entropic Datum"
                 com.entropic.linux.data.GuiTier.FAT -> "Fat GUI (${if (activeCfg.guiWmSafe) "Class A Safe" else "Class B Accelerated"})"
                 com.entropic.linux.data.GuiTier.THIN -> "Thin GUI (Fast lightweight)"
             }

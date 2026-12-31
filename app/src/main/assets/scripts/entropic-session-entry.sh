@@ -1772,7 +1772,7 @@ case "$DE_FLAVOR" in
 esac
 if [ "${ENTROPIC_GUI_TIER:-thin}" = "entropic" ] && [ -n "${ENTROPIC_X11_SHELL_BIN:-}" ] && [ -x "${ENTROPIC_X11_SHELL_BIN:-}" ]; then
     SESSION_CMD="$ENTROPIC_X11_SHELL_BIN"
-    printf '[ENTROPIC:DATUM-X11] Launching DATUM Pantheon X11 split: %s\n' "$SESSION_CMD"
+    printf '[ENTROPIC:DATUM-X11] Launching Entropic Datum (X11): %s\n' "$SESSION_CMD"
 fi
 if [ "${ENTROPIC_GUI_TIER:-thin}" = "fat" ] && [ "${ENTROPIC_GUI_WM_SAFE:-1}" = "0" ] && [ -n "${ENTROPIC_PREFERRED_WM:-}" ]; then
     case "$ENTROPIC_PREFERRED_WM" in

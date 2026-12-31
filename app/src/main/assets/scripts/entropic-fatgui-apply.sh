@@ -517,7 +517,7 @@ entropic)
     fi
     chown -R "${USERNAME}:${USERNAME}" "${UHOME}/.config" 2>/dev/null || true
     fc-cache -f >/dev/null 2>&1 || true
-    printf '\n[ENTROPIC:STAGE 2/2] Entropic GUI (DATUM Pantheon) active (/home/%s and user CSS preserved)\n' "$USERNAME"
+    printf '\n[ENTROPIC:STAGE 2/2] Entropic Datum active (/home/%s and user CSS preserved)\n' "$USERNAME"
     ;;
 thin|*)
     printf '\n[ENTROPIC:STAGE 1/2] Reverting to Lightweight Thin GUI (%s, /home/%s preserved)\n' "$DISTRO_ID" "$USERNAME"

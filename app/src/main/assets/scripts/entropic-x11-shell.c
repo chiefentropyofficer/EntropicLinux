@@ -827,8 +827,8 @@ static void render_panel(ShellState *st) {
     int32_t c_base = (s->h + st->f_t0->ascent - st->f_t0->descent) / 2;
     fb_text(s, st->f_t0, (s->w - cw) / 2, c_base, clock_buf, p->ink, cw + 4);
 
-    /* Right: DATUM X11 lane badge */
-    const char *badge = "DATUM · X11";
+    /* Right: Entropic Datum label */
+    const char *badge = "Entropic Datum";
     int32_t bw = datum_font_measure_utf8(st->f_t0, badge);
     fb_text(s, st->f_t0, s->w - bw - pad_x, c_base, badge, p->ink_secondary, bw + 4);
 
