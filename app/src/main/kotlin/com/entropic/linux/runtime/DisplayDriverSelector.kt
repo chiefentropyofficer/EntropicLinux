@@ -87,25 +87,42 @@ object DisplayDriverSelector {
         val candidates = mutableListOf<Pair<DisplayDriver, Double>>()
         fun chamberAllows(d: DisplayDriver): Boolean = chamber == null || chamber.isDriverSupported(d)
 
-        // Part C: GuiTier.ENTROPIC runs the DATUM Pantheon Wayland shell (entropic-wl-presentd) directly;
-        // prefer WAYLAND_DMABUF -> WAYLAND_SHM without requiring a third-party Wayland compositor (labwc/sway).
-        if (cfg.guiTier == com.entropic.linux.data.GuiTier.ENTROPIC && hwcLoaded && hasAsurface) {
-            val entropicDriver = when {
-                chamberAllows(DisplayDriver.WAYLAND_DMABUF) && hasHostDmabuf && effectivePipe != GpuPipe.SOFTWARE ->
-                    DisplayDriver.WAYLAND_DMABUF
-                chamberAllows(DisplayDriver.WAYLAND_SHM) ->
-                    DisplayDriver.WAYLAND_SHM
+        // Driver-aware X11 vs Wayland selection for GuiTier.ENTROPIC:
+        // Match the display server to the actually detected/verified GPU pipe (effectivePipe).
+        if (cfg.guiTier == com.entropic.linux.data.GuiTier.ENTROPIC && caps.canRunGui) {
+            val useZeroCopyWayland = effectivePipe in setOf(GpuPipe.TURNIP_ZINK, GpuPipe.PANVK_ZINK) &&
+                hwcLoaded && hasAsurface && hasHostDmabuf &&
+                chamberAllows(DisplayDriver.WAYLAND_DMABUF)
+            val useSwWayland = effectivePipe == GpuPipe.SOFTWARE &&
+                hwcLoaded && hasAsurface &&
+                chamberAllows(DisplayDriver.WAYLAND_SHM)
+            val driverChoice: Pair<DisplayDriver, String>? = when {
+                useZeroCopyWayland -> DisplayDriver.WAYLAND_DMABUF to
+                    "verified DMA-BUF zero-copy on ${effectivePipe.wireValue}"
+                effectivePipe != GpuPipe.SOFTWARE && chamberAllows(DisplayDriver.X11_ZINK_HWC) ->
+                    DisplayDriver.X11_ZINK_HWC to
+                        "native X11 DATUM matched to ${effectivePipe.wireValue} (no verified DMA-BUF)"
+                useSwWayland -> DisplayDriver.WAYLAND_SHM to
+                    "lightweight Wayland SHM DATUM on software pipe"
+                chamberAllows(DisplayDriver.X11_SW_HWC) -> DisplayDriver.X11_SW_HWC to
+                    "X11 software floor"
                 else -> null
             }
-            if (entropicDriver != null) {
-                val score = if (entropicDriver == DisplayDriver.WAYLAND_DMABUF) 0.99 else 0.95
-                val summary = "${entropicDriver.displayLabel} (Entropic GUI Wayland, score=${"%.2f".format(score)}, vkDmabuf=${if (hasHostDmabuf) "yes" else "no"}, pipe=${effectivePipe.wireValue})"
+            if (driverChoice != null) {
+                val (selectedDrv, reason) = driverChoice
+                val score = when (selectedDrv) {
+                    DisplayDriver.WAYLAND_DMABUF -> 0.99
+                    DisplayDriver.X11_ZINK_HWC -> 0.97
+                    DisplayDriver.WAYLAND_SHM -> 0.93
+                    else -> 0.85
+                }
+                val summary = "${selectedDrv.displayLabel} (Entropic auto: $reason)"
                 onLog("[DRIVER:PROBE] Selected $summary")
                 return DisplayDriverScorecard(
-                    selected = entropicDriver,
+                    selected = selectedDrv,
                     score = score,
                     hostVkCaps = vkCaps,
-                    hasGuestWayland = true,
+                    hasGuestWayland = hasGuestWayland || selectedDrv.isWayland,
                     hasGuestXwayland = hasGuestXwayland,
                     hasGuestXvfb = hasGuestXvfb,
                     summary = summary

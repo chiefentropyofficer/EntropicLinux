@@ -446,9 +446,12 @@ if [ "${ENTROPIC_DISPLAY_DRIVER:-}" = "wayland_dmabuf" ] || [ "${ENTROPIC_DISPLA
             export XDG_RUNTIME_DIR="/tmp/entropic"
             export WAYLAND_DISPLAY="wayland-0"
             export XDG_SESSION_TYPE="wayland"
+            export XDG_CURRENT_DESKTOP="DATUM"
+            export DESKTOP_SESSION="datum"
             export GDK_BACKEND="wayland,x11"
             export QT_QPA_PLATFORM="wayland;xcb"
             export SDL_VIDEODRIVER="wayland,x11"
+            unset LIBGL_DRI3_DISABLE QT_XCB_GL_INTEGRATION
         fi
 
         # Sync DATUM managed theme (GTK3/GTK4/libadwaita/qt6ct/foot) without clobbering user CSS
@@ -1865,6 +1868,10 @@ if [ ! -f /tmp/entropic/shutdown.flag ] && [ "$ENTROPIC_CLEAN_SESSION_SHELL" != 
     printf '[ENTROPIC:DESKTOP:RECOVER] %s exited early (rc=%s, %ss) — auto-retrying under clean shell chrome\n' \
         "$SESSION_CMD" "$WAIT_RC" "$SESSION_ELAPSED"
     tail -n 12 /tmp/entropic/desktop.log 2>/dev/null || true
+    for _stale in xfce4-panel xfsettingsd xfwm4 lxqt-panel mate-panel; do
+        pkill -TERM -x "$_stale" 2>/dev/null || true
+    done
+    sleep 0.3
     launch_desktop_session_once 1
     (sleep 4; entropic_universal_shell_guard || true) &
     wait "$DESKTOP_PID"

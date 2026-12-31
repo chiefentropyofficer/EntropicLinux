@@ -775,7 +775,7 @@ class EntropicSessionService : Service() {
             val resolvedDriver = if (cfg.displayDriver != com.entropic.linux.data.DisplayDriver.AUTO) {
                 cfg.displayDriver
             } else {
-                cfg.latchedDisplayDriver ?: com.entropic.linux.data.DisplayDriver.X11_ZINK_HWC
+                com.entropic.linux.data.DisplayDriver.AUTO
             }
             val requestedMode = when {
                 modeOverride != null -> modeOverride
@@ -872,6 +872,25 @@ class EntropicSessionService : Service() {
             } else {
                 supervisor.ladderResolver.stopVirglDaemon()
                 rendererSummary = if (effectiveMode == LaunchMode.DESKTOP) "Compatibility 2D" else effectiveMode.displayLabel
+            }
+
+            if (effectiveMode == LaunchMode.DESKTOP && !safeGraphics && cfg.displayDriver == com.entropic.linux.data.DisplayDriver.AUTO) {
+                val liveScorecard = DisplayDriverSelector.probeAndSelect(
+                    context = this@EntropicSessionService,
+                    distro = def,
+                    cfg = cfg,
+                    caps = caps,
+                    effectivePipe = effectivePipe,
+                    onLog = ::logLine
+                )
+                if (cfg.latchedDisplayDriver != liveScorecard.selected || cfg.displayDriverSummary != liveScorecard.summary) {
+                    cfg = prefs.updateDistroConfig(def.id, def.defaultDe) {
+                        it.copy(
+                            latchedDisplayDriver = liveScorecard.selected,
+                            displayDriverSummary = liveScorecard.summary
+                        )
+                    }
+                }
             }
 
             if (node.token.get() != myToken || node.shutdownRequested.get()) return@launch
@@ -1110,15 +1129,19 @@ class EntropicSessionService : Service() {
                         com.entropic.linux.data.DisplayDriver.X11_ZINK_HWC
                     }
                     val reason = "Entropic GUI exited rapidly (code $exitCode after ${survivedMs}ms on ${activeDriver.displayLabel})."
-                    val action = "Falling back to Thin GUI (${fallbackDriver.displayLabel}) while keeping DATUM theme and /home/entropic intact..."
+                    val action = "Falling back to Thin GUI (${fallbackDriver.displayLabel}) for this session while keeping DATUM theme and /home/entropic intact..."
                     logLine("[GUI:FAILOVER] $reason $action")
-                    cfg = prefs.updateDistroConfig(def.id, def.defaultDe) {
+                    cfg = cfg.copy(
+                        guiTier = com.entropic.linux.data.GuiTier.THIN,
+                        guiWmSafe = true,
+                        displayDriver = if (cfg.displayDriver.isWayland) fallbackDriver else cfg.displayDriver,
+                        latchedDisplayDriver = fallbackDriver,
+                        displayDriverSummary = "In-session fallback Entropic -> Thin GUI (${fallbackDriver.displayLabel}, exit $exitCode)",
+                        lastError = "$reason $action"
+                    )
+                    prefs.updateDistroConfig(def.id, def.defaultDe) {
                         it.copy(
-                            guiTier = com.entropic.linux.data.GuiTier.THIN,
-                            guiWmSafe = true,
-                            displayDriver = if (it.displayDriver.isWayland) fallbackDriver else it.displayDriver,
-                            latchedDisplayDriver = fallbackDriver,
-                            displayDriverSummary = "Auto-fallback Entropic -> Thin GUI (${fallbackDriver.displayLabel}, exit $exitCode)",
+                            displayDriverSummary = "Last attempt fell back Entropic -> Thin GUI (exit $exitCode)",
                             lastError = "$reason $action"
                         )
                     }

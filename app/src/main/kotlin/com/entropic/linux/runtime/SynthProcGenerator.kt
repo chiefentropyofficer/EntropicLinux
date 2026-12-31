@@ -61,11 +61,7 @@ class SynthProcGenerator(private val context: Context) {
         val resolvedDriver = if (config.displayDriver != com.entropic.linux.data.DisplayDriver.AUTO) {
             config.displayDriver
         } else {
-            config.latchedDisplayDriver ?: if (config.guiTier == GuiTier.ENTROPIC) {
-                com.entropic.linux.data.DisplayDriver.WAYLAND_SHM
-            } else {
-                com.entropic.linux.data.DisplayDriver.X11_ZINK_HWC
-            }
+            config.latchedDisplayDriver ?: com.entropic.linux.data.DisplayDriver.X11_ZINK_HWC
         }
         val forceSoftware = safeGraphicsOverride ||
             resolvedDriver == com.entropic.linux.data.DisplayDriver.X11_SW_HWC ||
@@ -223,11 +219,7 @@ class SynthProcGenerator(private val context: Context) {
         val resolvedDriver = if (config.displayDriver != com.entropic.linux.data.DisplayDriver.AUTO) {
             config.displayDriver
         } else {
-            config.latchedDisplayDriver ?: if (config.guiTier == GuiTier.ENTROPIC) {
-                com.entropic.linux.data.DisplayDriver.WAYLAND_SHM
-            } else {
-                com.entropic.linux.data.DisplayDriver.X11_ZINK_HWC
-            }
+            config.latchedDisplayDriver ?: com.entropic.linux.data.DisplayDriver.X11_ZINK_HWC
         }
         val forceSoftware = safeGraphicsOverride ||
             resolvedDriver == com.entropic.linux.data.DisplayDriver.X11_SW_HWC ||
