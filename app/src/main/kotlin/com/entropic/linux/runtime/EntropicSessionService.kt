@@ -772,11 +772,7 @@ class EntropicSessionService : Service() {
                 cfg = prefs.clearPipeDemotions(def.id, fingerprint, def.defaultDe)
             }
 
-            val resolvedDriver = if (cfg.displayDriver != com.entropic.linux.data.DisplayDriver.AUTO) {
-                cfg.displayDriver
-            } else {
-                com.entropic.linux.data.DisplayDriver.AUTO
-            }
+            val resolvedDriver = cfg.displayDriver
             val requestedMode = when {
                 modeOverride != null -> modeOverride
                 resolvedDriver == com.entropic.linux.data.DisplayDriver.WEBVIEW_FLOOR -> LaunchMode.HEADLESS_WEB

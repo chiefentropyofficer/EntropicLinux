@@ -795,11 +795,7 @@ class ConduitCubeCompiler(
         val (panvkLib, panvkDri) = if (panvkReady) vm.buildGuestLibPaths(distro.mesaAbiKey, "panvk") else ("" to "")
         val panvkIcd = if (panvkReady) vm.findIcdJsonPath(distro.mesaAbiKey, "panvk", listOf("panfrost", "panvk")).orEmpty() else ""
 
-        val reqDrv = if (cfg.displayDriver != DisplayDriver.AUTO) {
-            cfg.displayDriver.wireValue
-        } else {
-            DisplayDriver.AUTO.wireValue
-        }
+        val reqDrv = cfg.displayDriver.wireValue
 
         return SiliconVector.collectHostTierP1(
             context = context,
