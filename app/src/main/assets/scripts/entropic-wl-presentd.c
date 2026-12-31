@@ -484,6 +484,7 @@ typedef struct {
 } DockEntry;
 
 typedef struct {
+    uint32_t id;
     char title[48];
     char body[96];
     char time_str[12];
@@ -628,6 +629,7 @@ typedef struct {
     char       battery_status[48];
     NotifItem  notifs[MAX_NOTIFS];
     int        notif_count;
+    uint32_t   notif_next_id;
     int        unread_notifs;
     uint64_t   toast_expire_ns;
 
@@ -930,29 +932,45 @@ static void emit_android_open_hook(const char *pkg) {
     }
 }
 
-static void push_notification_pkg_u(Comp *g, const char *title, const char *body, bool show_toast, int urgency, const char *android_pkg) {
-    if (g->notif_count >= MAX_NOTIFS) g->notif_count = MAX_NOTIFS - 1;
-    for (int i = g->notif_count; i > 0; i--) g->notifs[i] = g->notifs[i - 1];
-    g->notif_count++;
+static uint32_t push_notification_pkg_r(Comp *g, uint32_t replaces, const char *title, const char *body, bool show_toast, int urgency, const char *android_pkg) {
+    int slot = -1;
+    uint32_t id = replaces ? replaces : (++g->notif_next_id);
+    if (replaces) {
+        for (int i = 0; i < g->notif_count; i++) {
+            if (g->notifs[i].id == replaces) { slot = i; break; }
+        }
+    }
+    if (slot < 0) {
+        if (g->notif_count >= MAX_NOTIFS) g->notif_count = MAX_NOTIFS - 1;
+        for (int i = g->notif_count; i > 0; i--) g->notifs[i] = g->notifs[i - 1];
+        g->notif_count++;
+        slot = 0;
+    }
     time_t now_t = time(NULL);
     struct tm tm_now;
     localtime_r(&now_t, &tm_now);
-    snprintf(g->notifs[0].title, sizeof(g->notifs[0].title), "%s", title ? title : "Notice");
-    snprintf(g->notifs[0].body, sizeof(g->notifs[0].body), "%s", body ? body : "");
-    snprintf(g->notifs[0].time_str, sizeof(g->notifs[0].time_str), "%02d:%02d", tm_now.tm_hour, tm_now.tm_min);
+    g->notifs[slot].id = id;
+    snprintf(g->notifs[slot].title, sizeof(g->notifs[slot].title), "%s", title ? title : "Notice");
+    snprintf(g->notifs[slot].body, sizeof(g->notifs[slot].body), "%s", body ? body : "");
+    snprintf(g->notifs[slot].time_str, sizeof(g->notifs[slot].time_str), "%02d:%02d", tm_now.tm_hour, tm_now.tm_min);
     if (android_pkg && android_pkg[0]) {
-        snprintf(g->notifs[0].android_pkg, sizeof(g->notifs[0].android_pkg), "%s", android_pkg);
+        snprintf(g->notifs[slot].android_pkg, sizeof(g->notifs[slot].android_pkg), "%s", android_pkg);
     } else {
-        g->notifs[0].android_pkg[0] = '\0';
+        g->notifs[slot].android_pkg[0] = '\0';
     }
     if (urgency < 0) urgency = 0;
     if (urgency > 2) urgency = 2;
-    g->notifs[0].urgency = urgency;
+    g->notifs[slot].urgency = urgency;
     if (g->active_sheet != SHEET_NOTIFICATIONS) g->unread_notifs++;
     if (show_toast && (!g->dnd_enabled || urgency >= 2)) {
         g->toast_expire_ns = now_ns() + 4000000000ull;
     }
     mark_dirty_full(g);
+    return id;
+}
+
+static void push_notification_pkg_u(Comp *g, const char *title, const char *body, bool show_toast, int urgency, const char *android_pkg) {
+    (void)push_notification_pkg_r(g, 0, title, body, show_toast, urgency, android_pkg);
 }
 
 static void push_notification_pkg(Comp *g, const char *title, const char *body, bool show_toast, const char *android_pkg) {
