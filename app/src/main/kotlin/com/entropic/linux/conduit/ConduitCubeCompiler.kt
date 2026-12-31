@@ -759,8 +759,11 @@ class ConduitCubeCompiler(
         if (adapter.compiledDriconf.isNotEmpty()) {
             runCatching {
                 drircFile.parentFile?.mkdirs()
+                val escXml: (String) -> String = { s ->
+                    s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;")
+                }
                 val opts = adapter.compiledDriconf.entries.joinToString("\n") { (k, v) ->
-                    "      <option name=\"$k\" value=\"$v\" />"
+                    "      <option name=\"${escXml(k)}\" value=\"${escXml(v)}\" />"
                 }
                 drircFile.writeText(
                     "<driconf>\n  <device>\n    <application name=\"Default\">\n$opts\n    </application>\n  </device>\n</driconf>\n"

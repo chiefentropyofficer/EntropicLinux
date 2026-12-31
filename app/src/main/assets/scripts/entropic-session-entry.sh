@@ -97,6 +97,9 @@ if [ -d /tmp/entropic/init-adapters ]; then
         chimera_arm64)
             [ -f /tmp/entropic/init-adapters/init-adapter-dinit.sh ] && sh /tmp/entropic/init-adapters/init-adapter-dinit.sh || true
             ;;
+        s6|s6_*)
+            [ -f /tmp/entropic/init-adapters/init-adapter-s6.sh ] && sh /tmp/entropic/init-adapters/init-adapter-s6.sh || true
+            ;;
         *)
             [ -f /tmp/entropic/init-adapters/init-adapter-systemd.sh ] && sh /tmp/entropic/init-adapters/init-adapter-systemd.sh || true
             ;;
