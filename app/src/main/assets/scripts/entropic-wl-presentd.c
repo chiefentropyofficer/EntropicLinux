@@ -492,6 +492,12 @@ typedef struct {
     int  urgency;
 } NotifItem;
 
+#define MAX_NOTIF_RULES 32
+typedef struct {
+    char app[48];
+    int  mode; /* 0=normal, 1=banner-off, 2=urgent-only, 3=silenced */
+} NotifRule;
+
 typedef enum {
     CTX_NONE = 0,
     CTX_OPEN_TERM,
@@ -631,6 +637,8 @@ typedef struct {
     int        notif_count;
     uint32_t   notif_next_id;
     int        unread_notifs;
+    NotifRule  rules[MAX_NOTIF_RULES];
+    int        rule_n;
     uint64_t   toast_expire_ns;
 
     /* Headless snapshot proof state */
@@ -932,9 +940,19 @@ static void emit_android_open_hook(const char *pkg) {
     }
 }
 
+static int wl_rule_mode(const Comp *g, const char *app) {
+    if (!app || !app[0]) return 0;
+    for (int i = 0; i < g->rule_n; i++) {
+        if (strcasecmp(g->rules[i].app, app) == 0) return g->rules[i].mode;
+    }
+    return 0;
+}
+
 static uint32_t push_notification_pkg_r(Comp *g, uint32_t replaces, const char *title, const char *body, bool show_toast, int urgency, const char *android_pkg) {
     int slot = -1;
     uint32_t id = replaces ? replaces : (++g->notif_next_id);
+    int rmode = wl_rule_mode(g, android_pkg && android_pkg[0] ? android_pkg : title);
+    if (rmode == 3) return id; /* permanently silenced */
     if (replaces) {
         for (int i = 0; i < g->notif_count; i++) {
             if (g->notifs[i].id == replaces) { slot = i; break; }
@@ -962,7 +980,10 @@ static uint32_t push_notification_pkg_r(Comp *g, uint32_t replaces, const char *
     if (urgency > 2) urgency = 2;
     g->notifs[slot].urgency = urgency;
     if (g->active_sheet != SHEET_NOTIFICATIONS) g->unread_notifs++;
-    if (show_toast && (!g->dnd_enabled || urgency >= 2)) {
+    bool allow_toast = show_toast && (!g->dnd_enabled || urgency >= 2);
+    if (rmode == 1) allow_toast = false;
+    else if (rmode == 2 && urgency < 2) allow_toast = false;
+    if (allow_toast) {
         g->toast_expire_ns = now_ns() + 4000000000ull;
     }
     mark_dirty_full(g);
