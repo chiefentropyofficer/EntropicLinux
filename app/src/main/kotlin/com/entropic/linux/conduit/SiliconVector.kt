@@ -563,8 +563,11 @@ object GloveboxIo {
             }
             val tmp = File(file.parentFile, "${file.name}.tmp")
             tmp.writeBytes(bb.array())
-            tmp.renameTo(file)
-            Os.chmod(file.absolutePath, 0x1B6) // 0666 so guest PRoot processes can read/write faults
+            Os.chmod(tmp.absolutePath, 0x180) // 0600 owner-only (PRoot runs as same app UID)
+            if (!tmp.renameTo(file)) {
+                tmp.delete()
+                return@runCatching
+            }
         }
     }
 

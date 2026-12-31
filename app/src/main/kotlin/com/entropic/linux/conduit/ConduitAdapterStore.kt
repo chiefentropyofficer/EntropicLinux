@@ -276,11 +276,16 @@ object ConduitAdapterStore {
         val restored = runCatching {
             ResolvedConduitAdapter.fromJson(JSONObject(prev.readText(Charsets.UTF_8)))
         }.getOrNull() ?: return null
-        runCatching {
+        val ok = runCatching {
             val tmp = File(primary.parentFile, "${primary.name}.tmp")
             prev.copyTo(tmp, overwrite = true)
-            tmp.renameTo(primary)
-        }
-        return restored
+            if (!tmp.renameTo(primary)) {
+                tmp.delete()
+                false
+            } else {
+                true
+            }
+        }.getOrDefault(false)
+        return if (ok) restored else null
     }
 }
