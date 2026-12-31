@@ -1289,7 +1289,7 @@ static void rebuild_dock_slots(ShellState *st) {
         ds->is_pin = true;
         ds->app_idx = ai;
         ds->icon = classify_app_icon(st->apps[ai].name, st->apps[ai].exec);
-        snprintf(ds->label, sizeof(ds->label), "%.8s", st->apps[ai].name);
+        char _lbl[96]; memcpy(_lbl, st->apps[ai].name, sizeof(_lbl)); snprintf(ds->label, sizeof(ds->label), "%.8s", _lbl);
     }
     for (int i = 0; i < st->win_count && st->dock_count < MAX_DOCK_SLOTS; i++) {
         if (!st->wins[i].mapped || st->wins[i].override_redirect) continue;
@@ -1554,7 +1554,7 @@ static bool dbus_connect(ShellState *st) {
     char *c = strchr(addr, ','); if (c) *c = 0;
     struct sockaddr_un sa; memset(&sa, 0, sizeof(sa)); sa.sun_family = AF_UNIX;
     socklen_t len;
-    if (!strncmp(addr, "unix:path=", 10)) { snprintf(sa.sun_path, sizeof(sa.sun_path), "%s", addr + 10); len = sizeof(sa); }
+    if (!strncmp(addr, "unix:path=", 10)) { snprintf(sa.sun_path, sizeof(sa.sun_path), "%.*s", (int)(sizeof(sa.sun_path) - 1), addr + 10); len = sizeof(sa); }
     else if (!strncmp(addr, "unix:abstract=", 14)) { size_t l = strlen(addr + 14); if (l > sizeof(sa.sun_path) - 2) return false; memcpy(sa.sun_path + 1, addr + 14, l); len = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + 1 + l); }
     else return false;
     int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
@@ -1659,9 +1659,13 @@ static void dbus_handle_msg(ShellState *st, const uint8_t *m, size_t total, size
 
 static void dbus_pump(ShellState *st) {
     if (st->dbus_fd < 0) return;
-    ssize_t n = read(st->dbus_fd, st->dbuf + st->dbuf_n, sizeof(st->dbuf) - st->dbuf_n);
+    uint8_t _dtmp[4096];
+    size_t _dspace = st->dbuf_n < sizeof(st->dbuf) ? sizeof(st->dbuf) - st->dbuf_n : 0;
+    if (_dspace == 0) { st->dbuf_n = 0; _dspace = sizeof(st->dbuf); }
+    if (_dspace > sizeof(_dtmp)) _dspace = sizeof(_dtmp);
+    ssize_t n = read(st->dbus_fd, _dtmp, _dspace);
     if (n == 0 || (n < 0 && errno != EAGAIN && errno != EINTR)) { close(st->dbus_fd); st->dbus_fd = -1; return; }
-    if (n > 0) st->dbuf_n += (size_t)n;
+    if (n > 0) { memcpy(st->dbuf + st->dbuf_n, _dtmp, (size_t)n); st->dbuf_n += (size_t)n; }
     while (st->dbuf_n >= 16) {
         const uint8_t *m = st->dbuf;
         uint32_t bl = u32(m + 4), ser = u32(m + 8), fl = u32(m + 12);
@@ -2228,7 +2232,7 @@ static void pop_row(ShellState *st, const char *l, const char *r, const char *cm
     if (st->pop_nrows >= MAX_POP_ROWS) return;
     PopRow *pr = &st->pop_rows[st->pop_nrows++];
     snprintf(pr->left, sizeof(pr->left), "%s", l);
-    snprintf(pr->right, sizeof(pr->right), "%s", r ? r : "");
+    snprintf(pr->right, sizeof(pr->right), "%.*s", (int)(sizeof(pr->right) - 1), r ? r : "");
     snprintf(pr->cmd, sizeof(pr->cmd), "%s", cmd ? cmd : "");
 }
 
@@ -3766,7 +3770,7 @@ static void load_config(ShellState *st, bool *have_theme, float *scale) {
         else if (!strncmp(line, "dnd=", 4)) st->dnd = atoi(line + 4) != 0;
         else if (!strncmp(line, "list=", 5)) st->list_mode = atoi(line + 5) != 0;
         else if (!strncmp(line, "rule=", 5)) { char *bar = strrchr(line + 5, '|'); if (bar) { *bar = 0; rule_set(st, line + 5, atoi(bar + 1)); } }
-        else if (!strncmp(line, "pin=", 4) && st->pin_n < MAX_PINS) snprintf(st->pin_names[st->pin_n++], sizeof(st->pin_names[0]), "%s", line + 4);
+        else if (!strncmp(line, "pin=", 4) && st->pin_n < MAX_PINS) snprintf(st->pin_names[st->pin_n++], sizeof(st->pin_names[0]), "%.*s", (int)(sizeof(st->pin_names[0]) - 1), line + 4);
     }
     fclose(f);
 }
@@ -3780,7 +3784,7 @@ static void default_pins(ShellState *st) {
     for (int g = 0; g < 4; g++) {
         int ai = find_pin_app(st, groups[g], 4);
         if (ai >= 0 && !pin_has(st, st->apps[ai].name) && st->pin_n < MAX_PINS)
-            snprintf(st->pin_names[st->pin_n++], sizeof(st->pin_names[0]), "%s", st->apps[ai].name);
+            { char _pn[96]; memcpy(_pn, st->apps[ai].name, sizeof(_pn)); snprintf(st->pin_names[st->pin_n++], sizeof(st->pin_names[0]), "%.*s", (int)(sizeof(st->pin_names[0]) - 1), _pn); }
     }
 }
 
