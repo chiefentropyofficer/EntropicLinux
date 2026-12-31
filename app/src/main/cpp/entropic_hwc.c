@@ -68,6 +68,7 @@
 #define IN_HIDE_CURSOR      5u
 #define IN_SET_REFRESH_HZ   6u
 #define IN_FRAME_ACK        7u
+#define IN_CLIPBOARD_SYNC   8u
 
 #define HWC_MODE_DETACHED   0
 #define HWC_MODE_ASURFACE   1

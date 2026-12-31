@@ -1805,6 +1805,7 @@ static void jni_wlDetachSurface(JNIEnv *env, jclass clazz, jlong handle) {
     if (ctx->desktop_sc) { ASurfaceControl_release(ctx->desktop_sc); ctx->desktop_sc = NULL; }
     if (ctx->root_sc) { ASurfaceControl_release(ctx->root_sc); ctx->root_sc = NULL; }
     if (ctx->anw) { ANativeWindow_release(ctx->anw); ctx->anw = NULL; }
+    wl_free_ahb_locked(ctx);
     atomic_store_explicit(&ctx->hwc_mode, HWC_MODE_DETACHED, memory_order_release);
     pthread_mutex_unlock(&ctx->mtx);
 }
