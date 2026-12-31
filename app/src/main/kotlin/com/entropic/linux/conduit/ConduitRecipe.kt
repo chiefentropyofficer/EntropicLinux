@@ -648,6 +648,8 @@ object UniversalFloorPack : SiliconPack {
                     "SDL_VIDEODRIVER" to "wayland,x11"
                 ),
                 envUnset = setOf("LIBGL_DRI3_DISABLE", "MESA_VK_WSI_DEBUG", "QT_XCB_GL_INTEGRATION"),
+                probeKernel = ProbeKernelId.K1_SHADER_CORE,
+                requireHwRendererName = true,
                 weightPoints = 15,
                 realizationRatio = 1.0,
                 mapsToDisplayDriver = DisplayDriver.WAYLAND_DMABUF
@@ -676,6 +678,8 @@ object UniversalFloorPack : SiliconPack {
                     "MESA_VK_WSI_DEBUG" to "sw"
                 ),
                 envUnset = setOf("LIBGL_DRI3_DISABLE", "QT_XCB_GL_INTEGRATION"),
+                probeKernel = ProbeKernelId.K1_SHADER_CORE,
+                requireHwRendererName = true,
                 weightPoints = 15,
                 realizationRatio = 0.94,
                 mapsToDisplayDriver = DisplayDriver.WAYLAND_SHM
@@ -772,6 +776,8 @@ object UniversalFloorPack : SiliconPack {
                     "MESA_LOADER_DRIVER_OVERRIDE", "TU_DEBUG", "FD_DEV_FEATURES", "ZINK_DESCRIPTORS",
                     "LIBGL_DRI3_DISABLE", "QT_XCB_GL_INTEGRATION"
                 ),
+                probeKernel = ProbeKernelId.K5_WSI_PIXEL,
+                requireHwRendererName = false,
                 weightPoints = 15,
                 realizationRatio = 0.50,
                 mapsToDisplayDriver = DisplayDriver.WAYLAND_SHM
