@@ -126,7 +126,9 @@ class GpuLadderResolver(
                 env["TU_DEBUG"] = "noconform"
                 env["ZINK_DESCRIPTORS"] = "lazy"
                 env["MESA_VK_WSI_PRESENT_MODE"] = "fifo"
-                env["MESA_VK_WSI_DEBUG"] = "sw"
+                if (cfg.vkWsiSoftwarePresent) {
+                    env["MESA_VK_WSI_DEBUG"] = "sw"
+                }
                 if (caps.oemProfile == OemProfile.SAMSUNG) {
                     env["FD_DEV_FEATURES"] = "enable_tp_ubwc_flag_hint=1"
                 }
@@ -143,7 +145,9 @@ class GpuLadderResolver(
                 env["GALLIUM_DRIVER"] = "zink"
                 env["ZINK_DESCRIPTORS"] = "lazy"
                 env["MESA_VK_WSI_PRESENT_MODE"] = "fifo"
-                env["MESA_VK_WSI_DEBUG"] = "sw"
+                if (cfg.vkWsiSoftwarePresent) {
+                    env["MESA_VK_WSI_DEBUG"] = "sw"
+                }
                 applyVaultPaths(env, abiKey, "panvk", listOf("panfrost", "panvk"))
             }
             GpuPipe.VENUS_ZINK -> {
@@ -151,7 +155,9 @@ class GpuLadderResolver(
                 env["GALLIUM_DRIVER"] = "zink"
                 env["ZINK_DESCRIPTORS"] = "lazy"
                 env["MESA_VK_WSI_PRESENT_MODE"] = "fifo"
-                env["MESA_VK_WSI_DEBUG"] = "sw"
+                if (cfg.vkWsiSoftwarePresent) {
+                    env["MESA_VK_WSI_DEBUG"] = "sw"
+                }
                 env["VTEST_SOCKET_NAME"] = "/tmp/entropic/.virgl_test"
                 env["VK_ICD_FILENAMES"] = "/usr/share/vulkan/icd.d/virtio_icd.aarch64.json"
                 env["VK_DRIVER_FILES"] = "/usr/share/vulkan/icd.d/virtio_icd.aarch64.json"

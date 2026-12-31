@@ -81,11 +81,14 @@ class GpuVaultManager(
             return VaultInstallResult(false, vaultId, abiKey, tag, 0, msg)
         }
 
+        var appliedOverlayName = ""
         if (overlayArchive != null && overlayArchive.isFile) {
             onLog("[VAULT:$vaultId] Layering overlay ${overlayArchive.name} inside isolated vault...")
             val overlayCode = runBsdtarExtract(overlayArchive, staging, onLog)
             if (overlayCode != 0) {
                 onLog("[VAULT:WARN] Overlay ${overlayArchive.name} failed (exit=$overlayCode); continuing with base archive.")
+            } else {
+                appliedOverlayName = overlayArchive.name
             }
         }
 
@@ -105,7 +108,7 @@ class GpuVaultManager(
             put("abi_key", abiKey)
             put("tag", tag)
             put("base_archive", baseArchive.name)
-            put("overlay_archive", overlayArchive?.name.orEmpty())
+            put("overlay_archive", appliedOverlayName)
             put("icd_count", sanitizedIcds)
             put("sanitized", true)
             put("installed_at_ms", System.currentTimeMillis())
