@@ -545,15 +545,22 @@ class SystemDiagnosticsRunner(
         val kgslReady = supervisor.vaultManager.isVaultReady(distro.mesaAbiKey, "kgsl")
         val panvkReady = supervisor.vaultManager.isVaultReady(distro.mesaAbiKey, "panvk")
 
-        if (caps.kgslRw && !kgslReady) {
-            sink.warn("Adreno graphics driver pack is not downloaded yet.")
-            sink.addFault(FaultCode.GPU_KGSL_VAULT_MISSING, DiagScope.GPU, FaultSeverity.DEGRADED,
-                "Adreno graphics driver pack missing", "Download the isolated Adreno driver pack to unlock full hardware graphics.")
-        }
-        if (caps.maliRw && !panvkReady) {
-            sink.warn("Mali graphics driver pack is not downloaded yet.")
-            sink.addFault(FaultCode.GPU_PANVK_VAULT_MISSING, DiagScope.GPU, FaultSeverity.DEGRADED,
-                "Mali graphics driver pack missing", "Download the isolated Mali driver pack to test hardware graphics.")
+        if (!distro.gpuVaultSupported) {
+            // A6: on vault-less tiers the missing pack is the expected, supported configuration —
+            // report it as informational, never as a "download the driver pack" action.
+            sink.pass("${distro.displayName} runs on the software/ThinGUI tier by design" +
+                distro.gpuVaultNote.takeIf { it.isNotBlank() }?.let { " — $it" }.orEmpty() + ".")
+        } else {
+            if (caps.kgslRw && !kgslReady) {
+                sink.warn("Adreno graphics driver pack is not downloaded yet.")
+                sink.addFault(FaultCode.GPU_KGSL_VAULT_MISSING, DiagScope.GPU, FaultSeverity.DEGRADED,
+                    "Adreno graphics driver pack missing", "Download the isolated Adreno driver pack to unlock full hardware graphics.")
+            }
+            if (caps.maliRw && !panvkReady) {
+                sink.warn("Mali graphics driver pack is not downloaded yet.")
+                sink.addFault(FaultCode.GPU_PANVK_VAULT_MISSING, DiagScope.GPU, FaultSeverity.DEGRADED,
+                    "Mali graphics driver pack missing", "Download the isolated Mali driver pack to test hardware graphics.")
+            }
         }
         if (!caps.hasVirglServer) {
             sink.verbose("libvirglserver.so not bundled (Universal Vulkan/3D bridge unavailable).")
@@ -773,6 +780,8 @@ class SystemDiagnosticsRunner(
                 File(rootfsDir, "usr/lib/aarch64-linux-gnu/dri/termuxva_drv_video.so").exists()
             if (hasVaDrv) {
                 sink.pass("Linux hardware video bridge driver (termuxva) present")
+            } else if (!distro.gpuVaultSupported) {
+                sink.verbose("Hardware video bridge driver unavailable on this vault-less tier (expected).")
             } else {
                 sink.warn("Linux hardware video bridge driver not present yet.")
                 sink.addFault(FaultCode.VAAPI_DRIVER_MISSING, DiagScope.VAAPI_VIDEO, FaultSeverity.INFO,

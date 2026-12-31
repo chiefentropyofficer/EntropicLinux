@@ -86,6 +86,23 @@ class RegistryResolver(
             val registry = catalog.loadRegistry()
             val rootfsResolution = resolveRootfs(distro, config, registry, onLog)
 
+            if (!distro.gpuVaultSupported) {
+                // A6: never resolve (let alone prompt to download) glibc driver vaults for
+                // distros whose tier honestly cannot install them (musl guests, EL9 glibc).
+                onLog("[RESOLVER] GPU vaults disabled for ${distro.id} (${distro.gpuVaultNote.ifBlank { "software tier" }}); skipping vault resolution.")
+                return@runCatching ResolvedArtifacts(
+                    distroId = distro.id,
+                    rootfsUrl = rootfsResolution.urlOrPath,
+                    rootfsSha256 = rootfsResolution.sha256,
+                    rootfsIsLocalFile = rootfsResolution.isLocal,
+                    rootfsSourceLabel = rootfsResolution.sourceLabel,
+                    mesaUrl = null,
+                    mesaTag = null,
+                    mesaAssetName = null,
+                    mesaIsLocalFile = false
+                )
+            }
+
             val allReleases = runCatching { fetchAllDriverReleasesSync() }
                 .onFailure { onLog("[RESOLVER:WARN] GitHub driver release query failed: ${it.message}") }
                 .getOrDefault(emptyList())
@@ -148,6 +165,11 @@ class RegistryResolver(
         onLog: (String) -> Unit = {}
     ): Result<MesaReleaseInfo?> = withContext(Dispatchers.IO) {
         runCatching {
+            if (!distro.gpuVaultSupported) {
+                // A6: never offer a driver-pack download the deploy path would refuse to install.
+                onLog("[RESOLVER] GPU vaults disabled for ${distro.id}; no $channel driver pack exists for this tier.")
+                return@runCatching null
+            }
             val releases = fetchAllDriverReleasesSync()
             val pin = if (channel == CHANNEL_KGSL) config.mesaPinnedTag.ifBlank { "latest" } else "latest"
             val hit = matchReleaseForAbi(releases, channel, distro.mesaAbiKey, pin)
@@ -544,7 +566,10 @@ class RegistryResolver(
         const val CHANNEL_PANVK = "panvk"
 
         private const val USER_AGENT = "EntropicLinux/1.0.0 (Android; arm64-v8a)"
-        private const val SUPPORTED_REGISTRY_SCHEMA = 3
+        // Schema 4 = capability-tiered catalog (capability_tier / gpu_vault_supported /
+        // gpu_vault_note / suite_capabilities). Schema-3 catalogs still parse (all new fields
+        // are optional), but a schema-4 registry is never fed to a schema-3 build.
+        private const val SUPPORTED_REGISTRY_SCHEMA = 4
         private const val DEFAULT_REGISTRY_URL =
             "https://raw.githubusercontent.com/chiefentropyofficer/EntropicLinux/main/app/src/main/assets/registry-fallback.json"
         private const val MESA_RELEASES_API =

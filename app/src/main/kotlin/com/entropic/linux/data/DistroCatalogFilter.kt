@@ -30,7 +30,7 @@ enum class FamilyFilter(val label: String) {
     VOID_XBPS("Void"),
     RPM_DNF("Fedora/RHEL"),
     SUSE_ZYPPER("openSUSE"),
-    GENTOO_NIX("Gentoo/Nix")
+    GENTOO_NIX("Gentoo")
 }
 
 enum class StabilityFilter(val label: String) {
@@ -113,7 +113,7 @@ data class DistroCatalogFilterState(
         return when (sortMode) {
             CatalogSortMode.RECOMMENDED -> filtered.sortedWith(
                 compareByDescending<DistroDefinition> { it.stabilityTier.equals("guaranteed", ignoreCase = true) }
-                    .thenByDescending { it.tier == DistroTier.CORE }
+                    .thenBy { it.capabilityTier.rank }
                     .thenByDescending { if (fatHardwareReady) it.supportsFatGui else it.estThinRamMb <= 200 }
                     .thenBy { it.estThinRamMb }
             )

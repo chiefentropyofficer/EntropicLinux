@@ -27,8 +27,6 @@ detect_pkg_mgr() {
         printf 'zypper'
     elif command -v emerge >/dev/null 2>&1; then
         printf 'portage'
-    elif command -v nix-env >/dev/null 2>&1; then
-        printf 'nix'
     else
         printf 'unknown'
     fi
@@ -59,9 +57,6 @@ cleanup_pkg_cache() {
             ;;
         portage)
             rm -rf /var/cache/binpkgs/* 2>/dev/null || true
-            ;;
-        nix)
-            nix-collect-garbage 2>/dev/null || true
             ;;
     esac
 }
@@ -362,28 +357,6 @@ elif [ "$PKG_MGR" = "portage" ]; then
 
     log_stage "5/5" "Installing PDF & Graphics tools (Evince, GIMP)"
     emerge --getbinpkgonly --noreplace app-text/evince media-gfx/gimp || true
-
-elif [ "$PKG_MGR" = "nix" ]; then
-    export NIX_REMOTE="local"
-    log_stage "1/5" "Updating NixOS channel (${DISTRO_ID})"
-    nix-channel --update 2>/dev/null || true
-
-    log_stage "2/5" "Installing Terminal & Dev CLI via Nix (tmux, htop, neovim, git)"
-    nix-env -iA nixpkgs.tmux nixpkgs.htop nixpkgs.ripgrep nixpkgs.git nixpkgs.neovim nixpkgs.unzip || true
-
-    log_stage "3/5" "Installing Web Browser via Nix (Firefox / Chromium)"
-    if nix-env -iA nixpkgs.firefox; then
-        printf '[WORKSUITE] Installed NixOS native Firefox\n'
-    elif nix-env -iA nixpkgs.chromium; then
-        install_chromium_proot_wrapper
-    fi
-    write_browser_profile_env
-
-    log_stage "4/5" "Installing LibreOffice via Nix"
-    nix-env -iA nixpkgs.libreoffice || true
-
-    log_stage "5/5" "Installing PDF & Graphics tools via Nix (Evince, GIMP)"
-    nix-env -iA nixpkgs.evince nixpkgs.gimp || true
 
 else
     printf '[WORKSUITE:ERR] Unsupported package manager inside %s\n' "$DISTRO_ID"

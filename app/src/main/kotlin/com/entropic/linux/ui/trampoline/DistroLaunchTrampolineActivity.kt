@@ -170,7 +170,8 @@ open class DistroLaunchTrampolineActivity : Activity() {
         // is a filter for naive blind-starts, not a security boundary — the token-gated
         // ACTION_VIEW path above is the hardened one.
         val ref = referrer ?: return true
-        val pkg = runCatching { android.net.Uri.parse(ref).host }.getOrNull() ?: return true
+        // Activity.getReferrer() already returns a Uri whose host is the calling package.
+        val pkg = ref.host ?: return true
         if (pkg == packageName) return true
         return runCatching {
             val home = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME)

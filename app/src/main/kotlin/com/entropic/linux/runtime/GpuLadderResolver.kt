@@ -48,6 +48,7 @@ class GpuLadderResolver(
         caps: DeviceCaps,
         blacklist: Set<GpuPipe>,
         preferredPipe: GpuPipe? = null,
+        vaultSupported: Boolean = true,
         onLog: (String) -> Unit
     ): LadderResolution = withContext(Dispatchers.IO) {
         val attempts = mutableListOf<ProbeAttempt>()
@@ -57,7 +58,7 @@ class GpuLadderResolver(
             GpuPipe.orderedByPriority
         }
 
-        val gates = HardwareProbe(context).evaluateGpuGates(caps, abiKey, vaultManager)
+        val gates = HardwareProbe(context).evaluateGpuGates(caps, abiKey, vaultManager, vaultSupported)
             .associateBy { it.pipe }
 
         for (pipe in probeOrder) {

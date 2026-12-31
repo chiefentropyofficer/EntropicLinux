@@ -44,6 +44,13 @@ data class CommandResult(
     val outputTail: String
 )
 
+/**
+ * Default watchdog budget for [runHeadlessCommand]. Long enough for the heaviest default-path
+ * guests (floor-init distro bootstrap, workstation-suite full office installs) on slow
+ * devices/networks; short probes always pass an explicit timeoutMs.
+ */
+private const val DEFAULT_COMMAND_TIMEOUT_MS = 45L * 60L * 1000L
+
 class ContainerSupervisor(private val context: Context) {
 
     private val nativeDir: File

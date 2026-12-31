@@ -815,7 +815,7 @@ class EntropicSessionService : Service() {
                         }
                     }
                 }
-                val gates = supervisor.hardwareProbe.evaluateGpuGates(caps, def.mesaAbiKey, supervisor.vaultManager)
+                val gates = supervisor.hardwareProbe.evaluateGpuGates(caps, def.mesaAbiKey, supervisor.vaultManager, def.gpuVaultSupported)
                     .associateBy { it.pipe }
                 val latchedPipe = cfg.latchedPipe
                 if (sealedAdapter != null &&
@@ -845,6 +845,7 @@ class EntropicSessionService : Service() {
                         caps = caps,
                         blacklist = cfg.demotedPipes,
                         preferredPipe = preferred,
+                        vaultSupported = def.gpuVaultSupported,
                         onLog = ::logLine
                     )
                     effectivePipe = res.held.pipe

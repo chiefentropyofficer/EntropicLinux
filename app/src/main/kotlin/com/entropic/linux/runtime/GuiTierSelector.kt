@@ -21,7 +21,7 @@ data class GuiEligibilityReport(
  * Deterministic Pre-Deploy Hardware Gate for Entropic GUI (default DATUM Pantheon over Thin base),
  * Thin GUI (fast lightweight DE), and Fat GUI (full native distro desktop).
  *
- * - All 22 distros default to [GuiTier.ENTROPIC] (Thin base DE + DATUM Pantheon Wayland shell
+ * - All 18 distros default to [GuiTier.ENTROPIC] (Thin base DE + DATUM Pantheon Wayland shell
  *   with instant offline fallback to DATUM-skinned Thin X11).
  * - Users can override to [GuiTier.THIN] on any device or [GuiTier.FAT] when hardware passes
  *   Class A/B floors.

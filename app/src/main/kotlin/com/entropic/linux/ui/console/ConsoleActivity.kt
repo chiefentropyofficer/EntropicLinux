@@ -2017,7 +2017,7 @@ class ConsoleActivity : AppCompatActivity() {
         if (showTechDetails) {
             tvHardwareReport.typeface = Typeface.MONOSPACE
             tvHardwareReport.textSize = 11.5f
-            tvHardwareReport.text = hardwareProbe.formatReport(caps, def.mesaAbiKey, supervisor.vaultManager)
+            tvHardwareReport.text = hardwareProbe.formatReport(caps, def.mesaAbiKey, supervisor.vaultManager, def.gpuVaultSupported)
         } else {
             tvHardwareReport.typeface = Typeface.SANS_SERIF
             tvHardwareReport.textSize = 13f
@@ -2245,7 +2245,7 @@ class ConsoleActivity : AppCompatActivity() {
         val global = prefs.getGlobalSettings()
         val activeDef = activeDistroDef()
         val activeCfg = prefs.getDistroConfig(activeDef.id, activeDef.defaultDe)
-        val gates = hardwareProbe.evaluateGpuGates(caps, activeDef.mesaAbiKey, supervisor.vaultManager)
+        val gates = hardwareProbe.evaluateGpuGates(caps, activeDef.mesaAbiKey, supervisor.vaultManager, activeDef.gpuVaultSupported)
         val canUseUproot = supervisor.detectUprootRole() == UprootBinaryRole.CONTAINER_ENGINE
 
         val interactionHost = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
@@ -2890,7 +2890,7 @@ class ConsoleActivity : AppCompatActivity() {
         val catalogCard = makeCardLayout()
         catalogCard.addView(sectionHeader("More Systems & Offline Files"))
         catalogCard.addView(CheckBox(this).apply {
-            text = "Show all 10 experimental & expandable Linux systems (Pop!_OS/COSMIC, Chimera, Fedora 44, openSUSE, Rocky, Alma, Oracle, Void musl, Gentoo, NixOS)"
+            text = "Show all 3 extended-tier Linux systems (Alpine, Chimera, Gentoo) — software-only musl desktops and the Gentoo toolchain sandbox"
             isChecked = global.showExpandableDistros
             setTextColor(ContextCompat.getColor(context, R.color.entropic_text_primary))
             textSize = 12.5f

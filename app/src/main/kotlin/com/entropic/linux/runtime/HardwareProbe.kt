@@ -224,7 +224,8 @@ class HardwareProbe(private val context: Context) {
     fun evaluateGpuGates(
         caps: DeviceCaps,
         abiKey: String,
-        vaultManager: GpuVaultManager
+        vaultManager: GpuVaultManager,
+        vaultSupported: Boolean = true
     ): List<GpuPipeGate> {
         val hasKgslVault = vaultManager.isVaultReady(abiKey, "kgsl")
         val hasPanvkVault = vaultManager.isVaultReady(abiKey, "panvk")
@@ -234,12 +235,14 @@ class HardwareProbe(private val context: Context) {
                 GpuPipe.TURNIP_ZINK, GpuPipe.FREEDRENO -> when {
                     !caps.kgslExists -> GpuPipeGate(pipe, false, "Requires Snapdragon Adreno chip")
                     !caps.kgslRw -> GpuPipeGate(pipe, false, "Adreno GPU access blocked by Android")
+                    !vaultSupported -> GpuPipeGate(pipe, false, "GPU vaults are not supported on this distro tier")
                     !hasKgslVault -> GpuPipeGate(pipe, false, "Adreno driver pack not downloaded yet")
                     else -> GpuPipeGate(pipe, true, null)
                 }
                 GpuPipe.PANVK_ZINK -> when {
                     !caps.maliExists -> GpuPipeGate(pipe, false, "Requires ARM Mali chip")
                     !caps.maliRw -> GpuPipeGate(pipe, false, "Mali GPU access blocked by Android")
+                    !vaultSupported -> GpuPipeGate(pipe, false, "GPU vaults are not supported on this distro tier")
                     !hasPanvkVault -> GpuPipeGate(pipe, false, "Mali driver pack not downloaded yet")
                     else -> GpuPipeGate(pipe, true, null)
                 }
@@ -274,9 +277,10 @@ class HardwareProbe(private val context: Context) {
     fun formatReport(
         caps: DeviceCaps,
         abiKey: String,
-        vaultManager: GpuVaultManager
+        vaultManager: GpuVaultManager,
+        vaultSupported: Boolean = true
     ): String {
-        val gates = evaluateGpuGates(caps, abiKey, vaultManager)
+        val gates = evaluateGpuGates(caps, abiKey, vaultManager, vaultSupported)
         val gpuChip = when {
             caps.kgslRw -> "Snapdragon Adreno${caps.socGpuDetail.takeIf { it.isNotBlank() }?.let { " ($it)" } ?: ""} — Direct KGSL ready"
             caps.maliRw -> "ARM Mali${caps.socGpuDetail.takeIf { it.isNotBlank() }?.let { " ($it)" } ?: ""} — Direct Mali ready"

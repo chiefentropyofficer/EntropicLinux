@@ -12,6 +12,23 @@ enum class DistroTier(val wireValue: String) {
     }
 }
 
+/**
+ * Capability tier (registry schema 4): the honest, ARM64-binary-reality-driven catalog tier.
+ * Drives UI ordering, the Settings experimental gate (LIGHTWEIGHT/SPECIALIZED stay gated) and
+ * the GPU-vault deploy gate. Lower [rank] sorts first.
+ */
+enum class CapabilityTier(val wireValue: String, val displayLabel: String, val rank: Int) {
+    CORE("core", "Core Workstation", 0),
+    EXTENDED("extended", "Extended Workstation", 1),
+    LIGHTWEIGHT("lightweight", "Software-Only Desktop", 2),
+    SPECIALIZED("specialized", "Specialized / Toolchain", 3);
+
+    companion object {
+        fun fromWire(value: String?): CapabilityTier =
+            entries.firstOrNull { it.wireValue.equals(value, ignoreCase = true) } ?: EXTENDED
+    }
+}
+
 enum class DesktopFlavor(val wireValue: String, val displayLabel: String) {
     XFCE("xfce", "XFCE Desktop"),
     LXQT("lxqt", "Light Desktop (LXQt)"),
@@ -168,10 +185,18 @@ data class DistroDefinition(
     val waylandReady: Boolean = true,
     val estThinRamMb: Int = 220,
     val estFatRamMb: Int = 460,
-    val estFatDiskGb: Float = 5.0f
+    val estFatDiskGb: Float = 5.0f,
+    val capabilityTier: CapabilityTier = CapabilityTier.EXTENDED,
+    val gpuVaultSupported: Boolean = true,
+    val gpuVaultNote: String = "",
+    val suiteCapabilities: List<String> = emptyList()
 ) {
     val isSystemdFree: Boolean
         get() = !initSystem.equals("systemd", ignoreCase = true)
+
+    /** True when this distro sits behind the Settings "extended systems" gate (Tier 2/3). */
+    val isExperimentalTier: Boolean
+        get() = capabilityTier == CapabilityTier.LIGHTWEIGHT || capabilityTier == CapabilityTier.SPECIALIZED
 }
 
 data class DistroRuntimeConfig(

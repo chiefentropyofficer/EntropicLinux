@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Reproducible static aarch64-linux-musl builder for entropic-wl-presentd (Part C §7).
-# Zero dynamic libraries; runs identically across all 22 glibc and musl PRoot guest distros.
+# Zero dynamic libraries; runs identically across all 18 glibc and musl PRoot guest distros.
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"

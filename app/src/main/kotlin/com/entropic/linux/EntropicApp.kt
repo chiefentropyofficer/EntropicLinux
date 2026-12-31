@@ -138,30 +138,28 @@ object EntropicContracts {
     fun nodeShmDir(context: Context, distroId: String): File =
         File(nodeBaseDir(context, distroId), "shm").apply { mkdirs() }
 
-    /** Unique X11 display slot per distro so Linux abstract sockets @/tmp/.X11-unix/X<N> never collide */
+    /** Unique X11 display slot per distro so Linux abstract sockets @/tmp/.X11-unix/X<N> never collide.
+     *  Re-indexed to the capability-tier order (Tier 1A 10-19, Tier 1B 20-24, Tier 2 25-26, Tier 3 27).
+     *  Slots 28-31 are headroom for future catalog additions; 86-89 stay reserved for diagnostics. */
     fun nodeDisplayNum(distroId: String): Int = when (distroId) {
-        "devuan_excalibur" -> 10
-        "debian_trixie" -> 11
+        "debian_trixie" -> 10
+        "devuan_excalibur" -> 11
         "ubuntu_lts" -> 12
-        "debian_testing" -> 13
-        "kali_arm64" -> 14
-        "ubuntu_rolling" -> 15
-        "elementary_pantheon" -> 16
-        "mint_cinnamon" -> 17
-        "void_glibc" -> 18
-        "alpine_arm64" -> 19
-        "arch_arm64" -> 20
-        "parrot_arm64" -> 21
-        "pop_cosmic" -> 22
-        "chimera_arm64" -> 23
-        "fedora_arm64" -> 24
-        "opensuse_tumbleweed" -> 25
-        "rocky_arm64" -> 26
-        "alma_arm64" -> 27
-        "oracle_arm64" -> 28
-        "void_musl" -> 29
-        "gentoo_openrc" -> 30
-        "nixos_arm64" -> 31
+        "void_glibc" -> 13
+        "arch_arm64" -> 14
+        "opensuse_tumbleweed" -> 15
+        "opensuse_leap" -> 16
+        "debian_testing" -> 17
+        "kali_arm64" -> 18
+        "parrot_arm64" -> 19
+        "ubuntu_rolling" -> 20
+        "fedora_arm64" -> 21
+        "rocky_arm64" -> 22
+        "elementary_pantheon" -> 23
+        "pop_cosmic" -> 24
+        "alpine_arm64" -> 25
+        "chimera_arm64" -> 26
+        "gentoo_openrc" -> 27
         else -> 32 + ((distroId.hashCode() and 0x7FFFFFFF) % 40)
     }
 

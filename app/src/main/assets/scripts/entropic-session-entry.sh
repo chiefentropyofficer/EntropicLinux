@@ -88,7 +88,7 @@ if [ -d /tmp/entropic/init-adapters ]; then
         alpine_arm64|gentoo_openrc)
             [ -f /tmp/entropic/init-adapters/init-adapter-openrc.sh ] && sh /tmp/entropic/init-adapters/init-adapter-openrc.sh || true
             ;;
-        void_glibc|void_musl)
+        void_glibc)
             [ -f /tmp/entropic/init-adapters/init-adapter-runit.sh ] && sh /tmp/entropic/init-adapters/init-adapter-runit.sh || true
             ;;
         devuan_excalibur)
@@ -1365,7 +1365,7 @@ if [ -f /tmp/entropic/distro-hook.sh ]; then
     fi
 fi
 
-# Universal 3-way EntropicGUI / ThinGUI / FatGUI runtime applicator across ALL 22 distros
+# Universal 3-way EntropicGUI / ThinGUI / FatGUI runtime applicator across ALL 18 distros
 entropic_apply_universal_gui_tier() {
     _tier="${ENTROPIC_GUI_TIER:-entropic}"
     mkdir -p "${HOME}/.config/gtk-3.0" "${HOME}/.config/gtk-4.0" /usr/share/backgrounds 2>/dev/null || true

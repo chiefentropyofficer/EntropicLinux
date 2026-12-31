@@ -9,7 +9,7 @@
 [![Architecture](https://img.shields.io/badge/ABI-ARM64--v8a-10B981?style=flat-square)](https://github.com/chiefentropyofficer/entropiclinux)
 [![Privilege](https://img.shields.io/badge/Privilege-100%25%20Rootless-F59E0B?style=flat-square)](https://github.com/chiefentropyofficer/entropiclinux)
 [![GPU](https://img.shields.io/badge/Primary%20Silicon-Snapdragon%20Adreno%20KGSL%20%E2%80%A2%20Turnip%20%2B%20Zink-E95420?style=flat-square)](https://github.com/chiefentropyofficer/entropiclinux)
-[![Distros](https://img.shields.io/badge/Linux%20Targets-22%20ARM64%20Distros-6366F1?style=flat-square)](#supported-linux-distributions)
+[![Distros](https://img.shields.io/badge/Linux%20Targets-18%20ARM64%20Distros-6366F1?style=flat-square)](#supported-linux-distributions)
 [![Transport](https://img.shields.io/badge/Display-Direct%20HWC%20%2B%20Wayland%20(Zero%20VNC)-00E5FF?style=flat-square)](#2-direct-display-conduit-hardware-composer--zero-vnc-transport)
 
 **EntropicLinux is not a terminal wrapper, not a VNC client, and not an emulator.**  
@@ -107,7 +107,7 @@ Smooth desktop interaction and stutter-free video playback require eliminating u
 Running desktop OpenGL 4.6 and Vulkan 1.4 workloads (such as Kdenlive's Qt6/MLT OpenGL timeline and effects pipeline) inside an unrooted container requires solving three classic failures: driver access, ABI contamination, and window-system presentation.
 
 - **Direct KGSL Silicon Passthrough:** On Qualcomm Snapdragon devices, EntropicLinux binds `/dev/kgsl-3d0` directly into the guest execution space, allowing Mesa's **Turnip** (open-source Adreno Vulkan 1.4 ICD) and **Zink** (OpenGL-on-Vulkan translation layer) to dispatch command buffers directly to the Adreno GPU without root.
-- **Isolated `/opt/entropic/gpu` Driver Vaults:** EntropicLinux **never overwrites `/usr/lib`** inside your distribution. GPU driver stacks are staged inside ABI-keyed vaults mounted read-only at `/opt/entropic/gpu`. Desktop shell chrome (window managers and panels) can execute cleanly against the distro's stock libraries while user applications, terminals, and creative suites receive full hardware Turnip+Zink acceleration—preventing rolling-release glibc/Mesa skew from crashing the desktop. On `musl` distros (Alpine, Chimera, Void musl), glibc GPU vaults are automatically isolated so native `musl` Mesa ICDs remain uncorrupted.
+- **Isolated `/opt/entropic/gpu` Driver Vaults:** EntropicLinux **never overwrites `/usr/lib`** inside your distribution. GPU driver stacks are staged inside ABI-keyed vaults mounted read-only at `/opt/entropic/gpu`. Desktop shell chrome (window managers and panels) can execute cleanly against the distro's stock libraries while user applications, terminals, and creative suites receive full hardware Turnip+Zink acceleration—preventing rolling-release glibc/Mesa skew from crashing the desktop. On `musl` distros (Alpine, Chimera), glibc GPU vaults are never installed (Tier 2 `gpu_vault_supported = false`), so native `musl` Mesa ICDs remain uncorrupted and users are never prompted to download a driver pack the deploy path would refuse.
 - **The `libglvnd` EGL Presentation Proxy:** Headless X11 servers lack hardware `DRI3` buffer sharing, which causes standard Mesa/Zink builds to render valid GPU frames off-screen that never appear inside application windows (leading to blank or transparent OpenGL canvases). EntropicLinux compiles a native `libglvnd` EGL Vendor Proxy ICD (`libEGL_entropic.so`) per guest ABI that intercepts EGL swap calls and blits Turnip+Zink GPU backbuffers straight onto the X11 window via zero-copy `MIT-SHM`—with **zero `LD_PRELOAD` blast radius** on non-GL system processes.
 - **UMA VRAM Budget & Pressure Layer:** Mobile SoCs share unified physical RAM between CPU and GPU. Unchecked OpenGL/Vulkan video editors can allocate until Android's Low Memory Killer Daemon (LMKD) terminates the entire container. EntropicLinux compiles a native Vulkan layer (`VK_LAYER_ENTROPIC_vram`) matching each distro's libc that exposes realistic, policy-enforced VRAM budgets to guest applications while keeping Android system headroom intact.
 
@@ -149,7 +149,7 @@ Every non-graphics stream has its own isolated, rootless pillar:
 
 Linux distributions assume their native init system owns PID 1. Inside rootless Android, PID 1 belongs to Android `init`.
 
-- **Modular Init-System Shadowing ("Plato's Cave"):** Rather than forcing fake `systemd` stubs onto non-systemd distros, EntropicLinux arms an init-family-specific shadow adapter matching each distribution's real init architecture (`systemd`, `sysvinit`, `openrc`, `runit`, `dinit`; the `s6` adapter ships dormant with no catalog distro using it), ensuring package post-install hooks across all 8 package managers (`apt`, `apk`, `xbps`, `pacman`, `dnf`, `zypper`, `portage`, `nix`) complete without hanging.
+- **Modular Init-System Shadowing ("Plato's Cave"):** Rather than forcing fake `systemd` stubs onto non-systemd distros, EntropicLinux arms an init-family-specific shadow adapter matching each distribution's real init architecture (`systemd`, `sysvinit`, `openrc`, `runit`, `dinit`; the `s6` adapter ships dormant with no catalog distro using it), ensuring package post-install hooks across all 7 package managers (`apt`, `apk`, `xbps`, `pacman`, `dnf`, `zypper`, `portage`) complete without hanging.
 - **ThinGUI vs. FatGUI (Switchable In-Place):**
   - **ThinGUI:** Ultra-fast, minimal-RAM desktop floor for rapid boot and maximum headroom on heavy workloads.
   - **FatGUI:** Genuine full native desktop experience—complete with distro-authentic window chrome, themes, icons, fonts, native wallpapers, searchable application launchers, opaque uncomposited-safe docks, and full desktop utility suites (for example, Ubuntu 24.04 FatGUI delivers the full-height left vertical Ubuntu-Dark Dock, Yaru-Dark top bar with Brisk Activities launcher, circular Ubuntu orange window controls, native Noble wallpapers, Settings, System Monitor, and Synaptic). Switch freely between FatGUI and ThinGUI in-place from **Manage Distro** while preserving `/home`.
@@ -158,39 +158,51 @@ Linux distributions assume their native init system owns PID 1. Inside rootless 
 
 ## Supported Linux Distributions
 
-EntropicLinux ships with bespoke runtime hooks, init adapters, and FatGUI/ThinGUI profiles for **22 ARM64 distributions** spanning **8 package managers**, **5 init systems** (`systemd`, `sysvinit`, `openrc`, `runit`, `dinit` — the `s6` adapter ships dormant, no catalog distro uses it), and both **`glibc`** and **`musl`**:
+EntropicLinux ships with bespoke runtime hooks, init adapters, and FatGUI/ThinGUI profiles for **18 ARM64 distributions** spanning **7 package managers**, **5 init systems** (`systemd`, `sysvinit`, `openrc`, `runit`, `dinit` — the `s6` adapter ships dormant, no catalog distro uses it), and both **`glibc`** and **`musl`**. The catalog is tiered by real ARM64 binary-repo and rootless-PRoot capability, and every entry carries honest GPU-vault metadata (`gpu_vault_supported` + ABI notes in `registry-fallback.json`):
 
-### Guaranteed Core Systems (12)
+### Tier 1A — Guaranteed Core Workstations (10)
 
-| Distribution | Init System | Package Manager | Libc | Default Desktop |
-| :--- | :--- | :--- | :--- | :--- |
-| **Devuan 6 Excalibur** | `sysvinit` | `apt` | `glibc` | XFCE4 |
-| **Ubuntu 24.04 LTS Noble** | `systemd` | `apt` | `glibc` | MATE (Full Ubuntu FatGUI) |
-| **Ubuntu Rolling** | `systemd` | `apt` | `glibc` | MATE (Full Ubuntu FatGUI) |
-| **Debian 13 Trixie** | `systemd` | `apt` | `glibc` | LXQt + Openbox |
-| **Debian Testing** | `systemd` | `apt` | `glibc` | LXQt + Openbox |
-| **Kali Linux ARM64** | `systemd` | `apt` | `glibc` | XFCE4 |
-| **Parrot OS ARM64** | `systemd` | `apt` | `glibc` | MATE |
-| **Linux Mint / LMDE Cinnamon** | `systemd` | `apt` | `glibc` | XFCE4 / Cinnamon 2D |
-| **elementary OS 8.1 Pantheon** | `systemd` | `apt` | `glibc` | XFCE4 / Wingpanel + Plank |
-| **Arch Linux ARM** | `systemd` | `pacman` | `glibc` | XFCE4 |
-| **Void Linux ARM64** | `runit` | `xbps` | `glibc` | XFCE4 |
-| **Alpine Linux ARM64** | `openrc` | `apk` | `musl` | XFCE4 |
+GPU-vault-supported glibc workstations with full desktop profiles:
 
-### Expandable / Experimental Systems (10)
+| Distribution | Init System | Package Manager | Libc | Default Desktop | GPU Vault |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **Debian 13 Trixie** | `systemd` | `apt` | `glibc` | LXQt + Openbox | native trixie vault |
+| **Devuan 6 Excalibur** | `sysvinit` | `apt` | `glibc` | XFCE4 | trixie-class vault |
+| **Ubuntu 24.04 LTS** | `systemd` | `apt` | `glibc` | MATE (Full Ubuntu FatGUI) | native noble vault |
+| **Void Linux ARM64** | `runit` | `xbps` | `glibc` | XFCE4 | native void vault |
+| **Arch Linux ARM** | `systemd` | `pacman` | `glibc` | XFCE4 | compat-mapped (resolute) |
+| **openSUSE Tumbleweed** | `systemd` | `zypper` | `glibc` | XFCE4 | native openSUSE vault |
+| **openSUSE Leap 16.0** | `systemd` | `zypper` | `glibc` | XFCE4 | compat-mapped (trixie) |
+| **Debian Testing** | `systemd` | `apt` | `glibc` | LXQt + Openbox | native testing vault |
+| **Kali Linux ARM64** | `systemd` | `apt` | `glibc` | XFCE4 | testing-class vault |
+| **Parrot OS 7 ARM64** | `systemd` | `apt` | `glibc` | MATE | trixie-class vault |
 
-| Distribution | Init System | Package Manager | Libc | Default Desktop |
-| :--- | :--- | :--- | :--- | :--- |
-| **Pop!_OS / COSMIC ARM64** | `systemd` | `apt` | `glibc` | XFCE4 |
-| **Chimera Linux ARM64** | `dinit` | `apk` | `musl` | XFCE4 |
-| **Fedora 44 ARM64** | `systemd` | `dnf` | `glibc` | XFCE4 |
-| **openSUSE Tumbleweed** | `systemd` | `zypper` | `glibc` | XFCE4 |
-| **Rocky Linux 9 ARM64** | `systemd` | `dnf` | `glibc` | XFCE4 |
-| **AlmaLinux 10 ARM64** | `systemd` | `dnf` | `glibc` | XFCE4 |
-| **Oracle Linux 9 ARM64** | `systemd` | `dnf` | `glibc` | XFCE4 |
-| **Void Linux (musl)** | `runit` | `xbps` | `musl` | XFCE4 |
-| **Gentoo ARM64 (OpenRC)** | `openrc` | `portage` | `glibc` | XFCE4 (ARM64 binhost) |
-| **NixOS 26.05 ARM64** | `systemd` | `nix` | `glibc` | XFCE4 |
+### Tier 1B — Extended / Specialized glibc Workstations (5)
+
+Fully supported glibc desktops outside the core recommendation order:
+
+| Distribution | Init System | Package Manager | Libc | Default Desktop | GPU Vault |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **Ubuntu 26.04 LTS Resolute** | `systemd` | `apt` | `glibc` | MATE (Full Ubuntu FatGUI) | native resolute vault |
+| **Fedora 44 ARM64** | `systemd` | `dnf` | `glibc` | XFCE4 | native fedora_44 vault (lockstep) |
+| **Rocky Linux 9 ARM64** | `systemd` | `dnf` | `glibc` | XFCE4 (EPEL 9) | none — EL9 glibc 2.34 predates all vault builds; Xvfb + Xfce software lanes |
+| **elementary OS 8.1 Pantheon** | `systemd` | `apt` | `glibc` | XFCE4 / Wingpanel + Plank | noble-class vault |
+| **Pop!_OS / COSMIC ARM64** | `systemd` | `apt` | `glibc` | XFCE4 (COSMIC FatGUI) | noble-class vault |
+
+### Tier 2 — Lightweight / Software-Only Desktops (2)
+
+`musl` guests; glibc GPU vaults are never installed (`gpu_vault_supported = false`), so these distros never prompt for a driver pack — the software/ThinGUI/DATUM lane is the supported configuration:
+
+| Distribution | Init System | Package Manager | Libc | Default Desktop | GPU Vault |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **Alpine Linux ARM64** | `openrc` | `apk` | `musl` | XFCE4 | none (musl) |
+| **Chimera Linux ARM64** | `dinit` | `apk` | `musl` | XFCE4 | none (musl) |
+
+### Tier 3 — Specialized / Thin-Desktop & Toolchain (1)
+
+| Distribution | Init System | Package Manager | Libc | Default Desktop | GPU Vault |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **Gentoo ARM64 (OpenRC)** | `openrc` | `portage` | `glibc` | XFCE4 (ARM64 binhost) | compat-mapped (trixie) |
 
 ---
 
@@ -223,7 +235,7 @@ EntropicLinux/
 │   │   ├── deploy/       # Rootfs extraction (bsdtar), GPU vaults, permissions & launcher aliases
 │   │   ├── data/         # Distro catalog, registry resolver & reactive state models
 │   │   └── ui/           # Desktop-first Launchpad, Workstation Cockpit, Adapter Workbench & Fullscreen Desktop HUD
-│   ├── assets/scripts/   # Pure-C guest conduits, session orchestrator, FatGUI engine, init adapters & 22 distro hooks
+│   ├── assets/scripts/   # Pure-C guest conduits, session orchestrator, FatGUI engine, init adapters & 18 distro hooks
 │   ├── jniLibs/arm64-v8a/# Prebuilt host/container native engines (HWC, Wayland, PRoot, uProot, bsdtar, busybox)
 │   └── res/              # Workstation dark layouts, vector chrome & distro emblems
 └── updater/              # Standalone on-device CodeAssist patch helper (dev-time console UI patcher)

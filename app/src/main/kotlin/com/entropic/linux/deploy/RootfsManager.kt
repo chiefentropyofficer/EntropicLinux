@@ -140,8 +140,13 @@ class RootfsManager(
             var installedPanvkTag = config.installedPanvkTag
 
             val isMuslDistro = distro.libc.equals("musl", ignoreCase = true) || distro.mesaAbiKey == "musl_native"
-            if (isMuslDistro) {
-                onLog("[VAULT:musl] ${distro.displayName} uses musl libc — skipping glibc GPU vault (native musl Mesa/Turnip used instead).")
+            if (!distro.gpuVaultSupported) {
+                // A6: honor the registry's capability gate — never stage (or prompt to download)
+                // a glibc driver vault for a distro whose tier cannot install it.
+                val why = distro.gpuVaultNote.ifBlank {
+                    if (isMuslDistro) "musl libc cannot load glibc vaults" else "vault ABI unsupported on this base"
+                }
+                onLog("[VAULT:skip] ${distro.displayName} runs without glibc GPU vaults — $why.")
             } else {
                 val kgslAlreadyReady = config.localMesaPath.isBlank() &&
                     !artifacts.mesaTag.isNullOrBlank() &&
