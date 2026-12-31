@@ -52,7 +52,6 @@ class EntropicNotificationReceiver : BroadcastReceiver() {
                 val targetFile = File(notifyDir, fileName)
                 tmpFile.writeText(payload, Charsets.UTF_8)
                 if (!tmpFile.renameTo(targetFile)) {
-                    tmpFile.copyTo(targetFile, overwrite = true)
                     tmpFile.delete()
                 }
             }

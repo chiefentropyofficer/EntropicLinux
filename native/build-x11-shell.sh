@@ -36,9 +36,9 @@ if command -v aarch64-linux-musl-gcc >/dev/null 2>&1; then
 else
     if [ ! -x "$MUSL_PREFIX/bin/musl-gcc" ] || [ ! -f "$MUSL_PREFIX/lib/libc.a" ]; then
         echo "[x11-shell] Bootstrapping aarch64-linux-musl ${MUSL_VER} static sysroot in ${MUSL_PREFIX}..."
-        WORK="/tmp/musl-build-${MUSL_VER}"
-        rm -rf "$WORK" "$MUSL_PREFIX"
-        mkdir -p "$WORK"
+        WORK="$(mktemp -d "${TMPDIR:-/tmp}/musl-build-${MUSL_VER}.XXXXXX")"
+        trap 'rm -rf "$WORK"' EXIT
+        rm -rf "$MUSL_PREFIX"
         curl -fsSL "https://musl.libc.org/releases/musl-${MUSL_VER}.tar.gz" -o "$WORK/musl.tar.gz"
         tar -xzf "$WORK/musl.tar.gz" -C "$WORK"
         (

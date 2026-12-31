@@ -917,11 +917,16 @@ static void datum_refresh_battery_status(Comp *g) {
 
 static void emit_android_open_hook(const char *pkg) {
     if (!pkg || !pkg[0]) return;
-    mkdir("/tmp/entropic", 0777);
-    FILE *f = fopen("/tmp/entropic/android-open.req", "w");
+    mkdir("/tmp/entropic", 0700);
+    const char *tmp = "/tmp/entropic/.android-open.req.tmp";
+    FILE *f = fopen(tmp, "w");
     if (!f) return;
     fprintf(f, "%s\n", pkg);
-    fclose(f);
+    if (fclose(f) == 0) {
+        if (rename(tmp, "/tmp/entropic/android-open.req") != 0) unlink(tmp);
+    } else {
+        unlink(tmp);
+    }
 }
 
 static void push_notification_pkg(Comp *g, const char *title, const char *body, bool show_toast, const char *android_pkg) {
