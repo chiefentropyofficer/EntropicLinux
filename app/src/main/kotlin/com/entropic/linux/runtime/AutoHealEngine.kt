@@ -38,7 +38,7 @@ enum class HealActionId(
     STEP_DOWN_UNSTABLE_GPU("Switch to the next verified graphics mode", listOf(DiagScope.GPU)),
     RESTORE_AUDIO_CONFIG("Restore Linux sound configuration", listOf(DiagScope.AUDIO)),
     SYNC_DNS_SERVERS("Refresh Linux internet DNS settings", listOf(DiagScope.NET_IPC)),
-    OPTIMIZE_LOW_RAM_PROFILE("Switch to lighter Browser Mode for low memory", listOf(DiagScope.HOST_HW, DiagScope.ROOTFS_DE)),
+    OPTIMIZE_LOW_RAM_PROFILE("Tune desktop to 720p low-memory profile", listOf(DiagScope.HOST_HW, DiagScope.ROOTFS_DE)),
     OPTIMIZE_LIGHT_DESKTOP("Switch to lighter 720p desktop settings", listOf(DiagScope.HOST_HW, DiagScope.NET_IPC))
 }
 

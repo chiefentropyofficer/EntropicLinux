@@ -227,7 +227,7 @@
     {
       "id": "debian_testing",
       "display_name": "Debian Testing",
-      "tier": "expandable",
+      "tier": "core",
       "stability_tier": "guaranteed",
       "init_system": "systemd",
       "distro_family": "debian",
@@ -249,7 +249,7 @@
     {
       "id": "parrot_arm64",
       "display_name": "Parrot OS ARM64",
-      "tier": "expandable",
+      "tier": "core",
       "stability_tier": "guaranteed",
       "init_system": "systemd",
       "distro_family": "debian",
