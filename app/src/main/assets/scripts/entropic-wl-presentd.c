@@ -488,6 +488,7 @@ typedef struct {
     char body[96];
     char time_str[12];
     char android_pkg[96];
+    int  urgency;
 } NotifItem;
 
 typedef enum {
@@ -929,7 +930,7 @@ static void emit_android_open_hook(const char *pkg) {
     }
 }
 
-static void push_notification_pkg(Comp *g, const char *title, const char *body, bool show_toast, const char *android_pkg) {
+static void push_notification_pkg_u(Comp *g, const char *title, const char *body, bool show_toast, int urgency, const char *android_pkg) {
     if (g->notif_count >= MAX_NOTIFS) g->notif_count = MAX_NOTIFS - 1;
     for (int i = g->notif_count; i > 0; i--) g->notifs[i] = g->notifs[i - 1];
     g->notif_count++;
@@ -944,11 +945,18 @@ static void push_notification_pkg(Comp *g, const char *title, const char *body, 
     } else {
         g->notifs[0].android_pkg[0] = '\0';
     }
+    if (urgency < 0) urgency = 0;
+    if (urgency > 2) urgency = 2;
+    g->notifs[0].urgency = urgency;
     if (g->active_sheet != SHEET_NOTIFICATIONS) g->unread_notifs++;
-    if (show_toast && !g->dnd_enabled) {
+    if (show_toast && (!g->dnd_enabled || urgency >= 2)) {
         g->toast_expire_ns = now_ns() + 4000000000ull;
     }
     mark_dirty_full(g);
+}
+
+static void push_notification_pkg(Comp *g, const char *title, const char *body, bool show_toast, const char *android_pkg) {
+    push_notification_pkg_u(g, title, body, show_toast, show_toast ? 1 : 0, android_pkg);
 }
 
 static void push_notification(Comp *g, const char *title, const char *body, bool show_toast) {
@@ -995,8 +1003,9 @@ static void spool_scan(Comp *g) {
         char combined[192];
         if (a[0] && s[0]) snprintf(combined, sizeof(combined), "%s: %s", a, s);
         else snprintf(combined, sizeof(combined), "%s", s[0] ? s : (a[0] ? a : "Notice"));
-        bool show_toast = (atoi(u) >= 1);
-        push_notification_pkg(g, combined, b, show_toast, pkg[0] ? pkg : NULL);
+        int urg = atoi(u);
+        bool show_toast = (urg >= 1);
+        push_notification_pkg_u(g, combined, b, show_toast, urg, pkg[0] ? pkg : NULL);
     }
     closedir(d);
 }
