@@ -29,11 +29,15 @@ if [ ! -f "$INC/datum_tokens.h" ] || [ ! -f "$INC/datum_fonts.h" ]; then
     python3 "$REPO_ROOT/datum/compile_datum.py"
 fi
 
-# 2. Resolve aarch64-linux-musl compiler (prefer native musl cross-gcc, else build musl sysroot with aarch64-linux-gnu-gcc)
+# 2. Preflight tool checks & resolve aarch64-linux-musl compiler
+for _tool in file readelf; do
+    command -v "$_tool" >/dev/null 2>&1 || { echo "ERROR: required tool '$_tool' not found in PATH" >&2; exit 1; }
+done
 CC_CMD=""
 if command -v aarch64-linux-musl-gcc >/dev/null 2>&1; then
     CC_CMD="aarch64-linux-musl-gcc"
 else
+    command -v aarch64-linux-gnu-gcc >/dev/null 2>&1 || { echo "ERROR: neither aarch64-linux-musl-gcc nor aarch64-linux-gnu-gcc found in PATH" >&2; exit 1; }
     if [ ! -x "$MUSL_PREFIX/bin/musl-gcc" ] || [ ! -f "$MUSL_PREFIX/lib/libc.a" ]; then
         echo "[presentd] Bootstrapping aarch64-linux-musl ${MUSL_VER} static sysroot in ${MUSL_PREFIX}..."
         WORK="$(mktemp -d "${TMPDIR:-/tmp}/musl-build-${MUSL_VER}.XXXXXX")"
