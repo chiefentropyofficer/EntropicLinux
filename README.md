@@ -63,9 +63,9 @@ flowchart TB
     end
 
     subgraph GUESTS["ISOLATED GUEST PLANES — Multi-Hydrant Linux Nodes"]
-        N1["Hydrant :10 — Devuan / Debian / Kali\n(SysVinit / systemd shadow • glibc)"]
-        N2["Hydrant :12 — Ubuntu 24.04 / Rolling\n(Native FatGUI Desktop • MATE / Yaru)"]
-        N3["Hydrant :14 — Arch / Alpine / Void / Fedora\n(pacman / apk / xbps / dnf • glibc & musl)"]
+        N1["Hydrant :10/:11/:14 — Devuan / Debian / Kali\n(SysVinit / systemd shadow • glibc)"]
+        N2["Hydrant :12/:15 — Ubuntu 24.04 / Rolling\n(Native FatGUI Desktop • MATE / Yaru)"]
+        N3["Hydrant :19/:20 — Alpine / Arch (apk / pacman)\nHydrant :18/:24 — Void / Fedora (xbps / dnf)"]
     end
 
     HOST <--> PILLARS
@@ -149,7 +149,7 @@ Every non-graphics stream has its own isolated, rootless pillar:
 
 Linux distributions assume their native init system owns PID 1. Inside rootless Android, PID 1 belongs to Android `init`.
 
-- **Modular Init-System Shadowing ("Plato's Cave"):** Rather than forcing fake `systemd` stubs onto non-systemd distros, EntropicLinux arms an init-family-specific shadow adapter matching each distribution's real init architecture (`systemd`, `sysvinit`, `openrc`, `runit`, `dinit`, `s6`), ensuring package post-install hooks across all 8 package managers (`apt`, `apk`, `xbps`, `pacman`, `dnf`, `zypper`, `portage`, `nix`) complete without hanging.
+- **Modular Init-System Shadowing ("Plato's Cave"):** Rather than forcing fake `systemd` stubs onto non-systemd distros, EntropicLinux arms an init-family-specific shadow adapter matching each distribution's real init architecture (`systemd`, `sysvinit`, `openrc`, `runit`, `dinit`; the `s6` adapter ships dormant with no catalog distro using it), ensuring package post-install hooks across all 8 package managers (`apt`, `apk`, `xbps`, `pacman`, `dnf`, `zypper`, `portage`, `nix`) complete without hanging.
 - **ThinGUI vs. FatGUI (Switchable In-Place):**
   - **ThinGUI:** Ultra-fast, minimal-RAM desktop floor for rapid boot and maximum headroom on heavy workloads.
   - **FatGUI:** Genuine full native desktop experience—complete with distro-authentic window chrome, themes, icons, fonts, native wallpapers, searchable application launchers, opaque uncomposited-safe docks, and full desktop utility suites (for example, Ubuntu 24.04 FatGUI delivers the full-height left vertical Ubuntu-Dark Dock, Yaru-Dark top bar with Brisk Activities launcher, circular Ubuntu orange window controls, native Noble wallpapers, Settings, System Monitor, and Synaptic). Switch freely between FatGUI and ThinGUI in-place from **Manage Distro** while preserving `/home`.
@@ -158,7 +158,7 @@ Linux distributions assume their native init system owns PID 1. Inside rootless 
 
 ## Supported Linux Distributions
 
-EntropicLinux ships with bespoke runtime hooks, init adapters, and FatGUI/ThinGUI profiles for **22 ARM64 distributions** spanning **8 package managers**, **6 init systems**, and both **`glibc`** and **`musl`**:
+EntropicLinux ships with bespoke runtime hooks, init adapters, and FatGUI/ThinGUI profiles for **22 ARM64 distributions** spanning **8 package managers**, **5 init systems** (`systemd`, `sysvinit`, `openrc`, `runit`, `dinit` — the `s6` adapter ships dormant, no catalog distro uses it), and both **`glibc`** and **`musl`**:
 
 ### Guaranteed Core Systems (12)
 
@@ -226,7 +226,7 @@ EntropicLinux/
 │   ├── assets/scripts/   # Pure-C guest conduits, session orchestrator, FatGUI engine, init adapters & 22 distro hooks
 │   ├── jniLibs/arm64-v8a/# Prebuilt host/container native engines (HWC, Wayland, PRoot, uProot, bsdtar, busybox)
 │   └── res/              # Workstation dark layouts, vector chrome & distro emblems
-└── updater/              # Standalone update helper module
+└── updater/              # Standalone on-device CodeAssist patch helper (dev-time console UI patcher)
 ```
 
 ### Build Notes
