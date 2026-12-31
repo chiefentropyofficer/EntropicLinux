@@ -2,7 +2,7 @@
 # EntropicLinux OpenRC Shadow Adapter (Alpine Linux, Gentoo OpenRC, Artix OpenRC)
 set -eu
 
-[ -x /tmp/entropic/init-adapters/init-adapter-common.sh ] && /bin/sh /tmp/entropic/init-adapters/init-adapter-common.sh || true
+[ -f /tmp/entropic/init-adapters/init-adapter-common.sh ] && /bin/sh /tmp/entropic/init-adapters/init-adapter-common.sh || true
 mkdir -p /run/openrc /run/openrc/started /etc/runlevels/default /usr/local/sbin 2>/dev/null || true
 : > /run/openrc/softlevel 2>/dev/null || true
 

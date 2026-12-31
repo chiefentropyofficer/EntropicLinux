@@ -2,7 +2,7 @@
 # EntropicLinux dinit Shadow Adapter (Chimera Linux ARM64, Artix dinit)
 set -eu
 
-[ -x /tmp/entropic/init-adapters/init-adapter-common.sh ] && /bin/sh /tmp/entropic/init-adapters/init-adapter-common.sh || true
+[ -f /tmp/entropic/init-adapters/init-adapter-common.sh ] && /bin/sh /tmp/entropic/init-adapters/init-adapter-common.sh || true
 mkdir -p /etc/dinit.d/boot.d /usr/local/sbin 2>/dev/null || true
 
 cat << 'EOF' > /usr/local/sbin/dinitctl

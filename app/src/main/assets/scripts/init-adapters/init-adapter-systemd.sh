@@ -2,7 +2,7 @@
 # EntropicLinux Systemd Shadow Adapter (wraps entropic-systemd-shadow.sh + adds journalctl & common bus)
 set -eu
 
-[ -x /tmp/entropic/init-adapters/init-adapter-common.sh ] && /bin/sh /tmp/entropic/init-adapters/init-adapter-common.sh || true
+[ -f /tmp/entropic/init-adapters/init-adapter-common.sh ] && /bin/sh /tmp/entropic/init-adapters/init-adapter-common.sh || true
 [ -f /tmp/entropic/entropic-systemd-shadow.sh ] && /bin/sh /tmp/entropic/entropic-systemd-shadow.sh || true
 
 # Add upgrade-proof journalctl reader over /run/systemd/entropic-units and /run/entropic-init/units

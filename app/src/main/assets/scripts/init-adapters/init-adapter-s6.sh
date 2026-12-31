@@ -2,7 +2,7 @@
 # EntropicLinux s6 Shadow Adapter (Adelie Linux, Artix s6)
 set -eu
 
-[ -x /tmp/entropic/init-adapters/init-adapter-common.sh ] && /bin/sh /tmp/entropic/init-adapters/init-adapter-common.sh || true
+[ -f /tmp/entropic/init-adapters/init-adapter-common.sh ] && /bin/sh /tmp/entropic/init-adapters/init-adapter-common.sh || true
 mkdir -p /etc/s6/sv /usr/local/sbin 2>/dev/null || true
 
 cat << 'EOF' > /usr/local/sbin/s6-svc

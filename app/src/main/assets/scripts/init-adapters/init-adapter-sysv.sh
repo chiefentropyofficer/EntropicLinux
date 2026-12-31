@@ -2,7 +2,7 @@
 # EntropicLinux SysVinit Shadow Adapter (Devuan 6 Excalibur, MX/antiX)
 set -eu
 
-[ -x /tmp/entropic/init-adapters/init-adapter-common.sh ] && /bin/sh /tmp/entropic/init-adapters/init-adapter-common.sh || true
+[ -f /tmp/entropic/init-adapters/init-adapter-common.sh ] && /bin/sh /tmp/entropic/init-adapters/init-adapter-common.sh || true
 mkdir -p /usr/local/sbin /usr/local/bin 2>/dev/null || true
 
 # Safe service wrapper that keeps SysV /etc/init.d scripts PRoot-safe and tracked

@@ -489,7 +489,8 @@ class ConduitCubeCompiler(
         if (solved && !noCompilerOffline && chosen.any { it?.id == "ICD_TURNIP_KGSL" || it?.id == "ICD_PANVK_MALI" }) {
             val allChosen = chosen.filterNotNull()
             val (pSet, pUnset, _) = mergeRecipesToIr(allChosen, vec, cfg, caps, probeOwnerId = null)
-            val dmaVerdict = runKernel(ProbeKernelId.K5_DMABUF_STRIDE, allChosen[2], pSet, pUnset)
+            val shaderRecipe = allChosen.firstOrNull { it.slot == CtorSlot.SHADER_FRONTEND } ?: allChosen.first()
+            val dmaVerdict = runKernel(ProbeKernelId.K5_DMABUF_STRIDE, shaderRecipe, pSet, pUnset)
             vec = vec.copy(dmabufExportOk = dmaVerdict.dmabufOk, dmabufPitchAlignBytes = dmaVerdict.pitchAlign)
             log("[PROBE:DMABUF] export=${dmaVerdict.dmabufOk} pitchAlign=${dmaVerdict.pitchAlign}B ${if (!dmaVerdict.dmabufOk) "(${dmaVerdict.reason})" else ""}")
         }

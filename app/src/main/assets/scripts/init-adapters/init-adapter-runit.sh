@@ -2,7 +2,7 @@
 # EntropicLinux runit Shadow Adapter (Void Linux glibc/musl, Artix runit)
 set -eu
 
-[ -x /tmp/entropic/init-adapters/init-adapter-common.sh ] && /bin/sh /tmp/entropic/init-adapters/init-adapter-common.sh || true
+[ -f /tmp/entropic/init-adapters/init-adapter-common.sh ] && /bin/sh /tmp/entropic/init-adapters/init-adapter-common.sh || true
 mkdir -p /var/service /etc/sv /usr/local/sbin 2>/dev/null || true
 
 cat << 'EOF' > /usr/local/sbin/sv
