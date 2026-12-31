@@ -24,6 +24,7 @@ import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.security.MessageDigest
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 
 data class DeployOutcome(
@@ -47,6 +48,12 @@ class RootfsManager(
         .readTimeout(60, TimeUnit.SECONDS)
         .followRedirects(true)
         .build()
+
+    // Distro ids with a deployDistro()/importDistroSnapshot() currently in flight. Guards
+    // reclaimOrphanStagingDirs() so an automatic staging sweep can never delete a live
+    // deployment's tree, even if the ConsoleActivity that started it was recreated (its local
+    // deployInProgress flag resets) while the deployment coroutine kept running.
+    private val activeDeployDistroIds: MutableSet<String> = ConcurrentHashMap.newKeySet()
 
     suspend fun deployDistro(
         distro: DistroDefinition,
@@ -82,6 +89,7 @@ class RootfsManager(
         val cacheDir = EntropicContracts.cacheDirRoot(context)
         val stagingDir = EntropicContracts.distroStagingDir(context, distro.id)
 
+        activeDeployDistroIds += distro.id
         try {
             onStageProgress(1, 7, "Resolving rootfs & isolated GPU vaults")
             val artifacts = resolver.resolveArtifacts(distro, config, onLog).getOrElse { err ->
@@ -205,7 +213,14 @@ class RootfsManager(
             }
             stagingDir.mkdirs()
 
-            val extractCode = extractWithBsdtar(rootfsArchive, stagingDir, onLog)
+            // Remote archives are SHA-256-gated (content is ours), so the traversal listing pass
+            // is only spent on local user-imported files where the exposure actually exists.
+            val extractCode = extractWithBsdtar(
+                rootfsArchive,
+                stagingDir,
+                onLog,
+                guardTraversal = artifacts.rootfsIsLocalFile
+            )
             if (extractCode != 0) {
                 val msg = "libbsdtar.so extraction failed with exit code $extractCode"
                 onLog("[DEPLOY:ERR] $msg")
@@ -400,8 +415,34 @@ class RootfsManager(
             onLog("[DEPLOY:ERR] $msg")
             recordFailure(distro, msg)
             DeployOutcome(false, distro.id, msg)
+        } finally {
+            activeDeployDistroIds -= distro.id
         }
     }
+
+    /**
+     * Reclaims multi-GB .staging trees left behind by failed deploys. Staging is deliberately
+     * preserved "for recovery" after a failure, but if the user never retries, nothing else
+     * freed it — one failed 3-5 GB deploy would permanently occupy the space the next attempt
+     * needs. Safe by construction: distros with a deploy currently in flight are skipped.
+     * Called automatically from ConsoleActivity.onResume (no deploy in progress).
+     */
+    suspend fun reclaimOrphanStagingDirs(onLog: (String) -> Unit = {}): Unit =
+        withContext(Dispatchers.IO) {
+            catalog.allDistros().forEach { distro ->
+                if (distro.id in activeDeployDistroIds) return@forEach
+                val stagingDir = EntropicContracts.distroStagingDir(context, distro.id)
+                if (stagingDir.isDirectory) {
+                    val ok = runCatching {
+                        EntropicContracts.deleteTreeSafely(stagingDir, context.filesDir)
+                    }.getOrDefault(false)
+                    onLog(
+                        if (ok) "[RECLAIM] Cleared orphaned staging for ${distro.displayName}."
+                        else "[RECLAIM:WARN] Could not fully clear staging for ${distro.displayName}."
+                    )
+                }
+            }
+        }
 
     suspend fun pullAndInstallVault(
         distro: DistroDefinition,
@@ -657,44 +698,49 @@ class RootfsManager(
 
     suspend fun importDistroSnapshot(distro: DistroDefinition, onLog: (String) -> Unit): Boolean =
         withContext(Dispatchers.IO) {
-            if (EntropicContracts.isDistroLive(context, distro.id)) {
-                onLog("[SNAPSHOT:WARN] Stop ${distro.displayName} before restoring a snapshot.")
-                return@withContext false
-            }
-            val srcFile = snapshotFileFor(distro.id)
-            if (!srcFile.isFile || srcFile.length() < 1024L) {
-                onLog("[SNAPSHOT:ERR] No backup found at ${srcFile.absolutePath}")
-                return@withContext false
-            }
-            val stagingDir = EntropicContracts.distroStagingDir(context, distro.id)
-            val baseDir = EntropicContracts.distroBaseDir(context, distro.id)
-            EntropicContracts.deleteTreeSafely(stagingDir, context.filesDir)
-            stagingDir.mkdirs()
-            onLog("[SNAPSHOT] Restoring ${srcFile.name} (${srcFile.length() / (1024L * 1024L)} MB) into staging...")
-            val rc = extractWithBsdtar(srcFile, stagingDir, onLog)
-            if (rc != 0 || !File(stagingDir, "etc/entropic/profile.conf").isFile) {
+            activeDeployDistroIds += distro.id
+            try {
+                if (EntropicContracts.isDistroLive(context, distro.id)) {
+                    onLog("[SNAPSHOT:WARN] Stop ${distro.displayName} before restoring a snapshot.")
+                    return@withContext false
+                }
+                val srcFile = snapshotFileFor(distro.id)
+                if (!srcFile.isFile || srcFile.length() < 1024L) {
+                    onLog("[SNAPSHOT:ERR] No backup found at ${srcFile.absolutePath}")
+                    return@withContext false
+                }
+                val stagingDir = EntropicContracts.distroStagingDir(context, distro.id)
+                val baseDir = EntropicContracts.distroBaseDir(context, distro.id)
                 EntropicContracts.deleteTreeSafely(stagingDir, context.filesDir)
-                onLog("[SNAPSHOT:ERR] Restore failed or archive missing etc/entropic/profile.conf (exit=$rc).")
-                return@withContext false
+                stagingDir.mkdirs()
+                onLog("[SNAPSHOT] Restoring ${srcFile.name} (${srcFile.length() / (1024L * 1024L)} MB) into staging...")
+                val rc = extractWithBsdtar(srcFile, stagingDir, onLog)
+                if (rc != 0 || !File(stagingDir, "etc/entropic/profile.conf").isFile) {
+                    EntropicContracts.deleteTreeSafely(stagingDir, context.filesDir)
+                    onLog("[SNAPSHOT:ERR] Restore failed or archive missing etc/entropic/profile.conf (exit=$rc).")
+                    return@withContext false
+                }
+                val oldBackup = File(EntropicContracts.distroRootDir(context, distro.id), "base.old")
+                EntropicContracts.deleteTreeSafely(oldBackup, context.filesDir)
+                baseDir.parentFile?.mkdirs()
+                if (baseDir.exists()) baseDir.renameTo(oldBackup)
+                if (!stagingDir.renameTo(baseDir)) {
+                    if (oldBackup.exists()) oldBackup.renameTo(baseDir)
+                    onLog("[SNAPSHOT:ERR] Failed to promote restored rootfs atomically.")
+                    return@withContext false
+                }
+                EntropicContracts.deleteTreeSafely(oldBackup, context.filesDir)
+                EntropicContracts.deleteTreeSafely(EntropicContracts.nodeBaseDir(context, distro.id), context.filesDir)
+                prefs.updateDistroConfig(distro.id, distro.defaultDe) {
+                    it.copy(isDeployed = true, aliasEnabled = true, lastError = "")
+                }
+                aliasManager.syncAllAliases()
+                onLog("[SNAPSHOT] Restored ${distro.displayName} cleanly.")
+                com.entropic.linux.runtime.DistroStateHub.refreshNow(context)
+                true
+            } finally {
+                activeDeployDistroIds -= distro.id
             }
-            val oldBackup = File(EntropicContracts.distroRootDir(context, distro.id), "base.old")
-            EntropicContracts.deleteTreeSafely(oldBackup, context.filesDir)
-            baseDir.parentFile?.mkdirs()
-            if (baseDir.exists()) baseDir.renameTo(oldBackup)
-            if (!stagingDir.renameTo(baseDir)) {
-                if (oldBackup.exists()) oldBackup.renameTo(baseDir)
-                onLog("[SNAPSHOT:ERR] Failed to promote restored rootfs atomically.")
-                return@withContext false
-            }
-            EntropicContracts.deleteTreeSafely(oldBackup, context.filesDir)
-            EntropicContracts.deleteTreeSafely(EntropicContracts.nodeBaseDir(context, distro.id), context.filesDir)
-            prefs.updateDistroConfig(distro.id, distro.defaultDe) {
-                it.copy(isDeployed = true, aliasEnabled = true, lastError = "")
-            }
-            aliasManager.syncAllAliases()
-            onLog("[SNAPSHOT] Restored ${distro.displayName} cleanly.")
-            com.entropic.linux.runtime.DistroStateHub.refreshNow(context)
-            true
         }
 
     suspend fun installWorkstationSuite(
@@ -1072,7 +1118,47 @@ class RootfsManager(
         runCatching { etagFile.delete() }
     }
 
-    private fun extractWithBsdtar(archive: File, destDir: File, onLog: (String) -> Unit): Int {
+    /**
+     * Pre-extraction index scan rejecting absolute paths and `..` segments (E4). Applies to
+     * local/unverified archives — user-imported rootfs and snapshot files, the only inputs not
+     * covered by the remote SHA-256 gate — and mirrors the traversal policy already enforced by
+     * repairBlockedHardlinks. Digest-verified remote rootfs archives skip the scan (its listing
+     * pass costs a full decompression walk) by passing guardTraversal = false.
+     */
+    private fun findTraversalEntry(archive: File): String? {
+        val listCmd = listOf(supervisor.bsdtarBin.absolutePath, "-tf", archive.absolutePath)
+        val proc = runCatching { ProcessBuilder(listCmd).redirectErrorStream(true).start() }.getOrNull()
+            ?: return null
+        var offending: String? = null
+        runCatching {
+            proc.inputStream.bufferedReader().useLines { lines ->
+                for (raw in lines) {
+                    val entry = raw.trim()
+                    if (entry.isEmpty()) continue
+                    val norm = entry.removePrefix("./").trimStart('/')
+                    if (norm.startsWith("/") || norm.split('/').any { it == ".." }) {
+                        offending = entry
+                        break
+                    }
+                }
+            }
+        }
+        runCatching { proc.destroyForcibly() }
+        return offending
+    }
+
+    private fun extractWithBsdtar(
+        archive: File,
+        destDir: File,
+        onLog: (String) -> Unit,
+        guardTraversal: Boolean = true
+    ): Int {
+        if (guardTraversal) {
+            findTraversalEntry(archive)?.let { entry ->
+                onLog("[EXTRACT:ERR] Archive ${archive.name} entry '$entry' escapes the extraction directory — refusing to extract.")
+                return -1
+            }
+        }
         val cmd = listOf(
             supervisor.bsdtarBin.absolutePath,
             "--no-same-owner",
