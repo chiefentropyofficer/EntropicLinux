@@ -102,7 +102,8 @@
             android:name=".provider.DistroContentProvider"
             android:authorities="com.entropic.linux.provider"
             android:exported="true"
-            tools:ignore="ExportedContentProvider" />
+            android:readPermission="com.entropic.linux.permission.CONTROL_SESSION"
+            android:writePermission="com.entropic.linux.permission.CONTROL_SESSION" />
 
         <activity-alias
             android:name=".alias.DevuanExcaliburAlias"
@@ -231,7 +232,8 @@
 
         <receiver
             android:name=".runtime.EntropicNotificationReceiver"
-            android:exported="true">
+            android:exported="true"
+            android:permission="com.entropic.linux.permission.CONTROL_SESSION">
             <intent-filter>
                 <action android:name="com.entropic.linux.action.FORWARD_NOTIFICATION" />
             </intent-filter>

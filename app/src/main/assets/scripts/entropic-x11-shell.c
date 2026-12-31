@@ -1693,6 +1693,18 @@ static void dbus_pump(ShellState *st) {
     }
 }
 
+/* Read one line safely into buf, discarding any overflow before the next newline. */
+static bool read_spool_line(FILE *f, char *buf, size_t sz) {
+    if (!fgets(buf, (int)sz, f)) return false;
+    size_t l = strlen(buf);
+    if (l > 0 && buf[l - 1] != '\n') {
+        int ch;
+        while ((ch = fgetc(f)) != '\n' && ch != EOF) {}
+    }
+    trim_crlf(buf);
+    return true;
+}
+
 /* Spool fallback: any process may drop /tmp/entropic/notify/<name> = app\nsummary\nbody\nurgency(0-2)\nandroid_pkg(optional) */
 static void spool_scan(ShellState *st) {
     DIR *d = opendir("/tmp/entropic/notify");
@@ -1704,7 +1716,12 @@ static void spool_scan(ShellState *st) {
         FILE *f = fopen(p, "r");
         if (!f) continue;
         char a[48] = "", s[96] = "", b[200] = "", u[8] = "1", pkg[96] = "";
-        if (fgets(a, sizeof(a), f)) { trim_crlf(a); if (fgets(s, sizeof(s), f)) { trim_crlf(s); if (fgets(b, sizeof(b), f)) { trim_crlf(b); if (fgets(u, sizeof(u), f)) { trim_crlf(u); if (fgets(pkg, sizeof(pkg), f)) trim_crlf(pkg); } } } }
+        if (read_spool_line(f, a, sizeof(a)) &&
+            read_spool_line(f, s, sizeof(s)) &&
+            read_spool_line(f, b, sizeof(b)) &&
+            read_spool_line(f, u, sizeof(u))) {
+            read_spool_line(f, pkg, sizeof(pkg));
+        }
         fclose(f);
         unlink(p);
         notify_post_pkg(st, a, 0, s, b, atoi(u), pkg[0] ? pkg : NULL);

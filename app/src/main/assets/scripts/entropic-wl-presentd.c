@@ -955,6 +955,18 @@ static void wl_trim_crlf(char *s) {
     while (l > 0 && (s[l - 1] == '\n' || s[l - 1] == '\r')) s[--l] = '\0';
 }
 
+/* Read one line safely into buf, discarding any overflow before the next newline. */
+static bool wl_read_spool_line(FILE *f, char *buf, size_t sz) {
+    if (!fgets(buf, (int)sz, f)) return false;
+    size_t l = strlen(buf);
+    if (l > 0 && buf[l - 1] != '\n') {
+        int ch;
+        while ((ch = fgetc(f)) != '\n' && ch != EOF) {}
+    }
+    wl_trim_crlf(buf);
+    return true;
+}
+
 /* Spool fallback matching X11 shell: /tmp/entropic/notify/<name> = app\nsummary\nbody\nurgency(0-2)\nandroid_pkg(optional) */
 static void spool_scan(Comp *g) {
     DIR *d = opendir("/tmp/entropic/notify");
@@ -967,18 +979,11 @@ static void spool_scan(Comp *g) {
         FILE *f = fopen(p, "r");
         if (!f) continue;
         char a[48] = "", s[96] = "", b[200] = "", u[8] = "1", pkg[96] = "";
-        if (fgets(a, sizeof(a), f)) {
-            wl_trim_crlf(a);
-            if (fgets(s, sizeof(s), f)) {
-                wl_trim_crlf(s);
-                if (fgets(b, sizeof(b), f)) {
-                    wl_trim_crlf(b);
-                    if (fgets(u, sizeof(u), f)) {
-                        wl_trim_crlf(u);
-                        if (fgets(pkg, sizeof(pkg), f)) wl_trim_crlf(pkg);
-                    }
-                }
-            }
+        if (wl_read_spool_line(f, a, sizeof(a)) &&
+            wl_read_spool_line(f, s, sizeof(s)) &&
+            wl_read_spool_line(f, b, sizeof(b)) &&
+            wl_read_spool_line(f, u, sizeof(u))) {
+            wl_read_spool_line(f, pkg, sizeof(pkg));
         }
         fclose(f);
         unlink(p);
