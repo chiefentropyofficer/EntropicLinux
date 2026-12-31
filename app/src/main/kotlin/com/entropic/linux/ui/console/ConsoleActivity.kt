@@ -471,6 +471,14 @@ class ConsoleActivity : AppCompatActivity() {
         if (prefs.getGlobalSettings().pendingAliasSync && !EntropicContracts.isSessionLive(this)) {
             aliasManager.syncAllAliases()
         }
+        if (!deployInProgress) {
+            // Failed deploys keep .staging around "for recovery"; sweep orphaned staging trees
+            // for distros with no deploy in flight so one abandoned 3-5 GB attempt can no longer
+            // permanently occupy the space the next deploy needs.
+            lifecycleScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+                rootfsManager.reclaimOrphanStagingDirs()
+            }
+        }
         checkCrashTombstone()
         applyOrientationChrome()
         lifecycleScope.launch(kotlinx.coroutines.Dispatchers.IO) {
@@ -1701,7 +1709,9 @@ class ConsoleActivity : AppCompatActivity() {
                 builder.setNegativeButton("Close", null)
             }
         }
-        builder.show()
+        // Register in activeConsoleAlert (same single-alert slot as every other modal here) so
+        // the heal popup cannot stack invisibly below the adapter-setup/crash-tombstone dialogs.
+        activeConsoleAlert = builder.show()
     }
 
     private fun triggerVaultPull(def: DistroDefinition, vaultId: String) {
@@ -1878,18 +1888,32 @@ class ConsoleActivity : AppCompatActivity() {
                     val cardView = containerDistros.findViewWithTag<View>("distro_card:${def.id}")
                     if (wiped && cardView != null && activeTab == NavTab.DISTROS) {
                         poppingOutDistroIds += def.id
+                        var popOutFinished = false
+                        val finishPopOut = {
+                            if (!popOutFinished) {
+                                popOutFinished = true
+                                poppingOutDistroIds -= def.id
+                                DistroStateHub.markUninstalling(this@ConsoleActivity, def.id, false)
+                                if (!isDestroyed && !isFinishing) {
+                                    Toast.makeText(this@ConsoleActivity, "Uninstalled ${def.displayName}.", Toast.LENGTH_SHORT).show()
+                                    refreshAllUi()
+                                }
+                            }
+                        }
                         cardView.animate()
                             .alpha(0f)
                             .scaleX(0.92f)
                             .scaleY(0.80f)
                             .setDuration(220L)
-                            .withEndAction {
-                                poppingOutDistroIds -= def.id
-                                DistroStateHub.markUninstalling(this@ConsoleActivity, def.id, false)
-                                Toast.makeText(this@ConsoleActivity, "Uninstalled ${def.displayName}.", Toast.LENGTH_SHORT).show()
-                                refreshAllUi()
-                            }
+                            .withEndAction { finishPopOut() }
                             .start()
+                        // Failsafe: the ~1.5s DistroStateHub poll can rebuild containerDistros
+                        // inside the 220ms pop-out window and detach the card mid-animation — a
+                        // ViewPropertyAnimator on a detached view never fires its end action, the
+                        // id would stay in poppingOutDistroIds forever, and renderDistrosPane()
+                        // would early-return on a non-empty set (permanently frozen Systems pane).
+                        // The unconditional postDelayed removal guarantees the set drains.
+                        containerDistros.postDelayed({ finishPopOut() }, 800L)
                     } else {
                         poppingOutDistroIds -= def.id
                         DistroStateHub.markUninstalling(this@ConsoleActivity, def.id, false)
@@ -2866,7 +2890,7 @@ class ConsoleActivity : AppCompatActivity() {
         val catalogCard = makeCardLayout()
         catalogCard.addView(sectionHeader("More Systems & Offline Files"))
         catalogCard.addView(CheckBox(this).apply {
-            text = "Show all 12 experimental & expandable Linux systems (Debian Testing, Parrot, Pop!_OS/COSMIC, Chimera, Fedora 44, openSUSE, Rocky, Alma, Oracle, Void musl, Gentoo, NixOS)"
+            text = "Show all 10 experimental & expandable Linux systems (Pop!_OS/COSMIC, Chimera, Fedora 44, openSUSE, Rocky, Alma, Oracle, Void musl, Gentoo, NixOS)"
             isChecked = global.showExpandableDistros
             setTextColor(ContextCompat.getColor(context, R.color.entropic_text_primary))
             textSize = 12.5f
@@ -2947,7 +2971,10 @@ class ConsoleActivity : AppCompatActivity() {
         appendShellLine("[NOTICE] Desktop closed unexpectedly (code $code)")
         tail.lines().takeLast(12).forEach { appendShellLine(it) }
 
-        AlertDialog.Builder(this)
+        // Register in activeConsoleAlert so maybePromptFirstLaunchAdapterSetup() and every other
+        // single-alert guard see it: previously this dialog stacked invisibly below the
+        // adapter-setup popup and dismissing one revealed the other with stale state.
+        activeConsoleAlert = AlertDialog.Builder(this)
             .setTitle("Linux Closed Unexpectedly")
             .setMessage("The last desktop session stopped early (code $code). Run System Check to find and fix the issue automatically, or open in Safe Mode.")
             .setPositiveButton("Check & Fix") { _, _ ->
