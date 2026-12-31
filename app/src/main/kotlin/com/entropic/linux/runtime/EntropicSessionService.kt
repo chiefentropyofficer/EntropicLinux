@@ -874,7 +874,7 @@ class EntropicSessionService : Service() {
                 rendererSummary = if (effectiveMode == LaunchMode.DESKTOP) "Compatibility 2D" else effectiveMode.displayLabel
             }
 
-            if (effectiveMode == LaunchMode.DESKTOP && !safeGraphics && cfg.displayDriver == com.entropic.linux.data.DisplayDriver.AUTO) {
+            if (effectiveMode == LaunchMode.DESKTOP && !safeGraphics) {
                 val liveScorecard = DisplayDriverSelector.probeAndSelect(
                     context = this@EntropicSessionService,
                     distro = def,
@@ -883,6 +883,8 @@ class EntropicSessionService : Service() {
                     effectivePipe = effectivePipe,
                     onLog = ::logLine
                 )
+                val reassigned = cfg.displayDriver != com.entropic.linux.data.DisplayDriver.AUTO &&
+                    liveScorecard.selected != cfg.displayDriver
                 if (cfg.latchedDisplayDriver != liveScorecard.selected || cfg.displayDriverSummary != liveScorecard.summary) {
                     cfg = prefs.updateDistroConfig(def.id, def.defaultDe) {
                         it.copy(
@@ -890,6 +892,9 @@ class EntropicSessionService : Service() {
                             displayDriverSummary = liveScorecard.summary
                         )
                     }
+                }
+                if (reassigned) {
+                    cfg = cfg.copy(displayDriver = liveScorecard.selected)
                 }
             }
 
