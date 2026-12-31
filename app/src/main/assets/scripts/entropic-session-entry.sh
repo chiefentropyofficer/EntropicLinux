@@ -1136,7 +1136,7 @@ write_session_pids() {
         [ -n "${XVFB_PID:-}" ] && printf '%s\n' "$XVFB_PID"
         [ -n "${PRESENTD_PID:-}" ] && printf '%s\n' "$PRESENTD_PID"
         [ -n "${DBUS_PID:-}" ] && printf '%s\n' "$DBUS_PID"
-        [ -n "${WATCHDOG_PID:-}" ] && printf '%s\n' "$WATCHDOD_PID"
+        [ -n "${WATCHDOG_PID:-}" ] && printf '%s\n' "$WATCHDOG_PID"
         [ -n "${DESKTOP_PID:-}" ] && printf '%s\n' "$DESKTOP_PID"
     } > /tmp/entropic/session.pids 2>/dev/null || true
 }
