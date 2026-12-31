@@ -54,6 +54,7 @@ chmod 0755 /usr/local/sbin/pm-suspend
 if [ ! -x /usr/local/bin/loginctl ]; then
     cat << 'EOF' > /usr/local/bin/loginctl
 #!/bin/sh
+mkdir -p /tmp/entropic 2>/dev/null || true
 case "${1:-}" in
     poweroff|reboot|halt) printf '%s\n' "$1" > /tmp/entropic/host-power.req 2>/dev/null || true ;;
     suspend|hibernate|hybrid-sleep) printf 'suspend\n' > /tmp/entropic/host-power.req 2>/dev/null || true ;;

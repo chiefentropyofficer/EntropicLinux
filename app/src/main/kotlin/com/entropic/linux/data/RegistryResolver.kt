@@ -385,7 +385,7 @@ class RegistryResolver(
         return if (targetTag.equals("latest", ignoreCase = true)) {
             candidates.first()
         } else {
-            candidates.firstOrNull { it.tag.equals(targetTag, ignoreCase = true) } ?: candidates.first()
+            candidates.firstOrNull { it.tag.equals(targetTag, ignoreCase = true) }
         }
     }
 
@@ -445,8 +445,11 @@ class RegistryResolver(
                         var sha = parseGitHubDigest(asset.optString("digest"))
                         if (sha == null && sumsUrls.isNotEmpty()) {
                             val perFileSums = sumsUrls.firstOrNull { it.endsWith("/$name.sha256", ignoreCase = true) }
-                            val sumsUrl = perFileSums ?: sumsUrls.first()
-                            sha = fetchSha256FromSums(sumsUrl, name) ?: fetchStandaloneSha256(sumsUrl)
+                            sha = if (perFileSums != null) {
+                                fetchSha256FromSums(perFileSums, name) ?: fetchStandaloneSha256(perFileSums)
+                            } else {
+                                sumsUrls.firstNotNullOfOrNull { fetchSha256FromSums(it, name) }
+                            }
                         }
                         matches += MesaReleaseInfo(
                             tag = tag,
