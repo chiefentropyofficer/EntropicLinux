@@ -117,11 +117,24 @@ typedef struct {
     char title[96];
 } ClientWin;
 
+typedef enum {
+    XICON_DRAWER = 0,
+    XICON_TERMINAL,
+    XICON_FILES,
+    XICON_WEB,
+    XICON_EDIT,
+    XICON_SETTINGS,
+    XICON_MEDIA,
+    XICON_APP
+} XIconKind;
+
 typedef struct {
+    bool is_drawer;
     bool is_pin;
     int app_idx;
     uint32_t wid;
     int32_t x, y, w, h;
+    XIconKind icon;
     char label[48];
 } DockSlot;
 
@@ -162,6 +175,7 @@ typedef struct {
     int32_t dock_h;
     int32_t dock_tile;
     int32_t sheet_w;
+    int32_t sheet_base_w;
 
     XConn x;
     SurfaceWin panel;
@@ -169,6 +183,7 @@ typedef struct {
     SurfaceWin sheet;
 
     bool sheet_open;
+    bool sheet_max;
     char search[64];
     size_t search_len;
     int app_scroll;
@@ -558,6 +573,125 @@ static void fb_rect_blend(SurfaceWin *s, int32_t x, int32_t y, int32_t w, int32_
     }
 }
 
+static void fb_px(SurfaceWin *s, int32_t x, int32_t y, uint32_t c) {
+    if (x >= 0 && y >= 0 && x < s->w && y < s->h) {
+        s->pixels[(size_t)y * (size_t)s->w + (size_t)x] = c;
+    }
+}
+
+static void fb_line(SurfaceWin *s, int32_t x0, int32_t y0, int32_t x1, int32_t y1, uint32_t c) {
+    int32_t dx = abs(x1 - x0), sx = x0 < x1 ? 1 : -1;
+    int32_t dy = -abs(y1 - y0), sy = y0 < y1 ? 1 : -1;
+    int32_t err = dx + dy;
+    for (;;) {
+        fb_px(s, x0, y0, c);
+        if (x0 == x1 && y0 == y1) break;
+        int32_t e2 = 2 * err;
+        if (e2 >= dy) { err += dy; x0 += sx; }
+        if (e2 <= dx) { err += dx; y0 += sy; }
+    }
+}
+
+static void fb_rect_outline(SurfaceWin *s, int32_t x, int32_t y, int32_t w, int32_t h, uint32_t c) {
+    if (w <= 0 || h <= 0) return;
+    fb_rect(s, x, y, w, 1, c);
+    fb_rect(s, x, y + h - 1, w, 1, c);
+    fb_rect(s, x, y, 1, h, c);
+    fb_rect(s, x + w - 1, y, 1, h, c);
+}
+
+static void fb_icon_min(SurfaceWin *s, int32_t cx, int32_t cy, int32_t sz, uint32_t c) {
+    int32_t r = sz / 2;
+    fb_rect(s, cx - r, cy + r - 1, r * 2 + 1, 1, c);
+}
+
+static void fb_icon_max(SurfaceWin *s, int32_t cx, int32_t cy, int32_t sz, uint32_t c, bool maximized) {
+    int32_t r = sz / 2;
+    if (!maximized) {
+        fb_rect_outline(s, cx - r, cy - r, r * 2 + 1, r * 2 + 1, c);
+    } else {
+        int32_t hr = (r + 1) / 2;
+        if (hr < 2) hr = 2;
+        fb_rect_outline(s, cx - hr, cy - hr + 1, hr * 2 + 1, hr * 2 + 1, c);
+    }
+}
+
+static void fb_icon_close(SurfaceWin *s, int32_t cx, int32_t cy, int32_t sz, uint32_t c) {
+    int32_t r = sz / 2;
+    fb_line(s, cx - r, cy - r, cx + r, cy + r, c);
+    fb_line(s, cx + r, cy - r, cx - r, cy + r, c);
+}
+
+static XIconKind classify_app_icon(const char *name, const char *exec) {
+    const char *n = name ? name : "";
+    const char *e = exec ? exec : "";
+    if (strcasestr(n, "term") || strcasestr(e, "term") || strcasestr(e, "foot") || strcasestr(e, "kitty")) return XICON_TERMINAL;
+    if (strcasestr(n, "file") || strcasestr(n, "thunar") || strcasestr(n, "pcmanfm") || strcasestr(e, "nautilus")) return XICON_FILES;
+    if (strcasestr(n, "web") || strcasestr(n, "browser") || strcasestr(e, "firefox") || strcasestr(e, "chromium") || strcasestr(e, "epiphany")) return XICON_WEB;
+    if (strcasestr(n, "edit") || strcasestr(n, "note") || strcasestr(e, "mousepad") || strcasestr(e, "geany") || strcasestr(e, "kate")) return XICON_EDIT;
+    if (strcasestr(n, "setting") || strcasestr(n, "pref") || strcasestr(n, "config") || strcasestr(e, "settings")) return XICON_SETTINGS;
+    if (strcasestr(n, "media") || strcasestr(n, "audio") || strcasestr(n, "video") || strcasestr(n, "image") || strcasestr(n, "music")) return XICON_MEDIA;
+    return XICON_APP;
+}
+
+static void fb_vector_icon(SurfaceWin *s, int32_t cx, int32_t cy, int32_t sz, XIconKind kind, uint32_t c) {
+    int32_t r = sz / 2;
+    if (r < 5) r = 5;
+    switch (kind) {
+    case XICON_DRAWER: {
+        int32_t cell = (sz >= 18) ? 3 : 2;
+        int32_t gap = (sz >= 18) ? 3 : 2;
+        int32_t total = cell * 3 + gap * 2;
+        int32_t ox = cx - total / 2;
+        int32_t oy = cy - total / 2;
+        for (int gy = 0; gy < 3; gy++) {
+            for (int gx = 0; gx < 3; gx++) {
+                fb_rect(s, ox + gx * (cell + gap), oy + gy * (cell + gap), cell, cell, c);
+            }
+        }
+        break;
+    }
+    case XICON_TERMINAL:
+        fb_rect_outline(s, cx - r, cy - r + 2, r * 2 + 1, r * 2 - 3, c);
+        fb_line(s, cx - r + 3, cy - 2, cx - 1, cy + 1, c);
+        fb_line(s, cx - 1, cy + 1, cx - r + 3, cy + 4, c);
+        fb_rect(s, cx + 1, cy + 4, r - 3, 1, c);
+        break;
+    case XICON_FILES:
+        fb_rect_outline(s, cx - r, cy - r + 4, r * 2 + 1, r * 2 - 5, c);
+        fb_rect(s, cx - r, cy - r + 2, r, 2, c);
+        break;
+    case XICON_WEB:
+        fb_rect_outline(s, cx - r + 1, cy - r + 1, r * 2 - 1, r * 2 - 1, c);
+        fb_rect(s, cx - r + 1, cy, r * 2 - 1, 1, c);
+        fb_rect(s, cx, cy - r + 1, 1, r * 2 - 1, c);
+        break;
+    case XICON_EDIT:
+        fb_rect_outline(s, cx - r + 2, cy - r + 1, r * 2 - 3, r * 2 - 1, c);
+        fb_rect(s, cx - r + 5, cy - 2, r * 2 - 9, 1, c);
+        fb_rect(s, cx - r + 5, cy + 1, r * 2 - 9, 1, c);
+        fb_rect(s, cx - r + 5, cy + 4, r - 2, 1, c);
+        break;
+    case XICON_SETTINGS:
+        fb_rect_outline(s, cx - r + 2, cy - r + 2, r * 2 - 3, r * 2 - 3, c);
+        fb_rect_outline(s, cx - 2, cy - 2, 5, 5, c);
+        fb_rect(s, cx - 1, cy - r, 3, 2, c);
+        fb_rect(s, cx - 1, cy + r - 1, 3, 2, c);
+        break;
+    case XICON_MEDIA:
+        fb_rect_outline(s, cx - r, cy - r + 2, r * 2 + 1, r * 2 - 3, c);
+        fb_line(s, cx - 2, cy - 3, cx + 4, cy, c);
+        fb_line(s, cx + 4, cy, cx - 2, cy + 3, c);
+        fb_line(s, cx - 2, cy - 3, cx - 2, cy + 3, c);
+        break;
+    case XICON_APP:
+    default:
+        fb_rect_outline(s, cx - r + 2, cy - r + 2, r * 2 - 3, r * 2 - 3, c);
+        fb_rect(s, cx - r + 2, cy - r + 2, r * 2 - 3, 3, c);
+        break;
+    }
+}
+
 static void fb_text(SurfaceWin *s, const DatumFontAtlas *font, int32_t x, int32_t baseline_y,
                     const char *utf8, uint32_t fg, int32_t max_w) {
     if (!font || !utf8) return;
@@ -842,6 +976,7 @@ static void render_dock(ShellState *st) {
     const DatumPalette *p = st->pal;
     int32_t rule = datum_dp_px(DATUM_RULE_STROKE_DP, st->density);
     int32_t tick = datum_dp_px(DATUM_TICK_STROKE_DP, st->density);
+    int32_t icon_sz = datum_dp_px(st->is_tv ? 22 : 18, st->density);
 
     fb_fill(s, p->plate);
     /* Top, left, right rules; 0dp bottom weld */
@@ -849,24 +984,24 @@ static void render_dock(ShellState *st) {
     fb_rect(s, 0, 0, rule, s->h, p->rule);
     fb_rect(s, s->w - rule, 0, rule, s->h, p->rule);
 
-    int32_t base_y = (s->h + st->f_t0->ascent - st->f_t0->descent) / 2;
     for (int i = 0; i < st->dock_count; i++) {
         const DockSlot *ds = &st->dock_slots[i];
-        bool focused = (!ds->is_pin && ds->wid == st->focused_wid);
+        bool focused = (ds->is_drawer && st->sheet_open) || (!ds->is_drawer && !ds->is_pin && ds->wid == st->focused_wid);
         if (focused) {
             fb_rect_blend(s, ds->x, ds->y, ds->w, ds->h, p->signal_wash);
-            fb_rect(s, ds->x + datum_dp_px(12, st->density), s->h - tick,
-                    ds->w - datum_dp_px(24, st->density), tick, p->signal);
+            fb_rect(s, ds->x + datum_dp_px(8, st->density), s->h - tick,
+                    ds->w - datum_dp_px(16, st->density), tick, p->signal);
         } else if (i == st->hover_dock) {
             fb_rect(s, ds->x, ds->y, ds->w, ds->h, p->plate_hover);
         }
-        int32_t tw = datum_font_measure_utf8(st->f_t0, ds->label);
-        int32_t tx = ds->x + (ds->w - tw) / 2;
-        if (tx < ds->x + 4) tx = ds->x + 4;
-        fb_text(s, st->f_t0, tx, base_y, ds->label,
-                focused ? p->ink : (ds->is_pin ? p->ink : p->ink_secondary), ds->w - 8);
-        if (!ds->is_pin && !focused) {
-            /* Running pip */
+        /* Subtle hairline separator after the App Drawer icon */
+        if (i == 1 && st->dock_slots[0].is_drawer) {
+            fb_rect(s, ds->x - datum_dp_px(2, st->density), datum_dp_px(8, st->density),
+                    rule, s->h - datum_dp_px(16, st->density), p->rule);
+        }
+        uint32_t ic = focused ? p->ink : (ds->is_drawer || ds->is_pin ? p->ink : p->ink_secondary);
+        fb_vector_icon(s, ds->x + ds->w / 2, ds->y + ds->h / 2 - datum_dp_px(1, st->density), icon_sz, ds->icon, ic);
+        if (!ds->is_drawer && !ds->is_pin && !focused) {
             int32_t pw = datum_dp_px(8, st->density);
             fb_rect(s, ds->x + (ds->w - pw) / 2, s->h - rule - tick, pw, rule, p->ink_secondary);
         }
@@ -876,38 +1011,98 @@ static void render_dock(ShellState *st) {
     s->dirty = false;
 }
 
+static void resize_sheet_window(ShellState *st) {
+    int32_t target_w = st->sheet_max ? st->x.scr_w : st->sheet_base_w;
+    int32_t target_h = st->x.scr_h - st->panel_h - st->dock_h;
+    if (target_h < datum_dp_px(180, st->density)) target_h = st->x.scr_h - st->panel_h;
+    if (st->sheet.w != target_w || st->sheet.h != target_h || st->sheet.y != st->panel_h) {
+        st->sheet.x = 0;
+        st->sheet.y = st->panel_h;
+        st->sheet.w = target_w;
+        st->sheet.h = target_h;
+        free(st->sheet.pixels);
+        st->sheet.pixels = (uint32_t *)calloc((size_t)target_w * (size_t)target_h, sizeof(uint32_t));
+        uint32_t vals[4] = { 0, (uint32_t)st->panel_h, (uint32_t)target_w, (uint32_t)target_h };
+        x_configure_window(&st->x, st->sheet.wid, X_CFG_X | X_CFG_Y | X_CFG_WIDTH | X_CFG_HEIGHT, vals, 4);
+    }
+    st->sheet.dirty = true;
+}
+
+static int sheet_cols(const ShellState *st) {
+    if (st->sheet_max && st->x.scr_w >= datum_dp_px(620, st->density)) return 6;
+    if (st->sheet.w >= datum_dp_px(480, st->density)) return 4;
+    return 3;
+}
+
 static void render_sheet(ShellState *st) {
     SurfaceWin *s = &st->sheet;
     if (!s->pixels || !st->sheet_open) return;
     const DatumPalette *p = st->pal;
     int32_t rule = datum_dp_px(DATUM_RULE_STROKE_DP, st->density);
     int32_t pad = datum_dp_px(14, st->density);
-    int32_t row_h = datum_dp_px(36, st->density);
+    int32_t hdr_h = datum_dp_px(st->is_tv ? 44 : 36, st->density);
+    int32_t btn_w = hdr_h;
+    int32_t icon_sz = datum_dp_px(st->is_tv ? 10 : 8, st->density);
 
     fb_fill(s, p->plate);
-    fb_rect(s, s->w - rule, 0, rule, s->h, p->rule_active);
+    if (!st->sheet_max) {
+        fb_rect(s, s->w - rule, 0, rule, s->h, p->rule_active);
+    }
+    fb_rect(s, 0, s->h - rule, s->w, rule, p->rule_active);
 
-    /* Search well */
-    int32_t sb_y = pad;
-    int32_t sb_h = datum_dp_px(34, st->density);
+    /* 1. Clean Header Row: "Apps" left + top-right [ _ ] [ □ / half-size ] [ × ] */
+    fb_rect(s, 0, hdr_h - rule, s->w, rule, p->rule);
+    fb_text(s, st->f_t1, pad, (hdr_h + st->f_t1->ascent - st->f_t1->descent) / 2, "Apps", p->ink, s->w - btn_w * 3 - pad * 2);
+
+    int32_t cy = hdr_h / 2;
+    fb_rect(s, s->w - btn_w * 3, 0, rule, hdr_h - rule, p->rule);
+    fb_icon_min(s, s->w - btn_w * 3 + btn_w / 2, cy, icon_sz, p->ink_secondary);
+
+    fb_rect(s, s->w - btn_w * 2, 0, rule, hdr_h - rule, p->rule);
+    fb_icon_max(s, s->w - btn_w * 2 + btn_w / 2, cy, icon_sz, p->ink_secondary, st->sheet_max);
+
+    fb_rect(s, s->w - btn_w, 0, rule, hdr_h - rule, p->rule);
+    fb_icon_close(s, s->w - btn_w / 2, cy, icon_sz, p->ink_secondary);
+
+    /* 2. Single recessed search well */
+    int32_t sb_y = hdr_h + pad;
+    int32_t sb_h = datum_dp_px(32, st->density);
     fb_rect(s, pad, sb_y, s->w - pad * 2, sb_h, p->well);
-    fb_rect(s, pad, sb_y + sb_h - rule, s->w - pad * 2, rule, p->rule_active);
-    const char *stxt = st->search_len > 0 ? st->search : "Type to search apps…";
-    uint32_t scol = st->search_len > 0 ? p->ink : p->ink_muted;
+    fb_rect_outline(s, pad, sb_y, s->w - pad * 2, sb_h, p->rule);
+    const char *stxt = st->search_len > 0 ? st->search : "Search apps...";
+    uint32_t scol = st->search_len > 0 ? p->ink : p->ink_secondary;
     fb_text(s, st->f_t1, pad + datum_dp_px(10, st->density),
             sb_y + (sb_h + st->f_t1->ascent - st->f_t1->descent) / 2,
             stxt, scol, s->w - pad * 2 - 20);
 
-    int32_t y = sb_y + sb_h + pad;
-    for (int i = st->app_scroll; i < st->filtered_count && y + row_h <= s->h - pad; i++) {
-        const AppEntry *a = &st->apps[st->filtered[i]];
+    /* 3. Clean monochrome vector icon grid */
+    int cols = sheet_cols(st);
+    int32_t grid_y = sb_y + sb_h + pad;
+    int32_t grid_w = s->w - pad * 2;
+    int32_t cell_w = grid_w / cols;
+    int32_t cell_h = datum_dp_px(st->is_tv ? 92 : 76, st->density);
+    int32_t g_icon_sz = datum_dp_px(st->is_tv ? 28 : 22, st->density);
+
+    for (int i = st->app_scroll * cols; i < st->filtered_count; i++) {
+        int rel = i - st->app_scroll * cols;
+        int row = rel / cols;
+        int col = rel % cols;
+        int32_t cx = pad + col * cell_w;
+        int32_t cy_cell = grid_y + row * cell_h;
+        if (cy_cell + cell_h > s->h - pad) break;
+
         if (i == st->hover_app) {
-            fb_rect(s, pad, y, s->w - pad * 2, row_h, p->plate_hover);
+            fb_rect(s, cx + 2, cy_cell + 2, cell_w - 4, cell_h - 4, p->plate_hover);
         }
-        fb_text(s, st->f_t1, pad + datum_dp_px(10, st->density),
-                y + (row_h + st->f_t1->ascent - st->f_t1->descent) / 2,
-                a->name, p->ink, s->w - pad * 2 - 20);
-        y += row_h;
+        const AppEntry *a = &st->apps[st->filtered[i]];
+        XIconKind kind = classify_app_icon(a->name, a->exec);
+        fb_vector_icon(s, cx + cell_w / 2, cy_cell + cell_h / 2 - datum_dp_px(10, st->density), g_icon_sz, kind, p->ink);
+
+        int32_t tw = datum_font_measure_utf8(st->f_t0, a->name);
+        int32_t max_tw = cell_w - datum_dp_px(10, st->density);
+        int32_t tx = cx + (cell_w - (tw < max_tw ? tw : max_tw)) / 2;
+        if (tx < cx + 4) tx = cx + 4;
+        fb_text(s, st->f_t0, tx, cy_cell + cell_h - datum_dp_px(14, st->density), a->name, p->ink, max_tw);
     }
 
     x_put_image_chunked(&st->x, s->wid, s->pixels, s->w, s->h);
@@ -923,14 +1118,17 @@ static void toggle_sheet(ShellState *st, bool open) {
         st->app_scroll = 0;
         st->hover_app = -1;
         load_apps(st);
+        resize_sheet_window(st);
         x_map_window(&st->x, st->sheet.wid);
         x_raise_window(&st->x, st->sheet.wid);
         x_set_input_focus(&st->x, st->sheet.wid);
         st->sheet.dirty = true;
     } else {
+        st->sheet_max = false;
         x_unmap_window(&st->x, st->sheet.wid);
     }
     st->panel.dirty = true;
+    st->dock.dirty = true;
 }
 
 /* ==================== CLIENT WINDOW TRACKING ==================== */
@@ -1190,14 +1388,13 @@ int main(int argc, char **argv) {
     st.dock_h  = datum_dp_px(st.is_tv ? DATUM_DOCK_H_TV_DP : DATUM_DOCK_H_PHONE_DP, st.density);
     int32_t scr_dp_w = (int32_t)((float)st.x.scr_w / st.density);
     if (scr_dp_w < DATUM_COMPACT_BREAKPOINT_DP) {
-        st.sheet_w = st.x.scr_w;
+        st.sheet_base_w = st.x.scr_w;
     } else {
-        st.sheet_w = st.x.scr_w / 3;
+        st.sheet_base_w = (st.x.scr_w * 2) / 3;
         int32_t min_w = datum_dp_px(DATUM_SHEET_MIN_W_DP, st.density);
-        int32_t max_w = datum_dp_px(DATUM_SHEET_MAX_W_DP, st.density);
-        if (st.sheet_w < min_w) st.sheet_w = min_w;
-        if (st.sheet_w > max_w) st.sheet_w = max_w;
+        if (st.sheet_base_w < min_w) st.sheet_base_w = min_w;
     }
+    st.sheet_w = st.sheet_base_w;
 
     /* Flat Band 2 ground field & WM root subscription */
     st.x.wm_owner = true;

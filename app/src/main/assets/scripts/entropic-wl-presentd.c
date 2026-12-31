@@ -230,7 +230,8 @@ typedef enum {
     ICON_MEDIA,
     ICON_WEB,
     ICON_DEV,
-    ICON_X11
+    ICON_X11,
+    ICON_DRAWER
 } AppIconKind;
 
 typedef struct {
@@ -1964,6 +1965,19 @@ static void draw_app_icon(Comp *g, int32_t cx, int32_t cy, int32_t sz, AppIconKi
     int32_t s = sz / 2;
     if (s < 5) s = 5;
     switch (kind) {
+        case ICON_DRAWER: {
+            int32_t cell = (sz >= 18) ? 3 : 2;
+            int32_t gap = (sz >= 18) ? 3 : 2;
+            int32_t total = cell * 3 + gap * 2;
+            int32_t ox = cx - total / 2;
+            int32_t oy = cy - total / 2;
+            for (int gy = 0; gy < 3; gy++) {
+                for (int gx = 0; gx < 3; gx++) {
+                    fill_rect(g, ox + gx * (cell + gap), oy + gy * (cell + gap), cell, cell, col);
+                }
+            }
+            break;
+        }
         case ICON_TERMINAL:
             draw_rect_outline(g, cx - s, cy - s + 2, s * 2 + 1, s * 2 - 3, col);
             draw_line_px(g, cx - s + 3, cy - 2, cx - 1, cy + 1, col);
@@ -2108,6 +2122,14 @@ static int match_window_to_app(const Comp *g, const WlSurface *s) {
 
 static int build_dock_items(const Comp *g, DockEntry *out, int cap) {
     int cnt = 0;
+    if (cnt < cap) {
+        DockEntry *dr = &out[cnt++];
+        memset(dr, 0, sizeof(*dr));
+        dr->app_idx = -2; /* App Drawer toggle sentinel */
+        dr->win_ci = -1; dr->win_si = -1;
+        dr->icon = ICON_DRAWER;
+        dr->focused = (g->active_sheet == SHEET_APPS);
+    }
     for (int p = 0; p < g->dock_pinned_count && cnt < cap; p++) {
         int ai = g->dock_pinned[p];
         if (ai < 0 || ai >= g->app_count) continue;
@@ -4122,7 +4144,9 @@ static bool handle_shell_click(Comp *g, int32_t btn, bool down) {
         g->dock_drag_idx = -1;
         g->dock_dragging = false;
         if (!was_dragging && idx >= 0 && idx < dcnt) {
-            if (entries[idx].app_idx >= 0) {
+            if (entries[idx].app_idx == -2) {
+                open_sheet(g, g->active_sheet == SHEET_APPS ? SHEET_NONE : SHEET_APPS);
+            } else if (entries[idx].app_idx >= 0) {
                 launch_or_focus_app(g, entries[idx].app_idx);
             } else if (entries[idx].win_ci >= 0 && entries[idx].win_si >= 0) {
                 WlSurface *ws = &g->clients[entries[idx].win_ci].surfaces[entries[idx].win_si];
