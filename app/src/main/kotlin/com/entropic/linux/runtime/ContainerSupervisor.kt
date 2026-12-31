@@ -198,6 +198,7 @@ class ContainerSupervisor(private val context: Context) {
         abiKey: String = "",
         prootNoSeccomp: Boolean = false,
         includeUserMounts: Boolean = true,
+        timeoutMs: Long = DEFAULT_COMMAND_TIMEOUT_MS,
         onLine: (String) -> Unit
     ): CommandResult = withContext(Dispatchers.IO) {
         val safeEngine = if (engine == RuntimeEngine.UPROOT && detectUprootRole() != UprootBinaryRole.CONTAINER_ENGINE) {
@@ -247,6 +248,13 @@ class ContainerSupervisor(private val context: Context) {
         )
 
         val proc = pb.start()
+        // Bounded watchdog: a hung guest command (package-manager lock, stalled network) must
+        // never block the caller's coroutine forever — hard-kill the process after timeoutMs.
+        val watchdog = Thread({
+            runCatching { Thread.sleep(timeoutMs) }
+            runCatching { if (proc.isAlive) proc.destroyForcibly() }
+        }, "entropic-cmd-watchdog").apply { isDaemon = true }
+        watchdog.start()
         val tail = ArrayDeque<String>(80)
         BufferedReader(InputStreamReader(proc.inputStream)).use { reader ->
             var line: String?
@@ -258,6 +266,7 @@ class ContainerSupervisor(private val context: Context) {
             }
         }
         val code = proc.waitFor()
+        watchdog.interrupt()
         CommandResult(
             exitCode = code,
             engineUsed = safeEngine,
