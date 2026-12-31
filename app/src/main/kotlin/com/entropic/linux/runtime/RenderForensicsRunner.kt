@@ -444,8 +444,8 @@ fi
 
 # 4. Vault & Mesa LDD ABI Integrity Audit (completely app-agnostic)
 MISSING_LIBS=""
-for _so in /opt/entropic/gpu/usr/lib/aarch64-linux-gnu/libEGL_mesa.so.0 \\
-           /opt/entropic/gpu/usr/lib/aarch64-linux-gnu/dri/zink_dri.so \\
+for _so in /opt/entropic/gpu/usr/lib/aarch64-linux-gnu/libEGL_mesa.so.0 \
+           /opt/entropic/gpu/usr/lib/aarch64-linux-gnu/dri/zink_dri.so \
            /usr/lib/aarch64-linux-gnu/libEGL_mesa.so.0; do
     if [ -f "${'$'}_so" ]; then
         _bad="${'$'}(ldd "${'$'}_so" 2>&1 | grep 'not found' | head -n 3 | tr '\n' ';')"
@@ -460,8 +460,8 @@ fi
 
 # 5. Qt6/Qt5 xcb_egl plugin check & automatic /tmp/entropic/qt-gl.env sync
 HAS_QT_EGL=0
-for _qp in /usr/lib/aarch64-linux-gnu/qt6/plugins/xcbglintegrations/libqxcb-egl-integration.so \\
-           /usr/lib/aarch64-linux-gnu/qt5/plugins/xcbglintegrations/libqxcb-egl-integration.so \\
+for _qp in /usr/lib/aarch64-linux-gnu/qt6/plugins/xcbglintegrations/libqxcb-egl-integration.so \
+           /usr/lib/aarch64-linux-gnu/qt5/plugins/xcbglintegrations/libqxcb-egl-integration.so \
            /usr/lib/qt6/plugins/xcbglintegrations/libqxcb-egl-integration.so; do
     if [ -f "${'$'}_qp" ]; then HAS_QT_EGL=1; break; fi
 done
@@ -477,8 +477,8 @@ fi
 OWN_XVFB_PID=""
 if [ "$wantDispNum" = "88" ] || [ ! -S "/tmp/.X11-unix/X$wantDispNum" ]; then
     rm -f "/tmp/.X$wantDispNum-lock" "/tmp/.X11-unix/X$wantDispNum" 2>/dev/null || true
-    env -u LD_LIBRARY_PATH -u LD_PRELOAD LIBGL_ALWAYS_SOFTWARE=1 \\
-        Xvfb "$wantDisp" -screen 0 640x360x24+32 -ac -nolisten tcp -noreset \\
+    env -u LD_LIBRARY_PATH -u LD_PRELOAD LIBGL_ALWAYS_SOFTWARE=1 \
+        Xvfb "$wantDisp" -screen 0 640x360x24+32 -ac -nolisten tcp -noreset \
         +extension MIT-SHM +extension GLX +extension RANDR +extension DAMAGE +extension XFIXES >/tmp/entropic/forensics-xvfb.log 2>&1 &
     OWN_XVFB_PID=${'$'}!
     sleep 0.6
