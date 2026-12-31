@@ -72,7 +72,10 @@ class CameraBridgeServer(private val context: Context) {
 
     private var ringRaf: RandomAccessFile? = null
     private var ringChannel: FileChannel? = null
-    private var ringMap: MappedByteBuffer? = null
+
+    // Published from the accept thread under camLock but consumed by the camHandler callback
+    // thread in publishYuvImageAsYuyv — must be @Volatile so the callback never races a stale mapping.
+    @Volatile private var ringMap: MappedByteBuffer? = null
 
     private val camLock = Any()
 
