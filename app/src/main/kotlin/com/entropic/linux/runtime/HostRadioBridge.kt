@@ -123,9 +123,10 @@ class HostRadioBridge(private val context: Context) {
             "wifi" -> when (action) {
                 "status", "" -> wifiStatus()
                 "scan", "list" -> wifiScan()
-                "panel", "switch" -> {
-                    proxyOpenSettings("wifi_panel")
+                "panel", "switch" -> if (proxyOpenSettings("wifi_panel")) {
                     "Opened Android Wi-Fi connectivity sheet."
+                } else {
+                    "Cannot open the Wi-Fi sheet from background — open the Entropic desktop first (Android background-activity restriction)."
                 }
                 "add" -> {
                     val ssid = parts.getOrNull(2).orEmpty()
@@ -137,9 +138,10 @@ class HostRadioBridge(private val context: Context) {
             "bt" -> when (action) {
                 "status", "" -> btStatus()
                 "list", "devices" -> btList()
-                "panel", "settings", "audio" -> {
-                    proxyOpenSettings("bt_settings")
+                "panel", "settings", "audio" -> if (proxyOpenSettings("bt_settings")) {
                     "Opened Android Bluetooth settings."
+                } else {
+                    "Cannot open Bluetooth settings from background — open the Entropic desktop first (Android background-activity restriction)."
                 }
                 else -> "Usage: entropic-bt [status|list|panel]"
             }
@@ -147,8 +149,10 @@ class HostRadioBridge(private val context: Context) {
         }
     }
 
-    private fun proxyOpenSettings(actionKind: String, ssid: String = "", pass: String = "") {
-        // Proxy through foreground DesktopActivity (:display) to satisfy Android 10-17 BAL restrictions
+    private fun proxyOpenSettings(actionKind: String, ssid: String = "", pass: String = ""): Boolean {
+        // Proxy through foreground DesktopActivity (:display) to satisfy Android 10-17 BAL restrictions.
+        // A direct startActivity from the :session service is a background-activity launch that
+        // Android 10+ silently blocks — report that honestly instead of pretending a sheet appeared.
         if (EntropicContracts.isDisplayProcessRunning(context)) {
             context.sendBroadcast(
                 Intent(EntropicContracts.ACTION_OPEN_HOST_SETTINGS)
@@ -157,13 +161,9 @@ class HostRadioBridge(private val context: Context) {
                     .putExtra(EntropicContracts.EXTRA_WIFI_SSID, ssid)
                     .putExtra(EntropicContracts.EXTRA_WIFI_PASS, pass)
             )
-            return
+            return true
         }
-        when (actionKind) {
-            "wifi_panel" -> openWifiPanel(context)
-            "bt_settings" -> openBluetoothSettings(context)
-            "wifi_add" -> openWifiAddSheet(context, ssid, pass)
-        }
+        return false
     }
 
     @SuppressLint("MissingPermission")
@@ -205,8 +205,11 @@ class HostRadioBridge(private val context: Context) {
 
     private fun addWifiNetwork(ssid: String, pass: String): String {
         return runCatching {
-            proxyOpenSettings("wifi_add", ssid, pass)
-            "Opened Android confirmation sheet to save & join '$ssid'."
+            if (proxyOpenSettings("wifi_add", ssid, pass)) {
+                "Opened Android confirmation sheet to save & join '$ssid'."
+            } else {
+                "Could not open the Wi-Fi add sheet: open the Entropic desktop first (Android blocks background activity launches)."
+            }
         }.getOrElse { "Could not open Wi-Fi add sheet: ${it.message}" }
     }
 
