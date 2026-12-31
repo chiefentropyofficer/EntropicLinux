@@ -874,23 +874,22 @@ class EntropicSessionService : Service() {
                 rendererSummary = if (effectiveMode == LaunchMode.DESKTOP) "Compatibility 2D" else effectiveMode.displayLabel
             }
 
-            if (effectiveMode == LaunchMode.DESKTOP && !safeGraphics && cfg.displayDriver == com.entropic.linux.data.DisplayDriver.AUTO) {
-                val liveScorecard = DisplayDriverSelector.probeAndSelect(
+            if (effectiveMode == LaunchMode.DESKTOP && !safeGraphics && cfg.guiTier == com.entropic.linux.data.GuiTier.ENTROPIC) {
+                val datumBackend = DisplayDriverSelector.selectDatumBackend(
                     context = this@EntropicSessionService,
                     distro = def,
-                    cfg = cfg,
                     caps = caps,
                     effectivePipe = effectivePipe,
                     onLog = ::logLine
                 )
-                if (cfg.latchedDisplayDriver != liveScorecard.selected || cfg.displayDriverSummary != liveScorecard.summary) {
-                    cfg = prefs.updateDistroConfig(def.id, def.defaultDe) {
-                        it.copy(
-                            latchedDisplayDriver = liveScorecard.selected,
-                            displayDriverSummary = liveScorecard.summary
-                        )
-                    }
-                }
+                activeDatumDrivers[def.id] = datumBackend
+                // Apply strictly in-memory for this DATUM GUI launch; leave Display Driver settings/picker untouched.
+                cfg = cfg.copy(
+                    displayDriver = datumBackend,
+                    latchedDisplayDriver = datumBackend
+                )
+            } else {
+                activeDatumDrivers.remove(def.id)
             }
 
             if (node.token.get() != myToken || node.shutdownRequested.get()) return@launch
@@ -1336,6 +1335,7 @@ class EntropicSessionService : Service() {
         synchronized(valveLock) {
             if (node.token.get() != myToken) return
             nodes.remove(node.distroId, node)
+            activeDatumDrivers.remove(node.distroId)
             scrubHydrantLocks(node.distroId)
             xlorieBridge.cleanupHydrant(node.distroId, ::logLine)
             if (attachedDistroId == node.distroId) {
@@ -1976,6 +1976,7 @@ class EntropicSessionService : Service() {
     }
 
     companion object {
+        val activeDatumDrivers = ConcurrentHashMap<String, com.entropic.linux.data.DisplayDriver>()
         const val EXTRA_LAUNCH_MODE = "com.entropic.linux.LAUNCH_MODE"
         const val EXTRA_EXPLICIT_SUSPEND = "com.entropic.linux.EXPLICIT_SUSPEND"
         const val ACTIVE_STATE_FILE = "active_session.json"

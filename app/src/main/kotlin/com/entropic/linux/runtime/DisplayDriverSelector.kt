@@ -35,6 +35,50 @@ data class DisplayDriverScorecard(
  */
 object DisplayDriverSelector {
 
+    /**
+     * DATUM GUI-only (GuiTier.ENTROPIC) pre-launch X11 vs Wayland assignment.
+     *
+     * Inspects the live detected GPU pipe, HWC/ASurfaceControl availability, DMA-BUF export,
+     * and Elimination Chamber, and returns the working X11 or Wayland backend for the current
+     * DATUM session only. Does NOT mutate Display Driver settings or picker state.
+     */
+    fun selectDatumBackend(
+        context: Context,
+        distro: DistroDefinition,
+        caps: DeviceCaps,
+        effectivePipe: GpuPipe,
+        onLog: (String) -> Unit = {}
+    ): DisplayDriver {
+        val hwcLoaded = EntropicHwcNative.ensureLoaded()
+        val sealedAd = com.entropic.linux.conduit.ConduitAdapterStore.loadPrimary(context, distro.id)
+        val hasHostDmabuf = caps.hasVulkan11 && (sealedAd?.silicon?.dmabufExportOk == true)
+        val hasAsurface = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
+        val chamber = com.entropic.linux.conduit.EliminationChamberStore.load(context, distro.id)
+        fun chamberAllows(d: DisplayDriver): Boolean = chamber == null || chamber.isDriverSupported(d)
+
+        val useZeroCopyWayland = effectivePipe in setOf(GpuPipe.TURNIP_ZINK, GpuPipe.PANVK_ZINK) &&
+            hwcLoaded && hasAsurface && hasHostDmabuf &&
+            chamberAllows(DisplayDriver.WAYLAND_DMABUF)
+        val useSwWayland = effectivePipe == GpuPipe.SOFTWARE &&
+            hwcLoaded && hasAsurface &&
+            chamberAllows(DisplayDriver.WAYLAND_SHM)
+
+        val (selected, reason) = when {
+            useZeroCopyWayland -> DisplayDriver.WAYLAND_DMABUF to
+                "Wayland DMA-BUF zero-copy on ${effectivePipe.wireValue}"
+            effectivePipe != GpuPipe.SOFTWARE && chamberAllows(DisplayDriver.X11_ZINK_HWC) ->
+                DisplayDriver.X11_ZINK_HWC to
+                    "X11 matched to ${effectivePipe.wireValue} (no verified DMA-BUF)"
+            useSwWayland -> DisplayDriver.WAYLAND_SHM to
+                "Wayland SHM on software pipe"
+            chamberAllows(DisplayDriver.X11_SW_HWC) -> DisplayDriver.X11_SW_HWC to
+                "X11 software floor"
+            else -> DisplayDriver.X11_SW_HWC to "X11 safe fallback"
+        }
+        onLog("[DATUM:BACKEND] Assigned ${if (selected.isWayland) "Wayland" else "X11"} (${selected.displayLabel}) — $reason (pipe=${effectivePipe.wireValue}, hwc=$hwcLoaded, dmabuf=$hasHostDmabuf)")
+        return selected
+    }
+
     fun probeAndSelect(
         context: Context,
         distro: DistroDefinition,

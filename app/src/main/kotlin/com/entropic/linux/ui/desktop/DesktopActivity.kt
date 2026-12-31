@@ -2039,6 +2039,7 @@ class DesktopActivity : AppCompatActivity() {
     }
 
     private fun isWaylandSelected(targetId: String = distroId): Boolean {
+        EntropicSessionService.activeDatumDrivers[targetId]?.let { return it.isWayland }
         val def = catalog.findById(targetId)
         val cfg = prefs.getDistroConfig(targetId, def?.defaultDe ?: DesktopFlavor.XFCE)
         val effective = if (cfg.displayDriver != com.entropic.linux.data.DisplayDriver.AUTO) {
