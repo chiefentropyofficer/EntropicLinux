@@ -1630,7 +1630,7 @@ static void *wl_worker_main(void *arg) {
                 closed_any = true;
                 continue;
             }
-            if (pfds[p].revents & POLLIN) {
+            if ((pfds[p].revents & POLLIN) && c->rx_len < WL_RECV_BUF_CAP) {
                 struct iovec iov = { c->rx + c->rx_len, WL_RECV_BUF_CAP - c->rx_len };
                 char cbuf[CMSG_SPACE(sizeof(int) * 8)];
                 struct msghdr msg;

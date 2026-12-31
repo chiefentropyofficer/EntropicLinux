@@ -617,7 +617,10 @@ static void flush_pending_move_locked(EntropicHwcCtx *ctx) {
     if (ctx->sock_fd >= 0 && ctx->in_head == ctx->in_tail) {
         ssize_t n = send(ctx->sock_fd, &mv, sizeof(mv), MSG_DONTWAIT | MSG_NOSIGNAL);
         if (n == (ssize_t)sizeof(mv)) return;
-        if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK) return;
+        if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
+            close(ctx->sock_fd);
+            ctx->sock_fd = -1;
+        }
     }
     if (ctx->in_head != ctx->in_tail) {
         uint32_t prev = (ctx->in_tail + INPUT_RING_CAP - 1u) % INPUT_RING_CAP;
@@ -676,8 +679,8 @@ static void send_or_queue_input(EntropicHwcCtx *ctx, uint32_t type, int32_t a, i
             return;
         }
         if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
-            pthread_mutex_unlock(&ctx->io_mtx);
-            return;
+            close(ctx->sock_fd);
+            ctx->sock_fd = -1;
         }
     }
     /* Coalesce consecutive mouse moves if ring has queued items */
