@@ -57,12 +57,14 @@
 #define X_EV_MOTION_NOTIFY     6
 #define X_EV_ENTER_NOTIFY      7
 #define X_EV_FOCUS_IN          9
+#define X_EV_BUTTON_RELEASE    5
 #define X_EV_EXPOSE            12
 #define X_EV_CREATE_NOTIFY     16
 #define X_EV_DESTROY_NOTIFY    17
 #define X_EV_UNMAP_NOTIFY      18
 #define X_EV_MAP_NOTIFY        19
 #define X_EV_MAP_REQUEST       20
+#define X_EV_REPARENT_NOTIFY   21
 #define X_EV_CONFIGURE_NOTIFY  22
 #define X_EV_CONFIGURE_REQUEST 23
 #define X_EV_PROPERTY_NOTIFY   28
@@ -111,8 +113,15 @@ typedef struct {
 
 typedef struct {
     uint32_t wid;
+    uint32_t frame_wid;
+    uint32_t *title_pixels;
+    int32_t title_w;
+    bool title_dirty;
     int32_t x, y, w, h;
+    int32_t saved_x, saved_y, saved_w, saved_h;
     bool mapped;
+    bool minimized;
+    bool maximized;
     bool override_redirect;
     char title[96];
 } ClientWin;
@@ -173,6 +182,8 @@ typedef struct {
     const DatumFontAtlas *f_t2;
     int32_t panel_h;
     int32_t dock_h;
+    int32_t title_h;
+    int32_t frame_border;
     int32_t dock_tile;
     int32_t sheet_w;
     int32_t sheet_base_w;
@@ -199,6 +210,12 @@ typedef struct {
     ClientWin wins[MAX_WINS];
     int win_count;
     uint32_t focused_wid;
+
+    uint32_t drag_frame_wid;
+    int32_t drag_start_rx;
+    int32_t drag_start_ry;
+    int32_t drag_win_x;
+    int32_t drag_win_y;
 
     DockSlot dock_slots[MAX_DOCK_SLOTS];
     int dock_count;
@@ -504,6 +521,80 @@ static void x_raise_window(XConn *x, uint32_t wid) {
     x_configure_window(x, wid, X_CFG_STACK_MODE, &v, 1);
 }
 
+static void x_destroy_window(XConn *x, uint32_t wid) {
+    uint32_t req[2] = { 4u | (2u << 16), wid }; /* DestroyWindow */
+    x_send_req(x, req, sizeof(req));
+}
+
+static void x_reparent_window(XConn *x, uint32_t child, uint32_t parent, int16_t px, int16_t py) {
+    uint32_t req[4];
+    req[0] = 7u | (4u << 16); /* ReparentWindow */
+    req[1] = child;
+    req[2] = parent;
+    uint8_t *p = (uint8_t *)&req[3];
+    p[0] = (uint8_t)(px & 0xFF); p[1] = (uint8_t)((px >> 8) & 0xFF);
+    p[2] = (uint8_t)(py & 0xFF); p[3] = (uint8_t)((py >> 8) & 0xFF);
+    x_send_req(x, req, sizeof(req));
+}
+
+static void x_kill_client(XConn *x, uint32_t wid) {
+    uint32_t req[2] = { 113u | (2u << 16), wid }; /* KillClient */
+    x_send_req(x, req, sizeof(req));
+}
+
+static bool x_query_wm_name(XConn *x, uint32_t wid, char *out, size_t out_cap) {
+    if (!out || out_cap == 0) return false;
+    out[0] = '\0';
+    uint32_t req[6];
+    req[0] = 20u | (6u << 16); /* GetProperty, delete=0 */
+    req[1] = wid;
+    req[2] = X_ATOM_WM_NAME;
+    req[3] = X_ATOM_STRING;
+    req[4] = 0u;   /* long offset */
+    req[5] = 64u;  /* long length (256 bytes max) */
+    if (!x_send_req(x, req, sizeof(req))) return false;
+
+    /* Read packets until reply (1) or error (0), buffering interleaved events into x->ev_buf */
+    uint8_t saved_evs[32 * 32];
+    size_t saved_len = 0;
+    bool got_name = false;
+    for (int iter = 0; iter < 64; iter++) {
+        struct pollfd pfd = { .fd = x->fd, .events = POLLIN };
+        if (poll(&pfd, 1, 80) <= 0) break;
+        uint8_t pkt[32];
+        if (!read_all(x->fd, pkt, 32)) break;
+        if (pkt[0] == 1u) { /* Reply */
+            uint32_t extra_words = u32(pkt + 4);
+            uint32_t val_len = u32(pkt + 16);
+            size_t extra_bytes = (size_t)extra_words * 4u;
+            uint8_t *extra = extra_bytes ? (uint8_t *)malloc(extra_bytes) : NULL;
+            if (extra_bytes && extra) {
+                if (read_all(x->fd, extra, extra_bytes) && val_len > 0) {
+                    size_t n = val_len < extra_bytes ? val_len : extra_bytes;
+                    if (n >= out_cap) n = out_cap - 1;
+                    memcpy(out, extra, n);
+                    out[n] = '\0';
+                    got_name = true;
+                }
+            }
+            free(extra);
+            break;
+        } else if (pkt[0] == 0u) { /* Error */
+            break;
+        } else { /* Event */
+            if (saved_len + 32 <= sizeof(saved_evs)) {
+                memcpy(saved_evs + saved_len, pkt, 32);
+                saved_len += 32;
+            }
+        }
+    }
+    if (saved_len > 0 && x->ev_len + saved_len <= sizeof(x->ev_buf)) {
+        memcpy(x->ev_buf + x->ev_len, saved_evs, saved_len);
+        x->ev_len += saved_len;
+    }
+    return got_name;
+}
+
 static void x_put_image_chunked(XConn *x, uint32_t wid, const uint32_t *px, int32_t w, int32_t h) {
     if (!px || w <= 0 || h <= 0) return;
     size_t row_bytes = (size_t)w * 4u;
@@ -592,6 +683,15 @@ static void fb_line(SurfaceWin *s, int32_t x0, int32_t y0, int32_t x1, int32_t y
     }
 }
 
+static void fb_line_thick(SurfaceWin *s, int32_t x0, int32_t y0, int32_t x1, int32_t y1, int32_t t, uint32_t c) {
+    if (t <= 1) { fb_line(s, x0, y0, x1, y1, c); return; }
+    for (int32_t dy = 0; dy < t; dy++) {
+        for (int32_t dx = 0; dx < t; dx++) {
+            fb_line(s, x0 + dx, y0 + dy, x1 + dx, y1 + dy, c);
+        }
+    }
+}
+
 static void fb_rect_outline(SurfaceWin *s, int32_t x, int32_t y, int32_t w, int32_t h, uint32_t c) {
     if (w <= 0 || h <= 0) return;
     fb_rect(s, x, y, w, 1, c);
@@ -600,32 +700,54 @@ static void fb_rect_outline(SurfaceWin *s, int32_t x, int32_t y, int32_t w, int3
     fb_rect(s, x + w - 1, y, 1, h, c);
 }
 
-static void fb_icon_min(SurfaceWin *s, int32_t cx, int32_t cy, int32_t sz, uint32_t c) {
-    int32_t r = sz / 2;
-    fb_rect(s, cx - r, cy + r - 1, r * 2 + 1, 1, c);
+static void fb_rect_outline_thick(SurfaceWin *s, int32_t x, int32_t y, int32_t w, int32_t h, int32_t t, uint32_t c) {
+    if (w <= 0 || h <= 0) return;
+    if (t <= 1) { fb_rect_outline(s, x, y, w, h, c); return; }
+    fb_rect(s, x, y, w, t, c);
+    fb_rect(s, x, y + h - t, w, t, c);
+    fb_rect(s, x, y, t, h, c);
+    fb_rect(s, x + w - t, y, t, h, c);
 }
 
+/* Window control: _ (minimize) */
+static void fb_icon_min(SurfaceWin *s, int32_t cx, int32_t cy, int32_t sz, uint32_t c) {
+    int32_t r = sz / 2;
+    int32_t t = (sz >= 12) ? 2 : 1;
+    fb_rect(s, cx - r, cy + r - t, r * 2 + 1, t, c);
+}
+
+/* Window control: ◳ (floating -> maximize) and ◱ (maximized -> restore) */
 static void fb_icon_max(SurfaceWin *s, int32_t cx, int32_t cy, int32_t sz, uint32_t c, bool maximized) {
     int32_t r = sz / 2;
+    if (r < 4) r = 4;
+    int32_t t = (sz >= 12) ? 2 : 1;
+    int32_t box = r * 2 + 1;
+    int32_t x = cx - r;
+    int32_t y = cy - r;
+    fb_rect_outline_thick(s, x, y, box, box, t, c);
+    int32_t q = r - t;
+    if (q < 2) q = 2;
     if (!maximized) {
-        fb_rect_outline(s, cx - r, cy - r, r * 2 + 1, r * 2 + 1, c);
+        /* ◳: top-right quadrant filled (expand to full size) */
+        fb_rect(s, cx, y + t, q + 1, q + 1, c);
     } else {
-        int32_t hr = (r + 1) / 2;
-        if (hr < 2) hr = 2;
-        fb_rect_outline(s, cx - hr, cy - hr + 1, hr * 2 + 1, hr * 2 + 1, c);
+        /* ◱: bottom-left quadrant filled (restore to floating/half size) */
+        fb_rect(s, x + t, cy, q + 1, q + 1, c);
     }
 }
 
+/* Window control: × (close) */
 static void fb_icon_close(SurfaceWin *s, int32_t cx, int32_t cy, int32_t sz, uint32_t c) {
     int32_t r = sz / 2;
-    fb_line(s, cx - r, cy - r, cx + r, cy + r, c);
-    fb_line(s, cx + r, cy - r, cx - r, cy + r, c);
+    int32_t t = (sz >= 12) ? 2 : 1;
+    fb_line_thick(s, cx - r, cy - r, cx + r - (t - 1), cy + r - (t - 1), t, c);
+    fb_line_thick(s, cx + r - (t - 1), cy - r, cx - r, cy + r - (t - 1), t, c);
 }
 
 static XIconKind classify_app_icon(const char *name, const char *exec) {
     const char *n = name ? name : "";
     const char *e = exec ? exec : "";
-    if (strcasestr(n, "term") || strcasestr(e, "term") || strcasestr(e, "foot") || strcasestr(e, "kitty")) return XICON_TERMINAL;
+    if (strcasestr(n, "term") || strcasestr(e, "term") || strcasestr(e, "foot") || strcasestr(e, "kitty") || strcasestr(e, "xterm")) return XICON_TERMINAL;
     if (strcasestr(n, "file") || strcasestr(n, "thunar") || strcasestr(n, "pcmanfm") || strcasestr(e, "nautilus")) return XICON_FILES;
     if (strcasestr(n, "web") || strcasestr(n, "browser") || strcasestr(e, "firefox") || strcasestr(e, "chromium") || strcasestr(e, "epiphany")) return XICON_WEB;
     if (strcasestr(n, "edit") || strcasestr(n, "note") || strcasestr(e, "mousepad") || strcasestr(e, "geany") || strcasestr(e, "kate")) return XICON_EDIT;
@@ -636,11 +758,12 @@ static XIconKind classify_app_icon(const char *name, const char *exec) {
 
 static void fb_vector_icon(SurfaceWin *s, int32_t cx, int32_t cy, int32_t sz, XIconKind kind, uint32_t c) {
     int32_t r = sz / 2;
-    if (r < 5) r = 5;
+    if (r < 6) r = 6;
+    int32_t t = (sz >= 16) ? 2 : 1;
     switch (kind) {
     case XICON_DRAWER: {
-        int32_t cell = (sz >= 18) ? 3 : 2;
-        int32_t gap = (sz >= 18) ? 3 : 2;
+        int32_t cell = (sz >= 20) ? 4 : 3;
+        int32_t gap = (sz >= 20) ? 3 : 2;
         int32_t total = cell * 3 + gap * 2;
         int32_t ox = cx - total / 2;
         int32_t oy = cy - total / 2;
@@ -652,42 +775,42 @@ static void fb_vector_icon(SurfaceWin *s, int32_t cx, int32_t cy, int32_t sz, XI
         break;
     }
     case XICON_TERMINAL:
-        fb_rect_outline(s, cx - r, cy - r + 2, r * 2 + 1, r * 2 - 3, c);
-        fb_line(s, cx - r + 3, cy - 2, cx - 1, cy + 1, c);
-        fb_line(s, cx - 1, cy + 1, cx - r + 3, cy + 4, c);
-        fb_rect(s, cx + 1, cy + 4, r - 3, 1, c);
+        fb_rect_outline_thick(s, cx - r, cy - r + 2, r * 2 + 1, r * 2 - 3, t, c);
+        fb_line_thick(s, cx - r + 4, cy - 3, cx - 1, cy, t, c);
+        fb_line_thick(s, cx - 1, cy, cx - r + 4, cy + 3, t, c);
+        fb_rect(s, cx + 1, cy + 3, r - 4, t, c);
         break;
     case XICON_FILES:
-        fb_rect_outline(s, cx - r, cy - r + 4, r * 2 + 1, r * 2 - 5, c);
-        fb_rect(s, cx - r, cy - r + 2, r, 2, c);
+        fb_rect_outline_thick(s, cx - r, cy - r + 4, r * 2 + 1, r * 2 - 5, t, c);
+        fb_rect(s, cx - r, cy - r + 2, r, 3, c);
         break;
     case XICON_WEB:
-        fb_rect_outline(s, cx - r + 1, cy - r + 1, r * 2 - 1, r * 2 - 1, c);
-        fb_rect(s, cx - r + 1, cy, r * 2 - 1, 1, c);
-        fb_rect(s, cx, cy - r + 1, 1, r * 2 - 1, c);
+        fb_rect_outline_thick(s, cx - r + 1, cy - r + 1, r * 2 - 1, r * 2 - 1, t, c);
+        fb_rect(s, cx - r + 1, cy - t / 2, r * 2 - 1, t, c);
+        fb_rect(s, cx - t / 2, cy - r + 1, t, r * 2 - 1, c);
         break;
     case XICON_EDIT:
-        fb_rect_outline(s, cx - r + 2, cy - r + 1, r * 2 - 3, r * 2 - 1, c);
-        fb_rect(s, cx - r + 5, cy - 2, r * 2 - 9, 1, c);
-        fb_rect(s, cx - r + 5, cy + 1, r * 2 - 9, 1, c);
-        fb_rect(s, cx - r + 5, cy + 4, r - 2, 1, c);
+        fb_rect_outline_thick(s, cx - r + 2, cy - r + 1, r * 2 - 3, r * 2 - 1, t, c);
+        fb_rect(s, cx - r + 5, cy - 3, r * 2 - 9, t, c);
+        fb_rect(s, cx - r + 5, cy, r * 2 - 9, t, c);
+        fb_rect(s, cx - r + 5, cy + 3, r - 2, t, c);
         break;
     case XICON_SETTINGS:
-        fb_rect_outline(s, cx - r + 2, cy - r + 2, r * 2 - 3, r * 2 - 3, c);
-        fb_rect_outline(s, cx - 2, cy - 2, 5, 5, c);
-        fb_rect(s, cx - 1, cy - r, 3, 2, c);
-        fb_rect(s, cx - 1, cy + r - 1, 3, 2, c);
+        fb_rect_outline_thick(s, cx - r + 2, cy - r + 2, r * 2 - 3, r * 2 - 3, t, c);
+        fb_rect_outline_thick(s, cx - 3, cy - 3, 7, 7, t, c);
+        fb_rect(s, cx - 2, cy - r, 4, 2, c);
+        fb_rect(s, cx - 2, cy + r - 1, 4, 2, c);
         break;
     case XICON_MEDIA:
-        fb_rect_outline(s, cx - r, cy - r + 2, r * 2 + 1, r * 2 - 3, c);
-        fb_line(s, cx - 2, cy - 3, cx + 4, cy, c);
-        fb_line(s, cx + 4, cy, cx - 2, cy + 3, c);
-        fb_line(s, cx - 2, cy - 3, cx - 2, cy + 3, c);
+        fb_rect_outline_thick(s, cx - r, cy - r + 2, r * 2 + 1, r * 2 - 3, t, c);
+        fb_line_thick(s, cx - 3, cy - 4, cx + 4, cy, t, c);
+        fb_line_thick(s, cx + 4, cy, cx - 3, cy + 4, t, c);
+        fb_line_thick(s, cx - 3, cy - 4, cx - 3, cy + 4, t, c);
         break;
     case XICON_APP:
     default:
-        fb_rect_outline(s, cx - r + 2, cy - r + 2, r * 2 - 3, r * 2 - 3, c);
-        fb_rect(s, cx - r + 2, cy - r + 2, r * 2 - 3, 3, c);
+        fb_rect_outline_thick(s, cx - r + 2, cy - r + 2, r * 2 - 3, r * 2 - 3, t, c);
+        fb_rect(s, cx - r + 2, cy - r + 2, r * 2 - 3, 4, c);
         break;
     }
 }
@@ -863,32 +986,48 @@ static int find_pin_app(const ShellState *st, const char *const *keys, int nkeys
 
 static void rebuild_dock_slots(ShellState *st) {
     st->dock_count = 0;
+    if (st->dock_count < MAX_DOCK_SLOTS) {
+        DockSlot *dr = &st->dock_slots[st->dock_count++];
+        memset(dr, 0, sizeof(*dr));
+        dr->is_drawer = true;
+        dr->is_pin = false;
+        dr->app_idx = -2;
+        dr->wid = 0;
+        dr->icon = XICON_DRAWER;
+        snprintf(dr->label, sizeof(dr->label), "Apps");
+    }
     static const char *const k_term[]   = { "terminal", "xfce4-terminal", "foot", "xterm" };
     static const char *const k_files[]  = { "thunar", "files", "pcmanfm", "nautilus" };
     static const char *const k_web[]    = { "firefox", "chromium", "epiphany", "web" };
     static const char *const k_edit[]   = { "mousepad", "geany", "kate", "editor" };
-    static const struct { const char *const *keys; int n; const char *label; } k_pins[] = {
-        { k_term,  4, "Term"  },
-        { k_files, 4, "Files" },
-        { k_web,   4, "Web"   },
-        { k_edit,  4, "Edit"  },
+    static const struct { const char *const *keys; int n; const char *label; XIconKind icon; } k_pins[] = {
+        { k_term,  4, "Term",  XICON_TERMINAL },
+        { k_files, 4, "Files", XICON_FILES    },
+        { k_web,   4, "Web",   XICON_WEB      },
+        { k_edit,  4, "Edit",  XICON_EDIT     },
     };
     for (size_t i = 0; i < sizeof(k_pins) / sizeof(k_pins[0]) && st->dock_count < MAX_DOCK_SLOTS; i++) {
         int ai = find_pin_app(st, k_pins[i].keys, k_pins[i].n);
         if (ai >= 0) {
             DockSlot *ds = &st->dock_slots[st->dock_count++];
+            memset(ds, 0, sizeof(*ds));
+            ds->is_drawer = false;
             ds->is_pin = true;
             ds->app_idx = ai;
             ds->wid = 0;
+            ds->icon = k_pins[i].icon;
             snprintf(ds->label, sizeof(ds->label), "%s", k_pins[i].label);
         }
     }
     for (int i = 0; i < st->win_count && st->dock_count < MAX_DOCK_SLOTS; i++) {
         if (!st->wins[i].mapped || st->wins[i].override_redirect) continue;
         DockSlot *ds = &st->dock_slots[st->dock_count++];
+        memset(ds, 0, sizeof(*ds));
+        ds->is_drawer = false;
         ds->is_pin = false;
         ds->app_idx = -1;
         ds->wid = st->wins[i].wid;
+        ds->icon = classify_app_icon(st->wins[i].title, "");
         snprintf(ds->label, sizeof(ds->label), "%.10s",
                  st->wins[i].title[0] ? st->wins[i].title : "Window");
     }
@@ -896,11 +1035,12 @@ static void rebuild_dock_slots(ShellState *st) {
 
 static void layout_dock_window(ShellState *st) {
     rebuild_dock_slots(st);
-    int32_t pad = datum_dp_px(8, st->density);
-    int32_t gap = datum_dp_px(6, st->density);
-    int32_t tile_w = datum_dp_px(68, st->density);
+    int32_t pad = datum_dp_px(6, st->density);
+    int32_t gap = datum_dp_px(4, st->density);
+    int32_t sep_extra = (st->dock_count > 1 && st->dock_slots[0].is_drawer) ? datum_dp_px(6, st->density) : 0;
+    int32_t tile_w = datum_dp_px(st->is_tv ? 50 : 40, st->density);
     int count = st->dock_count > 0 ? st->dock_count : 1;
-    int32_t new_w = pad * 2 + count * tile_w + (count - 1) * gap;
+    int32_t new_w = pad * 2 + count * tile_w + (count - 1) * gap + sep_extra;
     if (new_w > st->x.scr_w) new_w = st->x.scr_w;
     int32_t new_x = (st->x.scr_w - new_w) / 2;
     int32_t new_y = st->x.scr_h - st->dock_h;
@@ -916,6 +1056,7 @@ static void layout_dock_window(ShellState *st) {
     }
     int32_t cx = pad;
     for (int i = 0; i < st->dock_count; i++) {
+        if (i == 1 && st->dock_slots[0].is_drawer) cx += sep_extra;
         st->dock_slots[i].x = cx;
         st->dock_slots[i].y = datum_dp_px(4, st->density);
         st->dock_slots[i].w = tile_w;
@@ -1131,7 +1272,7 @@ static void toggle_sheet(ShellState *st, bool open) {
     st->dock.dirty = true;
 }
 
-/* ==================== CLIENT WINDOW TRACKING ==================== */
+/* ==================== CLIENT WINDOW TRACKING & FRAMES ==================== */
 
 static ClientWin *find_win(ShellState *st, uint32_t wid) {
     for (int i = 0; i < st->win_count; i++) {
@@ -1140,8 +1281,122 @@ static ClientWin *find_win(ShellState *st, uint32_t wid) {
     return NULL;
 }
 
+static ClientWin *find_win_by_frame(ShellState *st, uint32_t frame_wid) {
+    if (frame_wid == 0) return NULL;
+    for (int i = 0; i < st->win_count; i++) {
+        if (st->wins[i].frame_wid == frame_wid) return &st->wins[i];
+    }
+    return NULL;
+}
+
 static bool is_shell_win(const ShellState *st, uint32_t wid) {
-    return wid == st->panel.wid || wid == st->dock.wid || wid == st->sheet.wid;
+    if (wid == st->panel.wid || wid == st->dock.wid || wid == st->sheet.wid) return true;
+    for (int i = 0; i < st->win_count; i++) {
+        if (st->wins[i].frame_wid == wid) return true;
+    }
+    return false;
+}
+
+static void render_client_titlebar(ShellState *st, ClientWin *cw) {
+    if (!cw || cw->frame_wid == 0 || !cw->mapped || cw->minimized) return;
+    int32_t fw = cw->w + st->frame_border * 2;
+    int32_t th = st->title_h;
+    if (fw <= 0 || th <= 0) return;
+    if (cw->title_w != fw || !cw->title_pixels) {
+        free(cw->title_pixels);
+        cw->title_pixels = (uint32_t *)calloc((size_t)fw * (size_t)th, sizeof(uint32_t));
+        cw->title_w = fw;
+    }
+    if (!cw->title_pixels) return;
+
+    SurfaceWin s = { .wid = cw->frame_wid, .x = 0, .y = 0, .w = fw, .h = th, .pixels = cw->title_pixels, .dirty = false };
+    const DatumPalette *p = st->pal;
+    bool focused = (st->focused_wid == cw->wid);
+    int32_t rule = datum_dp_px(DATUM_RULE_STROKE_DP, st->density);
+    int32_t btn_w = th;
+    int32_t icon_sz = datum_dp_px(st->is_tv ? 14 : 12, st->density);
+    int32_t pad = datum_dp_px(10, st->density);
+    uint32_t bg = focused ? p->plate : p->ground;
+    uint32_t bcol = focused ? p->rule_active : p->rule;
+    uint32_t ic_col = focused ? p->ink : p->ink_secondary;
+
+    fb_fill(&s, bg);
+    fb_rect(&s, 0, 0, fw, rule, bcol);
+    fb_rect(&s, 0, 0, rule, th, bcol);
+    fb_rect(&s, fw - rule, 0, rule, th, bcol);
+    fb_rect(&s, 0, th - rule, fw, rule, p->rule);
+
+    /* Left: window title */
+    const char *title = cw->title[0] ? cw->title : "Window";
+    int32_t max_tw = fw - btn_w * 3 - pad * 2;
+    if (max_tw > 16) {
+        int32_t base_y = (th + st->f_t0->ascent - st->f_t0->descent) / 2;
+        fb_text(&s, st->f_t0, pad, base_y, title, focused ? p->ink : p->ink_secondary, max_tw);
+    }
+
+    /* Right: [ _ ] [ ◳ / ◱ ] [ × ] */
+    int32_t cy = th / 2;
+    fb_rect(&s, fw - btn_w * 3, rule, rule, th - rule * 2, p->rule);
+    fb_icon_min(&s, fw - btn_w * 3 + btn_w / 2, cy, icon_sz, ic_col);
+
+    fb_rect(&s, fw - btn_w * 2, rule, rule, th - rule * 2, p->rule);
+    fb_icon_max(&s, fw - btn_w * 2 + btn_w / 2, cy, icon_sz, ic_col, cw->maximized);
+
+    fb_rect(&s, fw - btn_w, rule, rule, th - rule * 2, p->rule);
+    fb_icon_close(&s, fw - btn_w / 2, cy, icon_sz, ic_col);
+
+    x_put_image_chunked(&st->x, cw->frame_wid, cw->title_pixels, fw, th);
+    cw->title_dirty = false;
+}
+
+static void mark_all_titles_dirty(ShellState *st) {
+    for (int i = 0; i < st->win_count; i++) {
+        if (st->wins[i].frame_wid != 0) st->wins[i].title_dirty = true;
+    }
+}
+
+static void set_client_frame_geometry(ShellState *st, ClientWin *cw, int32_t fx, int32_t fy, int32_t cw_w, int32_t cw_h) {
+    int32_t b = st->frame_border;
+    int32_t th = st->title_h;
+    int32_t min_y = st->panel_h;
+    int32_t work_h = st->x.scr_h - st->panel_h - st->dock_h;
+    if (cw_w < 120) cw_w = 120;
+    if (cw_h < 80) cw_h = 80;
+    if (cw_w + b * 2 > st->x.scr_w) cw_w = st->x.scr_w - b * 2;
+    if (cw_h + th + b > work_h) cw_h = work_h - th - b;
+    if (cw_w < 120) cw_w = 120;
+    if (cw_h < 80) cw_h = 80;
+    if (fx < 0) fx = 0;
+    if (fx + cw_w + b * 2 > st->x.scr_w) fx = st->x.scr_w - (cw_w + b * 2);
+    if (fy < min_y) fy = min_y;
+    if (fy + cw_h + th + b > st->x.scr_h - st->dock_h) fy = st->x.scr_h - st->dock_h - (cw_h + th + b);
+    if (fy < min_y) fy = min_y;
+
+    cw->x = fx; cw->y = fy; cw->w = cw_w; cw->h = cw_h;
+    uint32_t fvals[4] = { (uint32_t)fx, (uint32_t)fy, (uint32_t)(cw_w + b * 2), (uint32_t)(cw_h + th + b) };
+    x_configure_window(&st->x, cw->frame_wid, X_CFG_X | X_CFG_Y | X_CFG_WIDTH | X_CFG_HEIGHT, fvals, 4);
+    uint32_t cvals[5] = { (uint32_t)b, (uint32_t)th, (uint32_t)cw_w, (uint32_t)cw_h, 0u };
+    x_configure_window(&st->x, cw->wid, X_CFG_X | X_CFG_Y | X_CFG_WIDTH | X_CFG_HEIGHT | X_CFG_BORDER_WIDTH, cvals, 5);
+    cw->title_dirty = true;
+}
+
+static void toggle_client_maximize(ShellState *st, ClientWin *cw) {
+    if (!cw || cw->frame_wid == 0) return;
+    int32_t b = st->frame_border;
+    int32_t th = st->title_h;
+    if (!cw->maximized) {
+        cw->saved_x = cw->x;
+        cw->saved_y = cw->y;
+        cw->saved_w = cw->w;
+        cw->saved_h = cw->h;
+        cw->maximized = true;
+        int32_t work_h = st->x.scr_h - st->panel_h - st->dock_h;
+        set_client_frame_geometry(st, cw, 0, st->panel_h, st->x.scr_w - b * 2, work_h - th - b);
+    } else {
+        cw->maximized = false;
+        set_client_frame_geometry(st, cw, cw->saved_x, cw->saved_y, cw->saved_w, cw->saved_h);
+    }
+    cw->title_dirty = true;
 }
 
 static void clamp_client_to_workarea(ShellState *st, uint32_t wid, int32_t wx, int32_t wy, int32_t ww, int32_t wh) {
@@ -1158,6 +1413,70 @@ static void clamp_client_to_workarea(ShellState *st, uint32_t wid, int32_t wx, i
     x_configure_window(&st->x, wid, X_CFG_X | X_CFG_Y | X_CFG_WIDTH | X_CFG_HEIGHT, vals, 4);
 }
 
+static ClientWin *frame_client_window(ShellState *st, uint32_t wid, int32_t req_x, int32_t req_y, int32_t req_w, int32_t req_h) {
+    if (wid == 0 || wid == st->x.root || is_shell_win(st, wid)) return NULL;
+    ClientWin *cw = find_win(st, wid);
+    if (cw && cw->frame_wid != 0) {
+        cw->mapped = true;
+        cw->minimized = false;
+        x_map_window(&st->x, cw->wid);
+        x_map_window(&st->x, cw->frame_wid);
+        x_raise_window(&st->x, cw->frame_wid);
+        x_set_input_focus(&st->x, cw->wid);
+        st->focused_wid = cw->wid;
+        mark_all_titles_dirty(st);
+        layout_dock_window(st);
+        return cw;
+    }
+    if (!cw) {
+        if (st->win_count >= MAX_WINS) return NULL;
+        cw = &st->wins[st->win_count++];
+        memset(cw, 0, sizeof(*cw));
+        cw->wid = wid;
+        snprintf(cw->title, sizeof(cw->title), "App %u", wid & 0xFFu);
+    }
+
+    int32_t b = st->frame_border;
+    int32_t th = st->title_h;
+    int32_t work_h = st->x.scr_h - st->panel_h - st->dock_h;
+    if (req_w <= 0) req_w = (st->x.scr_w * 3) / 4;
+    if (req_h <= 0) req_h = (work_h * 3) / 4;
+    if (req_w + b * 2 > st->x.scr_w) req_w = st->x.scr_w - b * 2;
+    if (req_h + th + b > work_h) req_h = work_h - th - b;
+    if (req_x <= 0) req_x = (st->x.scr_w - (req_w + b * 2)) / 2;
+    if (req_y < st->panel_h) req_y = st->panel_h + datum_dp_px(12, st->density);
+
+    uint32_t frame = x_create_window(
+        &st->x, req_x, req_y, req_w + b * 2, req_h + th + b, st->pal->plate, false,
+        X_MASK_EXPOSURE | X_MASK_BUTTON_PRESS | X_MASK_BUTTON_RELEASE | X_MASK_POINTER_MOTION |
+        X_MASK_SUBSTRUCTURE_NOTIFY | X_MASK_SUBSTRUCTURE_REDIR
+    );
+    cw->frame_wid = frame;
+    cw->mapped = true;
+    cw->minimized = false;
+    cw->maximized = false;
+
+    uint32_t cmask = X_MASK_PROPERTY_CHANGE | X_MASK_STRUCTURE_NOTIFY;
+    x_change_attrs(&st->x, wid, X_CW_EVENT_MASK, &cmask, 1);
+    x_reparent_window(&st->x, wid, frame, (int16_t)b, (int16_t)th);
+    set_client_frame_geometry(st, cw, req_x, req_y, req_w, req_h);
+    cw->saved_x = cw->x; cw->saved_y = cw->y; cw->saved_w = cw->w; cw->saved_h = cw->h;
+
+    char qname[96];
+    if (x_query_wm_name(&st->x, wid, qname, sizeof(qname)) && qname[0]) {
+        snprintf(cw->title, sizeof(cw->title), "%s", qname);
+    }
+
+    x_map_window(&st->x, wid);
+    x_map_window(&st->x, frame);
+    x_raise_window(&st->x, frame);
+    x_set_input_focus(&st->x, wid);
+    st->focused_wid = wid;
+    mark_all_titles_dirty(st);
+    layout_dock_window(st);
+    return cw;
+}
+
 static void add_or_update_win(ShellState *st, uint32_t wid, int32_t wx, int32_t wy, int32_t ww, int32_t wh, bool mapped) {
     if (wid == 0 || wid == st->x.root || is_shell_win(st, wid)) return;
     ClientWin *cw = find_win(st, wid);
@@ -1168,7 +1487,9 @@ static void add_or_update_win(ShellState *st, uint32_t wid, int32_t wx, int32_t 
         cw->wid = wid;
         snprintf(cw->title, sizeof(cw->title), "App %u", wid & 0xFFu);
     }
-    cw->x = wx; cw->y = wy; cw->w = ww; cw->h = wh;
+    if (cw->frame_wid == 0) {
+        cw->x = wx; cw->y = wy; cw->w = ww; cw->h = wh;
+    }
     cw->mapped = mapped;
     layout_dock_window(st);
 }
@@ -1176,8 +1497,12 @@ static void add_or_update_win(ShellState *st, uint32_t wid, int32_t wx, int32_t 
 static void remove_win(ShellState *st, uint32_t wid) {
     for (int i = 0; i < st->win_count; i++) {
         if (st->wins[i].wid == wid) {
+            if (st->drag_frame_wid == st->wins[i].frame_wid) st->drag_frame_wid = 0;
+            if (st->wins[i].frame_wid != 0) x_destroy_window(&st->x, st->wins[i].frame_wid);
+            free(st->wins[i].title_pixels);
             st->wins[i] = st->wins[--st->win_count];
             if (st->focused_wid == wid) st->focused_wid = 0;
+            mark_all_titles_dirty(st);
             layout_dock_window(st);
             return;
         }
@@ -1186,7 +1511,7 @@ static void remove_win(ShellState *st, uint32_t wid) {
 
 /* ==================== X11 EVENT HANDLER ==================== */
 
-static void handle_button_press(ShellState *st, uint32_t wid, int16_t ex, int16_t ey, uint8_t btn) {
+static void handle_button_press(ShellState *st, uint32_t wid, int16_t ex, int16_t ey, int16_t rx, int16_t ry, uint8_t btn) {
     (void)btn;
     if (wid == st->panel.wid) {
         int32_t pad_x = datum_dp_px(14, st->density);
@@ -1200,14 +1525,28 @@ static void handle_button_press(ShellState *st, uint32_t wid, int16_t ex, int16_
         for (int i = 0; i < st->dock_count; i++) {
             const DockSlot *ds = &st->dock_slots[i];
             if (ex >= ds->x && ex <= ds->x + ds->w && ey >= ds->y && ey <= ds->y + ds->h) {
+                if (ds->is_drawer) {
+                    toggle_sheet(st, !st->sheet_open);
+                    return;
+                }
                 toggle_sheet(st, false);
                 if (ds->is_pin) {
                     launch_app(st, ds->app_idx);
                 } else {
-                    x_map_window(&st->x, ds->wid);
-                    x_raise_window(&st->x, ds->wid);
-                    x_set_input_focus(&st->x, ds->wid);
+                    ClientWin *cw = find_win(st, ds->wid);
+                    if (cw && cw->frame_wid != 0) {
+                        cw->minimized = false;
+                        x_map_window(&st->x, cw->wid);
+                        x_map_window(&st->x, cw->frame_wid);
+                        x_raise_window(&st->x, cw->frame_wid);
+                        x_set_input_focus(&st->x, cw->wid);
+                    } else {
+                        x_map_window(&st->x, ds->wid);
+                        x_raise_window(&st->x, ds->wid);
+                        x_set_input_focus(&st->x, ds->wid);
+                    }
                     st->focused_wid = ds->wid;
+                    mark_all_titles_dirty(st);
                     st->dock.dirty = true;
                 }
                 return;
@@ -1217,22 +1556,82 @@ static void handle_button_press(ShellState *st, uint32_t wid, int16_t ex, int16_
     }
     if (wid == st->sheet.wid && st->sheet_open) {
         int32_t pad = datum_dp_px(14, st->density);
-        int32_t sb_h = datum_dp_px(34, st->density);
-        int32_t row_h = datum_dp_px(36, st->density);
-        int32_t list_y = pad + sb_h + pad;
-        if (ey >= list_y) {
-            int row = (ey - list_y) / row_h + st->app_scroll;
-            if (row >= 0 && row < st->filtered_count) {
-                int ai = st->filtered[row];
+        int32_t hdr_h = datum_dp_px(st->is_tv ? 44 : 36, st->density);
+        int32_t btn_w = hdr_h;
+        if (ey >= 0 && ey < hdr_h) {
+            if (ex >= st->sheet.w - btn_w) {
+                toggle_sheet(st, false);
+            } else if (ex >= st->sheet.w - btn_w * 2) {
+                st->sheet_max = !st->sheet_max;
+                resize_sheet_window(st);
+            } else if (ex >= st->sheet.w - btn_w * 3) {
+                toggle_sheet(st, false);
+            }
+            return;
+        }
+        int32_t sb_h = datum_dp_px(32, st->density);
+        int32_t grid_y = hdr_h + pad + sb_h + pad;
+        int cols = sheet_cols(st);
+        int32_t grid_w = st->sheet.w - pad * 2;
+        int32_t cell_w = cols > 0 ? (grid_w / cols) : grid_w;
+        int32_t cell_h = datum_dp_px(st->is_tv ? 92 : 76, st->density);
+        if (ey >= grid_y && ex >= pad && ex < pad + cell_w * cols && cell_w > 0 && cell_h > 0) {
+            int col = (ex - pad) / cell_w;
+            int row = (ey - grid_y) / cell_h + st->app_scroll;
+            int idx = row * cols + col;
+            if (idx >= 0 && idx < st->filtered_count) {
+                int ai = st->filtered[idx];
                 toggle_sheet(st, false);
                 launch_app(st, ai);
             }
         }
         return;
     }
+
+    ClientWin *cw = find_win_by_frame(st, wid);
+    if (cw) {
+        x_raise_window(&st->x, cw->frame_wid);
+        x_set_input_focus(&st->x, cw->wid);
+        st->focused_wid = cw->wid;
+        mark_all_titles_dirty(st);
+        st->dock.dirty = true;
+
+        int32_t fw = cw->w + st->frame_border * 2;
+        int32_t th = st->title_h;
+        int32_t btn_w = th;
+        if (ey >= 0 && ey < th) {
+            if (ex >= fw - btn_w) {
+                x_kill_client(&st->x, cw->wid);
+            } else if (ex >= fw - btn_w * 2) {
+                toggle_client_maximize(st, cw);
+            } else if (ex >= fw - btn_w * 3) {
+                cw->minimized = true;
+                x_unmap_window(&st->x, cw->frame_wid);
+                if (st->focused_wid == cw->wid) st->focused_wid = 0;
+                mark_all_titles_dirty(st);
+                st->dock.dirty = true;
+            } else if (!cw->maximized) {
+                st->drag_frame_wid = cw->frame_wid;
+                st->drag_start_rx = rx;
+                st->drag_start_ry = ry;
+                st->drag_win_x = cw->x;
+                st->drag_win_y = cw->y;
+            }
+        }
+        return;
+    }
 }
 
-static void handle_motion(ShellState *st, uint32_t wid, int16_t ex, int16_t ey) {
+static void handle_motion(ShellState *st, uint32_t wid, int16_t ex, int16_t ey, int16_t rx, int16_t ry) {
+    if (st->drag_frame_wid != 0) {
+        ClientWin *dcw = find_win_by_frame(st, st->drag_frame_wid);
+        if (dcw && !dcw->maximized) {
+            int32_t nx = st->drag_win_x + (rx - st->drag_start_rx);
+            int32_t ny = st->drag_win_y + (ry - st->drag_start_ry);
+            set_client_frame_geometry(st, dcw, nx, ny, dcw->w, dcw->h);
+        }
+        return;
+    }
     if (wid == st->panel.wid) {
         int32_t pad_x = datum_dp_px(14, st->density);
         int32_t aw = datum_font_measure_utf8(st->f_t1, "Applications") + pad_x * 2;
@@ -1247,11 +1646,20 @@ static void handle_motion(ShellState *st, uint32_t wid, int16_t ex, int16_t ey) 
         if (h != st->hover_dock) { st->hover_dock = h; st->dock.dirty = true; }
     } else if (wid == st->sheet.wid && st->sheet_open) {
         int32_t pad = datum_dp_px(14, st->density);
-        int32_t sb_h = datum_dp_px(34, st->density);
-        int32_t row_h = datum_dp_px(36, st->density);
-        int32_t list_y = pad + sb_h + pad;
-        int h = (ey >= list_y) ? ((ey - list_y) / row_h + st->app_scroll) : -1;
-        if (h >= st->filtered_count) h = -1;
+        int32_t hdr_h = datum_dp_px(st->is_tv ? 44 : 36, st->density);
+        int32_t sb_h = datum_dp_px(32, st->density);
+        int32_t grid_y = hdr_h + pad + sb_h + pad;
+        int cols = sheet_cols(st);
+        int32_t grid_w = st->sheet.w - pad * 2;
+        int32_t cell_w = cols > 0 ? (grid_w / cols) : grid_w;
+        int32_t cell_h = datum_dp_px(st->is_tv ? 92 : 76, st->density);
+        int h = -1;
+        if (ey >= grid_y && ex >= pad && ex < pad + cell_w * cols && cell_w > 0 && cell_h > 0) {
+            int col = (ex - pad) / cell_w;
+            int row = (ey - grid_y) / cell_h + st->app_scroll;
+            int idx = row * cols + col;
+            if (idx >= 0 && idx < st->filtered_count) h = idx;
+        }
         if (h != st->hover_app) { st->hover_app = h; st->sheet.dirty = true; }
     }
 }
@@ -1270,16 +1678,23 @@ static void handle_event(ShellState *st, const uint8_t *ev) {
         if (wid == st->panel.wid) st->panel.dirty = true;
         else if (wid == st->dock.wid) st->dock.dirty = true;
         else if (wid == st->sheet.wid) st->sheet.dirty = true;
+        else {
+            ClientWin *cw = find_win_by_frame(st, wid);
+            if (cw) cw->title_dirty = true;
+        }
         break;
     }
     case X_EV_BUTTON_PRESS: {
         uint32_t wid = u32(ev + 12);
-        handle_button_press(st, wid, s16(ev + 24), s16(ev + 26), ev[1]);
+        handle_button_press(st, wid, s16(ev + 24), s16(ev + 26), s16(ev + 20), s16(ev + 22), ev[1]);
         break;
     }
+    case X_EV_BUTTON_RELEASE:
+        st->drag_frame_wid = 0;
+        break;
     case X_EV_MOTION_NOTIFY: {
         uint32_t wid = u32(ev + 12);
-        handle_motion(st, wid, s16(ev + 24), s16(ev + 26));
+        handle_motion(st, wid, s16(ev + 24), s16(ev + 26), s16(ev + 20), s16(ev + 22));
         break;
     }
     case X_EV_KEY_PRESS: {
@@ -1293,14 +1708,18 @@ static void handle_event(ShellState *st, const uint8_t *ev) {
     case X_EV_MAP_REQUEST: {
         uint32_t wid = u32(ev + 8);
         if (!is_shell_win(st, wid)) {
-            clamp_client_to_workarea(st, wid, datum_dp_px(24, st->density),
-                                     st->panel_h + datum_dp_px(16, st->density),
-                                     st->x.scr_w - datum_dp_px(48, st->density),
-                                     st->x.scr_h - st->panel_h - st->dock_h - datum_dp_px(32, st->density));
-            x_map_window(&st->x, wid);
-            x_set_input_focus(&st->x, wid);
-            st->focused_wid = wid;
-            add_or_update_win(st, wid, 0, st->panel_h, st->x.scr_w, st->x.scr_h - st->panel_h - st->dock_h, true);
+            if (st->x.wm_owner) {
+                frame_client_window(st, wid, 0, 0, 0, 0);
+            } else {
+                clamp_client_to_workarea(st, wid, datum_dp_px(24, st->density),
+                                         st->panel_h + datum_dp_px(16, st->density),
+                                         st->x.scr_w - datum_dp_px(48, st->density),
+                                         st->x.scr_h - st->panel_h - st->dock_h - datum_dp_px(32, st->density));
+                x_map_window(&st->x, wid);
+                x_set_input_focus(&st->x, wid);
+                st->focused_wid = wid;
+                add_or_update_win(st, wid, 0, st->panel_h, st->x.scr_w, st->x.scr_h - st->panel_h - st->dock_h, true);
+            }
         }
         break;
     }
@@ -1309,18 +1728,54 @@ static void handle_event(ShellState *st, const uint8_t *ev) {
         int16_t wx = s16(ev + 16), wy = s16(ev + 18);
         uint16_t ww = u16(ev + 20), wh = u16(ev + 22);
         if (!is_shell_win(st, wid)) {
-            clamp_client_to_workarea(st, wid, wx, wy, ww, wh);
+            ClientWin *cw = find_win(st, wid);
+            if (cw && cw->frame_wid != 0) {
+                if (!cw->maximized) set_client_frame_geometry(st, cw, wx, wy, ww, wh);
+            } else {
+                clamp_client_to_workarea(st, wid, wx, wy, ww, wh);
+            }
+        }
+        break;
+    }
+    case X_EV_PROPERTY_NOTIFY: {
+        uint32_t wid = u32(ev + 4);
+        uint32_t atom = u32(ev + 8);
+        if (atom == X_ATOM_WM_NAME) {
+            ClientWin *cw = find_win(st, wid);
+            if (cw) {
+                char qname[96];
+                if (x_query_wm_name(&st->x, wid, qname, sizeof(qname)) && qname[0]) {
+                    snprintf(cw->title, sizeof(cw->title), "%s", qname);
+                    cw->title_dirty = true;
+                }
+            }
         }
         break;
     }
     case X_EV_MAP_NOTIFY: {
         uint32_t wid = u32(ev + 8);
         if (!is_shell_win(st, wid) && ev[12] == 0 /* not override_redirect */) {
-            add_or_update_win(st, wid, 0, st->panel_h, st->x.scr_w, st->x.scr_h - st->panel_h - st->dock_h, true);
+            ClientWin *cw = find_win(st, wid);
+            if (!cw) {
+                add_or_update_win(st, wid, 0, st->panel_h, st->x.scr_w, st->x.scr_h - st->panel_h - st->dock_h, true);
+            } else {
+                cw->mapped = true;
+                if (cw->frame_wid != 0) cw->title_dirty = true;
+                layout_dock_window(st);
+            }
         }
         break;
     }
-    case X_EV_UNMAP_NOTIFY:
+    case X_EV_UNMAP_NOTIFY: {
+        uint32_t wid = u32(ev + 8);
+        if (!is_shell_win(st, wid)) {
+            ClientWin *cw = find_win(st, wid);
+            if (cw && cw->minimized) break;
+            if (cw && cw->frame_wid != 0) break; /* wait for DestroyNotify or explicit minimize */
+            remove_win(st, wid);
+        }
+        break;
+    }
     case X_EV_DESTROY_NOTIFY: {
         uint32_t wid = u32(ev + 8);
         if (!is_shell_win(st, wid)) remove_win(st, wid);
@@ -1330,6 +1785,7 @@ static void handle_event(ShellState *st, const uint8_t *ev) {
         uint32_t wid = u32(ev + 4);
         if (!is_shell_win(st, wid) && wid != st->x.root) {
             st->focused_wid = wid;
+            mark_all_titles_dirty(st);
             st->dock.dirty = true;
         }
         break;
@@ -1369,12 +1825,9 @@ int main(int argc, char **argv) {
     const char *env_theme = getenv("ENTROPIC_DATUM_THEME");
     st.is_paper = (env_theme && strcasecmp(env_theme, "paper") == 0) ? 1 : 0;
     const char *env_dens = getenv("ENTROPIC_UI_DENSITY");
-    st.density = (env_dens && atof(env_dens) > 0.2) ? (float)atof(env_dens) : 1.0f;
+    float raw_density = (env_dens && atof(env_dens) > 0.2) ? (float)atof(env_dens) : 1.0f;
 
     st.pal = datum_palette(st.is_paper);
-    st.f_t0 = datum_font_select(0, st.is_tv);
-    st.f_t1 = datum_font_select(1, st.is_tv);
-    st.f_t2 = datum_font_select(2, st.is_tv);
 
     const char *disp = getenv("DISPLAY");
     if (!disp || !*disp) disp = ":0";
@@ -1384,7 +1837,19 @@ int main(int argc, char **argv) {
     }
     x_create_gc(&st.x);
 
-    st.panel_h = datum_dp_px(st.is_tv ? DATUM_RAIL_H_TV_DP : DATUM_RAIL_H_PHONE_DP, st.density);
+    /* Android reports raw phone density (2.5-3.0x), which made 40dp bars 110-130px tall
+     * while the compiled font atlases stayed fixed-pixel. Clamp chrome scale to desktop
+     * proportions and automatically step up to the crisp larger TrueType atlas. */
+    float max_d = (st.x.scr_h <= 1200) ? 1.25f : ((st.x.scr_h <= 1600) ? 1.5f : 2.0f);
+    st.density = raw_density;
+    if (st.density < 1.0f) st.density = 1.0f;
+    if (st.density > max_d) st.density = max_d;
+    int use_large_font = (st.is_tv || raw_density >= 1.35f) ? 1 : 0;
+    st.f_t0 = datum_font_select(0, use_large_font);
+    st.f_t1 = datum_font_select(1, use_large_font);
+    st.f_t2 = datum_font_select(2, use_large_font);
+
+    st.panel_h = datum_dp_px(st.is_tv ? DATUM_RAIL_H_TV_DP : 34, st.density);
     st.dock_h  = datum_dp_px(st.is_tv ? DATUM_DOCK_H_TV_DP : DATUM_DOCK_H_PHONE_DP, st.density);
     int32_t scr_dp_w = (int32_t)((float)st.x.scr_w / st.density);
     if (scr_dp_w < DATUM_COMPACT_BREAKPOINT_DP) {
@@ -1443,6 +1908,11 @@ int main(int argc, char **argv) {
         if (st.panel.dirty) render_panel(&st);
         if (st.dock.dirty) render_dock(&st);
         if (st.sheet_open && st.sheet.dirty) render_sheet(&st);
+        for (int i = 0; i < st.win_count; i++) {
+            if (st.wins[i].frame_wid != 0 && st.wins[i].title_dirty && st.wins[i].mapped && !st.wins[i].minimized) {
+                render_client_titlebar(&st, &st.wins[i]);
+            }
+        }
 
         struct pollfd pfd = { .fd = st.x.fd, .events = POLLIN };
         int to = ms_until_next_minute();

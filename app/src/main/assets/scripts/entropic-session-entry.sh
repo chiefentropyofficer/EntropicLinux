@@ -1870,15 +1870,17 @@ entropic_universal_shell_guard() {
 
 # Launch bespoke watchdog + universal fallback verifier in a single one-shot subshell
 (
-    if [ "${ENTROPIC_GUI_TIER:-thin}" = "entropic" ] && [ -n "${ENTROPIC_X11_SHELL_BIN:-}" ]; then
-        sleep 5
-    elif type entropic_distro_watchdog >/dev/null 2>&1; then
-        entropic_distro_watchdog || true
+    if [ "${ENTROPIC_GUI_TIER:-thin}" = "entropic" ] && [ -n "${ENTROPIC_X11_SHELL_BIN:-}" ] && [ -x "${ENTROPIC_X11_SHELL_BIN:-}" ]; then
+        printf '[ENTROPIC:GUARD] Skipping DE watchdog and universal shell guard for Entropic Datum X11\n'
     else
-        sleep 5
+        if type entropic_distro_watchdog >/dev/null 2>&1; then
+            entropic_distro_watchdog || true
+        else
+            sleep 5
+        fi
+        sleep 2
+        entropic_universal_shell_guard || true
     fi
-    sleep 2
-    entropic_universal_shell_guard || true
 ) &
 WATCHDOG_PID=$!
 
@@ -1931,7 +1933,9 @@ if [ ! -f /tmp/entropic/shutdown.flag ] && [ "$ENTROPIC_CLEAN_SESSION_SHELL" != 
     done
     sleep 0.3
     launch_desktop_session_once 1
-    (sleep 4; entropic_universal_shell_guard || true) &
+    if ! { [ "${ENTROPIC_GUI_TIER:-thin}" = "entropic" ] && [ -n "${ENTROPIC_X11_SHELL_BIN:-}" ] && [ -x "${ENTROPIC_X11_SHELL_BIN:-}" ]; }; then
+        (sleep 4; entropic_universal_shell_guard || true) &
+    fi
     wait "$DESKTOP_PID"
     WAIT_RC=$?
 fi

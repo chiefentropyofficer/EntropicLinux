@@ -1951,13 +1951,19 @@ static void draw_icon_min(Comp *g, int32_t cx, int32_t cy, int32_t sz, uint32_t 
 
 static void draw_icon_max(Comp *g, int32_t cx, int32_t cy, int32_t sz, uint32_t col, bool maximized) {
     int32_t r = sz / 2;
+    if (r < 4) r = 4;
+    int32_t box = r * 2 + 1;
+    int32_t x = cx - r;
+    int32_t y = cy - r;
+    draw_rect_outline(g, x, y, box, box, col);
+    int32_t q = r - 1;
+    if (q < 2) q = 2;
     if (!maximized) {
-        draw_rect_outline(g, cx - r, cy - r, r * 2 + 1, r * 2 + 1, col);
+        /* ◳: top-right quadrant filled (expand to full size) */
+        fill_rect(g, cx, y + 1, q + 1, q + 1, col);
     } else {
-        /* Shift to half-size square when maximized to emphasize minimize/restore */
-        int32_t hr = (r + 1) / 2;
-        if (hr < 2) hr = 2;
-        draw_rect_outline(g, cx - hr, cy - hr + 1, hr * 2 + 1, hr * 2 + 1, col);
+        /* ◱: bottom-left quadrant filled (restore to floating/half size) */
+        fill_rect(g, x + 1, cy, q + 1, q + 1, col);
     }
 }
 

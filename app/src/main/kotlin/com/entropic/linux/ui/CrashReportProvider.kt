@@ -7,12 +7,10 @@ import android.content.Context
 import android.database.Cursor
 import android.net.Uri
 import android.os.Build
-import android.os.Environment
-import android.provider.MediaStore
 import android.util.Log
-import android.widget.Toast
+import java.io.File
 
-/** Saves recent process deaths to Downloads on each app start. Diagnostic only. */
+/** Saves recent process deaths internally on each app start. Diagnostic only. */
 class CrashReportProvider : ContentProvider() {
     override fun onCreate(): Boolean {
         val app = context?.applicationContext ?: return true
@@ -41,15 +39,10 @@ class CrashReportProvider : ContentProvider() {
             out.append(p.inputStream.bufferedReader().use { it.readText() })
         } catch (t: Throwable) { out.append("logcat failed: $t\n") }
 
+        val dir = File(app.filesDir, "crash-reports").apply { mkdirs() }
         val name = "entropic-crash-${System.currentTimeMillis()}.txt"
-        val values = ContentValues().apply {
-            put(MediaStore.MediaColumns.DISPLAY_NAME, name)
-            put(MediaStore.MediaColumns.MIME_TYPE, "text/plain")
-            put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
-        }
-        val uri = app.contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values) ?: return
-        app.contentResolver.openOutputStream(uri)?.use { it.write(out.toString().toByteArray()) }
-        Toast.makeText(app, "Crash report saved to Downloads/$name", Toast.LENGTH_LONG).show()
+        File(dir, name).writeText(out.toString())
+        dir.listFiles()?.sortedByDescending { it.lastModified() }?.drop(5)?.forEach { it.delete() }
     }
 
     override fun query(u: Uri, p: Array<String>?, s: String?, a: Array<String>?, o: String?): Cursor? = null
