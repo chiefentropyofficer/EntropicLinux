@@ -2,6 +2,7 @@
 # Bespoke Hook: Pop!_OS / COSMIC ARM64 (Ubuntu 24.04 base + Pop/COSMIC Wayland-first with Class A failover)
 
 distro_post_deploy_beautify() {
+    entropic_datum_deps
     [ "${ENTROPIC_GUI_TIER:-thin}" = "fat" ] || return 0
     printf '[HOOK:pop_cosmic] Applying Pop!_OS / COSMIC Fat GUI (class=%s)...\n' "${ENTROPIC_FAT_CLASS:-A}"
     export DEBIAN_FRONTEND=noninteractive
@@ -31,4 +32,11 @@ EOFDOCK
 entropic_distro_prepare() {
     export ENTROPIC_DISTRO_HOOK="pop_cosmic"
     export NO_AT_BRIDGE=1
+}
+
+entropic_datum_deps() {
+    export DEBIAN_FRONTEND=noninteractive
+    [ -z "$(ls -A /var/lib/apt/lists 2>/dev/null || true)" ] && apt-get update -y 2>/dev/null || true
+    apt-get -o Dpkg::Options::=--force-unsafe-io install -y --no-install-recommends \
+        alsa-utils dbus libwayland-client0 xwayland 2>/dev/null || true
 }

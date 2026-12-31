@@ -207,6 +207,7 @@ entropic_detect_brisk_iid() {
 }
 
 distro_post_deploy_beautify() {
+    entropic_datum_deps
     [ "${ENTROPIC_GUI_TIER:-thin}" = "fat" ] || return 0
     printf '[FATGUI:ubuntu_lts] Installing Full Native Ubuntu 24.04 Desktop Suite (Yaru-dark + Brisk Menu + Ubuntu Wallpapers + Utilities + Left Dock)...\n'
     export DEBIAN_FRONTEND=noninteractive
@@ -668,4 +669,11 @@ entropic_distro_watchdog() {
             GDK_BACKEND=x11 NO_AT_BRIDGE=1 \
             mate-panel --replace >/tmp/entropic/panel-rescue.log 2>&1 &
     fi
+}
+
+entropic_datum_deps() {
+    export DEBIAN_FRONTEND=noninteractive
+    [ -z "$(ls -A /var/lib/apt/lists 2>/dev/null || true)" ] && apt-get update -y 2>/dev/null || true
+    apt-get -o Dpkg::Options::=--force-unsafe-io install -y --no-install-recommends \
+        alsa-utils dbus libwayland-client0 xwayland 2>/dev/null || true
 }

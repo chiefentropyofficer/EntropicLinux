@@ -81,3 +81,7 @@ entropic_distro_watchdog() {
             /usr/bin/xfce4-panel >/tmp/entropic/panel-rescue.log 2>&1 &
     fi
 }
+
+entropic_datum_deps() {
+    pacman -Sy --noconfirm --needed alsa-utils dbus wayland xorg-xwayland 2>/dev/null || true
+}

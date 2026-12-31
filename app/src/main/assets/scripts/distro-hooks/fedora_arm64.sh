@@ -75,3 +75,7 @@ entropic_distro_watchdog() {
             /usr/bin/xfce4-panel >/tmp/entropic/panel-rescue.log 2>&1 &
     fi
 }
+
+entropic_datum_deps() {
+    dnf install -y --setopt=install_weak_deps=False alsa-utils dbus-daemon libwayland-client xorg-x11-server-Xwayland 2>/dev/null || true
+}

@@ -2,6 +2,7 @@
 # Bespoke Hook: Gentoo Linux ARM64 OpenRC (strictly pinned to official ARM64 binhost --getbinpkgonly)
 
 distro_post_deploy_beautify() {
+    entropic_datum_deps
     mkdir -p /etc/portage/binrepos.conf /etc/portage/make.conf.d 2>/dev/null || true
     cat << 'EOFBIN' > /etc/portage/binrepos.conf/gentoobinhost.conf
 [gentoobinhost]
@@ -22,4 +23,10 @@ EOFBIN
 entropic_distro_prepare() {
     export ENTROPIC_DISTRO_HOOK="gentoo_openrc"
     export NO_AT_BRIDGE=1
+}
+
+entropic_datum_deps() {
+    if command -v emerge >/dev/null 2>&1; then
+        emerge --getbinpkgonly --noreplace media-sound/alsa-utils sys-apps/dbus dev-libs/wayland x11-base/xwayland 2>/dev/null || true
+    fi
 }

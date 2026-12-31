@@ -2,6 +2,7 @@
 # Bespoke Hook: Parrot OS ARM64 (Debian 13 base + Parrot Dark/Cyan MATE styling)
 
 distro_post_deploy_beautify() {
+    entropic_datum_deps
     [ "${ENTROPIC_GUI_TIER:-thin}" = "fat" ] || return 0
     printf '[HOOK:parrot_arm64] Applying Parrot Dark/Cyan MATE Fat GUI...\n'
     export DEBIAN_FRONTEND=noninteractive
@@ -23,4 +24,11 @@ distro_post_deploy_beautify() {
 entropic_distro_prepare() {
     export ENTROPIC_DISTRO_HOOK="parrot_arm64"
     export NO_AT_BRIDGE=1
+}
+
+entropic_datum_deps() {
+    export DEBIAN_FRONTEND=noninteractive
+    [ -z "$(ls -A /var/lib/apt/lists 2>/dev/null || true)" ] && apt-get update -y 2>/dev/null || true
+    apt-get -o Dpkg::Options::=--force-unsafe-io install -y --no-install-recommends \
+        alsa-utils dbus libwayland-client0 xwayland 2>/dev/null || true
 }

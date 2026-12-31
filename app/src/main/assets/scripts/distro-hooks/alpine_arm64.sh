@@ -68,3 +68,7 @@ entropic_distro_watchdog() {
             xfce4-panel >/tmp/entropic/panel-rescue.log 2>&1 &
     fi
 }
+
+entropic_datum_deps() {
+    apk add --no-cache alsa-utils dbus wayland-libs-client xwayland 2>/dev/null || true
+}

@@ -2,6 +2,7 @@
 # Bespoke Hook: Chimera Linux ARM64 (dinit + apk + musl + FreeBSD/LLVM userland)
 
 distro_post_deploy_beautify() {
+    entropic_datum_deps
     [ "${ENTROPIC_GUI_TIER:-thin}" = "fat" ] || return 0
     printf '[HOOK:chimera_arm64] Applying Chimera Modern Fat GUI...\n'
     if command -v apk >/dev/null 2>&1; then
@@ -25,4 +26,8 @@ entropic_distro_prepare() {
     case ":${LD_LIBRARY_PATH:-}:" in *:/opt/entropic/gpu*) unset LD_LIBRARY_PATH ;; esac
     case "${VK_ICD_FILENAMES:-}" in /opt/entropic/gpu*) unset VK_ICD_FILENAMES VK_DRIVER_FILES ;; esac
     export NO_AT_BRIDGE=1
+}
+
+entropic_datum_deps() {
+    apk add --no-cache alsa-utils dbus wayland xwayland 2>/dev/null || true
 }

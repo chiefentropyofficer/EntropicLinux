@@ -2,6 +2,7 @@
 # Bespoke Hook: Linux Mint / LMDE Cinnamon ARM64 (Debian 13 Trixie base + Cinnamon / Mint-Y failover)
 
 distro_post_deploy_beautify() {
+    entropic_datum_deps
     [ "${ENTROPIC_GUI_TIER:-thin}" = "fat" ] || return 0
     printf '[HOOK:mint_cinnamon] Applying Mint / LMDE Fat GUI (class=%s)...\n' "${ENTROPIC_FAT_CLASS:-A}"
     export DEBIAN_FRONTEND=noninteractive
@@ -30,4 +31,11 @@ entropic_distro_prepare() {
     if [ "${ENTROPIC_GUI_TIER:-thin}" = "fat" ] && [ "${ENTROPIC_GUI_WM_SAFE:-1}" = "0" ] && command -v cinnamon-session-cinnamon2d >/dev/null 2>&1; then
         export ENTROPIC_PREFERRED_WM="cinnamon2d"
     fi
+}
+
+entropic_datum_deps() {
+    export DEBIAN_FRONTEND=noninteractive
+    [ -z "$(ls -A /var/lib/apt/lists 2>/dev/null || true)" ] && apt-get update -y 2>/dev/null || true
+    apt-get -o Dpkg::Options::=--force-unsafe-io install -y --no-install-recommends \
+        alsa-utils dbus libwayland-client0 xwayland 2>/dev/null || true
 }

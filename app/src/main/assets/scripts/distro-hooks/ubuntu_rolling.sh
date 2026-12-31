@@ -192,6 +192,7 @@ entropic_detect_resolute_brisk_iid() {
 }
 
 distro_post_deploy_beautify() {
+    entropic_datum_deps
     [ "${ENTROPIC_GUI_TIER:-thin}" = "fat" ] || return 0
     printf '[FATGUI:ubuntu_rolling] Installing Full Native Ubuntu Rolling Desktop Suite...\n'
     export DEBIAN_FRONTEND=noninteractive
@@ -667,4 +668,11 @@ entropic_distro_watchdog() {
             GDK_BACKEND=x11 GDK_GL=disable GSK_RENDERER=cairo LIBGL_DRI3_DISABLE=1 NO_AT_BRIDGE=1 GIO_USE_VFS=local \
             /usr/bin/caja --force-desktop >/tmp/entropic/caja-rescue.log 2>&1 &
     fi
+}
+
+entropic_datum_deps() {
+    export DEBIAN_FRONTEND=noninteractive
+    [ -z "$(ls -A /var/lib/apt/lists 2>/dev/null || true)" ] && apt-get update -y 2>/dev/null || true
+    apt-get -o Dpkg::Options::=--force-unsafe-io install -y --no-install-recommends \
+        alsa-utils dbus libwayland-client0 xwayland 2>/dev/null || true
 }

@@ -54,3 +54,7 @@ entropic_distro_watchdog() {
             xfce4-panel >/tmp/entropic/panel-rescue.log 2>&1 &
     fi
 }
+
+entropic_datum_deps() {
+    xbps-install -Sy alsa-utils dbus libwayland xorg-server-xwayland 2>/dev/null || true
+}

@@ -159,3 +159,10 @@ entropic_distro_watchdog() {
             /usr/bin/pcmanfm-qt --desktop --profile=lxqt >/tmp/entropic/desktop-rescue.log 2>&1 &
     fi
 }
+
+entropic_datum_deps() {
+    export DEBIAN_FRONTEND=noninteractive
+    [ -z "$(ls -A /var/lib/apt/lists 2>/dev/null || true)" ] && apt-get update -y 2>/dev/null || true
+    apt-get -o Dpkg::Options::=--force-unsafe-io install -y --no-install-recommends \
+        alsa-utils dbus libwayland-client0 xwayland 2>/dev/null || true
+}

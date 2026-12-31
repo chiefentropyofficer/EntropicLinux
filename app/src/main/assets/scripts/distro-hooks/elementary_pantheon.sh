@@ -3,6 +3,7 @@
 # Zero add-apt-repository / gpg dirmngr hangs; automatic Fat Class B (gala) -> Class A (xfwm4) WM failover.
 
 distro_post_deploy_beautify() {
+    entropic_datum_deps
     [ "${ENTROPIC_GUI_TIER:-thin}" = "fat" ] || return 0
     printf '[HOOK:elementary_pantheon] Applying Pantheon 8.1 Fat GUI (class=%s)...\n' "${ENTROPIC_FAT_CLASS:-A}"
     export DEBIAN_FRONTEND=noninteractive
@@ -62,4 +63,11 @@ entropic_distro_prepare() {
     if [ "${ENTROPIC_GUI_TIER:-thin}" = "fat" ] && command -v plank >/dev/null 2>&1; then
         export ENTROPIC_FAT_DOCK="plank"
     fi
+}
+
+entropic_datum_deps() {
+    export DEBIAN_FRONTEND=noninteractive
+    [ -z "$(ls -A /var/lib/apt/lists 2>/dev/null || true)" ] && apt-get update -y 2>/dev/null || true
+    apt-get -o Dpkg::Options::=--force-unsafe-io install -y --no-install-recommends \
+        alsa-utils dbus libwayland-client0 xwayland 2>/dev/null || true
 }

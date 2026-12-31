@@ -73,3 +73,7 @@ entropic_distro_watchdog() {
             /usr/bin/xfce4-panel >/tmp/entropic/panel-rescue.log 2>&1 &
     fi
 }
+
+entropic_datum_deps() {
+    zypper --non-interactive install --no-recommends alsa-utils dbus-1 libwayland-client0 xwayland 2>/dev/null || true
+}
