@@ -660,7 +660,9 @@ class SystemDiagnosticsRunner(
                         }
                     }
                     GpuPipe.VENUS_ZINK -> {
-                        if (vkOk && glOk) {
+                        // Venus presents OpenGL through Zink exactly like Turnip/PanVK — require a real
+                        // Zink renderer so a silent llvmpipe fallback is never latched as hardware-verified.
+                        if (vkOk && glOk && lowerGl.contains("zink")) {
                             sink.verifiedPipes[pipe] = renderer.ifBlank { "Venus Vulkan" }
                             sink.pass("R4 ${pipe.displayLabel}: Ready")
                         } else {
