@@ -1,11 +1,14 @@
 package com.entropic.linux.runtime
 
 import android.content.Context
+import android.content.pm.PackageManager
+import android.content.res.Configuration
 import android.net.ConnectivityManager
 import android.os.SystemClock
 import com.entropic.linux.EntropicContracts
 import com.entropic.linux.data.DistroRuntimeConfig
 import com.entropic.linux.data.GpuPipe
+import com.entropic.linux.data.GuiTier
 import com.entropic.linux.data.LaunchMode
 import java.io.File
 import java.net.Inet4Address
@@ -58,7 +61,11 @@ class SynthProcGenerator(private val context: Context) {
         val resolvedDriver = if (config.displayDriver != com.entropic.linux.data.DisplayDriver.AUTO) {
             config.displayDriver
         } else {
-            config.latchedDisplayDriver ?: com.entropic.linux.data.DisplayDriver.X11_ZINK_HWC
+            config.latchedDisplayDriver ?: if (config.guiTier == GuiTier.ENTROPIC) {
+                com.entropic.linux.data.DisplayDriver.WAYLAND_SHM
+            } else {
+                com.entropic.linux.data.DisplayDriver.X11_ZINK_HWC
+            }
         }
         val forceSoftware = safeGraphicsOverride ||
             resolvedDriver == com.entropic.linux.data.DisplayDriver.X11_SW_HWC ||
@@ -216,7 +223,11 @@ class SynthProcGenerator(private val context: Context) {
         val resolvedDriver = if (config.displayDriver != com.entropic.linux.data.DisplayDriver.AUTO) {
             config.displayDriver
         } else {
-            config.latchedDisplayDriver ?: com.entropic.linux.data.DisplayDriver.X11_ZINK_HWC
+            config.latchedDisplayDriver ?: if (config.guiTier == GuiTier.ENTROPIC) {
+                com.entropic.linux.data.DisplayDriver.WAYLAND_SHM
+            } else {
+                com.entropic.linux.data.DisplayDriver.X11_ZINK_HWC
+            }
         }
         val forceSoftware = safeGraphicsOverride ||
             resolvedDriver == com.entropic.linux.data.DisplayDriver.X11_SW_HWC ||
@@ -329,6 +340,14 @@ class SynthProcGenerator(private val context: Context) {
         val enableVkLayer = config.vramEnforcement == com.entropic.linux.data.VramEnforcement.STRICT &&
             effectivePipe != GpuPipe.SOFTWARE
         val compactProcs = if (!isPhantomMonitorDisabled()) 1 else 0
+        val uiDensity = String.format(
+            java.util.Locale.US,
+            "%.2f",
+            context.resources.displayMetrics.density.coerceIn(1.0f, 4.0f)
+        )
+        val isTv = isTelevisionDevice()
+        // Part B1: Entropic & Thin use DATUM visual tokens; Fat keeps native distro identity unless toggled on.
+        val datumActive = config.guiTier != GuiTier.FAT
 
         return buildString {
             appendLine("export DISPLAY=\"$dispStr\"")
@@ -337,6 +356,11 @@ class SynthProcGenerator(private val context: Context) {
             appendLine("export ENTROPIC_DISPLAY_HEIGHT=\"$h\"")
             appendLine("export ENTROPIC_DPI=\"$dpi\"")
             appendLine("export ENTROPIC_TARGET_FPS=\"${caps.nativeRefreshHz}\"")
+            appendLine("export ENTROPIC_UI_DENSITY=\"$uiDensity\"")
+            appendLine("export ENTROPIC_UI_TV=\"${if (isTv) 1 else 0}\"")
+            appendLine("export ENTROPIC_DATUM_ROOT=\"/opt/entropic/datum\"")
+            appendLine("export ENTROPIC_DATUM_THEME=\"graphite\"")
+            appendLine("export ENTROPIC_DATUM_ACTIVE=\"${if (datumActive) 1 else 0}\"")
             appendLine("export QT_SCALE_FACTOR=\"$qtScale\"")
             appendLine("export GDK_SCALE=\"$gdkScale\"")
             appendLine("export ENTROPIC_ACTIVE_PIPE=\"${effectivePipe.wireValue}\"")
@@ -366,6 +390,31 @@ class SynthProcGenerator(private val context: Context) {
             appendLine("export PIPEWIRE_RUNTIME_DIR=\"/nonexistent\"")
             appendLine("export ENTROPIC_PIN_PERF_CORES=\"${if (config.pinPerfCores) 1 else 0}\"")
             appendLine("export ENTROPIC_PERF_CORES=\"${caps.perfCoreMask}\"")
+            // Part C §2/§4/§6: DATUM overlay lookup, guarded FONTCONFIG_FILE (never FONTCONFIG_PATH), and toolkit themes
+            appendLine("if [ -d \"/opt/entropic/datum/share\" ]; then")
+            appendLine("  case \":\${XDG_DATA_DIRS:-/usr/local/share:/usr/share}:\" in")
+            appendLine("    *:/opt/entropic/datum/share:*) ;;")
+            appendLine("    *) export XDG_DATA_DIRS=\"/opt/entropic/datum/share:\${XDG_DATA_DIRS:-/usr/local/share:/usr/share}\" ;;")
+            appendLine("  esac")
+            appendLine("fi")
+            appendLine("if [ -f \"/opt/entropic/datum/etc/fonts/fonts.conf\" ]; then")
+            appendLine("  export FONTCONFIG_FILE=\"/opt/entropic/datum/etc/fonts/fonts.conf\"")
+            appendLine("fi")
+            if (datumActive) {
+                appendLine("if [ -d \"/opt/entropic/datum/share/themes/DATUM/gtk-3.0\" ]; then")
+                appendLine("  export GTK_THEME=\"DATUM\"")
+                appendLine("fi")
+                appendLine("if [ -f \"/opt/entropic/datum/share/qt6ct/colors/DATUM.conf\" ]; then")
+                appendLine("  export QT_STYLE_OVERRIDE=\"Fusion\"")
+                appendLine("  if [ -d /usr/lib/aarch64-linux-gnu/qt6/plugins/platformthemes ] || [ -d /usr/lib/qt6/plugins/platformthemes ] || command -v qt6ct >/dev/null 2>&1; then")
+                appendLine("    export QT_QPA_PLATFORMTHEME=\"qt6ct\"")
+                appendLine("  elif [ -d /usr/lib/aarch64-linux-gnu/qt5/plugins/platformthemes ] || [ -d /usr/lib/qt5/plugins/platformthemes ] || command -v qt5ct >/dev/null 2>&1; then")
+                appendLine("    export QT_QPA_PLATFORMTHEME=\"qt5ct\"")
+                appendLine("  fi")
+                appendLine("fi")
+            } else {
+                appendLine("unset GTK_THEME QT_QPA_PLATFORMTHEME QT_STYLE_OVERRIDE")
+            }
             if (effectivePipe != GpuPipe.SOFTWARE) {
                 // Guarantee clean-chrome desktop panels (run_clean_gui_proc) never leak software flags into user terminals/apps
                 appendLine("unset LIBGL_ALWAYS_SOFTWARE QT_QUICK_BACKEND GDK_GL GSK_RENDERER")
@@ -419,6 +468,14 @@ class SynthProcGenerator(private val context: Context) {
                 appendLine("export LIBGL_DRI3_DISABLE=\"1\"")
             }
         }
+    }
+
+    private fun isTelevisionDevice(): Boolean {
+        val uiMode = context.resources.configuration.uiMode and Configuration.UI_MODE_TYPE_MASK
+        if (uiMode == Configuration.UI_MODE_TYPE_TELEVISION) return true
+        return runCatching {
+            context.packageManager.hasSystemFeature(PackageManager.FEATURE_LEANBACK)
+        }.getOrDefault(false)
     }
 
     private fun writeCustomMesaDrirc(drircFile: File, opts: Map<String, String>) {

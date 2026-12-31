@@ -466,52 +466,114 @@ NoDisplay=true
 EOF
 fi
 
+GUI_TIER="${ENTROPIC_GUI_TIER:-entropic}"
 mkdir -p /etc/entropic
 printf 'ENTROPIC_DE=%s\nENTROPIC_USER=%s\nENTROPIC_DISTRO_ID=%s\nENTROPIC_PKG_MGR=%s\nENTROPIC_MUSL=%s\nENTROPIC_GUI_TIER=%s\nENTROPIC_INIT_SYSTEM=%s\n' \
-    "$DE_FLAVOR" "$USERNAME" "$DISTRO_ID" "$PKG_MGR" "$IS_MUSL" "${ENTROPIC_GUI_TIER:-thin}" "$INIT_SYS" > /etc/entropic/profile.conf
+    "$DE_FLAVOR" "$USERNAME" "$DISTRO_ID" "$PKG_MGR" "$IS_MUSL" "$GUI_TIER" "$INIT_SYS" > /etc/entropic/profile.conf
 
-# Apply optional Fat GUI beautification via unified entropic-fatgui-apply.sh (full native desktop suite)
-if [ "${ENTROPIC_GUI_TIER:-thin}" = "fat" ]; then
-    log_stage "5/5" "Applying Full Native Fat GUI Desktop (${DISTRO_ID}, class=${ENTROPIC_FAT_CLASS:-A})"
-    if [ -f /tmp/entropic/entropic-fatgui-apply.sh ]; then
-        sh /tmp/entropic/entropic-fatgui-apply.sh || log_warn "entropic-fatgui-apply.sh reported warnings; continuing..."
-    elif [ -f /tmp/entropic/distro-hook.sh ]; then
-        . /tmp/entropic/distro-hook.sh || true
-        if command -v distro_post_deploy_beautify >/dev/null 2>&1; then
-            distro_post_deploy_beautify || log_warn "Distro Fat beautification reported warnings; verifying assets..."
+entropic_install_datum_extras() {
+    # Install lightweight DATUM Pantheon Wayland extras (foot terminal, qt6ct/qt5ct, fontconfig, xdg-utils)
+    # on top of the distro's Thin base DE so both Wayland (Entropic GUI) and X11 fallback work offline.
+    case "$PKG_MGR" in
+        apt)
+            for _ep in foot qt6ct fontconfig xdg-utils; do
+                apt-get -o Dpkg::Options::=--force-unsafe-io install -y --no-install-recommends "$_ep" 2>/dev/null || true
+            done
+            ;;
+        apk)
+            for _ep in foot qt6ct fontconfig xdg-utils; do
+                apk add --no-cache "$_ep" 2>/dev/null || true
+            done
+            ;;
+        xbps)
+            for _ep in foot qt6ct fontconfig xdg-utils; do
+                xbps-install -Sy "$_ep" 2>/dev/null || true
+            done
+            ;;
+        pacman)
+            for _ep in foot qt6ct fontconfig xdg-utils; do
+                pacman -Sy --noconfirm --needed "$_ep" 2>/dev/null || true
+            done
+            ;;
+        dnf)
+            for _ep in foot qt6ct fontconfig xdg-utils; do
+                dnf -y --setopt=tsflags=nodocs --setopt=install_weak_deps=False install "$_ep" 2>/dev/null || true
+            done
+            ;;
+        zypper)
+            export ZYPP_SINGLE_RPMTRANS=0
+            for _ep in foot qt6ct fontconfig xdg-utils; do
+                zypper --non-interactive install --no-recommends "$_ep" 2>/dev/null || true
+            done
+            ;;
+        portage)
+            emerge --getbinpkgonly --noreplace gui-apps/foot x11-misc/xdg-utils 2>/dev/null || true
+            ;;
+        nix)
+            NIX_REMOTE=local nix-env -iA nixpkgs.foot nixpkgs.xdg-utils 2>/dev/null || true
+            ;;
+    esac
+}
+
+case "$GUI_TIER" in
+    fat)
+        log_stage "5/5" "Applying Full Native Fat GUI Desktop (${DISTRO_ID}, class=${ENTROPIC_FAT_CLASS:-A})"
+        if [ -f /tmp/entropic/entropic-fatgui-apply.sh ]; then
+            sh /tmp/entropic/entropic-fatgui-apply.sh || log_warn "entropic-fatgui-apply.sh reported warnings; continuing..."
+        elif [ -f /tmp/entropic/distro-hook.sh ]; then
+            . /tmp/entropic/distro-hook.sh || true
+            if command -v distro_post_deploy_beautify >/dev/null 2>&1; then
+                distro_post_deploy_beautify || log_warn "Distro Fat beautification reported warnings; verifying assets..."
+            fi
         fi
-    fi
-    # Always write guaranteed native PNG Entropic Fat wallpaper (zero librsvg dependency) and GTK3/GTK4 dark config
-    mkdir -p /usr/share/backgrounds "${USER_HOME}/.config/gtk-3.0" "${USER_HOME}/.config/gtk-4.0" 2>/dev/null || true
-    if [ ! -s /usr/share/backgrounds/entropic-fat-wallpaper.png ] && command -v base64 >/dev/null 2>&1; then
-        base64 -d << 'EFATPNG' > /usr/share/backgrounds/entropic-fat-wallpaper.png 2>/dev/null || rm -f /usr/share/backgrounds/entropic-fat-wallpaper.png
+        # Always write guaranteed native PNG Entropic Fat wallpaper (zero librsvg dependency) and GTK3/GTK4 dark config
+        mkdir -p /usr/share/backgrounds "${USER_HOME}/.config/gtk-3.0" "${USER_HOME}/.config/gtk-4.0" 2>/dev/null || true
+        if [ ! -s /usr/share/backgrounds/entropic-fat-wallpaper.png ] && command -v base64 >/dev/null 2>&1; then
+            base64 -d << 'EFATPNG' > /usr/share/backgrounds/entropic-fat-wallpaper.png 2>/dev/null || rm -f /usr/share/backgrounds/entropic-fat-wallpaper.png
 iVBORw0KGgoAAAANSUhEUgAAACAAAAASCAYAAAA6yNxSAAAAAXNSR0IArs4c6QAAAARnQU1BAACxjwv8YQUAAAAJcEhZcwAADsMAAA7DAcdvqGQAAATBSURBVEhLddPnVxpZGMdx3t0yDWtQBFFBkF5VFJQiXUCMLbGkmGw2W7K7//+L3z73DqA5e/bF58wwnDPf596Z8SzlB1jK9bGY7ZEu6WDhFa+S68Kb78Ip9uCUBrAPhrDLY1iVCayTtzDr1zCbtzBb72F07mH0HmH0HyH7T4SOvQfIznvI1h1k8xqyNoGsjCDLfXh0NNOZamMh3XJlWvAq2TacXAdOQQ3Qp/g5xUdu/JTijRsKv4PRfYAx+AA5+gR58Qw5+QpxOTX5AjH+DDH8ANF/gOjcQTSvIE7GNEC6jUUVTJ1NNeGdSZ/BoSGcXBt2oQO71INFA1jHY5gnl7TyGxgqTiuWw48UptDbbxDX3yFufwe/m7r9DfzmV/CrX8AvPoOfP4F334HTEJ6FZBOuBryJuitZh6OkGnDSTdjZM9j5Niw1wOE5TDUArd5o0gC05VKtfPzsxlXs3Z/g93+BP/7teqDze7p2R/9dz4Z4AG/f0gAqGK+R0zlHSZBkDXaqDjvThJVrwSp2YB70YR6NYNAOqAH0sz2nraVtF1ff3BXf/9Bh9vQP2AeijjQEe/8HGO0Eu3wGGz6CdWkA794JvDGlCidWmbP3qrDjJHECK1WDlWnAzLdglrowygMY1TFk/a1+sfRzpWfP6Xnzm++0AxR6+AH2SFGNzu/p2t13sOuvYBefwAb3YO1rGiBKwd1jcjRnK1GXtXcMiwYxk6cwM3UY+TMYpQ69wQNIGkLQEKLtDsFHH2mIZ73N7JZWSlvuovDNN7CrLxT/CEbbzzo3YI0JPE6kDCd8qNnhgzlLiZDdQ5jRMkwaxEhUYaRPYeQakKU25GEPojKEoM9KnF27L9aABhk+gY0ppFY6ISo6omsq3LsDa12B1cdgFfoMnR0Kbu+TEinC3irC2irA2laKMHdIuAQzsg8jeggjfgSZqkJma5CFJsR+G4K+Z1EdgtcuwBuX4GdX9ILRCtUqFdpqHW1OwGojsGofrNwGKzXgUUE7VCB5WJu5qSzMmRDZysHYzsMIF2HsliBjB5B6kApE5gQiX4coNsEP2uDlLvhRD5xWxysDvUrtqOtG95tgxRpYtgKWOqQBVDCYJRlYASUNM5CCuUHoaChBspmGEcpAbmUhd/KQkQJktARBw4h4GSJ5BJGugGer4LkTcgqedzH6rYOZYx1l8X2wWAEskoFHRzfShIL+JEnAXI9rhv+VjThkIEGSkEESSkFspSG2sxDhHEQkD7FbAI+SWPEnOhbNUzALFk6DbSfBQntgwSgNoKLr0+janmasxaaic3JmnfhjmtjYgwiQYFzjmwnw0M9YKA62qWIxsEAUbCMC5t8BW9sG84XgmUVNHwV9FPPtwnijRKbCkP+xA+ELv1gLg7+2ruzQ+SzkxtibTbDVINhKAGx5g/hpAB0ls+iqEiY7kCvKNtmaEyuhVzY1/pOgxpZVZBpa8pN1sEVlDWxB8YF5ffC8hN2oMYsuU3A55FqikBYkAYhFZUPjmh98QVnXdMCrqMibF87MqstepQFUmKKGjr4KU1Cq4KIyDS4ofggvhbQ1l+Mj05vTTZm98v8sZXnO87JasjQNz6ILyktUh52XILcVCuqbTm9sLhF1/D/q/5kl/AsDPj2VWJ3p7AAAAABJRU5ErkJggg==
 EFATPNG
-    fi
-    _f_gtk="Adwaita-dark"
-    [ -d /usr/share/themes/Arc-Dark ] && _f_gtk="Arc-Dark"
-    [ -d /usr/share/themes/Kali-Dark ] && _f_gtk="Kali-Dark"
-    [ -d /usr/share/themes/Yaru-dark ] && _f_gtk="Yaru-dark"
-    _f_ico="Adwaita"
-    [ -d /usr/share/icons/Papirus-Dark ] && _f_ico="Papirus-Dark"
-    [ -d /usr/share/icons/Yaru ] && _f_ico="Yaru"
-    _f_font="DejaVu Sans 10"
-    if [ -d /usr/share/fonts/truetype/ubuntu ] || fc-list : family 2>/dev/null | grep -qi '^Ubuntu$'; then
-        _f_font="Ubuntu 11"
-    fi
-    for _gd in "${USER_HOME}/.config/gtk-3.0" "${USER_HOME}/.config/gtk-4.0"; do
-        cat << EFATGTK > "${_gd}/settings.ini"
-[Settings]
-gtk-theme-name=${_f_gtk}
-gtk-icon-theme-name=${_f_ico}
-gtk-font-name=${_f_font}
-gtk-application-prefer-dark-theme=1
-EFATGTK
-    done
-    log_info "Fat GUI verification: gtk=${_f_gtk} icons=${_f_ico} font=${_f_font} plank=$(command -v plank || echo missing)"
-else
-    log_stage "5/5" "Wiring AAudio ALSA floor, /sdcard symlinks, and font cache (Thin GUI)"
-fi
+        fi
+        _f_gtk="Adwaita-dark"
+        [ -d /usr/share/themes/Arc-Dark ] && _f_gtk="Arc-Dark"
+        [ -d /usr/share/themes/Kali-Dark ] && _f_gtk="Kali-Dark"
+        [ -d /usr/share/themes/Yaru-dark ] && _f_gtk="Yaru-dark"
+        _f_ico="Adwaita"
+        [ -d /usr/share/icons/Papirus-Dark ] && _f_ico="Papirus-Dark"
+        [ -d /usr/share/icons/Yaru ] && _f_ico="Yaru"
+        _f_font="DejaVu Sans 10"
+        if [ -d /usr/share/fonts/truetype/ubuntu ] || fc-list : family 2>/dev/null | grep -qi '^Ubuntu$'; then
+            _f_font="Ubuntu 11"
+        fi
+        _sync_bin=""
+        [ -f /tmp/entropic/entropic-theme-sync.sh ] && _sync_bin="/tmp/entropic/entropic-theme-sync.sh"
+        [ -z "$_sync_bin" ] && [ -f /opt/entropic/datum/bin/entropic-theme-sync.sh ] && _sync_bin="/opt/entropic/datum/bin/entropic-theme-sync.sh"
+        if [ -n "$_sync_bin" ]; then
+            sh "$_sync_bin" --home "$USER_HOME" --tier fat --de "$DE_FLAVOR" \
+                --gtk-theme "$_f_gtk" --icon-theme "$_f_ico" --font "$_f_font" --prefer-dark 1 || true
+        fi
+        log_info "Fat GUI verification: gtk=${_f_gtk} icons=${_f_ico} font=${_f_font} plank=$(command -v plank || echo missing)"
+        ;;
+    entropic)
+        log_stage "5/5" "Layering Entropic GUI (DATUM Pantheon + Wayland tools) over ${DE_FLAVOR} base"
+        entropic_install_datum_extras
+        _sync_bin=""
+        [ -f /tmp/entropic/entropic-theme-sync.sh ] && _sync_bin="/tmp/entropic/entropic-theme-sync.sh"
+        [ -z "$_sync_bin" ] && [ -f /opt/entropic/datum/bin/entropic-theme-sync.sh ] && _sync_bin="/opt/entropic/datum/bin/entropic-theme-sync.sh"
+        if [ -n "$_sync_bin" ]; then
+            sh "$_sync_bin" --home "$USER_HOME" --tier entropic --de "$DE_FLAVOR" || true
+        fi
+        log_info "Entropic GUI ready: base_de=${DE_FLAVOR} foot=$(command -v foot || echo fallback) overlay=$([ -L /opt/entropic/datum ] && echo linked || echo pending)"
+        ;;
+    thin|*)
+        log_stage "5/5" "Wiring AAudio ALSA floor, DATUM managed theme, /sdcard symlinks, and font cache (thin GUI)"
+        _sync_bin=""
+        [ -f /tmp/entropic/entropic-theme-sync.sh ] && _sync_bin="/tmp/entropic/entropic-theme-sync.sh"
+        [ -z "$_sync_bin" ] && [ -f /opt/entropic/datum/bin/entropic-theme-sync.sh ] && _sync_bin="/opt/entropic/datum/bin/entropic-theme-sync.sh"
+        if [ -n "$_sync_bin" ]; then
+            sh "$_sync_bin" --home "$USER_HOME" --tier thin --de "$DE_FLAVOR" || true
+        fi
+        ;;
+esac
 
 cat << 'EOF' > /etc/asound.conf
 pcm.entropic_fifo {
@@ -541,8 +603,15 @@ for pair in "DCIM:Pictures" "Movies:Videos" "Download:Downloads" "Documents:Docu
     src_dir="/sdcard/${pair%%:*}"
     dst_dir="${USER_HOME}/${pair##*:}"
     if [ -d "$src_dir" ]; then
-        rm -rf "$dst_dir"
-        ln -s "$src_dir" "$dst_dir"
+        if [ -L "$dst_dir" ]; then
+            rm -f "$dst_dir"
+            ln -s "$src_dir" "$dst_dir"
+        elif [ ! -e "$dst_dir" ]; then
+            ln -s "$src_dir" "$dst_dir"
+        elif [ -d "$dst_dir" ]; then
+            # Only replace an empty directory; never rm -rf a non-empty or bind-mounted host folder
+            rmdir "$dst_dir" 2>/dev/null && ln -s "$src_dir" "$dst_dir" || true
+        fi
     fi
 done
 
@@ -561,4 +630,4 @@ case "$PKG_MGR" in
 esac
 
 printf '\n[ENTROPIC:COMPLETE] Floor initialization finished cleanly for %s (%s/%s via %s)\n' \
-    "$DISTRO_ID" "$DE_FLAVOR" "${ENTROPIC_GUI_TIER:-thin}" "$PKG_MGR"
+    "$DISTRO_ID" "$DE_FLAVOR" "$GUI_TIER" "$PKG_MGR"

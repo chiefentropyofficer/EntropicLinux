@@ -13,7 +13,7 @@ DISTRO_ID="${ENTROPIC_DISTRO_ID:-unknown}"
 DE_FLAVOR="${ENTROPIC_DE:-xfce}"
 USERNAME="${ENTROPIC_USER:-entropic}"
 UHOME="/home/${USERNAME}"
-TIER="${ENTROPIC_GUI_TIER:-thin}"
+TIER="${ENTROPIC_GUI_TIER:-entropic}"
 FAT_CLASS="${ENTROPIC_FAT_CLASS:-A}"
 
 detect_pkg_mgr() {
@@ -337,7 +337,8 @@ apt_install_each() {
     done
 }
 
-if [ "$TIER" = "fat" ]; then
+case "$TIER" in
+fat)
     printf '\n[ENTROPIC:STAGE 1/2] Installing Full Native Fat GUI Desktop (%s, de=%s, pkg=%s, class=%s)\n' \
         "$DISTRO_ID" "$DE_FLAVOR" "$PKG_MGR" "$FAT_CLASS"
 
@@ -443,16 +444,87 @@ if [ "$TIER" = "fat" ]; then
     rm -rf "${UHOME}/.config/plank/dock1/launchers" 2>/dev/null || true
     chown -R "${USERNAME}:${USERNAME}" "${UHOME}/.config" 2>/dev/null || true
 
+    _sync_bin=""
+    [ -f /tmp/entropic/entropic-theme-sync.sh ] && _sync_bin="/tmp/entropic/entropic-theme-sync.sh"
+    [ -z "$_sync_bin" ] && [ -f /opt/entropic/datum/bin/entropic-theme-sync.sh ] && _sync_bin="/opt/entropic/datum/bin/entropic-theme-sync.sh"
+    if [ -n "$_sync_bin" ]; then
+        sh "$_sync_bin" --home "$UHOME" --tier fat --de "$DE_FLAVOR" || true
+    fi
+    chown -R "${USERNAME}:${USERNAME}" "${UHOME}/.config" 2>/dev/null || true
+
     printf '\n[ENTROPIC:STAGE 2/2] Refreshing icon & font caches (Native Fat GUI ready, /home/%s preserved)\n' "$USERNAME"
     fc-cache -f >/dev/null 2>&1 || true
-else
+    ;;
+entropic)
+    printf '\n[ENTROPIC:STAGE 1/2] Applying Entropic GUI (DATUM Pantheon over %s base, /home/%s preserved)\n' "$DE_FLAVOR" "$USERNAME"
+    rm -f "${UHOME}/.config/autostart/entropic-plank.desktop" \
+          "${UHOME}/.config/.entropic-"*-mate-* \
+          "${UHOME}/.config/.entropic-xfce-fat-"* \
+          "${UHOME}/.config/.entropic-lxqt-fat-"* \
+          "${UHOME}/.config/xfce4/xfconf/xfce-perchannel-xml/xfce4-desktop.xml" \
+          "${UHOME}/.config/xfce4/xfconf/xfce-perchannel-xml/xfce4-panel.xml" 2>/dev/null || true
+
+    # Best-effort install of lightweight Wayland/DATUM companion packages (foot, qt6ct, fontconfig, xdg-utils)
+    case "$PKG_MGR" in
+        apt)
+            [ -z "$(ls -A /var/lib/apt/lists 2>/dev/null || true)" ] && apt-get update -y 2>/dev/null || true
+            for _ep in foot qt6ct fontconfig xdg-utils; do
+                apt-get -o Dpkg::Options::=--force-unsafe-io install -y --no-install-recommends "$_ep" 2>/dev/null || true
+            done
+            apt-get clean 2>/dev/null || true
+            ;;
+        apk)
+            for _ep in foot qt6ct fontconfig xdg-utils; do
+                apk add --no-cache "$_ep" 2>/dev/null || true
+            done
+            ;;
+        xbps)
+            for _ep in foot qt6ct fontconfig xdg-utils; do
+                xbps-install -Sy "$_ep" 2>/dev/null || true
+            done
+            ;;
+        pacman)
+            for _ep in foot qt6ct fontconfig xdg-utils; do
+                pacman -Sy --noconfirm --needed "$_ep" 2>/dev/null || true
+            done
+            ;;
+        dnf)
+            for _ep in foot qt6ct fontconfig xdg-utils; do
+                dnf -y --setopt=tsflags=nodocs --setopt=install_weak_deps=False install "$_ep" 2>/dev/null || true
+            done
+            dnf clean all 2>/dev/null || true
+            ;;
+        zypper)
+            export ZYPP_SINGLE_RPMTRANS=0
+            for _ep in foot qt6ct fontconfig xdg-utils; do
+                zypper --non-interactive install --no-recommends "$_ep" 2>/dev/null || true
+            done
+            zypper clean --all 2>/dev/null || true
+            ;;
+        portage)
+            emerge --getbinpkgonly --noreplace gui-apps/foot x11-misc/xdg-utils 2>/dev/null || true
+            ;;
+        nix)
+            NIX_REMOTE=local nix-env -iA nixpkgs.foot nixpkgs.xdg-utils 2>/dev/null || true
+            ;;
+    esac
+
+    _sync_bin=""
+    [ -f /tmp/entropic/entropic-theme-sync.sh ] && _sync_bin="/tmp/entropic/entropic-theme-sync.sh"
+    [ -z "$_sync_bin" ] && [ -f /opt/entropic/datum/bin/entropic-theme-sync.sh ] && _sync_bin="/opt/entropic/datum/bin/entropic-theme-sync.sh"
+    if [ -n "$_sync_bin" ]; then
+        sh "$_sync_bin" --home "$UHOME" --tier entropic --de "$DE_FLAVOR" || true
+    fi
+    chown -R "${USERNAME}:${USERNAME}" "${UHOME}/.config" 2>/dev/null || true
+    fc-cache -f >/dev/null 2>&1 || true
+    printf '\n[ENTROPIC:STAGE 2/2] Entropic GUI (DATUM Pantheon) active (/home/%s and user CSS preserved)\n' "$USERNAME"
+    ;;
+thin|*)
     printf '\n[ENTROPIC:STAGE 1/2] Reverting to Lightweight Thin GUI (%s, /home/%s preserved)\n' "$DISTRO_ID" "$USERNAME"
     rm -f "${UHOME}/.config/autostart/entropic-plank.desktop" \
           "${UHOME}/.config/.entropic-"*-mate-* \
           "${UHOME}/.config/.entropic-xfce-fat-"* \
           "${UHOME}/.config/.entropic-lxqt-fat-"* \
-          "${UHOME}/.config/gtk-3.0/gtk.css" \
-          "${UHOME}/.config/xfce4/xfconf/xfce-perchannel-xml/xsettings.xml" \
           "${UHOME}/.config/xfce4/xfconf/xfce-perchannel-xml/xfce4-desktop.xml" \
           "${UHOME}/.config/xfce4/xfconf/xfce-perchannel-xml/xfce4-panel.xml" 2>/dev/null || true
 
@@ -472,15 +544,13 @@ EOFXFWM
         rm -f "${UHOME}/.config/lxqt/lxqt.conf" "${UHOME}/.config/openbox/rc.xml" 2>/dev/null || true
     fi
 
-    mkdir -p "${UHOME}/.config/gtk-3.0" "${UHOME}/.config/gtk-4.0" 2>/dev/null || true
-    for _gd in "${UHOME}/.config/gtk-3.0" "${UHOME}/.config/gtk-4.0"; do
-        cat << 'EOFTHIN' > "${_gd}/settings.ini"
-[Settings]
-gtk-theme-name=Adwaita
-gtk-icon-theme-name=Adwaita
-gtk-application-prefer-dark-theme=0
-EOFTHIN
-    done
+    _sync_bin=""
+    [ -f /tmp/entropic/entropic-theme-sync.sh ] && _sync_bin="/tmp/entropic/entropic-theme-sync.sh"
+    [ -z "$_sync_bin" ] && [ -f /opt/entropic/datum/bin/entropic-theme-sync.sh ] && _sync_bin="/opt/entropic/datum/bin/entropic-theme-sync.sh"
+    if [ -n "$_sync_bin" ]; then
+        sh "$_sync_bin" --home "$UHOME" --tier thin --de "$DE_FLAVOR" || true
+    fi
     chown -R "${USERNAME}:${USERNAME}" "${UHOME}/.config" 2>/dev/null || true
-    printf '\n[ENTROPIC:STAGE 2/2] Lightweight Thin GUI floor active\n'
-fi
+    printf '\n[ENTROPIC:STAGE 2/2] Lightweight Thin GUI floor active (/home/%s and user CSS preserved)\n' "$USERNAME"
+    ;;
+esac

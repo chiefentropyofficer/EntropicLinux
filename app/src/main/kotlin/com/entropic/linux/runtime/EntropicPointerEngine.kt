@@ -22,6 +22,7 @@ class EntropicPointerEngine(
         fun onCursorMove(fx: Int, fy: Int)
         fun onMouseButton(button: Int, down: Boolean)
         fun onFourFingerBonk()
+        fun onThreeFingerSwipeUp() = Unit
         fun onOneHandActionMenu(viewX: Float, viewY: Float)
     }
 
@@ -31,6 +32,7 @@ class EntropicPointerEngine(
     private val density = context.resources.displayMetrics.density
     private val touchSlop = ViewConfiguration.get(context).scaledTouchSlop.toFloat().coerceAtLeast(10f * density)
     private val scrollStepPx = 22f * density
+    private val threeFingerSwipePx = 42f * density
     private val oneHandOffsetPx = 44f * density
     private val handler = Handler(Looper.getMainLooper())
 
@@ -53,6 +55,9 @@ class EntropicPointerEngine(
 
     private var twoFingerLastX = 0f
     private var twoFingerLastY = 0f
+    private var threeFingerStartX = 0f
+    private var threeFingerStartY = 0f
+    private var threeFingerTracked = false
     private var scrollAccumX = 0f
     private var scrollAccumY = 0f
 
@@ -201,10 +206,37 @@ class EntropicPointerEngine(
             twoFingerLastY = (ev.getY(0) + ev.getY(1)) * 0.5f
             scrollAccumX = 0f
             scrollAccumY = 0f
+        } else if (ev.pointerCount == 3) {
+            threeFingerStartX = (ev.getX(0) + ev.getX(1) + ev.getX(2)) / 3f
+            threeFingerStartY = (ev.getY(0) + ev.getY(1) + ev.getY(2)) / 3f
+            threeFingerTracked = true
         }
     }
 
     private fun onMove(ev: MotionEvent) {
+        if (ev.pointerCount == 3) {
+            val cx = (ev.getX(0) + ev.getX(1) + ev.getX(2)) / 3f
+            val cy = (ev.getY(0) + ev.getY(1) + ev.getY(2)) / 3f
+            if (!threeFingerTracked) {
+                threeFingerStartX = cx
+                threeFingerStartY = cy
+                threeFingerTracked = true
+                return
+            }
+            val dx = cx - threeFingerStartX
+            val dy = cy - threeFingerStartY
+            if (hypot(dx, dy) > touchSlop) {
+                moved = true
+                cancelLongPress()
+            }
+            if (dy <= -threeFingerSwipePx && abs(dy) > abs(dx) * 1.35f) {
+                swallowGesture = true
+                threeFingerTracked = false
+                callbacks.onThreeFingerSwipeUp()
+            }
+            return
+        }
+
         if (ev.pointerCount == 2) {
             val cx = (ev.getX(0) + ev.getX(1)) * 0.5f
             val cy = (ev.getY(0) + ev.getY(1)) * 0.5f
@@ -314,7 +346,7 @@ class EntropicPointerEngine(
 
         if (!scrolling && duration < 330L) {
             when {
-                maxPointers == 3 -> pulseButton(2)
+                maxPointers == 3 && !moved -> pulseButton(2)
                 maxPointers == 2 -> pulseButton(3)
                 maxPointers == 1 && !moved && settings.tapToClick -> {
                     if (settings.touchMode == TouchControlMode.DIRECT_TOUCH || settings.touchMode == TouchControlMode.DIRECT_CURSOR) {
@@ -349,6 +381,7 @@ class EntropicPointerEngine(
         scrolling = false
         swallowGesture = false
         doubleTapDragArmed = false
+        threeFingerTracked = false
         scrollAccumX = 0f
         scrollAccumY = 0f
     }

@@ -15,7 +15,8 @@ data class MesaReleaseInfo(
     val tag: String,
     val assetName: String,
     val downloadUrl: String,
-    val channel: String
+    val channel: String,
+    val sha256: String? = null
 )
 
 class RegistryResolver(
@@ -31,8 +32,11 @@ class RegistryResolver(
 
     suspend fun refreshRemoteRegistry(onLog: (String) -> Unit = {}): Result<String> = withContext(Dispatchers.IO) {
         val global = prefs.getGlobalSettings()
-        val url = global.customRegistryUrl.takeIf { it.isNotBlank() } ?: DEFAULT_REGISTRY_URL
-        onLog("[RESOLVER] Checking remote registry override: $url")
+        val url = global.customRegistryUrl.trim().takeIf { it.isNotBlank() } ?: DEFAULT_REGISTRY_URL
+        if (!url.startsWith("https://", ignoreCase = true)) {
+            return@withContext Result.failure(IllegalArgumentException("Registry URL must use https://"))
+        }
+        onLog("[RESOLVER] Checking remote registry: $url")
 
         runCatching {
             val reqBuilder = Request.Builder()
@@ -54,7 +58,7 @@ class RegistryResolver(
                         require(parsed.distros.isNotEmpty()) { "Remote registry contains 0 distros" }
 
                         val target = File(EntropicContracts.configDir(context), EntropicContracts.FILE_REMOTE_REGISTRY)
-                        target.writeText(body)
+                        EntropicContracts.writeTextAtomic(target, body)
 
                         val newEtag = resp.header("ETag").orEmpty()
                         prefs.updateGlobalSettings { it.copy(remoteRegistryEtag = newEtag) }
@@ -84,6 +88,7 @@ class RegistryResolver(
                 distro = distro,
                 localPath = config.localMesaPath,
                 directUrl = distro.directMesaUrl,
+                directSha256 = distro.directMesaSha256,
                 targetTag = config.mesaPinnedTag.ifBlank { registry.mesaPinnedTag },
                 channel = CHANNEL_KGSL,
                 releases = allReleases,
@@ -92,13 +97,14 @@ class RegistryResolver(
 
             val turnipHit = if (config.localMesaPath.isBlank() && distro.directMesaUrl.isNullOrBlank()) {
                 matchReleaseForAbi(allReleases, CHANNEL_TURNIP, distro.mesaAbiKey, "latest")
-                    ?.also { onLog("[RESOLVER] Optional Turnip overlay matched: ${it.tag} (${it.assetName})") }
+                    ?.also { onLog("[RESOLVER] Optional Turnip overlay matched: ${it.tag} (${it.assetName}, sha256=${it.sha256?.take(12) ?: "missing"})") }
             } else null
 
             val panvkHit = resolveVaultArtifact(
                 distro = distro,
                 localPath = config.localPanvkPath,
                 directUrl = distro.directPanvkUrl,
+                directSha256 = distro.directPanvkSha256,
                 targetTag = "latest",
                 channel = CHANNEL_PANVK,
                 releases = allReleases,
@@ -115,13 +121,16 @@ class RegistryResolver(
                 mesaTag = kgslHit?.tag,
                 mesaAssetName = kgslHit?.assetName,
                 mesaIsLocalFile = kgslHit?.isLocal ?: false,
+                mesaSha256 = kgslHit?.sha256,
                 turnipUrl = turnipHit?.downloadUrl,
                 turnipTag = turnipHit?.tag,
                 turnipAssetName = turnipHit?.assetName,
+                turnipSha256 = turnipHit?.sha256,
                 panvkUrl = panvkHit?.urlOrPath,
                 panvkTag = panvkHit?.tag,
                 panvkAssetName = panvkHit?.assetName,
-                panvkIsLocalFile = panvkHit?.isLocal ?: false
+                panvkIsLocalFile = panvkHit?.isLocal ?: false,
+                panvkSha256 = panvkHit?.sha256
             )
         }
     }
@@ -137,7 +146,7 @@ class RegistryResolver(
             val pin = if (channel == CHANNEL_KGSL) config.mesaPinnedTag.ifBlank { "latest" } else "latest"
             val hit = matchReleaseForAbi(releases, channel, distro.mesaAbiKey, pin)
             if (hit != null) {
-                onLog("[RESOLVER] Matched $channel vault: ${hit.tag} (${hit.assetName})")
+                onLog("[RESOLVER] Matched $channel vault: ${hit.tag} (${hit.assetName}, sha256=${hit.sha256?.take(12) ?: "missing"})")
             } else {
                 val seenTags = releases.map { it.tag }.distinct().take(6).joinToString(", ")
                 onLog("[RESOLVER:WARN] No $channel arm64 asset matched '${distro.mesaAbiKey}'. Seen tags: $seenTags")
@@ -175,7 +184,8 @@ class RegistryResolver(
         val urlOrPath: String,
         val tag: String,
         val assetName: String,
-        val isLocal: Boolean
+        val isLocal: Boolean,
+        val sha256: String?
     )
 
     private fun resolveRootfs(
@@ -208,17 +218,25 @@ class RegistryResolver(
                             ?: error("No aarch64 ROOTFS tarball found in Chimera index")
                         val fileName = m.groupValues[1]
                         val sha = fetchSha256FromSums("${chimeraBase}sha256sums.txt", fileName)
+                            ?: error("Missing published SHA-256 for $fileName in Chimera sha256sums.txt")
                         RootfsHit("$chimeraBase$fileName", sha, false, "chimera-live:$fileName")
                     }
                 }.getOrNull()
                 if (resolved != null) {
-                    onLog("[RESOLVER] Locked Chimera ARM64 rootfs -> ${resolved.urlOrPath}")
+                    onLog("[RESOLVER] Locked Chimera ARM64 rootfs -> ${resolved.urlOrPath} (sha256=${resolved.sha256?.take(12)})")
                     return resolved
                 }
-                onLog("[RESOLVER:WARN] Chimera index unreachable; falling back to LXC product '${distro.lxcProductKey}'.")
+                onLog("[RESOLVER:WARN] Chimera verified index unreachable; falling back to LXC product '${distro.lxcProductKey}'.")
             } else {
-                onLog("[RESOLVER] Tier 2 direct registry URL active for ${distro.id}")
-                return RootfsHit(distro.directRootfsUrl, distro.directRootfsSha256, false, "registry-direct")
+                require(distro.directRootfsUrl.startsWith("https://", ignoreCase = true)) {
+                    "Direct rootfs URL must use https://"
+                }
+                val fileName = distro.directRootfsUrl.substringAfterLast('/')
+                val sha = normalizeSha256(distro.directRootfsSha256)
+                    ?: fetchSha256FromSums("${distro.directRootfsUrl}.sha256", fileName)
+                    ?: fetchStandaloneSha256("${distro.directRootfsUrl}.sha256")
+                onLog("[RESOLVER] Tier 2 direct registry URL active for ${distro.id} (sha256=${sha?.take(12) ?: "missing"})")
+                return RootfsHit(distro.directRootfsUrl, sha, false, "registry-direct")
             }
         }
 
@@ -284,10 +302,18 @@ class RegistryResolver(
                 if (directItem != null) {
                     val relPath = directItem.optString("path").trimStart('/')
                     if (relPath.isNotBlank()) {
-                        val sha256 = directItem.optString("sha256").takeIf { it.length == 64 }
-                        val fullUrl = "${registry.lxcBaseUrl}/$relPath"
-                        onLog("[RESOLVER] Locked LXC build $verKey -> $fullUrl")
-                        return RootfsHit(fullUrl, sha256, false, "lxc-live:$verKey")
+                        val fileName = relPath.substringAfterLast('/')
+                        val dirPath = relPath.substringBeforeLast('/', "")
+                        val sha256 = normalizeSha256(directItem.optString("sha256"))
+                            ?: if (dirPath.isNotBlank()) {
+                                fetchSha256FromSums("${registry.lxcBaseUrl}/$dirPath/SHA256SUMS", fileName)
+                            } else null
+                        if (sha256 != null) {
+                            val fullUrl = "${registry.lxcBaseUrl}/$relPath"
+                            onLog("[RESOLVER] Locked LXC build $verKey -> $fullUrl (sha256=${sha256.take(12)})")
+                            return RootfsHit(fullUrl, sha256, false, "lxc-live:$verKey")
+                        }
+                        onLog("[RESOLVER:WARN] Skipping LXC build $verKey: no published SHA-256 for $fileName.")
                     }
                 }
 
@@ -298,12 +324,12 @@ class RegistryResolver(
                 val candidateUrl = "${registry.lxcBaseUrl}/$dirPath/rootfs.tar.xz"
                 val sha256 = fetchSha256FromSums("${registry.lxcBaseUrl}/$dirPath/SHA256SUMS", "rootfs.tar.xz")
 
-                if (sha256 != null || headExists(candidateUrl)) {
-                    onLog("[RESOLVER] Locked LXC build $verKey -> $candidateUrl (sha256=${sha256?.take(12) ?: "unlisted"})")
+                if (sha256 != null) {
+                    onLog("[RESOLVER] Locked LXC build $verKey -> $candidateUrl (sha256=${sha256.take(12)})")
                     return RootfsHit(candidateUrl, sha256, false, "lxc-live:$verKey")
                 }
             }
-            error("No reachable rootfs.tar.xz archive found across ${sortedVersionKeys.size} LXC versions for ${distro.lxcProductKey}")
+            error("No SHA-256-verified rootfs archive found across ${sortedVersionKeys.size} LXC versions for ${distro.lxcProductKey}")
         }
     }
 
@@ -311,6 +337,7 @@ class RegistryResolver(
         distro: DistroDefinition,
         localPath: String,
         directUrl: String?,
+        directSha256: String?,
         targetTag: String,
         channel: String,
         releases: List<MesaReleaseInfo>,
@@ -320,18 +347,25 @@ class RegistryResolver(
             val localFile = File(localPath)
             if (localFile.isFile && localFile.canRead()) {
                 onLog("[RESOLVER] Tier 3 local $channel archive active: ${localFile.name}")
-                return DriverHit(localFile.absolutePath, "local", localFile.name, true)
+                return DriverHit(localFile.absolutePath, "local", localFile.name, true, null)
             }
         }
         if (!directUrl.isNullOrBlank()) {
+            if (!directUrl.startsWith("https://", ignoreCase = true)) {
+                onLog("[RESOLVER:WARN] Rejected non-HTTPS direct $channel URL.")
+                return null
+            }
             val name = directUrl.substringAfterLast('/')
-            onLog("[RESOLVER] Tier 2 direct $channel archive active: $name")
-            return DriverHit(directUrl, "registry-direct", name, false)
+            val sha = normalizeSha256(directSha256)
+                ?: fetchSha256FromSums("${directUrl}.sha256", name)
+                ?: fetchStandaloneSha256("${directUrl}.sha256")
+            onLog("[RESOLVER] Tier 2 direct $channel archive active: $name (sha256=${sha?.take(12) ?: "missing"})")
+            return DriverHit(directUrl, "registry-direct", name, false, sha)
         }
         val chosen = matchReleaseForAbi(releases, channel, distro.mesaAbiKey, targetTag)
         return if (chosen != null) {
-            onLog("[RESOLVER] Matched $channel vault ${chosen.tag} (${chosen.assetName})")
-            DriverHit(chosen.downloadUrl, chosen.tag, chosen.assetName, false)
+            onLog("[RESOLVER] Matched $channel vault ${chosen.tag} (${chosen.assetName}, sha256=${chosen.sha256?.take(12) ?: "missing"})")
+            DriverHit(chosen.downloadUrl, chosen.tag, chosen.assetName, false, chosen.sha256)
         } else {
             onLog("[RESOLVER:WARN] No $channel arm64 archive matched ABI '${distro.mesaAbiKey}'.")
             null
@@ -389,6 +423,17 @@ class RegistryResolver(
                 val tag = rel.optString("tag_name").ifBlank { continue }
                 val channel = classifyChannel(tag)
                 val assets = rel.optJSONArray("assets") ?: continue
+                val sumsUrls = mutableListOf<String>()
+                for (j in 0 until assets.length()) {
+                    val asset = assets.optJSONObject(j) ?: continue
+                    val n = asset.optString("name").lowercase()
+                    val u = asset.optString("browser_download_url")
+                    if (u.startsWith("https://", ignoreCase = true) &&
+                        (n.contains("sha256") || n.endsWith(".sha256"))
+                    ) {
+                        sumsUrls += u
+                    }
+                }
                 for (j in 0 until assets.length()) {
                     val asset = assets.optJSONObject(j) ?: continue
                     val name = asset.optString("name")
@@ -396,12 +441,19 @@ class RegistryResolver(
                     val lower = name.lowercase()
                     val isTar = lower.endsWith(".tar.gz") || lower.endsWith(".tar.xz")
                     val isNonArm = lower.contains("amd64") || lower.contains("x86_64") || lower.contains("i386")
-                    if (isTar && !isNonArm && dlUrl.isNotBlank()) {
+                    if (isTar && !isNonArm && dlUrl.startsWith("https://", ignoreCase = true)) {
+                        var sha = parseGitHubDigest(asset.optString("digest"))
+                        if (sha == null && sumsUrls.isNotEmpty()) {
+                            val perFileSums = sumsUrls.firstOrNull { it.endsWith("/$name.sha256", ignoreCase = true) }
+                            val sumsUrl = perFileSums ?: sumsUrls.first()
+                            sha = fetchSha256FromSums(sumsUrl, name) ?: fetchStandaloneSha256(sumsUrl)
+                        }
                         matches += MesaReleaseInfo(
                             tag = tag,
                             assetName = name,
                             downloadUrl = dlUrl,
-                            channel = channel
+                            channel = channel,
+                            sha256 = sha
                         )
                     }
                 }
@@ -409,6 +461,32 @@ class RegistryResolver(
             return matches
         }
     }
+
+    private fun parseGitHubDigest(raw: String?): String? {
+        if (raw.isNullOrBlank()) return null
+        val trimmed = raw.trim()
+        val hex = if (trimmed.startsWith("sha256:", ignoreCase = true)) {
+            trimmed.substringAfter(':')
+        } else {
+            trimmed
+        }
+        return normalizeSha256(hex)
+    }
+
+    private fun normalizeSha256(raw: String?): String? {
+        val hex = raw?.trim()?.lowercase() ?: return null
+        if (hex.length != 64) return null
+        return if (hex.all { it in '0'..'9' || it in 'a'..'f' }) hex else null
+    }
+
+    private fun fetchStandaloneSha256(url: String): String? = runCatching {
+        val req = Request.Builder().url(url).header("User-Agent", USER_AGENT).build()
+        http.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) return@use null
+            val firstToken = resp.body?.string()?.trim()?.split(Regex("\\s+"))?.firstOrNull()
+            normalizeSha256(firstToken)
+        }
+    }.getOrNull()
 
     private fun findSiblingArtifactPath(items: JSONObject): String? {
         val preferredKeys = listOf("incus.tar.xz", "squashfs", "rootfs.squashfs", "lxd.tar.xz")
@@ -451,15 +529,6 @@ class RegistryResolver(
         }
     }.getOrNull()
 
-    private fun headExists(url: String): Boolean = runCatching {
-        val req = Request.Builder()
-            .url(url)
-            .head()
-            .header("User-Agent", USER_AGENT)
-            .build()
-        http.newCall(req).execute().use { resp -> resp.isSuccessful }
-    }.getOrDefault(false)
-
     companion object {
         const val CHANNEL_KGSL = "kgsl"
         const val CHANNEL_TURNIP = "turnip"
@@ -467,7 +536,7 @@ class RegistryResolver(
 
         private const val USER_AGENT = "EntropicLinux/1.1 (Android; arm64-v8a)"
         private const val DEFAULT_REGISTRY_URL =
-            "https://raw.githubusercontent.com/entropic-linux/registry/main/entropic-registry.json"
+            "https://raw.githubusercontent.com/chiefentropyofficer/EntropicLinux/main/app/src/main/assets/registry-fallback.json"
         private const val MESA_RELEASES_API =
             "https://api.github.com/repos/lfdevs/mesa-for-android-container/releases"
     }

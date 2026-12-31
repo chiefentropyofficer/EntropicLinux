@@ -1,21 +1,26 @@
 #define _GNU_SOURCE
 /*
- * EntropicLinux Native Wayland Compositor, Stacking Desktop Shell & HWC Presenter (entropic-wl-presentd)
- * ------------------------------------------------------------------------------------------------------
- * Zero-dependency pure C11 Wayland compositor compiled on-device (glibc & musl):
- *   gcc -O2 -Wall -Wextra -o /usr/local/bin/entropic-wl-presentd entropic-wl-presentd.c -lm -lpthread
- *
- * Dissolves the frozen prebuilt libentropic_wl.so by speaking native Wayland (wayland-0) to Linux apps
- * and presenting directly to Android's proven libentropic_hwc.so over /tmp/entropic/entropic-display.sock:
- *   - Dual-plane ASurfaceControl: triple-buffered AHardwareBuffer desktop + 60/120/144Hz DPU cursor_sc
- *   - Zero-CPU-copy PKT_DMABUF_COMMIT fast-path to Host Vulkan when a fullscreen DMA-BUF surface is active
- *   - 8-tile NEON partial delta damage (PKT_FRAME_COMMIT) + IN_FRAME_ACK VSync pacing (0% idle CPU)
- *   - Proper wl_pointer::set_cursor (opcode 0) -> BGRA-to-RGBA swizzle -> hardware DPU cursor_sc
- *   - Guaranteed crisp 24x24 fallback hardware pointer (never disappears)
- *   - Complete stacking WM: xdg_wm_base v3, xdg_positioner, xdg_popup, zxdg_decoration_manager_v1 (SSD),
- *     wl_subcompositor/wl_subsurface (Qt6/Kdenlive OpenGL monitors), zwlr_layer_shell_v1, wl_data_device_manager
- *   - Built-in 32px Top Panel (dynamic .desktop Applications Launcher, Window Taskbar, Transport Badge, Clock)
- *     + clean desktop wallpaper + right-click desktop menu (NEVER auto-launches a fullscreen Terminal!)
+ * EntropicLinux Native Wayland Compositor, Pantheon-under-DATUM Shell & HWC Presenter (entropic-wl-presentd)
+ * ----------------------------------------------------------------------------------------------------------
+ * Pure C11 static aarch64-linux-musl Wayland compositor (zero external -dev dependencies):
+ *   - Speaks native Wayland (wayland-0) to Linux clients and presents directly to libentropic_hwc.so
+ *   - Part B3 Pantheon-under-DATUM shell:
+ *       * Band 1 Wingpanel top spine (40dp phone / 54dp TV, NEVER covered): Applications left,
+ *         dead-center tabular date & time, 5 monochrome indicators right (Network, Sound, Battery,
+ *         Notifications, Session). Zero window tabs.
+ *       * Band 2 flat ground field (zero desktop icons, zero gradients, zero shadows).
+ *         Pantheon SSD window frames (close left, centred title, maximise right, 1dp rule_active).
+ *         Interactive edge snapping to halves & thirds + Super+Left/Right/Up.
+ *       * Plank centred bottom dock (content-sized, 0dp bottom weld, 2dp top corners, intellihide,
+ *         running ink_secondary pip, focused 2dp signal tick, drag-to-reorder & right-click pin).
+ *       * Welded L1 Applications sheet (1/3 width 320-420dp; 100% < 600dp), focused Search,
+ *         Grid / Categories tabs, muted X11-only entries ("Needs Thin or Fat").
+ *       * Single-sheet focus with scrim strictly below Wingpanel, 120ms 10dp slide, Esc dismiss.
+ *       * Multitasking view (Super+Down / 3-finger swipe up) with live window previews and
+ *         dynamic workspaces (always one empty workspace trailing the last used one).
+ *       * True 0.0% idle CPU via exact minute-aligned poll() timeout.
+ *   - Part C §7 strict token law: zero raw hex color literals or pack_bgrx() calls; all colors and
+ *     8-bit anti-aliased TrueType glyph atlases come exclusively from datum_tokens.h & datum_fonts.h.
  */
 
 #include <ctype.h>
@@ -36,6 +41,7 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <sys/time.h>
 #include <sys/un.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -44,6 +50,9 @@
 #if defined(__aarch64__)
 #include <arm_neon.h>
 #endif
+
+#include "datum_tokens.h"
+#include "datum_fonts.h"
 
 #ifndef MFD_CLOEXEC
 #define MFD_CLOEXEC 0x0001u
@@ -182,14 +191,51 @@ typedef struct {
 #define GLOB_XDG_DECO       9u
 #define GLOB_DMABUF         10u
 
-/* Desktop shell UI metrics */
-#define PANEL_H             32
-#define TITLEBAR_H          28
-#define BORDER_W            1
-#define MENU_W              248
-#define MENU_ITEM_H         28
-#define CTX_MENU_W          196
-#define MAX_LAUNCHER_APPS   32
+/* Part B3 DATUM Pantheon shell capacities & enums */
+#define MAX_LAUNCHER_APPS   64
+#define MAX_DOCK_PINNED     12
+#define MAX_WORKSPACES      8
+#define MAX_NOTIFS          16
+#define MAX_CTX_ITEMS       8
+#define MAX_DEMO_WINS       4
+
+typedef enum {
+    SHEET_NONE = 0,
+    SHEET_APPS,
+    SHEET_NETWORK,
+    SHEET_SOUND,
+    SHEET_BATTERY,
+    SHEET_NOTIFICATIONS,
+    SHEET_SESSION,
+    SHEET_MULTITASKING
+} DatumSheet;
+
+typedef enum {
+    SNAP_NONE = 0,
+    SNAP_MAX,
+    SNAP_LEFT_HALF,
+    SNAP_RIGHT_HALF,
+    SNAP_LEFT_THIRD,
+    SNAP_CENTER_THIRD,
+    SNAP_RIGHT_THIRD,
+    SNAP_LEFT_TWO_THIRDS,
+    SNAP_RIGHT_TWO_THIRDS
+} SnapMode;
+
+typedef enum {
+    ICON_GENERIC = 0,
+    ICON_TERMINAL,
+    ICON_FILES,
+    ICON_MONITOR,
+    ICON_MEDIA,
+    ICON_WEB,
+    ICON_DEV,
+    ICON_X11
+} AppIconKind;
+
+typedef struct {
+    int32_t x, y, w, h;
+} RectI;
 
 /* Minimal full US-QWERTY XKB keymap including F1-F12, arrows, navigation, Super */
 static const char k_xkb_keymap[] =
@@ -250,34 +296,6 @@ static const char k_xkb_keymap[] =
 "  modifier_map Mod4 { <LWIN>, <RWIN> };\n"
 "};\n"
 "};\n";
-
-/* Compact crisp 5x7 ASCII bitmap font (32..126) rendered at 1x or 2x for panel/titlebars/menus */
-static const uint8_t k_font5x7[95][5] = {
-    {0x00,0x00,0x00,0x00,0x00},{0x00,0x00,0x5F,0x00,0x00},{0x00,0x07,0x00,0x07,0x00},{0x14,0x7F,0x14,0x7F,0x14},
-    {0x24,0x2A,0x7F,0x2A,0x12},{0x23,0x13,0x08,0x64,0x62},{0x36,0x49,0x55,0x22,0x50},{0x00,0x05,0x03,0x00,0x00},
-    {0x00,0x1C,0x22,0x41,0x00},{0x00,0x41,0x22,0x1C,0x00},{0x14,0x08,0x3E,0x08,0x14},{0x08,0x08,0x3E,0x08,0x08},
-    {0x00,0x50,0x30,0x00,0x00},{0x08,0x08,0x08,0x08,0x08},{0x00,0x60,0x60,0x00,0x00},{0x20,0x10,0x08,0x04,0x02},
-    {0x3E,0x51,0x49,0x45,0x3E},{0x00,0x42,0x7F,0x40,0x00},{0x42,0x61,0x51,0x49,0x46},{0x21,0x41,0x45,0x4B,0x31},
-    {0x18,0x14,0x12,0x7F,0x10},{0x27,0x45,0x45,0x45,0x39},{0x3C,0x4A,0x49,0x49,0x30},{0x01,0x71,0x09,0x05,0x03},
-    {0x36,0x49,0x49,0x49,0x36},{0x06,0x49,0x49,0x29,0x1E},{0x00,0x36,0x36,0x00,0x00},{0x00,0x56,0x36,0x00,0x00},
-    {0x08,0x14,0x22,0x41,0x00},{0x14,0x14,0x14,0x14,0x14},{0x00,0x41,0x22,0x14,0x08},{0x02,0x01,0x51,0x09,0x06},
-    {0x32,0x49,0x79,0x41,0x3E},{0x7E,0x11,0x11,0x11,0x7E},{0x7F,0x49,0x49,0x49,0x36},{0x3E,0x41,0x41,0x41,0x22},
-    {0x7F,0x41,0x41,0x22,0x1C},{0x7F,0x49,0x49,0x49,0x41},{0x7F,0x09,0x09,0x09,0x01},{0x3E,0x41,0x49,0x49,0x7A},
-    {0x7F,0x08,0x08,0x08,0x7F},{0x00,0x41,0x7F,0x41,0x00},{0x20,0x40,0x41,0x3F,0x01},{0x7F,0x08,0x14,0x22,0x41},
-    {0x7F,0x40,0x40,0x40,0x40},{0x7F,0x02,0x0C,0x02,0x7F},{0x7F,0x04,0x08,0x10,0x7F},{0x3E,0x41,0x41,0x41,0x3E},
-    {0x7F,0x09,0x09,0x09,0x06},{0x3E,0x41,0x51,0x21,0x5E},{0x7F,0x09,0x19,0x29,0x46},{0x46,0x49,0x49,0x49,0x31},
-    {0x01,0x01,0x7F,0x01,0x01},{0x3F,0x40,0x40,0x40,0x3F},{0x1F,0x20,0x40,0x20,0x1F},{0x3F,0x40,0x38,0x40,0x3F},
-    {0x63,0x14,0x08,0x14,0x63},{0x07,0x08,0x70,0x08,0x07},{0x61,0x51,0x49,0x45,0x43},{0x00,0x7F,0x41,0x41,0x00},
-    {0x02,0x04,0x08,0x10,0x20},{0x00,0x41,0x41,0x7F,0x00},{0x04,0x02,0x01,0x02,0x04},{0x40,0x40,0x40,0x40,0x40},
-    {0x00,0x01,0x02,0x04,0x00},{0x20,0x54,0x54,0x54,0x78},{0x7F,0x48,0x44,0x44,0x38},{0x38,0x44,0x44,0x44,0x20},
-    {0x38,0x44,0x44,0x48,0x7F},{0x38,0x54,0x54,0x54,0x18},{0x08,0x7E,0x09,0x01,0x02},{0x0C,0x52,0x52,0x52,0x3E},
-    {0x7F,0x08,0x04,0x04,0x78},{0x00,0x44,0x7D,0x40,0x00},{0x20,0x40,0x44,0x3D,0x00},{0x7F,0x10,0x28,0x44,0x00},
-    {0x00,0x41,0x7F,0x40,0x00},{0x7C,0x04,0x18,0x04,0x78},{0x7C,0x08,0x04,0x04,0x78},{0x38,0x44,0x44,0x44,0x38},
-    {0x7C,0x14,0x14,0x14,0x08},{0x08,0x14,0x14,0x18,0x7C},{0x7C,0x08,0x04,0x04,0x08},{0x48,0x54,0x54,0x54,0x20},
-    {0x04,0x3F,0x44,0x40,0x20},{0x3C,0x40,0x40,0x20,0x7C},{0x1C,0x20,0x40,0x20,0x1C},{0x3C,0x40,0x30,0x40,0x3C},
-    {0x44,0x28,0x10,0x28,0x44},{0x0C,0x50,0x50,0x50,0x3C},{0x44,0x64,0x54,0x4C,0x44},{0x00,0x08,0x36,0x41,0x00},
-    {0x00,0x00,0x7F,0x00,0x00},{0x00,0x41,0x36,0x08,0x00},{0x08,0x04,0x08,0x10,0x08}
-};
 
 /* ==================== WAYLAND OBJECT & STATE STRUCTURES ==================== */
 typedef enum {
@@ -390,6 +408,9 @@ typedef struct {
     bool     is_fullscreen;
     bool     is_minimized;
 
+    int      workspace;
+    SnapMode snap_mode;
+
     int32_t  x, y, w, h;
     int32_t  saved_x, saved_y, saved_w, saved_h;
     int32_t  geom_x, geom_y, geom_w, geom_h;
@@ -444,10 +465,85 @@ typedef struct {
 } WlClient;
 
 typedef struct {
-    char name[48];
-    char exec_cmd[192];
-    char category[24];
+    char        name[48];
+    char        exec_cmd[192];
+    char        category[24];
+    char        subtitle[48];
+    AppIconKind icon;
+    bool        wayland_ok;
 } LauncherApp;
+
+typedef struct {
+    int         app_idx;
+    int         win_ci;
+    int         win_si;
+    bool        running;
+    bool        focused;
+    AppIconKind icon;
+} DockEntry;
+
+typedef struct {
+    char title[48];
+    char body[96];
+    char time_str[12];
+} NotifItem;
+
+typedef enum {
+    CTX_NONE = 0,
+    CTX_OPEN_TERM,
+    CTX_OPEN_FILES,
+    CTX_OPEN_APPS,
+    CTX_OPEN_MULTITASK,
+    CTX_TOGGLE_THEME,
+    CTX_WIN_SNAP_LHALF,
+    CTX_WIN_SNAP_RHALF,
+    CTX_WIN_SNAP_LTHIRD,
+    CTX_WIN_SNAP_CTHIRD,
+    CTX_WIN_SNAP_RTHIRD,
+    CTX_WIN_MAX,
+    CTX_WIN_NEXT_WS,
+    CTX_WIN_CLOSE,
+    CTX_DOCK_OPEN,
+    CTX_DOCK_PIN_TOGGLE
+} CtxAction;
+
+typedef struct {
+    char      label[48];
+    CtxAction action;
+} CtxItem;
+
+typedef struct {
+    bool        active;
+    int         workspace;
+    bool        maximized;
+    int32_t     x, y, w, h;
+    char        title[64];
+    char        app_id[32];
+    AppIconKind icon;
+    int         kind;
+} DemoWin;
+
+typedef struct {
+    int32_t safe_inset;
+    int32_t frame_x, frame_y, frame_w, frame_h;
+    int32_t spine_h;
+    int32_t spine_bottom;
+    int32_t field_x, field_y, field_w, field_h;
+    int32_t titlebar_h;
+    int32_t dock_tile;
+    int32_t dock_h;
+    int32_t rule_w;
+    int32_t tick_w;
+    int32_t r_well;
+    int32_t r_btn;
+    int32_t sheet_w;
+    int32_t popover_w;
+    int32_t apps_btn_w;
+    int32_t ind_btn_w;
+    bool    is_narrow;
+    bool    use_tv_font;
+    float   eff_density;
+} DatumMetrics;
 
 typedef enum {
     DRAG_NONE = 0,
@@ -478,6 +574,66 @@ typedef struct {
     bool      dmabuf_enabled;
     bool      hide_guest_cursor;
 
+    /* Active 2D draw clip bounds */
+    int32_t   clip_x0, clip_y0, clip_x1, clip_y1;
+
+    /* Part B2 / B3 DATUM shell presentation state */
+    float      ui_density;
+    bool       is_tv;
+    bool       is_paper;
+    bool       safe_inset;
+    DatumSheet active_sheet;
+    uint64_t   sheet_anim_start_ns;
+    bool       sheet_anim_active;
+    int        spine_hover;
+
+    /* Applications menu state */
+    int        apps_tab; /* 0=Grid, 1=Categories */
+    char       apps_query[64];
+    int        apps_scroll;
+    int        apps_hover;
+
+    /* Plank centred dock state */
+    int        dock_pinned[MAX_DOCK_PINNED];
+    int        dock_pinned_count;
+    bool       dock_hover_reveal;
+    int        dock_hover_idx;
+    int        dock_drag_idx;
+    bool       dock_dragging;
+    int32_t    dock_drag_start_x;
+
+    /* Dynamic workspaces & edge snapping */
+    int        active_workspace;
+    int        workspace_count;
+    SnapMode   pending_snap;
+    bool       snap_preview_visible;
+    int32_t    snap_rx, snap_ry, snap_rw, snap_rh;
+    int        mt_drag_ci;
+    int        mt_drag_si;
+    int        mt_hover_ws;
+
+    /* Indicator telemetry & notifications */
+    int        volume_pct;
+    bool       audio_muted;
+    bool       dnd_enabled;
+    int        power_profile_idx;
+    bool       wifi_online;
+    char       wifi_summary[96];
+    char       wifi_detail[96];
+    int        battery_pct;
+    bool       battery_charging;
+    char       battery_status[48];
+    NotifItem  notifs[MAX_NOTIFS];
+    int        notif_count;
+    int        unread_notifs;
+    uint64_t   toast_expire_ns;
+
+    /* Headless snapshot proof state */
+    bool       snapshot_mode;
+    DemoWin    demo_wins[MAX_DEMO_WINS];
+    int        demo_win_count;
+    int        demo_focused_idx;
+
     uint64_t  frame_seq;
     uint64_t  ack_seq;
     uint64_t  last_commit_ns;
@@ -507,13 +663,16 @@ typedef struct {
     int32_t   drag_orig_w;
     int32_t   drag_orig_h;
 
-    /* Built-in Desktop Shell & Launcher Menu state */
-    bool        app_menu_open;
-    int         app_menu_hover;
+    /* Context menu & launcher catalog */
     bool        ctx_menu_open;
     int32_t     ctx_menu_x;
     int32_t     ctx_menu_y;
     int         ctx_menu_hover;
+    CtxItem     ctx_items[MAX_CTX_ITEMS];
+    int         ctx_count;
+    int         ctx_target_ci;
+    int         ctx_target_si;
+    int         ctx_target_app;
     LauncherApp apps[MAX_LAUNCHER_APPS];
     int         app_count;
     int         last_clock_min;
@@ -556,8 +715,255 @@ static void wlog(const char *fmt, ...) {
     fflush(stderr);
 }
 
-static inline uint32_t pack_bgrx(uint8_t r, uint8_t g, uint8_t b) {
-    return 0xFF000000u | ((uint32_t)r << 16) | ((uint32_t)g << 8) | (uint32_t)b;
+static void mark_dirty_full(Comp *g);
+static void populate_launcher_apps(Comp *g);
+
+/* ==================== CENTRALIZED DATUM ANCHORS & WORKSPACE HELPERS ==================== */
+static float datum_eff_density(const Comp *g) {
+    float d = g->ui_density;
+    if (d < 0.75f) d = 1.0f;
+    if (d > 4.0f) d = 4.0f;
+    int32_t base_rail = g->is_tv ? DATUM_RAIL_H_TV_DP : DATUM_RAIL_H_PHONE_DP;
+    float max_d = (float)g->fb_h / (float)(base_rail * 5);
+    if (max_d < 0.75f) max_d = 0.75f;
+    if (d > max_d) d = max_d;
+    return d;
+}
+
+static inline int32_t dpx(const Comp *g, int32_t dp) {
+    return datum_dp_px(dp, datum_eff_density(g));
+}
+
+static void datum_compute_metrics(const Comp *g, DatumMetrics *m) {
+    memset(m, 0, sizeof(*m));
+    m->eff_density = datum_eff_density(g);
+    m->safe_inset = g->safe_inset ? datum_dp_px(DATUM_TV_SAFE_INSET_DP, m->eff_density) : 0;
+    m->frame_x = m->safe_inset;
+    m->frame_y = m->safe_inset;
+    m->frame_w = (int32_t)g->fb_w - m->safe_inset * 2;
+    m->frame_h = (int32_t)g->fb_h - m->safe_inset * 2;
+    if (m->frame_w < 240) { m->safe_inset = 0; m->frame_x = 0; m->frame_w = (int32_t)g->fb_w; }
+    if (m->frame_h < 200) { m->safe_inset = 0; m->frame_y = 0; m->frame_h = (int32_t)g->fb_h; }
+
+    /* Part B2: TV uses Part A TV dp constants directly (no second 1.35x multiplication) */
+    m->spine_h = datum_dp_px(g->is_tv ? DATUM_RAIL_H_TV_DP : DATUM_RAIL_H_PHONE_DP, m->eff_density);
+    m->spine_bottom = m->frame_y + m->spine_h;
+    m->field_x = m->frame_x;
+    m->field_y = m->spine_bottom;
+    m->field_w = m->frame_w;
+    m->field_h = m->frame_h - m->spine_h;
+    m->titlebar_h = datum_dp_px(g->is_tv ? DATUM_TITLEBAR_H_TV_DP : DATUM_TITLEBAR_H_PHONE_DP, m->eff_density);
+    m->dock_tile = datum_dp_px(g->is_tv ? DATUM_DOCK_TILE_TV_DP : DATUM_DOCK_TILE_PHONE_DP, m->eff_density);
+    m->dock_h = m->dock_tile + 2;
+    m->rule_w = datum_dp_px(DATUM_RULE_STROKE_DP, m->eff_density);
+    m->tick_w = datum_dp_px(DATUM_TICK_STROKE_DP, m->eff_density);
+    m->r_well = datum_clamp_radius_px(datum_dp_px(DATUM_RADIUS_WELL_DP, m->eff_density), m->eff_density);
+    m->r_btn  = datum_clamp_radius_px(datum_dp_px(DATUM_RADIUS_BUTTON_DP, m->eff_density), m->eff_density);
+
+    float vp_dp_w = (float)m->frame_w / m->eff_density;
+    m->is_narrow = (vp_dp_w < (float)DATUM_COMPACT_BREAKPOINT_DP);
+    m->use_tv_font = g->is_tv || (m->eff_density >= 1.3f);
+
+    if (m->is_narrow) {
+        m->sheet_w = m->field_w;
+        m->popover_w = m->field_w;
+    } else {
+        int32_t min_w = datum_dp_px(DATUM_SHEET_MIN_W_DP, m->eff_density);
+        int32_t max_w = datum_dp_px(DATUM_SHEET_MAX_W_DP, m->eff_density);
+        int32_t third = m->field_w / 3;
+        if (third < min_w) third = min_w;
+        if (third > max_w) third = max_w;
+        if (third > m->field_w) third = m->field_w;
+        m->sheet_w = third;
+        int32_t pw = datum_dp_px(g->is_tv ? 410 : 320, m->eff_density);
+        if (pw > m->field_w) pw = m->field_w;
+        m->popover_w = pw;
+    }
+
+    const DatumFontAtlas *f1 = datum_font_select(1, m->use_tv_font ? 1 : 0);
+    m->apps_btn_w = datum_font_measure_utf8(f1, "Applications") + datum_dp_px(g->is_tv ? 32 : 24, m->eff_density);
+    m->ind_btn_w = datum_dp_px(g->is_tv ? 48 : 38, m->eff_density);
+    if (m->apps_btn_w + m->ind_btn_w * 5 > m->frame_w - datum_dp_px(40, m->eff_density)) {
+        m->ind_btn_w = datum_dp_px(32, m->eff_density);
+    }
+}
+
+/* Dynamic workspaces: always maintain one empty trailing workspace after the last used workspace */
+static void reconcile_workspaces(Comp *g) {
+    int max_used = 0;
+    for (int ci = 0; ci < WL_MAX_CLIENTS; ci++) {
+        const WlClient *c = &g->clients[ci];
+        if (!c->active) continue;
+        for (int si = 0; si < WL_MAX_SURFACES; si++) {
+            const WlSurface *s = &c->surfaces[si];
+            if (s->in_use && s->mapped && s->xdg_toplevel_id != 0) {
+                int ws = (s->workspace >= 1) ? s->workspace : 1;
+                if (ws > max_used) max_used = ws;
+            }
+        }
+    }
+    if (g->snapshot_mode) {
+        for (int i = 0; i < g->demo_win_count; i++) {
+            if (g->demo_wins[i].active && g->demo_wins[i].workspace > max_used) {
+                max_used = g->demo_wins[i].workspace;
+            }
+        }
+    }
+    int cnt = max_used + 1;
+    if (cnt < 2) cnt = 2;
+    if (cnt > MAX_WORKSPACES) cnt = MAX_WORKSPACES;
+    g->workspace_count = cnt;
+    if (g->active_workspace < 1) g->active_workspace = 1;
+    if (g->active_workspace > g->workspace_count) g->active_workspace = g->workspace_count;
+}
+
+static void datum_refresh_network_status(Comp *g) {
+    g->wifi_online = false;
+    snprintf(g->wifi_summary, sizeof(g->wifi_summary), "Host bridge");
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd >= 0) {
+        struct timeval tv = { 0, 50000 }; /* 50ms timeout */
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+        struct sockaddr_un sa;
+        memset(&sa, 0, sizeof(sa));
+        sa.sun_family = AF_UNIX;
+        snprintf(sa.sun_path, sizeof(sa.sun_path), "/tmp/entropic/radio.sock");
+        if (connect(fd, (struct sockaddr *)&sa, sizeof(sa)) == 0) {
+            const char *req = "wifi status\n";
+            if (send(fd, req, strlen(req), MSG_NOSIGNAL) > 0) {
+                char buf[384];
+                ssize_t n = recv(fd, buf, sizeof(buf) - 1, 0);
+                if (n > 0) {
+                    buf[n] = '\0';
+                    if (strstr(buf, "Wi-Fi Radio: ON") || strstr(buf, "Active Transport: Wi-Fi")) {
+                        g->wifi_online = true;
+                        snprintf(g->wifi_summary, sizeof(g->wifi_summary), "Android Wi-Fi bridge");
+                    }
+                    const char *ssid = strstr(buf, "SSID:");
+                    if (ssid) {
+                        ssid += 5;
+                        while (*ssid == ' ' || *ssid == '"') ssid++;
+                        char tmp[64];
+                        size_t j = 0;
+                        while (ssid[j] && ssid[j] != '|' && ssid[j] != '\n' && ssid[j] != '"' && j + 1 < sizeof(tmp)) {
+                            tmp[j] = ssid[j]; j++;
+                        }
+                        while (j > 0 && tmp[j - 1] == ' ') j--;
+                        tmp[j] = '\0';
+                        if (tmp[0] && strcmp(tmp, "<unknown ssid>") != 0) {
+                            snprintf(g->wifi_summary, sizeof(g->wifi_summary), "%.60s", tmp);
+                        }
+                    }
+                }
+            }
+        }
+        close(fd);
+    }
+    if (!g->wifi_online) {
+        FILE *f = fopen("/proc/net/route", "r");
+        if (f) {
+            char line[256];
+            int lines = 0;
+            while (fgets(line, sizeof(line), f)) lines++;
+            fclose(f);
+            if (lines > 1) {
+                g->wifi_online = true;
+                snprintf(g->wifi_summary, sizeof(g->wifi_summary), "Host network active");
+            }
+        }
+    }
+}
+
+static void datum_refresh_battery_status(Comp *g) {
+    static const char *k_caps[3] = {
+        "/sys/class/power_supply/battery/capacity",
+        "/sys/class/power_supply/BAT0/capacity",
+        "/sys/class/power_supply/BAT1/capacity"
+    };
+    static const char *k_stats[3] = {
+        "/sys/class/power_supply/battery/status",
+        "/sys/class/power_supply/BAT0/status",
+        "/sys/class/power_supply/BAT1/status"
+    };
+    g->battery_pct = -1;
+    snprintf(g->battery_status, sizeof(g->battery_status), "Host power");
+    for (int i = 0; i < 3; i++) {
+        FILE *fc = fopen(k_caps[i], "r");
+        if (fc) {
+            int val = -1;
+            if (fscanf(fc, "%d", &val) == 1 && val >= 0 && val <= 100) {
+                g->battery_pct = val;
+                FILE *fs = fopen(k_stats[i], "r");
+                if (fs) {
+                    char st[40] = {0};
+                    if (fgets(st, sizeof(st), fs)) {
+                        size_t l = strlen(st);
+                        while (l > 0 && (st[l - 1] == '\n' || st[l - 1] == '\r')) st[--l] = '\0';
+                        if (st[0]) snprintf(g->battery_status, sizeof(g->battery_status), "%s", st);
+                    }
+                    fclose(fs);
+                }
+                g->battery_charging = (strcasecmp(g->battery_status, "Charging") == 0 ||
+                                       strcasecmp(g->battery_status, "Full") == 0);
+            }
+            fclose(fc);
+            if (g->battery_pct >= 0) break;
+        }
+    }
+}
+
+static void push_notification(Comp *g, const char *title, const char *body, bool show_toast) {
+    if (g->notif_count >= MAX_NOTIFS) g->notif_count = MAX_NOTIFS - 1;
+    for (int i = g->notif_count; i > 0; i--) g->notifs[i] = g->notifs[i - 1];
+    g->notif_count++;
+    time_t now_t = time(NULL);
+    struct tm tm_now;
+    localtime_r(&now_t, &tm_now);
+    snprintf(g->notifs[0].title, sizeof(g->notifs[0].title), "%s", title ? title : "Notice");
+    snprintf(g->notifs[0].body, sizeof(g->notifs[0].body), "%s", body ? body : "");
+    snprintf(g->notifs[0].time_str, sizeof(g->notifs[0].time_str), "%02d:%02d", tm_now.tm_hour, tm_now.tm_min);
+    if (g->active_sheet != SHEET_NOTIFICATIONS) g->unread_notifs++;
+    if (show_toast && !g->dnd_enabled) {
+        g->toast_expire_ns = now_ns() + 4000000000ull;
+    }
+    mark_dirty_full(g);
+}
+
+static void close_sheets(Comp *g) {
+    g->active_sheet = SHEET_NONE;
+    g->sheet_anim_active = false;
+    g->mt_drag_ci = -1;
+    g->mt_drag_si = -1;
+    g->mt_hover_ws = -1;
+    mark_dirty_full(g);
+}
+
+/* Single-sheet focus: opening any L1 sheet closes the previous one and starts 120ms slide */
+static void open_sheet(Comp *g, DatumSheet sh) {
+    g->ctx_menu_open = false;
+    if (g->active_sheet == sh) {
+        close_sheets(g);
+        return;
+    }
+    g->active_sheet = sh;
+    g->sheet_anim_start_ns = now_ns();
+    g->sheet_anim_active = (sh != SHEET_NONE && sh != SHEET_MULTITASKING);
+    if (sh == SHEET_APPS) {
+        populate_launcher_apps(g);
+        g->apps_query[0] = '\0';
+        g->apps_scroll = 0;
+    } else if (sh == SHEET_NETWORK) {
+        datum_refresh_network_status(g);
+    } else if (sh == SHEET_BATTERY) {
+        datum_refresh_battery_status(g);
+    } else if (sh == SHEET_NOTIFICATIONS) {
+        g->unread_notifs = 0;
+        g->toast_expire_ns = 0ull;
+    } else if (sh == SHEET_MULTITASKING) {
+        reconcile_workspaces(g);
+    }
+    mark_dirty_full(g);
 }
 
 /* ==================== TILE ACCUMULATOR ==================== */
@@ -684,7 +1090,7 @@ static void write_state_hdr_snapshot(Comp *g) {
 }
 
 /* ==================== HARDWARE DPU CURSOR SPRITE (cursor_sc) ==================== */
-/* Crisp 20x20 white arrow with black outline (R,G,B,A premultiplied for libentropic_hwc.so) */
+/* Crisp 20x20 arrow derived from active DATUM palette tokens (zero raw color literals) */
 static void load_default_cursor_sprite(Comp *g, bool notify_hwc) {
     if (!g->ctrl_map) return;
     if (g->cursor_is_default && !notify_hwc) return;
@@ -710,6 +1116,16 @@ static void load_default_cursor_sprite(Comp *g, bool notify_hwc) {
         "......XX............",
         "...................."
     };
+    const DatumPalette *pal = datum_palette(g->is_paper);
+    uint32_t outline_c = g->is_paper ? pal->ink : pal->well;
+    uint32_t fill_c    = g->is_paper ? pal->plate : pal->ink;
+    uint8_t or_ = (uint8_t)((outline_c >> 16) & 0xFFu);
+    uint8_t og_ = (uint8_t)((outline_c >> 8) & 0xFFu);
+    uint8_t ob_ = (uint8_t)(outline_c & 0xFFu);
+    uint8_t fr_ = (uint8_t)((fill_c >> 16) & 0xFFu);
+    uint8_t fg_ = (uint8_t)((fill_c >> 8) & 0xFFu);
+    uint8_t fb_ = (uint8_t)(fill_c & 0xFFu);
+
     uint8_t *dst = g->ctrl_map + CURSOR_OFFSET;
     memset(dst, 0, 20u * 20u * 4u);
     for (int y = 0; y < 20; y++) {
@@ -717,9 +1133,9 @@ static void load_default_cursor_sprite(Comp *g, bool notify_hwc) {
             uint8_t *p = dst + ((size_t)y * 20u + (size_t)x) * 4u;
             char ch = k_arrow[y][x];
             if (ch == 'X') {
-                p[0] = 10; p[1] = 14; p[2] = 20; p[3] = 255;
+                p[0] = or_; p[1] = og_; p[2] = ob_; p[3] = 255u;
             } else if (ch == 'O') {
-                p[0] = 250; p[1] = 252; p[2] = 255; p[3] = 255;
+                p[0] = fr_; p[1] = fg_; p[2] = fb_; p[3] = 255u;
             }
         }
     }
@@ -815,16 +1231,56 @@ static void upload_wl_cursor_surface(Comp *g, WlClient *c, int surf_idx, int32_t
     }
 }
 
-/* ==================== APPLICATION LAUNCHER (.desktop PARSER) ==================== */
-static void add_launcher_app(Comp *g, const char *name, const char *exec_cmd, const char *cat) {
+/* ==================== APPLICATION LAUNCHER (.desktop PARSER) & PLANK PINS ==================== */
+static bool is_known_x11_only_binary(const char *bin) {
+    if (!bin || !bin[0]) return false;
+    const char *base = strrchr(bin, '/');
+    base = base ? (base + 1) : bin;
+    static const char *k_x11_bins[] = {
+        "xterm", "uxterm", "xclock", "xeyes", "xcalc", "xpdf", "xmag", "xedit",
+        "rxvt", "urxvt", "st", "xboard", "xv", "gimp-2.10", NULL
+    };
+    for (int i = 0; k_x11_bins[i]; i++) {
+        if (strcasecmp(base, k_x11_bins[i]) == 0) return true;
+    }
+    return false;
+}
+
+static AppIconKind classify_app_icon(const char *name, const char *exec_cmd, const char *cat, bool wayland_ok) {
+    if (!wayland_ok) return ICON_X11;
+    if (strstr(exec_cmd, "foot") || strstr(exec_cmd, "term") || strstr(name, "Terminal") || strstr(name, "Foot")) return ICON_TERMINAL;
+    if (strstr(exec_cmd, "thunar") || strstr(exec_cmd, "caja") || strstr(exec_cmd, "pcmanfm") ||
+        strstr(exec_cmd, "dolphin") || strstr(exec_cmd, "nautilus") || strcasecmp(cat, "Files") == 0) return ICON_FILES;
+    if (strstr(exec_cmd, "htop") || strstr(exec_cmd, "btop") || strstr(name, "Monitor") || strstr(name, "monitor")) return ICON_MONITOR;
+    if (strstr(exec_cmd, "kdenlive") || strstr(exec_cmd, "vlc") || strstr(exec_cmd, "mpv") ||
+        strstr(exec_cmd, "gimp") || strstr(exec_cmd, "blender") || strcasecmp(cat, "Media") == 0) return ICON_MEDIA;
+    if (strstr(exec_cmd, "firefox") || strstr(exec_cmd, "chromium") || strstr(exec_cmd, "epiphany") || strcasecmp(cat, "Web") == 0) return ICON_WEB;
+    if (strcasecmp(cat, "Development") == 0 || strstr(exec_cmd, "code") || strstr(exec_cmd, "kate") || strstr(exec_cmd, "mousepad")) return ICON_DEV;
+    return ICON_GENERIC;
+}
+
+static void add_launcher_app_full(
+    Comp *g, const char *name, const char *exec_cmd, const char *cat,
+    const char *subtitle, AppIconKind icon, bool wayland_ok
+) {
     if (g->app_count >= MAX_LAUNCHER_APPS || !name[0] || !exec_cmd[0]) return;
     for (int i = 0; i < g->app_count; i++) {
         if (strcasecmp(g->apps[i].name, name) == 0) return;
     }
     LauncherApp *a = &g->apps[g->app_count++];
+    memset(a, 0, sizeof(*a));
     snprintf(a->name, sizeof(a->name), "%s", name);
     snprintf(a->exec_cmd, sizeof(a->exec_cmd), "%s", exec_cmd);
-    snprintf(a->category, sizeof(a->category), "%s", cat);
+    snprintf(a->category, sizeof(a->category), "%s", cat && cat[0] ? cat : "Utilities");
+    a->wayland_ok = wayland_ok;
+    a->icon = icon;
+    if (!wayland_ok) {
+        snprintf(a->subtitle, sizeof(a->subtitle), "Needs Thin or Fat");
+    } else if (subtitle && subtitle[0]) {
+        snprintf(a->subtitle, sizeof(a->subtitle), "%.47s", subtitle);
+    } else {
+        snprintf(a->subtitle, sizeof(a->subtitle), "Wayland · %.23s", (cat && cat[0]) ? cat : "Utilities");
+    }
 }
 
 static bool bin_exists(const char *cmd) {
@@ -861,8 +1317,8 @@ static void scan_desktop_dir(Comp *g, const char *dirpath) {
         snprintf(fp, sizeof(fp), "%s/%s", dirpath, de->d_name);
         FILE *f = fopen(fp, "r");
         if (!f) continue;
-        bool in_entry = false, no_display = false, is_app = false, is_term = false;
-        char name[64] = {0}, exec_raw[256] = {0}, cat[32] = "App";
+        bool in_entry = false, no_display = false, is_app = false, is_term = false, x11_only = false;
+        char name[64] = {0}, exec_raw[256] = {0}, cat[32] = "Utilities";
         char line[512];
         while (fgets(line, sizeof(line), f)) {
             size_t l = strlen(line);
@@ -875,21 +1331,22 @@ static void scan_desktop_dir(Comp *g, const char *dirpath) {
             if (strncmp(line, "Type=Application", 16) == 0) is_app = true;
             else if (strncmp(line, "NoDisplay=true", 14) == 0 || strncmp(line, "Hidden=true", 11) == 0) no_display = true;
             else if (strncmp(line, "Terminal=true", 13) == 0) is_term = true;
-            else if (strncmp(line, "Name=", 5) == 0 && !name[0]) snprintf(name, sizeof(name), "%s", line + 5);
-            else if (strncmp(line, "Exec=", 5) == 0 && !exec_raw[0]) snprintf(exec_raw, sizeof(exec_raw), "%s", line + 5);
+            else if (strncmp(line, "X-Entropic-X11Only=true", 23) == 0) x11_only = true;
+            else if (strncmp(line, "Name=", 5) == 0 && !name[0]) snprintf(name, sizeof(name), "%.63s", line + 5);
+            else if (strncmp(line, "Exec=", 5) == 0 && !exec_raw[0]) snprintf(exec_raw, sizeof(exec_raw), "%.255s", line + 5);
             else if (strncmp(line, "Categories=", 11) == 0) {
-                if (strstr(line, "AudioVideo") || strstr(line, "Video")) snprintf(cat, sizeof(cat), "Video");
-                else if (strstr(line, "Graphics")) snprintf(cat, sizeof(cat), "Graphics");
+                if (strstr(line, "AudioVideo") || strstr(line, "Video") || strstr(line, "Graphics")) snprintf(cat, sizeof(cat), "Media");
+                else if (strstr(line, "FileManager")) snprintf(cat, sizeof(cat), "Files");
                 else if (strstr(line, "Network") || strstr(line, "WebBrowser")) snprintf(cat, sizeof(cat), "Web");
-                else if (strstr(line, "Development")) snprintf(cat, sizeof(cat), "Dev");
+                else if (strstr(line, "Development")) snprintf(cat, sizeof(cat), "Development");
                 else if (strstr(line, "System") || strstr(line, "Terminal")) snprintf(cat, sizeof(cat), "System");
+                else snprintf(cat, sizeof(cat), "Utilities");
             }
         }
         fclose(f);
         if (is_app && !no_display && !is_term && name[0] && exec_raw[0]) {
             char clean[192];
             strip_desktop_exec_codes(exec_raw, clean, sizeof(clean));
-            /* Check first binary token exists */
             char bin[128] = {0};
             const char *p = clean;
             while (*p && isspace((unsigned char)*p)) p++;
@@ -900,45 +1357,102 @@ static void scan_desktop_dir(Comp *g, const char *dirpath) {
             }
             bin[bi] = '\0';
             if (bin[0] == '/' ? (access(bin, X_OK) == 0) : bin_exists(bin)) {
-                add_launcher_app(g, name, clean, cat);
+                bool wl_ok = !x11_only && !is_known_x11_only_binary(bin);
+                AppIconKind ik = classify_app_icon(name, clean, cat, wl_ok);
+                add_launcher_app_full(g, name, clean, cat, NULL, ik, wl_ok);
             }
         }
     }
     closedir(d);
 }
 
+static bool is_app_pinned(const Comp *g, int app_idx) {
+    for (int i = 0; i < g->dock_pinned_count; i++) {
+        if (g->dock_pinned[i] == app_idx) return true;
+    }
+    return false;
+}
+
+static void toggle_dock_pin(Comp *g, int app_idx) {
+    if (app_idx < 0 || app_idx >= g->app_count || !g->apps[app_idx].wayland_ok) return;
+    for (int i = 0; i < g->dock_pinned_count; i++) {
+        if (g->dock_pinned[i] == app_idx) {
+            for (int j = i; j + 1 < g->dock_pinned_count; j++) g->dock_pinned[j] = g->dock_pinned[j + 1];
+            g->dock_pinned_count--;
+            mark_dirty_full(g);
+            return;
+        }
+    }
+    if (g->dock_pinned_count < MAX_DOCK_PINNED) {
+        g->dock_pinned[g->dock_pinned_count++] = app_idx;
+        mark_dirty_full(g);
+    }
+}
+
+static void datum_init_default_dock(Comp *g) {
+    g->dock_pinned_count = 0;
+    for (int i = 0; i < g->app_count && g->dock_pinned_count < 4; i++) {
+        if (g->apps[i].wayland_ok) {
+            g->dock_pinned[g->dock_pinned_count++] = i;
+        }
+    }
+}
+
 static void populate_launcher_apps(Comp *g) {
+    /* Preserve previously pinned command names across catalog rescans */
+    char prev_pins[MAX_DOCK_PINNED][192];
+    int prev_pin_cnt = g->dock_pinned_count;
+    for (int i = 0; i < prev_pin_cnt && i < MAX_DOCK_PINNED; i++) {
+        int ai = g->dock_pinned[i];
+        if (ai >= 0 && ai < g->app_count) snprintf(prev_pins[i], sizeof(prev_pins[i]), "%s", g->apps[ai].exec_cmd);
+        else prev_pins[i][0] = '\0';
+    }
+
     g->app_count = 0;
-    /* Priority pinned items first (only if installed!) */
-    if (bin_exists("kdenlive"))       add_launcher_app(g, "Kdenlive Video Editor", "kdenlive", "Video");
-    if (bin_exists("foot"))           add_launcher_app(g, "Terminal (Foot)", "foot", "System");
-    else if (bin_exists("xfce4-terminal")) add_launcher_app(g, "Terminal", "xfce4-terminal", "System");
-    else if (bin_exists("mate-terminal"))  add_launcher_app(g, "Terminal", "mate-terminal", "System");
-    else if (bin_exists("qterminal"))      add_launcher_app(g, "Terminal", "qterminal", "System");
-    else if (bin_exists("lxterminal"))     add_launcher_app(g, "Terminal", "lxterminal", "System");
-    else if (bin_exists("xterm"))          add_launcher_app(g, "Terminal", "xterm", "System");
+    /* Priority Wayland-first items (only if installed!) */
+    if (bin_exists("foot"))                add_launcher_app_full(g, "Foot terminal", "foot", "System", "Wayland · foot", ICON_TERMINAL, true);
+    else if (bin_exists("xfce4-terminal")) add_launcher_app_full(g, "Terminal", "xfce4-terminal", "System", "GTK3 · Wayland", ICON_TERMINAL, true);
+    else if (bin_exists("mate-terminal"))  add_launcher_app_full(g, "Terminal", "mate-terminal", "System", "GTK3 · Wayland", ICON_TERMINAL, true);
+    else if (bin_exists("qterminal"))      add_launcher_app_full(g, "Terminal", "qterminal", "System", "Qt · Wayland", ICON_TERMINAL, true);
+    else if (bin_exists("lxterminal"))     add_launcher_app_full(g, "Terminal", "lxterminal", "System", "GTK3 · Wayland", ICON_TERMINAL, true);
 
-    if (bin_exists("thunar"))         add_launcher_app(g, "File Manager (Thunar)", "thunar", "Files");
-    else if (bin_exists("caja"))      add_launcher_app(g, "File Manager (Caja)", "caja", "Files");
-    else if (bin_exists("pcmanfm-qt"))add_launcher_app(g, "File Manager", "pcmanfm-qt", "Files");
-    else if (bin_exists("pcmanfm"))   add_launcher_app(g, "File Manager", "pcmanfm", "Files");
-    else if (bin_exists("dolphin"))   add_launcher_app(g, "File Manager (Dolphin)", "dolphin", "Files");
+    if (bin_exists("thunar"))          add_launcher_app_full(g, "Files", "thunar", "Files", "GTK3 · Wayland", ICON_FILES, true);
+    else if (bin_exists("nautilus"))   add_launcher_app_full(g, "Files", "nautilus", "Files", "GTK4 · Wayland", ICON_FILES, true);
+    else if (bin_exists("pcmanfm-qt")) add_launcher_app_full(g, "Files", "pcmanfm-qt", "Files", "Qt6 · Wayland", ICON_FILES, true);
+    else if (bin_exists("pcmanfm"))    add_launcher_app_full(g, "Files", "pcmanfm", "Files", "GTK3 · Wayland", ICON_FILES, true);
+    else if (bin_exists("caja"))       add_launcher_app_full(g, "Files", "caja", "Files", "GTK3 · Wayland", ICON_FILES, true);
+    else if (bin_exists("dolphin"))    add_launcher_app_full(g, "Files", "dolphin", "Files", "Qt6 · Wayland", ICON_FILES, true);
 
-    if (bin_exists("firefox-esr"))    add_launcher_app(g, "Firefox Browser", "firefox-esr", "Web");
-    else if (bin_exists("firefox"))   add_launcher_app(g, "Firefox Browser", "firefox", "Web");
-    else if (bin_exists("chromium"))  add_launcher_app(g, "Chromium", "chromium --ozone-platform=wayland --no-sandbox", "Web");
+    if (bin_exists("kdenlive"))        add_launcher_app_full(g, "Kdenlive", "kdenlive", "Media", "Qt6 · Wayland", ICON_MEDIA, true);
+    if (bin_exists("firefox-esr"))     add_launcher_app_full(g, "Firefox", "firefox-esr", "Web", "Wayland native", ICON_WEB, true);
+    else if (bin_exists("firefox"))    add_launcher_app_full(g, "Firefox", "firefox", "Web", "Wayland native", ICON_WEB, true);
+    else if (bin_exists("chromium"))   add_launcher_app_full(g, "Chromium", "chromium --ozone-platform=wayland --no-sandbox", "Web", "Ozone · Wayland", ICON_WEB, true);
 
-    if (bin_exists("mousepad"))       add_launcher_app(g, "Mousepad Editor", "mousepad", "Edit");
-    else if (bin_exists("pluma"))     add_launcher_app(g, "Pluma Editor", "pluma", "Edit");
-    else if (bin_exists("kate"))      add_launcher_app(g, "Kate Editor", "kate", "Edit");
+    if (bin_exists("mousepad"))        add_launcher_app_full(g, "Mousepad", "mousepad", "Development", "GTK3 · Wayland", ICON_DEV, true);
+    else if (bin_exists("kate"))       add_launcher_app_full(g, "Kate", "kate", "Development", "Qt6 · Wayland", ICON_DEV, true);
+    else if (bin_exists("pluma"))      add_launcher_app_full(g, "Pluma", "pluma", "Development", "GTK3 · Wayland", ICON_DEV, true);
 
-    if (bin_exists("gimp"))           add_launcher_app(g, "GIMP Image Editor", "gimp", "Graphics");
-    if (bin_exists("blender"))        add_launcher_app(g, "Blender 3D", "blender", "Graphics");
-    if (bin_exists("vlc"))            add_launcher_app(g, "VLC Media Player", "vlc", "Video");
-    if (bin_exists("mpv"))            add_launcher_app(g, "MPV Player", "mpv --player-operation-mode=pseudo-gui", "Video");
+    if (bin_exists("blender"))         add_launcher_app_full(g, "Blender", "blender", "Media", "Wayland native", ICON_MEDIA, true);
+    if (bin_exists("vlc"))             add_launcher_app_full(g, "VLC media player", "vlc", "Media", "Qt · Wayland", ICON_MEDIA, true);
+    if (bin_exists("mpv"))             add_launcher_app_full(g, "MPV player", "mpv --player-operation-mode=pseudo-gui", "Media", "Wayland native", ICON_MEDIA, true);
+    if (bin_exists("gimp"))            add_launcher_app_full(g, "GIMP", "gimp", "Media", "Wayland / GTK", ICON_MEDIA, true);
+    if (bin_exists("xterm"))           add_launcher_app_full(g, "XTerm", "xterm", "System", "Needs Thin or Fat", ICON_X11, false);
 
     scan_desktop_dir(g, "/usr/share/applications");
     scan_desktop_dir(g, "/usr/local/share/applications");
+
+    if (prev_pin_cnt > 0) {
+        g->dock_pinned_count = 0;
+        for (int p = 0; p < prev_pin_cnt && g->dock_pinned_count < MAX_DOCK_PINNED; p++) {
+            if (!prev_pins[p][0]) continue;
+            for (int i = 0; i < g->app_count; i++) {
+                if (strcmp(g->apps[i].exec_cmd, prev_pins[p]) == 0 && !is_app_pinned(g, i)) {
+                    g->dock_pinned[g->dock_pinned_count++] = i;
+                    break;
+                }
+            }
+        }
+    }
 }
 
 static void spawn_detached_app(const char *cmd) {
@@ -1206,21 +1720,55 @@ static void wl_set_keyboard_focus(Comp *g, int new_ci, int new_si) {
             wl_send_msg(g, new_ci, nc->keyboard_id, 4 /* modifiers */, mp, 5, -1);
             nc->kbd_entered = true;
         }
-        if (ns->xdg_toplevel_id != 0 && ns->configured) {
+        if (ns->xdg_toplevel_id != 0 && ns->configured && ns->mapped && ns->w > 0 && ns->h > 0) {
             wl_configure_toplevel(g, new_ci, new_si, ns->w, ns->h);
         }
     }
     mark_dirty_full(g);
 }
 
-/* ==================== 2D PRIMITIVES & NEON COMPOSITING ==================== */
+/* ==================== 2D DATUM PRIMITIVES & ANTI-ALIASED FONT ENGINE ==================== */
+static void wl_focus_next_topmost(Comp *g);
+
+static void set_clip(Comp *g, int32_t x, int32_t y, int32_t w, int32_t h) {
+    if (x < 0) { w += x; x = 0; }
+    if (y < 0) { h += y; y = 0; }
+    int32_t x1 = x + w, y1 = y + h;
+    if (x1 > (int32_t)g->fb_w) x1 = (int32_t)g->fb_w;
+    if (y1 > (int32_t)g->fb_h) y1 = (int32_t)g->fb_h;
+    if (x1 < x) x1 = x;
+    if (y1 < y) y1 = y;
+    g->clip_x0 = x; g->clip_y0 = y;
+    g->clip_x1 = x1; g->clip_y1 = y1;
+}
+
+static void reset_clip(Comp *g) {
+    g->clip_x0 = 0; g->clip_y0 = 0;
+    g->clip_x1 = (int32_t)g->fb_w;
+    g->clip_y1 = (int32_t)g->fb_h;
+}
+
+static inline void put_px_blend(Comp *g, int32_t x, int32_t y, uint32_t argb) {
+    if (!g->fb_px || x < g->clip_x0 || y < g->clip_y0 || x >= g->clip_x1 || y >= g->clip_y1) return;
+    uint32_t *dst = &g->fb_px[(size_t)y * g->fb_w + (size_t)x];
+    *dst = datum_blend_bgrx(*dst, argb);
+}
+
 static void fill_rect(Comp *g, int32_t x, int32_t y, int32_t w, int32_t h, uint32_t bgrx) {
     if (!g->fb_px || w <= 0 || h <= 0) return;
-    int32_t x0 = (x < 0) ? 0 : x;
-    int32_t y0 = (y < 0) ? 0 : y;
-    int32_t x1 = (x + w > (int32_t)g->fb_w) ? (int32_t)g->fb_w : (x + w);
-    int32_t y1 = (y + h > (int32_t)g->fb_h) ? (int32_t)g->fb_h : (y + h);
+    int32_t x0 = (x < g->clip_x0) ? g->clip_x0 : x;
+    int32_t y0 = (y < g->clip_y0) ? g->clip_y0 : y;
+    int32_t x1 = (x + w > g->clip_x1) ? g->clip_x1 : (x + w);
+    int32_t y1 = (y + h > g->clip_y1) ? g->clip_y1 : (y + h);
     if (x1 <= x0 || y1 <= y0) return;
+    uint32_t a = (bgrx >> 24) & 0xFFu;
+    if (a != 255u) {
+        for (int32_t ry = y0; ry < y1; ry++) {
+            uint32_t *row = g->fb_px + (size_t)ry * g->fb_w;
+            for (int32_t rx = x0; rx < x1; rx++) row[rx] = datum_blend_bgrx(row[rx], bgrx);
+        }
+        return;
+    }
     uint32_t cw = (uint32_t)(x1 - x0);
 #if defined(__aarch64__)
     uint32x4_t v = vdupq_n_u32(bgrx);
@@ -1235,68 +1783,617 @@ static void fill_rect(Comp *g, int32_t x, int32_t y, int32_t w, int32_t h, uint3
     }
 }
 
+/* Corner mask bits: 1=TL, 2=TR, 4=BL, 8=BR. Radius strictly clamped <= 4dp (DATUM law). */
+static void fill_round_rect_mask(Comp *g, int32_t x, int32_t y, int32_t w, int32_t h, int32_t r_px, uint32_t mask, uint32_t col) {
+    if (w <= 0 || h <= 0) return;
+    int32_t r = datum_clamp_radius_px(r_px, g->ui_density);
+    if (r * 2 > w) r = w / 2;
+    if (r * 2 > h) r = h / 2;
+    if (r <= 0 || mask == 0u) {
+        fill_rect(g, x, y, w, h, col);
+        return;
+    }
+    for (int32_t dy = 0; dy < h; dy++) {
+        int32_t xl = 0, xr = w;
+        if (dy < r) {
+            int32_t d = r - 1 - dy;
+            int32_t cut = r - (int32_t)sqrtf((float)(r * r - d * d) + 0.25f);
+            if (cut < 0) cut = 0;
+            if (mask & 1u) xl = cut;
+            if (mask & 2u) xr = w - cut;
+        } else if (dy >= h - r) {
+            int32_t d = dy - (h - r);
+            int32_t cut = r - (int32_t)sqrtf((float)(r * r - d * d) + 0.25f);
+            if (cut < 0) cut = 0;
+            if (mask & 4u) xl = cut;
+            if (mask & 8u) xr = w - cut;
+        }
+        if (xr > xl) fill_rect(g, x + xl, y + dy, xr - xl, 1, col);
+    }
+}
+
 static void draw_rect_outline(Comp *g, int32_t x, int32_t y, int32_t w, int32_t h, uint32_t col) {
+    if (w <= 0 || h <= 0) return;
     fill_rect(g, x, y, w, 1, col);
     fill_rect(g, x, y + h - 1, w, 1, col);
     fill_rect(g, x, y, 1, h, col);
     fill_rect(g, x + w - 1, y, 1, h, col);
 }
 
-static void draw_text_5x7(Comp *g, int32_t x, int32_t y, const char *txt, uint32_t col, int scale, int max_px) {
-    if (!g->fb_px || !txt) return;
-    int32_t cx = x;
-    int step = 6 * scale;
-    for (size_t i = 0; txt[i]; i++) {
-        if (max_px > 0 && (cx - x) + 5 * scale > max_px) break;
-        unsigned char ch = (unsigned char)txt[i];
-        if (ch < 32 || ch > 126) ch = '?';
-        const uint8_t *glyph = k_font5x7[ch - 32];
-        for (int col_i = 0; col_i < 5; col_i++) {
-            uint8_t bits = glyph[col_i];
-            if (!bits) continue;
-            for (int row_i = 0; row_i < 7; row_i++) {
-                if (bits & (1u << row_i)) {
-                    fill_rect(g, cx + col_i * scale, y + row_i * scale, scale, scale, col);
+static void draw_line_px(Comp *g, int32_t x0, int32_t y0, int32_t x1, int32_t y1, uint32_t col) {
+    int32_t dx = abs(x1 - x0), sx = (x0 < x1) ? 1 : -1;
+    int32_t dy = -abs(y1 - y0), sy = (y0 < y1) ? 1 : -1;
+    int32_t err = dx + dy;
+    for (;;) {
+        put_px_blend(g, x0, y0, col);
+        if (x0 == x1 && y0 == y1) break;
+        int32_t e2 = 2 * err;
+        if (e2 >= dy) { err += dy; x0 += sx; }
+        if (e2 <= dx) { err += dx; y0 += sy; }
+    }
+}
+
+/* Crisp 8-bit anti-aliased TrueType glyph atlas renderer (replaces legacy 5x7 font). */
+static void draw_text_atlas(Comp *g, const DatumFontAtlas *font, int32_t x, int32_t y_base, const char *utf8, uint32_t fg, int32_t max_px) {
+    if (!g->fb_px || !font || !utf8 || !utf8[0]) return;
+    if (max_px > 0 && datum_font_measure_utf8(font, utf8) <= max_px) {
+        max_px = 0;
+    }
+    int32_t pen = x;
+    int32_t ellip_w = (max_px > 0) ? datum_font_measure_utf8(font, "...") : 0;
+    const char *p = utf8;
+    uint32_t cp;
+    while ((cp = datum_utf8_next(&p)) != 0u) {
+        const DatumGlyph *gl = datum_font_find_glyph(font, cp);
+        if (!gl) continue;
+        if (max_px > 0) {
+            bool has_more = (*p != '\0');
+            if (has_more && (pen - x) + gl->advance + ellip_w > max_px && max_px > ellip_w) {
+                draw_text_atlas(g, font, pen, y_base, "...", fg, 0);
+                break;
+            }
+            if (!has_more && (pen - x) + gl->advance > max_px) {
+                break;
+            }
+        }
+        const uint8_t *bm = &k_datum_font_alpha_pool[gl->bitmap_offset];
+        for (int row = 0; row < (int)gl->height; row++) {
+            int32_t py = y_base + gl->yoff + row;
+            if (py < g->clip_y0 || py >= g->clip_y1) continue;
+            uint32_t *fb_row = g->fb_px + (size_t)py * g->fb_w;
+            const uint8_t *bm_row = bm + (size_t)row * (size_t)gl->width;
+            for (int col = 0; col < (int)gl->width; col++) {
+                uint8_t a = bm_row[col];
+                if (a == 0u) continue;
+                int32_t px = pen + gl->xoff + col;
+                if (px >= g->clip_x0 && px < g->clip_x1) {
+                    fb_row[px] = datum_blend_alpha_bgrx(fb_row[px], fg, a);
                 }
             }
         }
-        cx += step;
+        pen += gl->advance;
     }
 }
 
-static void draw_wallpaper(Comp *g) {
-    if (!g->fb_px) return;
-    /* Matte obsidian-slate gradient (#0B121D -> #111D2E) */
-    for (uint32_t y = PANEL_H; y < g->fb_h; y++) {
-        uint32_t t = ((y - PANEL_H) * 255u) / (g->fb_h > PANEL_H ? (g->fb_h - PANEL_H) : 1u);
-        uint8_t r = (uint8_t)(11u + (t * 6u) / 255u);
-        uint8_t gr = (uint8_t)(18u + (t * 11u) / 255u);
-        uint8_t b = (uint8_t)(29u + (t * 17u) / 255u);
-        uint32_t c = pack_bgrx(r, gr, b);
-        uint32_t *row = g->fb_px + (size_t)y * g->fb_w;
-        uint32_t x = 0;
-#if defined(__aarch64__)
-        uint32x4_t v = vdupq_n_u32(c);
-        for (; x + 4u <= g->fb_w; x += 4u) vst1q_u32(row + x, v);
-#endif
-        for (; x < g->fb_w; x++) row[x] = c;
-    }
-    /* Subtle bottom-right watermark */
-    const char *wm = g->dmabuf_enabled ? "ENTROPIC WAYLAND // DMA-BUF + HWC" : "ENTROPIC WAYLAND // SHM + HWC";
-    int32_t wmw = (int32_t)strlen(wm) * 6;
-    draw_text_5x7(g, (int32_t)g->fb_w - wmw - 16, (int32_t)g->fb_h - 18, wm, pack_bgrx(42, 62, 86), 1, 0);
+static int32_t text_center_baseline(const DatumFontAtlas *font, int32_t rect_y, int32_t rect_h) {
+    return rect_y + (rect_h + font->ascent - font->descent) / 2;
 }
 
+/* ==================== MONOCHROME HAIRLINE ICONS (INK / INK_SECONDARY ONLY) ==================== */
+static void draw_icon_network(Comp *g, int32_t cx, int32_t cy, int32_t sz, uint32_t col, bool online) {
+    int32_t w1 = sz / 5, w2 = (sz * 2) / 5, w3 = (sz * 3) / 5;
+    int32_t y_bot = cy + sz / 3;
+    fill_rect(g, cx - 1, y_bot - 1, 3, 3, col);
+    fill_rect(g, cx - w1, y_bot - sz / 4, w1 * 2 + 1, 1, col);
+    fill_rect(g, cx - w2, y_bot - (sz * 2) / 4, w2 * 2 + 1, 1, col);
+    fill_rect(g, cx - w3, y_bot - (sz * 3) / 4, w3 * 2 + 1, 1, col);
+    if (!online) {
+        draw_line_px(g, cx - sz / 2, cy - sz / 2, cx + sz / 2, cy + sz / 2, col);
+    }
+}
+
+static void draw_icon_sound(Comp *g, int32_t cx, int32_t cy, int32_t sz, uint32_t col, bool muted) {
+    int32_t s = sz / 2;
+    draw_rect_outline(g, cx - s, cy - s / 2, s / 2 + 2, s, col);
+    draw_line_px(g, cx - s / 2 + 1, cy - s / 2, cx + 1, cy - s + 1, col);
+    draw_line_px(g, cx + 1, cy - s + 1, cx + 1, cy + s - 1, col);
+    draw_line_px(g, cx - s / 2 + 1, cy + s / 2 - 1, cx + 1, cy + s - 1, col);
+    if (muted) {
+        draw_line_px(g, cx + 4, cy - 3, cx + s, cy + 3, col);
+        draw_line_px(g, cx + s, cy - 3, cx + 4, cy + 3, col);
+    } else {
+        fill_rect(g, cx + 4, cy - s / 2, 1, s, col);
+        fill_rect(g, cx + 7, cy - (s * 3) / 4, 1, (s * 3) / 2, col);
+    }
+}
+
+static void draw_icon_battery(Comp *g, int32_t cx, int32_t cy, int32_t sz, uint32_t col, int pct) {
+    int32_t bw = sz + 2, bh = (sz * 5) / 8;
+    if (bh < 8) bh = 8;
+    int32_t x = cx - bw / 2 - 1, y = cy - bh / 2;
+    draw_rect_outline(g, x, y, bw, bh, col);
+    fill_rect(g, x + bw, cy - bh / 4, 2, bh / 2, col);
+    int p = (pct < 0) ? 75 : pct;
+    if (p > 100) p = 100;
+    int32_t inner_w = bw - 4;
+    int32_t fill_w = (inner_w * p) / 100;
+    if (fill_w < 1 && p > 0) fill_w = 1;
+    fill_rect(g, x + 2, y + 2, fill_w, bh - 4, col);
+}
+
+static void draw_icon_bell(Comp *g, int32_t cx, int32_t cy, int32_t sz, uint32_t col) {
+    int32_t s = sz / 2;
+    draw_rect_outline(g, cx - s + 2, cy - s + 2, (s - 2) * 2 + 1, sz - 5, col);
+    fill_rect(g, cx - s, cy + s - 3, sz + 1, 1, col);
+    fill_rect(g, cx - 1, cy + s - 1, 3, 2, col);
+    fill_rect(g, cx, cy - s, 1, 2, col);
+}
+
+static void draw_icon_power(Comp *g, int32_t cx, int32_t cy, int32_t sz, uint32_t col) {
+    int32_t r = sz / 2 - 1;
+    if (r < 4) r = 4;
+    draw_rect_outline(g, cx - r, cy - r + 2, r * 2 + 1, r * 2 - 1, col);
+    fill_rect(g, cx - 2, cy - r + 2, 5, 1, datum_palette(g->is_paper)->ground);
+    fill_rect(g, cx, cy - r - 1, 1, r + 1, col);
+}
+
+static void draw_icon_close(Comp *g, int32_t cx, int32_t cy, int32_t sz, uint32_t col) {
+    int32_t r = sz / 2;
+    draw_line_px(g, cx - r, cy - r, cx + r, cy + r, col);
+    draw_line_px(g, cx + r, cy - r, cx - r, cy + r, col);
+}
+
+static void draw_icon_max(Comp *g, int32_t cx, int32_t cy, int32_t sz, uint32_t col, bool maximized) {
+    int32_t r = sz / 2;
+    if (!maximized) {
+        draw_rect_outline(g, cx - r, cy - r, r * 2 + 1, r * 2 + 1, col);
+    } else {
+        draw_rect_outline(g, cx - r, cy - r + 2, r * 2 - 1, r * 2 - 1, col);
+        fill_rect(g, cx - r + 2, cy - r, r * 2 - 1, 1, col);
+        fill_rect(g, cx + r, cy - r, 1, r * 2 - 1, col);
+    }
+}
+
+static void draw_app_icon(Comp *g, int32_t cx, int32_t cy, int32_t sz, AppIconKind kind, uint32_t col) {
+    int32_t s = sz / 2;
+    if (s < 5) s = 5;
+    switch (kind) {
+        case ICON_TERMINAL:
+            draw_rect_outline(g, cx - s, cy - s + 2, s * 2 + 1, s * 2 - 3, col);
+            draw_line_px(g, cx - s + 3, cy - 2, cx - 1, cy + 1, col);
+            draw_line_px(g, cx - 1, cy + 1, cx - s + 3, cy + 4, col);
+            fill_rect(g, cx + 1, cy + 4, s - 3, 1, col);
+            break;
+        case ICON_FILES:
+            draw_rect_outline(g, cx - s, cy - s + 4, s * 2 + 1, s * 2 - 5, col);
+            fill_rect(g, cx - s, cy - s + 2, s, 2, col);
+            break;
+        case ICON_MONITOR:
+            draw_rect_outline(g, cx - s, cy - s + 2, s * 2 + 1, s * 2 - 3, col);
+            draw_line_px(g, cx - s + 2, cy + 2, cx - 3, cy + 2, col);
+            draw_line_px(g, cx - 3, cy + 2, cx - 1, cy - 3, col);
+            draw_line_px(g, cx - 1, cy - 3, cx + 2, cy + 4, col);
+            draw_line_px(g, cx + 2, cy + 4, cx + 4, cy, col);
+            draw_line_px(g, cx + 4, cy, cx + s - 2, cy, col);
+            break;
+        case ICON_MEDIA:
+            draw_rect_outline(g, cx - s, cy - s + 2, s * 2 + 1, s * 2 - 3, col);
+            fill_rect(g, cx, cy - s + 2, 1, s * 2 - 3, col);
+            draw_rect_outline(g, cx - s + 3, cy - 3, s - 5, 4, col);
+            draw_rect_outline(g, cx + 3, cy + 1, s - 5, 4, col);
+            break;
+        case ICON_WEB:
+            draw_rect_outline(g, cx - s, cy - s + 1, s * 2 + 1, s * 2 - 1, col);
+            fill_rect(g, cx - s, cy, s * 2 + 1, 1, col);
+            fill_rect(g, cx, cy - s + 1, 1, s * 2 - 1, col);
+            break;
+        case ICON_DEV:
+            draw_line_px(g, cx - 3, cy - s + 3, cx - s + 1, cy, col);
+            draw_line_px(g, cx - s + 1, cy, cx - 3, cy + s - 3, col);
+            draw_line_px(g, cx + 3, cy - s + 3, cx + s - 1, cy, col);
+            draw_line_px(g, cx + s - 1, cy, cx + 3, cy + s - 3, col);
+            draw_line_px(g, cx + 1, cy - s + 2, cx - 1, cy + s - 2, col);
+            break;
+        case ICON_X11:
+            draw_rect_outline(g, cx - s, cy - s + 2, s * 2 + 1, s * 2 - 3, col);
+            draw_line_px(g, cx - 4, cy - 3, cx + 4, cy + 5, col);
+            draw_line_px(g, cx + 4, cy - 3, cx - 4, cy + 5, col);
+            break;
+        default:
+            draw_rect_outline(g, cx - s + 1, cy - s + 1, s * 2 - 1, s * 2 - 1, col);
+            fill_rect(g, cx - 2, cy - 2, 5, 5, col);
+            break;
+    }
+}
+
+/* Part B4 neutral machined switch — NEVER vermilion (signal)! */
+static void draw_datum_switch(Comp *g, const DatumMetrics *m, int32_t x, int32_t y, bool on) {
+    const DatumPalette *pal = datum_palette(g->is_paper);
+    int32_t sw = dpx(g, g->is_tv ? 44 : 34);
+    int32_t sh = dpx(g, g->is_tv ? 24 : 18);
+    uint32_t track = on ? pal->rule_active : pal->rule;
+    uint32_t thumb = on ? pal->ink : pal->ink_muted;
+    fill_round_rect_mask(g, x, y, sw, sh, m->r_well, 0xFu, track);
+    int32_t pad = dpx(g, 3);
+    int32_t tw = sh - pad * 2;
+    int32_t tx = on ? (x + sw - pad - tw) : (x + pad);
+    fill_rect(g, tx, y + pad, tw, tw, thumb);
+}
+
+/* Part B4/B5 machined button: max 4dp radius; primary uses ground on signal (5.06:1) */
+static void draw_datum_button(Comp *g, const DatumMetrics *m, RectI r, const char *label, int style /* 0=std, 1=primary, 2=stop */) {
+    const DatumPalette *pal = datum_palette(g->is_paper);
+    const DatumFontAtlas *f1 = datum_font_select(1, m->use_tv_font ? 1 : 0);
+    uint32_t bg = (style == 1) ? pal->signal : pal->plate;
+    uint32_t fg = (style == 1) ? pal->signal_fg : (style == 2 ? pal->stop : pal->ink);
+    uint32_t bd = (style == 1) ? pal->signal : (style == 2 ? pal->stop : pal->rule);
+    fill_round_rect_mask(g, r.x, r.y, r.w, r.h, m->r_btn, 0xFu, bg);
+    draw_rect_outline(g, r.x, r.y, r.w, r.h, bd);
+    int32_t tw = datum_font_measure_utf8(f1, label);
+    int32_t tx = r.x + (r.w - tw) / 2;
+    if (tx < r.x + dpx(g, 6)) tx = r.x + dpx(g, 6);
+    draw_text_atlas(g, f1, tx, text_center_baseline(f1, r.y, r.h), label, fg, r.w - dpx(g, 12));
+}
+
+/* ==================== PANTHEON-DATUM SHELL GEOMETRY & ACTIONS ==================== */
+typedef struct {
+    int ci;
+    int si;
+    uint64_t z;
+} WinRef;
+
+static int collect_toplevels(Comp *g, WinRef *out, int cap, bool include_minimized, int filter_ws) {
+    int cnt = 0;
+    for (int ci = 0; ci < WL_MAX_CLIENTS; ci++) {
+        WlClient *c = &g->clients[ci];
+        if (!c->active) continue;
+        for (int si = 0; si < WL_MAX_SURFACES; si++) {
+            WlSurface *s = &c->surfaces[si];
+            if (!s->in_use || !s->mapped || s->xdg_toplevel_id == 0) continue;
+            if (!include_minimized && s->is_minimized) continue;
+            int ws = (s->workspace >= 1) ? s->workspace : 1;
+            if (filter_ws > 0 && ws != filter_ws) continue;
+            if (cnt < cap) {
+                out[cnt].ci = ci;
+                out[cnt].si = si;
+                out[cnt].z = s->z_order;
+                cnt++;
+            }
+        }
+    }
+    for (int i = 1; i < cnt; i++) {
+        WinRef k = out[i];
+        int j = i - 1;
+        while (j >= 0 && out[j].z > k.z) { out[j + 1] = out[j]; j--; }
+        out[j + 1] = k;
+    }
+    return cnt;
+}
+
+static bool str_icontains(const char *hay, const char *needle) {
+    if (!needle || !needle[0]) return true;
+    if (!hay || !hay[0]) return false;
+    size_t nlen = strlen(needle);
+    for (const char *p = hay; *p; p++) {
+        if (strncasecmp(p, needle, nlen) == 0) return true;
+    }
+    return false;
+}
+
+static int collect_filtered_apps(const Comp *g, int *out_idx, int cap) {
+    int cnt = 0;
+    for (int i = 0; i < g->app_count && cnt < cap; i++) {
+        if (str_icontains(g->apps[i].name, g->apps_query) ||
+            str_icontains(g->apps[i].category, g->apps_query) ||
+            str_icontains(g->apps[i].exec_cmd, g->apps_query)) {
+            out_idx[cnt++] = i;
+        }
+    }
+    return cnt;
+}
+
+static int match_window_to_app(const Comp *g, const WlSurface *s) {
+    for (int i = 0; i < g->app_count; i++) {
+        if (s->app_id[0] && (str_icontains(g->apps[i].exec_cmd, s->app_id) || str_icontains(s->app_id, g->apps[i].exec_cmd))) return i;
+        if (s->title[0] && str_icontains(s->title, g->apps[i].name)) return i;
+    }
+    return -1;
+}
+
+static int build_dock_items(const Comp *g, DockEntry *out, int cap) {
+    int cnt = 0;
+    for (int p = 0; p < g->dock_pinned_count && cnt < cap; p++) {
+        int ai = g->dock_pinned[p];
+        if (ai < 0 || ai >= g->app_count) continue;
+        DockEntry *e = &out[cnt++];
+        memset(e, 0, sizeof(*e));
+        e->app_idx = ai;
+        e->win_ci = -1; e->win_si = -1;
+        e->icon = g->apps[ai].icon;
+    }
+    /* Match live Wayland windows */
+    for (int ci = 0; ci < WL_MAX_CLIENTS; ci++) {
+        const WlClient *c = &g->clients[ci];
+        if (!c->active) continue;
+        for (int si = 0; si < WL_MAX_SURFACES; si++) {
+            const WlSurface *s = &c->surfaces[si];
+            if (!s->in_use || !s->mapped || s->xdg_toplevel_id == 0) continue;
+            int ai = match_window_to_app(g, s);
+            bool is_foc = (g->active_win_ci == ci && g->active_win_si == si && s->workspace == g->active_workspace);
+            int found = -1;
+            if (ai >= 0) {
+                for (int k = 0; k < cnt; k++) if (out[k].app_idx == ai) { found = k; break; }
+            }
+            if (found >= 0) {
+                out[found].running = true;
+                if (is_foc) out[found].focused = true;
+                if (out[found].win_ci < 0 || is_foc) { out[found].win_ci = ci; out[found].win_si = si; }
+            } else if (cnt < cap) {
+                DockEntry *e = &out[cnt++];
+                memset(e, 0, sizeof(*e));
+                e->app_idx = ai;
+                e->win_ci = ci; e->win_si = si;
+                e->running = true; e->focused = is_foc;
+                e->icon = (ai >= 0) ? g->apps[ai].icon : ICON_GENERIC;
+            }
+        }
+    }
+    /* Match snapshot demo windows */
+    if (g->snapshot_mode) {
+        for (int i = 0; i < g->demo_win_count; i++) {
+            const DemoWin *dw = &g->demo_wins[i];
+            if (!dw->active) continue;
+            for (int k = 0; k < cnt; k++) {
+                if (out[k].app_idx >= 0 && str_icontains(g->apps[out[k].app_idx].name, dw->title)) {
+                    out[k].running = true;
+                    if (i == g->demo_focused_idx) out[k].focused = true;
+                }
+            }
+        }
+    }
+    return cnt;
+}
+
+static RectI rect_wingpanel_apps(const DatumMetrics *m) {
+    RectI r = { m->frame_x, m->frame_y, m->apps_btn_w, m->spine_h - m->rule_w };
+    return r;
+}
+
+static RectI rect_wingpanel_ind(const DatumMetrics *m, int idx) {
+    int32_t right_edge = m->frame_x + m->frame_w;
+    int32_t x = right_edge - (5 - idx) * m->ind_btn_w;
+    RectI r = { x, m->frame_y, m->ind_btn_w, m->spine_h - m->rule_w };
+    return r;
+}
+
+static RectI rect_plank_dock(const Comp *g, const DatumMetrics *m, int count) {
+    (void)g;
+    int32_t w = count * m->dock_tile + 2;
+    if (w > m->field_w) w = m->field_w;
+    int32_t x = m->field_x + (m->field_w - w) / 2;
+    int32_t y = m->field_y + m->field_h - m->dock_h;
+    RectI r = { x, y, w, m->dock_h };
+    return r;
+}
+
+static bool is_dock_hidden(const Comp *g, const DatumMetrics *m) {
+    if (g->active_sheet == SHEET_MULTITASKING) return true;
+    if (g->dock_hover_reveal || g->active_sheet == SHEET_APPS) return false;
+    DockEntry entries[MAX_DOCK_PINNED + 8];
+    int dcnt = build_dock_items(g, entries, MAX_DOCK_PINNED + 8);
+    if (dcnt <= 0) return true;
+    RectI dr = rect_plank_dock(g, m, dcnt);
+    for (int ci = 0; ci < WL_MAX_CLIENTS; ci++) {
+        const WlClient *c = &g->clients[ci];
+        if (!c->active) continue;
+        for (int si = 0; si < WL_MAX_SURFACES; si++) {
+            const WlSurface *s = &c->surfaces[si];
+            if (!s->in_use || !s->mapped || s->xdg_toplevel_id == 0 || s->is_minimized) continue;
+            int ws = (s->workspace >= 1) ? s->workspace : 1;
+            if (ws != g->active_workspace) continue;
+            if (s->is_maximized || s->is_fullscreen) return true;
+            if (s->y + s->h > dr.y && s->x < dr.x + dr.w && s->x + s->w > dr.x) return true;
+        }
+    }
+    return false;
+}
+
+static int32_t sheet_slide_offset_y(const Comp *g) {
+    if (!g->sheet_anim_active) return 0;
+    uint64_t now = now_ns();
+    uint64_t elapsed_ms = (now >= g->sheet_anim_start_ns) ? ((now - g->sheet_anim_start_ns) / 1000000ull) : (uint64_t)DATUM_MOTION_SHEET_MS;
+    if (elapsed_ms >= (uint64_t)DATUM_MOTION_SHEET_MS) return 0;
+    float t = (float)elapsed_ms / (float)DATUM_MOTION_SHEET_MS;
+    float ease = 1.0f - (1.0f - t) * (1.0f - t);
+    int32_t travel = dpx(g, 10);
+    return -(int32_t)((float)travel * (1.0f - ease));
+}
+
+static RectI rect_apps_sheet(const Comp *g, const DatumMetrics *m) {
+    int32_t max_h = m->field_h - dpx(g, 20);
+    int32_t desired_h = dpx(g, g->is_tv ? 460 : 380);
+    if (desired_h > max_h) desired_h = max_h;
+    if (desired_h < dpx(g, 180)) desired_h = max_h;
+    RectI r = { m->field_x, m->spine_bottom + sheet_slide_offset_y(g), m->sheet_w, desired_h };
+    return r;
+}
+
+static RectI rect_popover_sheet(const Comp *g, const DatumMetrics *m, int32_t content_h) {
+    int32_t max_h = m->field_h - dpx(g, 12);
+    int32_t h = (content_h > max_h) ? max_h : content_h;
+    int32_t x = m->is_narrow ? m->field_x : (m->field_x + m->field_w - m->popover_w);
+    RectI r = { x, m->spine_bottom + sheet_slide_offset_y(g), m->popover_w, h };
+    return r;
+}
+
+static SnapMode detect_snap_zone(const Comp *g, const DatumMetrics *m, int32_t px, int32_t py, RectI *out_rect) {
+    int32_t edge = dpx(g, 20);
+    int32_t rx = px - m->field_x;
+    int32_t ry = py - m->field_y;
+    if (ry <= dpx(g, 16)) {
+        out_rect->x = m->field_x; out_rect->y = m->field_y;
+        out_rect->w = m->field_w; out_rect->h = m->field_h;
+        return SNAP_MAX;
+    }
+    if (rx <= edge) {
+        if (ry > (m->field_h * 2) / 3) {
+            out_rect->x = m->field_x; out_rect->y = m->field_y;
+            out_rect->w = m->field_w / 3; out_rect->h = m->field_h;
+            return SNAP_LEFT_THIRD;
+        }
+        out_rect->x = m->field_x; out_rect->y = m->field_y;
+        out_rect->w = m->field_w / 2; out_rect->h = m->field_h;
+        return SNAP_LEFT_HALF;
+    }
+    if (rx >= m->field_w - edge) {
+        if (ry > (m->field_h * 2) / 3) {
+            out_rect->w = m->field_w / 3;
+            out_rect->x = m->field_x + m->field_w - out_rect->w;
+            out_rect->y = m->field_y; out_rect->h = m->field_h;
+            return SNAP_RIGHT_THIRD;
+        }
+        out_rect->w = m->field_w / 2;
+        out_rect->x = m->field_x + m->field_w - out_rect->w;
+        out_rect->y = m->field_y; out_rect->h = m->field_h;
+        return SNAP_RIGHT_HALF;
+    }
+    if (ry >= m->field_h - dpx(g, 22) && rx > m->field_w / 3 && rx < (m->field_w * 2) / 3) {
+        out_rect->w = m->field_w / 3;
+        out_rect->x = m->field_x + m->field_w / 3;
+        out_rect->y = m->field_y; out_rect->h = m->field_h;
+        return SNAP_CENTER_THIRD;
+    }
+    return SNAP_NONE;
+}
+
+static void snap_toplevel_window(Comp *g, int ci, int si, SnapMode mode) {
+    WlSurface *s = &g->clients[ci].surfaces[si];
+    if (!s->in_use || s->xdg_toplevel_id == 0) return;
+    DatumMetrics m;
+    datum_compute_metrics(g, &m);
+    int32_t tb = s->has_ssd ? m.titlebar_h : 0;
+
+    if (mode == SNAP_NONE) {
+        s->is_maximized = false;
+        s->snap_mode = SNAP_NONE;
+        s->x = (s->saved_x >= m.field_x) ? s->saved_x : (m.field_x + dpx(g, 24));
+        s->y = (s->saved_y >= m.field_y + tb) ? s->saved_y : (m.field_y + tb + dpx(g, 20));
+        int32_t rw = (s->saved_w > dpx(g, 240)) ? s->saved_w : (m.field_w * 64) / 100;
+        int32_t rh = (s->saved_h > dpx(g, 180)) ? s->saved_h : (m.field_h * 68) / 100;
+        wl_configure_toplevel(g, ci, si, rw, rh);
+        mark_dirty_full(g);
+        return;
+    }
+
+    if (s->snap_mode == SNAP_NONE && !s->is_maximized) {
+        s->saved_x = s->x; s->saved_y = s->y; s->saved_w = s->w; s->saved_h = s->h;
+    }
+    s->is_maximized = (mode == SNAP_MAX);
+    s->snap_mode = mode;
+
+    int32_t nx = m.field_x, nw = m.field_w;
+    if (mode == SNAP_LEFT_HALF) { nx = m.field_x; nw = m.field_w / 2; }
+    else if (mode == SNAP_RIGHT_HALF) { nw = m.field_w / 2; nx = m.field_x + m.field_w - nw; }
+    else if (mode == SNAP_LEFT_THIRD) { nx = m.field_x; nw = m.field_w / 3; }
+    else if (mode == SNAP_CENTER_THIRD) { nw = m.field_w / 3; nx = m.field_x + m.field_w / 3; }
+    else if (mode == SNAP_RIGHT_THIRD) { nw = m.field_w / 3; nx = m.field_x + m.field_w - nw; }
+    else if (mode == SNAP_LEFT_TWO_THIRDS) { nx = m.field_x; nw = (m.field_w * 2) / 3; }
+    else if (mode == SNAP_RIGHT_TWO_THIRDS) { nw = (m.field_w * 2) / 3; nx = m.field_x + m.field_w - nw; }
+
+    s->x = nx;
+    s->y = m.field_y + tb;
+    wl_configure_toplevel(g, ci, si, nw, m.field_h - tb);
+    mark_dirty_full(g);
+}
+
+static void switch_workspace(Comp *g, int ws) {
+    if (ws < 1) ws = 1;
+    if (ws > g->workspace_count) ws = g->workspace_count;
+    g->active_workspace = ws;
+    wl_focus_next_topmost(g);
+    mark_dirty_full(g);
+}
+
+static void launch_or_focus_app(Comp *g, int app_idx) {
+    if (app_idx < 0 || app_idx >= g->app_count) return;
+    if (!g->apps[app_idx].wayland_ok) return;
+    /* Focus an already-running window for this app if present on active workspace */
+    WinRef wins[32];
+    int nwin = collect_toplevels(g, wins, 32, true, g->active_workspace);
+    for (int i = nwin - 1; i >= 0; i--) {
+        WlSurface *s = &g->clients[wins[i].ci].surfaces[wins[i].si];
+        if (match_window_to_app(g, s) == app_idx) {
+            s->is_minimized = false;
+            wl_set_keyboard_focus(g, wins[i].ci, wins[i].si);
+            return;
+        }
+    }
+    spawn_detached_app(g->apps[app_idx].exec_cmd);
+}
+
+static void datum_toggle_theme(Comp *g) {
+    g->is_paper = !g->is_paper;
+    load_default_cursor_sprite(g, true);
+    const char *theme = g->is_paper ? "paper" : "graphite";
+    char cmd[256];
+    snprintf(cmd, sizeof(cmd),
+             "sh /opt/entropic/datum/bin/entropic-theme-sync.sh --home \"$HOME\" --tier entropic --theme %s",
+             theme);
+    spawn_detached_app(cmd);
+    mark_dirty_full(g);
+}
+
+static void datum_apply_volume(Comp *g, int pct, bool muted) {
+    if (pct < 0) pct = 0;
+    if (pct > 100) pct = 100;
+    g->volume_pct = pct;
+    g->audio_muted = muted;
+    char cmd[192];
+    snprintf(cmd, sizeof(cmd),
+             "command -v pactl >/dev/null 2>&1 && pactl set-sink-volume @DEFAULT_SINK@ %d%% && pactl set-sink-mute @DEFAULT_SINK@ %d",
+             pct, muted ? 1 : 0);
+    spawn_detached_app(cmd);
+    mark_dirty_full(g);
+}
+
+static void datum_send_host_power(const char *cmd) {
+    FILE *f = fopen("/tmp/entropic/host-power.req", "wb");
+    if (f) {
+        fprintf(f, "%s\n", cmd);
+        fclose(f);
+    }
+}
+
+static void datum_query_radio_async(Comp *g, const char *cmd) {
+    (void)g;
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) return;
+    struct timeval tv = { 0, 60000 }; /* 60ms cap so compositor never blocks */
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    struct sockaddr_un sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sun_family = AF_UNIX;
+    snprintf(sa.sun_path, sizeof(sa.sun_path), "/tmp/entropic/radio.sock");
+    if (connect(fd, (struct sockaddr *)&sa, sizeof(sa)) == 0) {
+        char req[64];
+        int n = snprintf(req, sizeof(req), "%s\n", cmd);
+        if (n > 0) (void)send(fd, req, (size_t)n, MSG_NOSIGNAL);
+    }
+    close(fd);
+}
+
+/* ==================== SURFACE BLITTING & LIVE THUMBNAIL SCALING ==================== */
 static void blit_bgra_surface(
     Comp *g, const uint8_t *src, uint32_t src_stride, int32_t sw, int32_t sh,
     int32_t dx, int32_t dy, bool alpha_blend
 ) {
     if (!g->fb_px || !src || sw <= 0 || sh <= 0) return;
     int32_t x0 = dx, y0 = dy, sx0 = 0, sy0 = 0, bw = sw, bh = sh;
-    if (x0 < 0) { sx0 = -x0; bw += x0; x0 = 0; }
-    if (y0 < 0) { sy0 = -y0; bh += y0; y0 = 0; }
-    if (x0 + bw > (int32_t)g->fb_w) bw = (int32_t)g->fb_w - x0;
-    if (y0 + bh > (int32_t)g->fb_h) bh = (int32_t)g->fb_h - y0;
+    if (x0 < g->clip_x0) { sx0 = g->clip_x0 - x0; bw -= sx0; x0 = g->clip_x0; }
+    if (y0 < g->clip_y0) { sy0 = g->clip_y0 - y0; bh -= sy0; y0 = g->clip_y0; }
+    if (x0 + bw > g->clip_x1) bw = g->clip_x1 - x0;
+    if (y0 + bh > g->clip_y1) bh = g->clip_y1 - y0;
     if (bw <= 0 || bh <= 0) return;
 
     if (!alpha_blend) {
@@ -1307,7 +2404,6 @@ static void blit_bgra_surface(
             memcpy(d, s, row_bytes);
         }
     } else {
-        /* Premultiplied BGRA SrcOver onto opaque BGRX fb */
         for (int32_t y = 0; y < bh; y++) {
             const uint8_t *s = src + (size_t)(sy0 + y) * src_stride + (size_t)sx0 * 4u;
             uint8_t *d = (uint8_t *)(g->fb_px + (size_t)(y0 + y) * g->fb_w + x0);
@@ -1329,6 +2425,35 @@ static void blit_bgra_surface(
             }
         }
     }
+}
+
+static bool blit_surface_thumbnail(Comp *g, int ci, int si, RectI dst) {
+    WlClient *c = &g->clients[ci];
+    WlSurface *s = &c->surfaces[si];
+    if (!s->in_use || !s->mapped || s->committed_buf_idx < 0 || s->committed_buf_idx >= WL_MAX_BUFFERS) return false;
+    WlBuffer *b = &c->buffers[s->committed_buf_idx];
+    if (!b->in_use || b->is_dmabuf || b->pool_idx < 0 || b->pool_idx >= WL_MAX_POOLS || b->width <= 0 || b->height <= 0) return false;
+    WlShmPool *pool = &c->pools[b->pool_idx];
+    if (!pool->in_use || !pool->base) return false;
+    size_t need = (size_t)b->offset + (size_t)b->stride * (size_t)b->height;
+    if (need > pool->size || dst.w <= 0 || dst.h <= 0) return false;
+
+    const uint8_t *src = (const uint8_t *)pool->base + b->offset;
+    for (int32_t y = 0; y < dst.h; y++) {
+        int32_t dy = dst.y + y;
+        if (dy < g->clip_y0 || dy >= g->clip_y1) continue;
+        int32_t sy = (int32_t)(((int64_t)y * b->height) / dst.h);
+        const uint8_t *srow = src + (size_t)sy * (size_t)b->stride;
+        uint32_t *drow = g->fb_px + (size_t)dy * g->fb_w;
+        for (int32_t x = 0; x < dst.w; x++) {
+            int32_t dx = dst.x + x;
+            if (dx < g->clip_x0 || dx >= g->clip_x1) continue;
+            int32_t sx = (int32_t)(((int64_t)x * b->width) / dst.w);
+            const uint8_t *sp = srow + (size_t)sx * 4u;
+            drow[dx] = ((uint32_t)255u << 24) | ((uint32_t)sp[2] << 16) | ((uint32_t)sp[1] << 8) | (uint32_t)sp[0];
+        }
+    }
+    return true;
 }
 
 static void composite_surface_and_subsurfaces(Comp *g, int ci, int si, int32_t base_x, int32_t base_y, int depth) {
@@ -1376,7 +2501,6 @@ static void composite_surface_and_subsurfaces(Comp *g, int ci, int si, int32_t b
     }
 
     bool alpha = (b->format == WL_SHM_ARGB8888 || b->format == DRM_FORMAT_ARGB8888);
-    /* Opaque top-level SSD windows don't need slow per-pixel SrcOver */
     if (s->xdg_toplevel_id != 0 && s->has_ssd && depth == 0) alpha = false;
 
     blit_bgra_surface(g, src, (uint32_t)b->stride, b->width, b->height, base_x, base_y, alpha);
@@ -1387,13 +2511,11 @@ static void composite_surface_and_subsurfaces(Comp *g, int ci, int si, int32_t b
         (void)ioctl(b->dmabuf_fd, WL_DMA_BUF_IOCTL_SYNC, &sync_end);
     }
 
-    /* Send wl_buffer::release exactly once after compositor finishes copying pixels */
     if (!s->buf_released) {
         s->buf_released = true;
         wl_send_msg(g, ci, b->obj_id, 0 /* release */, NULL, 0, -1);
     }
 
-    /* Composite child wl_subsurfaces (Qt6/Kdenlive QQuickWidget / OpenGL monitors!) */
     for (int subi = 0; subi < WL_MAX_SURFACES; subi++) {
         WlSurface *sub = &c->surfaces[subi];
         if (sub->in_use && sub->subsurf_id != 0 && sub->parent_surf_idx == si && sub->mapped) {
@@ -1402,171 +2524,819 @@ static void composite_surface_and_subsurfaces(Comp *g, int ci, int si, int32_t b
     }
 }
 
-static void draw_ssd_frame(Comp *g, int ci, int si, const WlSurface *s) {
-    bool active = (g->active_win_ci == ci && g->active_win_si == si);
-    int32_t tx = s->x;
-    int32_t ty = s->y - TITLEBAR_H;
-    int32_t tw = s->w;
-    if (tw < 120) tw = 120;
+/* ==================== PART B3 PANTHEON-UNDER-DATUM RENDERERS ==================== */
+/* Pantheon SSD Frame: Close LEFT, Title CENTERED, Maximise RIGHT, on plate, zero shadow */
+static void draw_ssd_frame_box(Comp *g, const DatumMetrics *m, int32_t x, int32_t y, int32_t w, int32_t h, const char *title, bool active, bool maximized) {
+    const DatumPalette *pal = datum_palette(g->is_paper);
+    const DatumFontAtlas *f1 = datum_font_select(1, m->use_tv_font ? 1 : 0);
+    int32_t ty = y - m->titlebar_h;
+    int32_t tw = (w < dpx(g, 140)) ? dpx(g, 140) : w;
+    uint32_t border = active ? pal->rule_active : pal->rule;
 
-    uint32_t bar_bg = active ? pack_bgrx(22, 34, 52) : pack_bgrx(16, 23, 34);
-    uint32_t border = active ? pack_bgrx(0, 196, 224) : pack_bgrx(38, 52, 72);
-    fill_rect(g, tx - BORDER_W, ty - BORDER_W, tw + 2 * BORDER_W, TITLEBAR_H + BORDER_W, bar_bg);
-    draw_rect_outline(g, tx - BORDER_W, ty - BORDER_W, tw + 2 * BORDER_W, s->h + TITLEBAR_H + 2 * BORDER_W, border);
+    /* Plate titlebar + 1px bottom hairline + outer 1px seam */
+    fill_rect(g, x, ty, tw, m->titlebar_h, pal->plate);
+    fill_rect(g, x, y - m->rule_w, tw, m->rule_w, pal->rule);
+    draw_rect_outline(g, x - m->rule_w, ty - m->rule_w, tw + 2 * m->rule_w, h + m->titlebar_h + 2 * m->rule_w, border);
 
-    const char *title = s->title[0] ? s->title : (s->app_id[0] ? s->app_id : "Wayland Window");
-    draw_text_5x7(g, tx + 10, ty + 10, title, active ? pack_bgrx(241, 245, 249) : pack_bgrx(148, 163, 184), 1, tw - 96);
+    /* Close button at LEFT (separated by 1px hairline) */
+    int32_t btn_w = m->titlebar_h;
+    fill_rect(g, x + btn_w, ty, m->rule_w, m->titlebar_h - m->rule_w, pal->rule);
+    draw_icon_close(g, x + btn_w / 2, ty + m->titlebar_h / 2, dpx(g, g->is_tv ? 10 : 8), active ? pal->ink_secondary : pal->ink_muted);
 
-    /* Buttons: _ (min), [] (max), X (close) on right of titlebar */
-    int32_t bx_close = tx + tw - 26;
-    int32_t bx_max   = tx + tw - 52;
-    int32_t bx_min   = tx + tw - 78;
-    int32_t by       = ty + 4;
-    fill_rect(g, bx_min,   by, 22, 20, pack_bgrx(26, 38, 56));
-    fill_rect(g, bx_max,   by, 22, 20, pack_bgrx(26, 38, 56));
-    fill_rect(g, bx_close, by, 22, 20, pack_bgrx(90, 26, 36));
-    draw_text_5x7(g, bx_min + 8,   by + 6, "_", pack_bgrx(203, 213, 225), 1, 0);
-    draw_text_5x7(g, bx_max + 8,   by + 6, s->is_maximized ? "r" : "M", pack_bgrx(203, 213, 225), 1, 0);
-    draw_text_5x7(g, bx_close + 8, by + 6, "X", pack_bgrx(254, 202, 202), 1, 0);
+    /* Maximise button at RIGHT (separated by 1px hairline) */
+    fill_rect(g, x + tw - btn_w - m->rule_w, ty, m->rule_w, m->titlebar_h - m->rule_w, pal->rule);
+    draw_icon_max(g, x + tw - btn_w / 2, ty + m->titlebar_h / 2, dpx(g, g->is_tv ? 10 : 8), active ? pal->ink_secondary : pal->ink_muted, maximized);
+
+    /* Centred title */
+    const char *lbl = (title && title[0]) ? title : "Window";
+    int32_t max_tw = tw - btn_w * 2 - dpx(g, 16);
+    int32_t text_w = datum_font_measure_utf8(f1, lbl);
+    int32_t tx = x + (tw - ((text_w < max_tw) ? text_w : max_tw)) / 2;
+    if (tx < x + btn_w + dpx(g, 8)) tx = x + btn_w + dpx(g, 8);
+    draw_text_atlas(g, f1, tx, text_center_baseline(f1, ty, m->titlebar_h), lbl, active ? pal->ink : pal->ink_secondary, max_tw);
 }
 
-/* ==================== BUILT-IN TOP PANEL & LAUNCHER OVERLAYS ==================== */
-typedef struct {
-    int ci;
-    int si;
-    uint64_t z;
-} WinRef;
+static void draw_ssd_frame(Comp *g, const DatumMetrics *m, int ci, int si, const WlSurface *s) {
+    bool active = (g->active_win_ci == ci && g->active_win_si == si);
+    const char *title = s->title[0] ? s->title : (s->app_id[0] ? s->app_id : "Wayland window");
+    draw_ssd_frame_box(g, m, s->x, s->y, s->w, s->h, title, active, s->is_maximized);
+}
 
-static int collect_toplevels(Comp *g, WinRef *out, int cap, bool include_minimized) {
-    int cnt = 0;
+/* Snapshot-mode representative DATUM window interior (Part B4 terminal & files) */
+static void draw_demo_window_interior(Comp *g, const DatumMetrics *m, const DemoWin *dw) {
+    const DatumPalette *pal = datum_palette(g->is_paper);
+    const DatumFontAtlas *f0 = datum_font_select(0, m->use_tv_font ? 1 : 0);
+    const DatumFontAtlas *f1 = datum_font_select(1, m->use_tv_font ? 1 : 0);
+    if (dw->kind == 0) {
+        /* Foot terminal: well ground, ink text, tabular mono */
+        fill_rect(g, dw->x, dw->y, dw->w, dw->h, pal->well);
+        int32_t lh = f0->line_height + dpx(g, 4);
+        int32_t ly = dw->y + dpx(g, 14) + f0->ascent;
+        int32_t lx = dw->x + dpx(g, 12);
+        int32_t mw = dw->w - dpx(g, 24);
+        draw_text_atlas(g, f0, lx, ly, "entropic@datum:~$ env | grep ENTROPIC", pal->ink, mw); ly += lh;
+        draw_text_atlas(g, f0, lx, ly, "ENTROPIC_GUI_TIER=entropic", pal->proven, mw); ly += lh;
+        draw_text_atlas(g, f0, lx, ly, g->is_tv ? "ENTROPIC_UI_TV=1 (1.35x scale)" : "ENTROPIC_UI_TV=0 (1x scale)", pal->ink_secondary, mw); ly += lh;
+        draw_text_atlas(g, f0, lx, ly, g->is_paper ? "ENTROPIC_DATUM_THEME=paper" : "ENTROPIC_DATUM_THEME=graphite", pal->ink_secondary, mw); ly += lh;
+        draw_text_atlas(g, f0, lx, ly, "FONTCONFIG_FILE=/opt/entropic/datum/etc/fonts/fonts.conf", pal->ink_secondary, mw); ly += lh;
+        draw_text_atlas(g, f0, lx, ly, "entropic@datum:~$ ", pal->signal, mw);
+    } else {
+        /* Files window: ground sidebar + well list + 2dp vermilion tick + wash selected row */
+        fill_rect(g, dw->x, dw->y, dw->w, dw->h, pal->ground);
+        int32_t bar_h = dpx(g, g->is_tv ? 36 : 30);
+        fill_rect(g, dw->x, dw->y, dw->w, bar_h, pal->ground);
+        fill_rect(g, dw->x, dw->y + bar_h - m->rule_w, dw->w, m->rule_w, pal->rule);
+        draw_text_atlas(g, f0, dw->x + dpx(g, 10), text_center_baseline(f0, dw->y, bar_h), "/home/entropic", pal->ink_secondary, dw->w - dpx(g, 20));
+        int32_t side_w = (dw->w > dpx(g, 360)) ? dpx(g, 124) : 0;
+        int32_t body_y = dw->y + bar_h;
+        int32_t body_h = dw->h - bar_h;
+        int32_t row_h = dpx(g, g->is_tv ? 36 : 30);
+        if (side_w > 0) {
+            fill_rect(g, dw->x + side_w, body_y, m->rule_w, body_h, pal->rule);
+            static const char *k_places[4] = { "Home", "Projects", "Footage", "Datum" };
+            for (int i = 0; i < 4 && (i + 1) * row_h <= body_h; i++) {
+                int32_t ry = body_y + i * row_h;
+                if (i == 0) {
+                    fill_rect(g, dw->x, ry, side_w, row_h, pal->signal_wash);
+                    fill_rect(g, dw->x, ry, m->tick_w, row_h, pal->signal);
+                }
+                fill_rect(g, dw->x, ry + row_h - m->rule_w, side_w, m->rule_w, pal->rule);
+                draw_text_atlas(g, f1, dw->x + dpx(g, 12), text_center_baseline(f1, ry, row_h), k_places[i], i == 0 ? pal->ink : pal->ink_secondary, side_w - dpx(g, 18));
+            }
+        }
+        int32_t lx = dw->x + side_w + (side_w > 0 ? m->rule_w : 0);
+        int32_t lw = dw->w - (lx - dw->x);
+        fill_rect(g, lx, body_y, lw, body_h, pal->well);
+        static const char *k_files[4] = { "projects/", "footage/", ".config/", "notes.md" };
+        static const char *k_sizes[4] = { "4 items", "3 items", "2 items", "4.2 KiB" };
+        for (int i = 0; i < 4 && (i + 1) * row_h <= body_h; i++) {
+            int32_t ry = body_y + i * row_h;
+            if (i == 0) {
+                fill_rect(g, lx, ry, lw, row_h, pal->signal_wash);
+                fill_rect(g, lx, ry, m->tick_w, row_h, pal->signal);
+            }
+            fill_rect(g, lx, ry + row_h - m->rule_w, lw, m->rule_w, pal->rule);
+            draw_text_atlas(g, f1, lx + dpx(g, 12), text_center_baseline(f1, ry, row_h), k_files[i], pal->ink, lw - dpx(g, 80));
+            int32_t sw = datum_font_measure_utf8(f0, k_sizes[i]);
+            draw_text_atlas(g, f0, lx + lw - sw - dpx(g, 10), text_center_baseline(f0, ry, row_h), k_sizes[i], pal->ink_secondary, dpx(g, 70));
+        }
+    }
+}
+
+static void draw_field_background(Comp *g, const DatumMetrics *m, int visible_wins) {
+    const DatumPalette *pal = datum_palette(g->is_paper);
+    /* Root overscan safe inset border in well tone when enabled in TV mode */
+    if (m->safe_inset > 0) {
+        fill_rect(g, 0, 0, (int32_t)g->fb_w, (int32_t)g->fb_h, pal->well);
+    }
+    /* Flat ground field: ZERO wallpaper gradient, ZERO watermark, ZERO desktop icons */
+    fill_rect(g, m->field_x, m->field_y, m->field_w, m->field_h, pal->ground);
+    if (visible_wins == 0 && g->active_sheet == SHEET_NONE) {
+        const DatumFontAtlas *f2 = datum_font_select(2, m->use_tv_font ? 1 : 0);
+        const DatumFontAtlas *f0 = datum_font_select(0, m->use_tv_font ? 1 : 0);
+        char l1[48];
+        snprintf(l1, sizeof(l1), "Workspace %d is empty", g->active_workspace);
+        const char *l2 = "Open Applications, click the dock, or press Super+Down";
+        int32_t w1 = datum_font_measure_utf8(f2, l1);
+        int32_t w2 = datum_font_measure_utf8(f0, l2);
+        int32_t cy = m->field_y + (m->field_h - m->dock_h) / 2;
+        /* Part B5: empty prompts use ink_secondary (never ink_muted) */
+        draw_text_atlas(g, f2, m->field_x + (m->field_w - w1) / 2, cy, l1, pal->ink_secondary, m->field_w - dpx(g, 24));
+        if (w2 < m->field_w - dpx(g, 24)) {
+            draw_text_atlas(g, f0, m->field_x + (m->field_w - w2) / 2, cy + f2->line_height + dpx(g, 4), l2, pal->ink_secondary, m->field_w - dpx(g, 24));
+        }
+    }
+}
+
+static void draw_snap_preview(Comp *g, const DatumMetrics *m) {
+    if (!g->snap_preview_visible || g->snap_rw <= 0 || g->snap_rh <= 0) return;
+    const DatumPalette *pal = datum_palette(g->is_paper);
+    int32_t y = (g->snap_ry < m->spine_bottom) ? m->spine_bottom : g->snap_ry;
+    fill_rect(g, g->snap_rx, y, g->snap_rw, g->snap_rh, pal->signal_wash);
+    draw_rect_outline(g, g->snap_rx, y, g->snap_rw, g->snap_rh, pal->signal);
+}
+
+/* Plank: Centred, content-sized, welded 0dp bottom, 2dp top corners, rule_active border */
+static void draw_plank_dock(Comp *g, const DatumMetrics *m) {
+    if (is_dock_hidden(g, m)) return;
+    DockEntry entries[MAX_DOCK_PINNED + 8];
+    int dcnt = build_dock_items(g, entries, MAX_DOCK_PINNED + 8);
+    if (dcnt <= 0) return;
+
+    const DatumPalette *pal = datum_palette(g->is_paper);
+    RectI dr = rect_plank_dock(g, m, dcnt);
+    fill_round_rect_mask(g, dr.x, dr.y, dr.w, dr.h, m->r_well, 0x3u /* TL + TR only; 0dp bottom weld */, pal->plate);
+    /* Top, left, right 1dp rule_active border (bottom edge is 0dp welded) */
+    fill_rect(g, dr.x + m->r_well, dr.y, dr.w - m->r_well * 2, m->rule_w, pal->rule_active);
+    fill_rect(g, dr.x, dr.y + m->r_well, m->rule_w, dr.h - m->r_well, pal->rule_active);
+    fill_rect(g, dr.x + dr.w - m->rule_w, dr.y + m->r_well, m->rule_w, dr.h - m->r_well, pal->rule_active);
+
+    int32_t icon_sz = dpx(g, g->is_tv ? 22 : 18);
+    for (int i = 0; i < dcnt; i++) {
+        int32_t tx = dr.x + 1 + i * m->dock_tile;
+        if (i == g->dock_hover_idx) {
+            fill_rect(g, tx, dr.y + 1, m->dock_tile, dr.h - 1, pal->plate_hover);
+        }
+        if (i > 0) {
+            fill_rect(g, tx, dr.y + 1, m->rule_w, dr.h - 1, pal->rule);
+        }
+        uint32_t ic = entries[i].focused ? pal->ink : pal->ink_secondary;
+        draw_app_icon(g, tx + m->dock_tile / 2, dr.y + (dr.h - dpx(g, 6)) / 2, icon_sz, entries[i].icon, ic);
+        if (entries[i].focused) {
+            int32_t pw = dpx(g, g->is_tv ? 20 : 16);
+            fill_rect(g, tx + (m->dock_tile - pw) / 2, dr.y + dr.h - dpx(g, 5), pw, m->tick_w, pal->signal);
+        } else if (entries[i].running) {
+            int32_t pw = dpx(g, g->is_tv ? 8 : 6);
+            fill_rect(g, tx + (m->dock_tile - pw) / 2, dr.y + dr.h - dpx(g, 5), pw, m->tick_w, pal->ink_secondary);
+        }
+    }
+}
+
+/* Applications Menu: welded under Applications, 1/3 width (320-420dp; 100% < 600dp) */
+static void draw_apps_sheet(Comp *g, const DatumMetrics *m) {
+    const DatumPalette *pal = datum_palette(g->is_paper);
+    const DatumFontAtlas *f0 = datum_font_select(0, m->use_tv_font ? 1 : 0);
+    const DatumFontAtlas *f1 = datum_font_select(1, m->use_tv_font ? 1 : 0);
+    RectI sr = rect_apps_sheet(g, m);
+    uint32_t br_mask = m->is_narrow ? 0u : 0x8u /* BR 2dp corner only */;
+
+    fill_round_rect_mask(g, sr.x, sr.y, sr.w, sr.h, m->r_well, br_mask, pal->plate);
+    if (!m->is_narrow) {
+        fill_rect(g, sr.x + sr.w - m->rule_w, sr.y, m->rule_w, sr.h, pal->rule_active);
+    }
+    fill_rect(g, sr.x, sr.y + sr.h - m->rule_w, sr.w, m->rule_w, pal->rule_active);
+
+    /* Search well (focused automatically on open!) */
+    int32_t pad = dpx(g, 12);
+    int32_t search_h = dpx(g, g->is_tv ? 42 : 34);
+    RectI sb = { sr.x + pad, sr.y + pad, sr.w - pad * 2, search_h };
+    fill_round_rect_mask(g, sb.x, sb.y, sb.w, sb.h, m->r_well, 0xFu, pal->well);
+    draw_rect_outline(g, sb.x, sb.y, sb.w, sb.h, pal->rule_active);
+    if (g->apps_query[0]) {
+        draw_text_atlas(g, f1, sb.x + dpx(g, 10), text_center_baseline(f1, sb.y, sb.h), g->apps_query, pal->ink, sb.w - dpx(g, 24));
+        int32_t qw = datum_font_measure_utf8(f1, g->apps_query);
+        int32_t cx = sb.x + dpx(g, 12) + qw;
+        if (cx < sb.x + sb.w - dpx(g, 6)) {
+            fill_rect(g, cx, sb.y + dpx(g, 6), m->tick_w, sb.h - dpx(g, 12), pal->signal);
+        }
+    } else {
+        /* Part B5: placeholder uses ink_secondary, NEVER ink_muted */
+        draw_text_atlas(g, f1, sb.x + dpx(g, 10), text_center_baseline(f1, sb.y, sb.h), "Search applications", pal->ink_secondary, sb.w - dpx(g, 20));
+    }
+
+    int32_t tabs_y = sr.y + pad + search_h + pad;
+    int32_t tabs_h = dpx(g, g->is_tv ? 40 : 34);
+    fill_rect(g, sr.x, tabs_y - m->rule_w, sr.w, m->rule_w, pal->rule);
+    int32_t half_w = sr.w / 2;
+    for (int t = 0; t < 2; t++) {
+        int32_t tx = sr.x + t * half_w;
+        int32_t tw = (t == 0) ? half_w : (sr.w - half_w);
+        bool act = (g->apps_tab == t);
+        if (act) {
+            fill_rect(g, tx, tabs_y, tw, tabs_h, pal->signal_wash);
+            fill_rect(g, tx, tabs_y + tabs_h - m->tick_w, tw, m->tick_w, pal->signal);
+        }
+        const char *tlbl = (t == 0) ? "Grid" : "Categories";
+        int32_t lw = datum_font_measure_utf8(f1, tlbl);
+        draw_text_atlas(g, f1, tx + (tw - lw) / 2, text_center_baseline(f1, tabs_y, tabs_h), tlbl, act ? pal->ink : pal->ink_secondary, tw - dpx(g, 8));
+    }
+    fill_rect(g, sr.x + half_w, tabs_y, m->rule_w, tabs_h, pal->rule);
+    fill_rect(g, sr.x, tabs_y + tabs_h - m->rule_w, sr.w, m->rule_w, pal->rule);
+
+    int32_t list_y = tabs_y + tabs_h;
+    int32_t list_end = sr.y + sr.h - m->rule_w;
+    int filtered[MAX_LAUNCHER_APPS];
+    int fcnt = collect_filtered_apps(g, filtered, MAX_LAUNCHER_APPS);
+
+    if (fcnt == 0) {
+        draw_text_atlas(g, f1, sr.x + dpx(g, 16), list_y + dpx(g, 28), "No matching applications", pal->ink_secondary, sr.w - dpx(g, 32));
+        return;
+    }
+
+    if (g->apps_tab == 0) {
+        int cols = 2;
+        int32_t cell_w = sr.w / cols;
+        int32_t cell_h = dpx(g, g->is_tv ? 72 : 60);
+        int32_t icon_sz = dpx(g, g->is_tv ? 20 : 16);
+        for (int i = 0; i < fcnt; i++) {
+            int r = i / cols, c = i % cols;
+            int32_t cx = sr.x + c * cell_w;
+            int32_t cy = list_y + r * cell_h;
+            if (cy + cell_h > list_end + 1) break;
+            int32_t cw = (c == 0) ? cell_w : (sr.w - cell_w);
+            const LauncherApp *a = &g->apps[filtered[i]];
+            /* Part B5: ink_muted ONLY for disabled X11-only entries */
+            uint32_t name_col = a->wayland_ok ? pal->ink : pal->ink_muted;
+            uint32_t sub_col  = a->wayland_ok ? pal->ink_secondary : pal->ink_muted;
+            uint32_t ic_col   = a->wayland_ok ? pal->ink_secondary : pal->ink_muted;
+            if (c > 0) fill_rect(g, cx, cy, m->rule_w, cell_h, pal->rule);
+            fill_rect(g, cx, cy + cell_h - m->rule_w, cw, m->rule_w, pal->rule);
+            draw_app_icon(g, cx + dpx(g, 20), cy + dpx(g, g->is_tv ? 24 : 20), icon_sz, a->icon, ic_col);
+            draw_text_atlas(g, f1, cx + dpx(g, 36), cy + dpx(g, g->is_tv ? 28 : 24), a->name, name_col, cw - dpx(g, 44));
+            const char *sub = a->wayland_ok ? a->subtitle : "Needs Thin or Fat";
+            draw_text_atlas(g, f0, cx + dpx(g, 12), cy + cell_h - dpx(g, g->is_tv ? 16 : 12), sub, sub_col, cw - dpx(g, 20));
+        }
+    } else {
+        static const char *k_cats[6] = { "System", "Files", "Media", "Development", "Web", "Utilities" };
+        int32_t cat_h = dpx(g, g->is_tv ? 30 : 24);
+        int32_t row_h = dpx(g, g->is_tv ? 46 : 38);
+        int32_t cur_y = list_y;
+        int32_t icon_sz = dpx(g, g->is_tv ? 18 : 14);
+        for (int c = 0; c < 6 && cur_y < list_end; c++) {
+            int cat_items[MAX_LAUNCHER_APPS];
+            int cn = 0;
+            for (int i = 0; i < fcnt; i++) {
+                int ai = filtered[i];
+                bool match = (strcasecmp(g->apps[ai].category, k_cats[c]) == 0);
+                if (c == 5 && !match) {
+                    bool known = false;
+                    for (int k = 0; k < 5; k++) if (strcasecmp(g->apps[ai].category, k_cats[k]) == 0) known = true;
+                    if (!known) match = true;
+                }
+                if (match) cat_items[cn++] = ai;
+            }
+            if (cn == 0) continue;
+            if (cur_y + cat_h > list_end) break;
+            fill_rect(g, sr.x, cur_y, sr.w - m->rule_w, cat_h, pal->ground);
+            fill_rect(g, sr.x, cur_y + cat_h - m->rule_w, sr.w, m->rule_w, pal->rule);
+            draw_text_atlas(g, f0, sr.x + dpx(g, 14), text_center_baseline(f0, cur_y, cat_h), k_cats[c], pal->ink_secondary, sr.w - dpx(g, 28));
+            cur_y += cat_h;
+            for (int j = 0; j < cn && cur_y + row_h <= list_end; j++) {
+                const LauncherApp *a = &g->apps[cat_items[j]];
+                uint32_t nc = a->wayland_ok ? pal->ink : pal->ink_muted;
+                uint32_t sc = a->wayland_ok ? pal->ink_secondary : pal->ink_muted;
+                fill_rect(g, sr.x, cur_y + row_h - m->rule_w, sr.w, m->rule_w, pal->rule);
+                draw_app_icon(g, sr.x + dpx(g, 20), cur_y + row_h / 2, icon_sz, a->icon, sc);
+                const char *sub = a->wayland_ok ? a->subtitle : "Needs Thin or Fat";
+                int32_t sw = datum_font_measure_utf8(f0, sub);
+                draw_text_atlas(g, f1, sr.x + dpx(g, 38), text_center_baseline(f1, cur_y, row_h), a->name, nc, sr.w - sw - dpx(g, 56));
+                draw_text_atlas(g, f0, sr.x + sr.w - sw - dpx(g, 14), text_center_baseline(f0, cur_y, row_h), sub, sc, sw + 4);
+                cur_y += row_h;
+            }
+        }
+    }
+}
+
+static void draw_popover_chrome(Comp *g, const DatumMetrics *m, RectI sr, const char *title, const char *right_tag, uint32_t tag_col, bool tag_boxed) {
+    const DatumPalette *pal = datum_palette(g->is_paper);
+    const DatumFontAtlas *f0 = datum_font_select(0, m->use_tv_font ? 1 : 0);
+    const DatumFontAtlas *f2 = datum_font_select(2, m->use_tv_font ? 1 : 0);
+    int32_t hdr_h = dpx(g, g->is_tv ? 52 : 44);
+    uint32_t bl_mask = m->is_narrow ? 0u : 0x4u /* BL 2dp corner only */;
+
+    fill_round_rect_mask(g, sr.x, sr.y, sr.w, sr.h, m->r_well, bl_mask, pal->plate);
+    if (!m->is_narrow) fill_rect(g, sr.x, sr.y, m->rule_w, sr.h, pal->rule_active);
+    fill_rect(g, sr.x, sr.y + sr.h - m->rule_w, sr.w, m->rule_w, pal->rule_active);
+
+    fill_rect(g, sr.x + m->rule_w, sr.y, sr.w - m->rule_w, hdr_h, pal->ground);
+    fill_rect(g, sr.x, sr.y + hdr_h - m->rule_w, sr.w, m->rule_w, pal->rule);
+    draw_text_atlas(g, f2, sr.x + dpx(g, 16), text_center_baseline(f2, sr.y, hdr_h), title, pal->ink, sr.w / 2);
+
+    if (right_tag && right_tag[0]) {
+        int32_t tw = datum_font_measure_utf8(f0, right_tag);
+        int32_t tx = sr.x + sr.w - tw - dpx(g, 16);
+        if (tag_boxed) {
+            int32_t bh = dpx(g, g->is_tv ? 26 : 22);
+            RectI br = { tx - dpx(g, 8), sr.y + (hdr_h - bh) / 2, tw + dpx(g, 16), bh };
+            draw_rect_outline(g, br.x, br.y, br.w, br.h, tag_col);
+            draw_text_atlas(g, f0, tx, text_center_baseline(f0, br.y, br.h), right_tag, tag_col, tw + 2);
+        } else {
+            draw_text_atlas(g, f0, tx, text_center_baseline(f0, sr.y, hdr_h), right_tag, tag_col, tw + 2);
+        }
+    }
+}
+
+static void draw_kv_row(Comp *g, const DatumMetrics *m, int32_t x, int32_t y, int32_t w, int32_t h, const char *lbl, const char *sub, const char *val) {
+    const DatumPalette *pal = datum_palette(g->is_paper);
+    const DatumFontAtlas *f0 = datum_font_select(0, m->use_tv_font ? 1 : 0);
+    const DatumFontAtlas *f1 = datum_font_select(1, m->use_tv_font ? 1 : 0);
+    fill_rect(g, x, y + h - m->rule_w, w, m->rule_w, pal->rule);
+    int32_t vw = (val && val[0]) ? datum_font_measure_utf8(f0, val) : 0;
+    int32_t right_res = (vw > 0) ? (vw + dpx(g, 28)) : dpx(g, g->is_tv ? 76 : 64);
+    int32_t max_lw = w - dpx(g, 20) - right_res;
+    if (max_lw < dpx(g, 80)) max_lw = dpx(g, 80);
+    if (sub && sub[0]) {
+        draw_text_atlas(g, f1, x + dpx(g, 16), y + dpx(g, g->is_tv ? 24 : 20), lbl, pal->ink, max_lw);
+        draw_text_atlas(g, f0, x + dpx(g, 16), y + h - dpx(g, g->is_tv ? 12 : 10), sub, pal->ink_secondary, max_lw);
+    } else {
+        draw_text_atlas(g, f1, x + dpx(g, 16), text_center_baseline(f1, y, h), lbl, pal->ink, max_lw);
+    }
+    if (val && val[0]) {
+        draw_text_atlas(g, f0, x + w - vw - dpx(g, 16), text_center_baseline(f0, y, h), val, pal->ink_secondary, vw + 4);
+    }
+}
+
+static void draw_indicator_popover(Comp *g, const DatumMetrics *m) {
+    const DatumPalette *pal = datum_palette(g->is_paper);
+    int32_t hdr_h = dpx(g, g->is_tv ? 52 : 44);
+    int32_t row_h = dpx(g, g->is_tv ? 58 : 48);
+    int32_t foot_h = dpx(g, g->is_tv ? 54 : 46);
+    int32_t sw_w = dpx(g, g->is_tv ? 44 : 34);
+    int32_t sw_h = dpx(g, g->is_tv ? 24 : 18);
+
+    if (g->active_sheet == SHEET_NETWORK) {
+        RectI sr = rect_popover_sheet(g, m, hdr_h + row_h * 3);
+        draw_popover_chrome(g, m, sr, "Network", g->wifi_online ? "Proven" : "Offline",
+                            g->wifi_online ? pal->proven : pal->caution, true);
+        int32_t y = sr.y + hdr_h;
+        draw_kv_row(g, m, sr.x, y, sr.w, row_h, "Wi-Fi", g->wifi_summary, "Settings"); y += row_h;
+        draw_kv_row(g, m, sr.x, y, sr.w, row_h, "Bluetooth", "Android host bridge", "Settings"); y += row_h;
+        draw_kv_row(g, m, sr.x, y, sr.w, row_h, "Wayland transport", "Host HWC scanout", g->dmabuf_enabled ? "DMA-BUF" : "SHM");
+        return;
+    }
+
+    if (g->active_sheet == SHEET_SOUND) {
+        RectI sr = rect_popover_sheet(g, m, hdr_h + row_h * 2);
+        char vstr[16];
+        snprintf(vstr, sizeof(vstr), g->audio_muted ? "Muted" : "%d%%", g->volume_pct);
+        draw_popover_chrome(g, m, sr, "Sound", vstr, pal->ink_secondary, false);
+        int32_t y1 = sr.y + hdr_h;
+        fill_rect(g, sr.x, y1 + row_h - m->rule_w, sr.w, m->rule_w, pal->rule);
+        /* Machined hairline volume bar (well + rule_active fill — NEVER signal!) */
+        int32_t bar_h = dpx(g, g->is_tv ? 22 : 18);
+        int32_t bx = sr.x + dpx(g, 16), by = y1 + (row_h - bar_h) / 2, bw = sr.w - dpx(g, 32);
+        fill_round_rect_mask(g, bx, by, bw, bar_h, m->r_well, 0xFu, pal->well);
+        draw_rect_outline(g, bx, by, bw, bar_h, pal->rule);
+        int32_t fw = g->audio_muted ? 0 : ((bw - 2) * g->volume_pct) / 100;
+        if (fw > 0) fill_rect(g, bx + 1, by + 1, fw, bar_h - 2, pal->rule_active);
+
+        int32_t y2 = y1 + row_h;
+        draw_kv_row(g, m, sr.x, y2, sr.w, row_h, "Mute output", "Android audio sink", NULL);
+        draw_datum_switch(g, m, sr.x + sr.w - sw_w - dpx(g, 16), y2 + (row_h - sw_h) / 2, g->audio_muted);
+        return;
+    }
+
+    if (g->active_sheet == SHEET_BATTERY) {
+        RectI sr = rect_popover_sheet(g, m, hdr_h + row_h * 2);
+        char bstr[40];
+        if (g->battery_pct >= 0) snprintf(bstr, sizeof(bstr), "%d%% · %.24s", g->battery_pct, g->battery_status);
+        else snprintf(bstr, sizeof(bstr), "%.32s", g->battery_status);
+        uint32_t bcol = (g->battery_pct >= 0 && g->battery_pct <= 20) ? pal->caution : pal->proven;
+        draw_popover_chrome(g, m, sr, "Battery", bstr, bcol, false);
+        static const char *k_prof[3] = { "Power saver", "Balanced", "Performance" };
+        int32_t y = sr.y + hdr_h;
+        draw_kv_row(g, m, sr.x, y, sr.w, row_h, "Power profile", "Workstation budget", k_prof[g->power_profile_idx % 3]); y += row_h;
+        draw_kv_row(g, m, sr.x, y, sr.w, row_h, "Idle shell load", "Minute-aligned poll", "0.0% CPU");
+        return;
+    }
+
+    if (g->active_sheet == SHEET_NOTIFICATIONS) {
+        int show_n = g->notif_count;
+        if (show_n > 4) show_n = 4;
+        int32_t list_h = (show_n > 0 ? show_n : 1) * row_h;
+        RectI sr = rect_popover_sheet(g, m, hdr_h + row_h + list_h + foot_h);
+        draw_popover_chrome(g, m, sr, "Notifications", "Clear all", pal->ink, true);
+        int32_t y = sr.y + hdr_h;
+        draw_kv_row(g, m, sr.x, y, sr.w, row_h, "Do not disturb", "Suppress toast notices", NULL);
+        draw_datum_switch(g, m, sr.x + sr.w - sw_w - dpx(g, 16), y + (row_h - sw_h) / 2, g->dnd_enabled);
+        y += row_h;
+        if (show_n == 0) {
+            draw_kv_row(g, m, sr.x, y, sr.w, row_h, "No notifications", NULL, NULL);
+            y += row_h;
+        } else {
+            for (int i = 0; i < show_n; i++) {
+                draw_kv_row(g, m, sr.x, y, sr.w, row_h, g->notifs[i].title, g->notifs[i].body, g->notifs[i].time_str);
+                y += row_h;
+            }
+        }
+        int32_t fy = sr.y + sr.h - foot_h;
+        fill_rect(g, sr.x + m->rule_w, fy, sr.w - m->rule_w, foot_h - m->rule_w, pal->ground);
+        int32_t bh = dpx(g, g->is_tv ? 34 : 28);
+        int32_t by = fy + (foot_h - bh) / 2;
+        int32_t bw = (sr.w - dpx(g, 40)) / 2;
+        RectI b1 = { sr.x + dpx(g, 14), by, bw, bh };
+        RectI b2 = { sr.x + sr.w - dpx(g, 14) - bw, by, bw, bh };
+        draw_datum_button(g, m, b1, "Test notice", 1 /* primary */);
+        draw_datum_button(g, m, b2, "Close", 0);
+        return;
+    }
+
+    if (g->active_sheet == SHEET_SESSION) {
+        RectI sr = rect_popover_sheet(g, m, hdr_h + row_h * 4 + foot_h);
+        draw_popover_chrome(g, m, sr, "Session", "Close", pal->ink, true);
+        int32_t y = sr.y + hdr_h;
+        draw_kv_row(g, m, sr.x, y, sr.w, row_h, "Palette", "Graphite matte / Paper", g->is_paper ? "Paper" : "Graphite"); y += row_h;
+        draw_kv_row(g, m, sr.x, y, sr.w, row_h, "External display (TV 1.35x)", "54dp spine, 1.35x type", NULL);
+        draw_datum_switch(g, m, sr.x + sr.w - sw_w - dpx(g, 16), y + (row_h - sw_h) / 2, g->is_tv); y += row_h;
+        draw_kv_row(g, m, sr.x, y, sr.w, row_h, "Overscan safe inset", "16dp root, 0dp welds", NULL);
+        draw_datum_switch(g, m, sr.x + sr.w - sw_w - dpx(g, 16), y + (row_h - sw_h) / 2, g->safe_inset); y += row_h;
+        draw_kv_row(g, m, sr.x, y, sr.w, row_h, "Multitasking view", "Dynamic workspaces", "Super+Down"); y += row_h;
+
+        int32_t fy = sr.y + sr.h - foot_h;
+        fill_rect(g, sr.x + m->rule_w, fy, sr.w - m->rule_w, foot_h - m->rule_w, pal->ground);
+        int32_t bh = dpx(g, g->is_tv ? 34 : 28);
+        int32_t by = fy + (foot_h - bh) / 2;
+        int32_t bw = (sr.w - dpx(g, 40)) / 2;
+        RectI b1 = { sr.x + dpx(g, 14), by, bw, bh };
+        RectI b2 = { sr.x + sr.w - dpx(g, 14) - bw, by, bw, bh };
+        draw_datum_button(g, m, b1, "Suspend", 0);
+        draw_datum_button(g, m, b2, "Shut down", 2 /* stop */);
+    }
+}
+
+/* Multitasking View: Full Band 2 field strictly below spine (Spine NEVER covered!) */
+static void draw_multitasking_view(Comp *g, const DatumMetrics *m) {
+    const DatumPalette *pal = datum_palette(g->is_paper);
+    const DatumFontAtlas *f0 = datum_font_select(0, m->use_tv_font ? 1 : 0);
+    const DatumFontAtlas *f1 = datum_font_select(1, m->use_tv_font ? 1 : 0);
+    const DatumFontAtlas *f2 = datum_font_select(2, m->use_tv_font ? 1 : 0);
+
+    fill_rect(g, m->field_x, m->field_y, m->field_w, m->field_h, pal->ground);
+
+    /* Header strip strictly below spine */
+    int32_t hdr_h = m->titlebar_h + dpx(g, 10);
+    fill_rect(g, m->field_x, m->field_y, m->field_w, hdr_h, pal->ground);
+    fill_rect(g, m->field_x, m->field_y + hdr_h - m->rule_w, m->field_w, m->rule_w, pal->rule);
+    draw_text_atlas(g, f2, m->field_x + dpx(g, 16), text_center_baseline(f2, m->field_y, hdr_h), "Multitasking view", pal->ink, m->field_w / 2);
+    if (!m->is_narrow) {
+        const char *hint = "Click preview to focus · drag title onto workspace below";
+        int32_t hw = datum_font_measure_utf8(f0, hint);
+        int32_t hx = m->field_x + (m->field_w - hw) / 2;
+        if (hx > m->field_x + dpx(g, 190)) {
+            draw_text_atlas(g, f0, hx, text_center_baseline(f0, m->field_y, hdr_h), hint, pal->ink_secondary, m->field_w / 2);
+        }
+    }
+    int32_t cb_w = dpx(g, 72), cb_h = dpx(g, g->is_tv ? 32 : 26);
+    RectI close_btn = { m->field_x + m->field_w - cb_w - dpx(g, 14), m->field_y + (hdr_h - cb_h) / 2, cb_w, cb_h };
+    draw_datum_button(g, m, close_btn, "Close", 0);
+
+    /* Dynamic Workspace Strip along bottom (1dp seams, always 1 empty trailing workspace) */
+    int32_t ws_h = dpx(g, g->is_tv ? 92 : 72);
+    int32_t ws_y = m->field_y + m->field_h - ws_h;
+    fill_rect(g, m->field_x, ws_y, m->field_w, ws_h, pal->ground);
+    fill_rect(g, m->field_x, ws_y, m->field_w, m->rule_w, pal->rule);
+
+    int ws_cnt = (g->workspace_count >= 2) ? g->workspace_count : 2;
+    int32_t tile_w = m->field_w / ws_cnt;
+    for (int w = 1; w <= ws_cnt; w++) {
+        int32_t tx = m->field_x + (w - 1) * tile_w;
+        int32_t tw = (w == ws_cnt) ? (m->field_x + m->field_w - tx) : tile_w;
+        bool act = (w == g->active_workspace);
+        bool drop = (w == g->mt_hover_ws);
+        if (act || drop) {
+            fill_rect(g, tx, ws_y + m->rule_w, tw, ws_h - m->rule_w, pal->signal_wash);
+            fill_rect(g, tx, ws_y, tw, m->tick_w, pal->signal);
+        }
+        if (w > 1) fill_rect(g, tx, ws_y, m->rule_w, ws_h, pal->rule);
+
+        int wcnt = 0;
+        if (g->snapshot_mode) {
+            for (int k = 0; k < g->demo_win_count; k++) if (g->demo_wins[k].active && g->demo_wins[k].workspace == w) wcnt++;
+        } else {
+            WinRef tmp[16];
+            wcnt = collect_toplevels(g, tmp, 16, true, w);
+        }
+        char wlbl[32], wsub[32];
+        snprintf(wlbl, sizeof(wlbl), "Workspace %d", w);
+        if (wcnt == 0) snprintf(wsub, sizeof(wsub), "Empty");
+        else snprintf(wsub, sizeof(wsub), "%d window%s", wcnt, wcnt == 1 ? "" : "s");
+        int32_t l1w = datum_font_measure_utf8(f1, wlbl);
+        int32_t l2w = datum_font_measure_utf8(f0, wsub);
+        draw_text_atlas(g, f1, tx + (tw - l1w) / 2, ws_y + ws_h / 2 - dpx(g, 2), wlbl, act ? pal->ink : pal->ink_secondary, tw - dpx(g, 12));
+        draw_text_atlas(g, f0, tx + (tw - l2w) / 2, ws_y + ws_h / 2 + f0->line_height + dpx(g, 2), wsub, pal->ink_secondary, tw - dpx(g, 12));
+    }
+
+    /* Window Preview Cards Stage */
+    int32_t stage_y = m->field_y + hdr_h;
+    int32_t stage_h = ws_y - stage_y;
+    WinRef wins[16];
+    int nwin = g->snapshot_mode ? 0 : collect_toplevels(g, wins, 16, true, g->active_workspace);
+    int total_cards = g->snapshot_mode ? 0 : nwin;
+    if (g->snapshot_mode) {
+        for (int k = 0; k < g->demo_win_count; k++) if (g->demo_wins[k].active && g->demo_wins[k].workspace == g->active_workspace) total_cards++;
+    }
+
+    if (total_cards == 0) {
+        char elbl[64];
+        snprintf(elbl, sizeof(elbl), "Workspace %d has no open windows", g->active_workspace);
+        int32_t ew = datum_font_measure_utf8(f1, elbl);
+        int32_t bx = m->field_x + dpx(g, 24), by = stage_y + dpx(g, 24);
+        int32_t bw = m->field_w - dpx(g, 48), bh = dpx(g, 72);
+        draw_rect_outline(g, bx, by, bw, bh, pal->rule);
+        draw_text_atlas(g, f1, bx + (bw - ew) / 2, text_center_baseline(f1, by, bh), elbl, pal->ink_secondary, bw - dpx(g, 24));
+        return;
+    }
+
+    int cols = m->is_narrow ? 1 : (total_cards <= 2 ? total_cards : 3);
+    if (cols < 1) cols = 1;
+    int rows = (total_cards + cols - 1) / cols;
+    int32_t pad = dpx(g, 18), gap = dpx(g, 14);
+    int32_t card_w = (m->field_w - pad * 2 - gap * (cols - 1)) / cols;
+    int32_t card_h = (stage_h - pad * 2 - gap * (rows - 1)) / rows;
+    if (card_h > dpx(g, 240)) card_h = dpx(g, 240);
+    int32_t head_h = dpx(g, g->is_tv ? 36 : 30);
+
+    int card_i = 0;
+    for (int i = 0; i < (g->snapshot_mode ? g->demo_win_count : nwin); i++) {
+        bool focused = false;
+        const char *title = "Window";
+        char dim[48];
+        int ci = -1, si = -1;
+        if (g->snapshot_mode) {
+            const DemoWin *dw = &g->demo_wins[i];
+            if (!dw->active || dw->workspace != g->active_workspace) continue;
+            focused = (i == g->demo_focused_idx);
+            title = dw->title;
+            snprintf(dim, sizeof(dim), "%dx%dpx · Workspace %d", dw->w, dw->h, dw->workspace);
+        } else {
+            ci = wins[i].ci; si = wins[i].si;
+            WlSurface *s = &g->clients[ci].surfaces[si];
+            focused = (g->active_win_ci == ci && g->active_win_si == si);
+            title = s->title[0] ? s->title : (s->app_id[0] ? s->app_id : "Window");
+            snprintf(dim, sizeof(dim), "%dx%dpx%s", s->w, s->h, s->is_maximized ? " · Maximised" : "");
+        }
+        int r = card_i / cols, c = card_i % cols;
+        card_i++;
+        int32_t cx = m->field_x + pad + c * (card_w + gap);
+        int32_t cy = stage_y + pad + r * (card_h + gap);
+
+        fill_rect(g, cx, cy, card_w, card_h, pal->well);
+        fill_rect(g, cx, cy, card_w, head_h, pal->plate);
+        fill_rect(g, cx, cy + head_h - m->rule_w, card_w, m->rule_w, pal->rule);
+        draw_rect_outline(g, cx, cy, card_w, card_h, focused ? pal->rule_active : pal->rule);
+        if (focused) fill_rect(g, cx, cy, card_w, m->tick_w, pal->signal);
+
+        draw_text_atlas(g, f1, cx + dpx(g, 12), text_center_baseline(f1, cy, head_h), title, pal->ink, card_w - head_h - dpx(g, 72));
+        /* Quick workspace move tag + close button */
+        int32_t mv_w = dpx(g, 48);
+        int32_t mv_x = cx + card_w - head_h - mv_w - dpx(g, 4);
+        int next_ws = (g->active_workspace % ws_cnt) + 1;
+        char mv_lbl[16];
+        snprintf(mv_lbl, sizeof(mv_lbl), "WS %d", next_ws);
+        draw_text_atlas(g, f0, mv_x + dpx(g, 4), text_center_baseline(f0, cy, head_h), mv_lbl, pal->ink_secondary, mv_w);
+        fill_rect(g, cx + card_w - head_h, cy, m->rule_w, head_h, pal->rule);
+        draw_icon_close(g, cx + card_w - head_h / 2, cy + head_h / 2, dpx(g, 8), pal->ink_secondary);
+
+        RectI body = { cx + 1, cy + head_h, card_w - 2, card_h - head_h - 1 };
+        if (ci >= 0 && blit_surface_thumbnail(g, ci, si, body)) {
+            /* Live client framebuffer preview rendered */
+        } else {
+            int32_t dw_px = datum_font_measure_utf8(f0, dim);
+            draw_text_atlas(g, f0, body.x + (body.w - dw_px) / 2, text_center_baseline(f0, body.y, body.h), dim, pal->ink_secondary, body.w - dpx(g, 16));
+        }
+    }
+}
+
+static void draw_toast_stack(Comp *g, const DatumMetrics *m) {
+    if (g->toast_expire_ns == 0ull || g->dnd_enabled || g->notif_count <= 0) return;
+    if (g->active_sheet != SHEET_NONE) return;
+    const DatumPalette *pal = datum_palette(g->is_paper);
+    const DatumFontAtlas *f0 = datum_font_select(0, m->use_tv_font ? 1 : 0);
+    const DatumFontAtlas *f1 = datum_font_select(1, m->use_tv_font ? 1 : 0);
+    int32_t tw = m->is_narrow ? (m->field_w - dpx(g, 16)) : dpx(g, 300);
+    int32_t th = dpx(g, g->is_tv ? 64 : 52);
+    int32_t tx = m->field_x + m->field_w - tw;
+    int32_t ty = m->spine_bottom + dpx(g, 8);
+    fill_rect(g, tx, ty, tw, th, pal->plate);
+    draw_rect_outline(g, tx, ty, tw, th, pal->rule_active);
+    fill_rect(g, tx, ty, m->tick_w, th, pal->signal);
+    draw_text_atlas(g, f1, tx + dpx(g, 12), ty + dpx(g, g->is_tv ? 24 : 20), g->notifs[0].title, pal->ink, tw - dpx(g, 24));
+    draw_text_atlas(g, f0, tx + dpx(g, 12), ty + th - dpx(g, g->is_tv ? 14 : 11), g->notifs[0].body, pal->ink_secondary, tw - dpx(g, 24));
+}
+
+/* Band 1 — Wingpanel Top Spine (40dp / 54dp TV): ALWAYS drawn LAST over Band 2! NEVER COVERED! */
+static void draw_wingpanel(Comp *g, const DatumMetrics *m) {
+    const DatumPalette *pal = datum_palette(g->is_paper);
+    const DatumFontAtlas *f0 = datum_font_select(0, m->use_tv_font ? 1 : 0);
+    const DatumFontAtlas *f1 = datum_font_select(1, m->use_tv_font ? 1 : 0);
+
+    fill_rect(g, m->frame_x, m->frame_y, m->frame_w, m->spine_h, pal->ground);
+    fill_rect(g, m->frame_x, m->spine_bottom - m->rule_w, m->frame_w, m->rule_w, pal->rule);
+
+    /* Left: Applications button (NO window tabs anywhere in Wingpanel!) */
+    RectI ar = rect_wingpanel_apps(m);
+    bool apps_act = (g->active_sheet == SHEET_APPS);
+    if (apps_act) {
+        fill_rect(g, ar.x, ar.y, ar.w, ar.h, pal->signal_wash);
+        fill_rect(g, ar.x, m->spine_bottom - m->tick_w, ar.w, m->tick_w, pal->signal);
+    } else if (g->spine_hover == 0) {
+        fill_rect(g, ar.x, ar.y, ar.w, ar.h, pal->plate_hover);
+    }
+    fill_rect(g, ar.x + ar.w, ar.y, m->rule_w, ar.h, pal->rule);
+    int32_t alw = datum_font_measure_utf8(f1, "Applications");
+    draw_text_atlas(g, f1, ar.x + (ar.w - alw) / 2, text_center_baseline(f1, ar.y, ar.h), "Applications", pal->ink, ar.w - dpx(g, 8));
+
+    /* Right: 5 monochrome indicators (Network, Sound, Battery, Notifications, Session) */
+    static const DatumSheet k_ind_sheets[5] = {
+        SHEET_NETWORK, SHEET_SOUND, SHEET_BATTERY, SHEET_NOTIFICATIONS, SHEET_SESSION
+    };
+    int32_t icon_sz = dpx(g, g->is_tv ? 17 : 13);
+    for (int i = 0; i < 5; i++) {
+        RectI ir = rect_wingpanel_ind(m, i);
+        bool act = (g->active_sheet == k_ind_sheets[i]);
+        if (act) {
+            fill_rect(g, ir.x, ir.y, ir.w, ir.h, pal->signal_wash);
+            fill_rect(g, ir.x, m->spine_bottom - m->tick_w, ir.w, m->tick_w, pal->signal);
+        } else if (g->spine_hover == 1 + i) {
+            fill_rect(g, ir.x, ir.y, ir.w, ir.h, pal->plate_hover);
+        }
+        fill_rect(g, ir.x, ir.y, m->rule_w, ir.h, pal->rule);
+        /* Part B3: Monochrome glyphs in ink_secondary when idle, ink when active (NEVER signal!) */
+        uint32_t gc = act ? pal->ink : pal->ink_secondary;
+        int32_t cx = ir.x + ir.w / 2, cy = ir.y + ir.h / 2;
+        if (i == 0) draw_icon_network(g, cx, cy, icon_sz, gc, g->wifi_online);
+        else if (i == 1) draw_icon_sound(g, cx, cy, icon_sz, gc, g->audio_muted);
+        else if (i == 2) draw_icon_battery(g, cx, cy, icon_sz, gc, g->battery_pct);
+        else if (i == 3) {
+            draw_icon_bell(g, cx, cy, icon_sz, gc);
+            if (g->unread_notifs > 0) {
+                int32_t pip = dpx(g, g->is_tv ? 6 : 5);
+                fill_rect(g, cx + icon_sz / 2 - 1, cy - icon_sz / 2 - 1, pip, pip, pal->signal);
+            }
+        } else {
+            draw_icon_power(g, cx, cy, icon_sz, gc);
+        }
+    }
+
+    /* Dead Center: Tabular Date & Time (compacts to HH:MM on narrow viewports to avoid collision) */
+    time_t now_t = time(NULL);
+    struct tm tm_now;
+    localtime_r(&now_t, &tm_now);
+    g->last_clock_min = tm_now.tm_min;
+    static const char *k_days[7] = { "Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat" };
+    static const char *k_mons[12] = { "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec" };
+    char clk_full[40], clk_short[16];
+    snprintf(clk_full, sizeof(clk_full), "%s %d %s · %02d:%02d",
+             k_days[tm_now.tm_wday % 7], tm_now.tm_mday, k_mons[tm_now.tm_mon % 12],
+             tm_now.tm_hour, tm_now.tm_min);
+    snprintf(clk_short, sizeof(clk_short), "%02d:%02d", tm_now.tm_hour, tm_now.tm_min);
+
+    int32_t left_lim = ar.x + ar.w + dpx(g, 10);
+    int32_t right_lim = rect_wingpanel_ind(m, 0).x - dpx(g, 10);
+    int32_t max_cw = right_lim - left_lim;
+    int32_t full_w = datum_font_measure_utf8(f0, clk_full);
+    const char *clk_use = (full_w <= max_cw) ? clk_full : clk_short;
+    int32_t cw = datum_font_measure_utf8(f0, clk_use);
+    int32_t cx = m->frame_x + (m->frame_w - cw) / 2;
+    if (cx < left_lim) cx = left_lim;
+    if (cx + cw > right_lim) cx = right_lim - cw;
+    if (max_cw > dpx(g, 24)) {
+        draw_text_atlas(g, f0, cx, text_center_baseline(f0, m->frame_y, m->spine_h), clk_use, pal->ink, max_cw);
+    }
+}
+
+static void draw_ctx_menu(Comp *g, const DatumMetrics *m) {
+    if (!g->ctx_menu_open || g->ctx_count <= 0) return;
+    const DatumPalette *pal = datum_palette(g->is_paper);
+    const DatumFontAtlas *f1 = datum_font_select(1, m->use_tv_font ? 1 : 0);
+    int32_t item_h = dpx(g, g->is_tv ? 38 : 32);
+    int32_t mw = dpx(g, g->is_tv ? 240 : 210);
+    int32_t mh = g->ctx_count * item_h + dpx(g, 8);
+    int32_t mx = g->ctx_menu_x, my = g->ctx_menu_y;
+    if (mx + mw > m->field_x + m->field_w) mx = m->field_x + m->field_w - mw - 2;
+    if (my + mh > m->field_y + m->field_h) my = m->field_y + m->field_h - mh - 2;
+    if (mx < m->field_x) mx = m->field_x;
+    if (my < m->spine_bottom) my = m->spine_bottom;
+    g->ctx_menu_x = mx; g->ctx_menu_y = my;
+
+    fill_round_rect_mask(g, mx, my, mw, mh, m->r_well, 0xFu, pal->plate);
+    draw_rect_outline(g, mx, my, mw, mh, pal->rule_active);
+    for (int i = 0; i < g->ctx_count; i++) {
+        int32_t iy = my + dpx(g, 4) + i * item_h;
+        if (i == g->ctx_menu_hover) {
+            fill_rect(g, mx + 1, iy, mw - 2, item_h, pal->plate_hover);
+        }
+        if (i > 0) fill_rect(g, mx + 1, iy, mw - 2, m->rule_w, pal->rule);
+        draw_text_atlas(g, f1, mx + dpx(g, 12), text_center_baseline(f1, iy, item_h), g->ctx_items[i].label, pal->ink, mw - dpx(g, 24));
+    }
+}
+
+/* Unified compositor scene assembly (used identically by live HWC loop and --render-snapshot) */
+static void compose_desktop_scene(Comp *g) {
+    DatumMetrics m;
+    datum_compute_metrics(g, &m);
+    const DatumPalette *pal = datum_palette(g->is_paper);
+
+    reset_clip(g);
+    WinRef wins[32];
+    int nwin = g->snapshot_mode ? 0 : collect_toplevels(g, wins, 32, false, g->active_workspace);
+    int demo_vis = 0;
+    if (g->snapshot_mode) {
+        for (int i = 0; i < g->demo_win_count; i++) {
+            if (g->demo_wins[i].active && g->demo_wins[i].workspace == g->active_workspace) demo_vis++;
+        }
+    }
+
+    draw_field_background(g, &m, nwin + demo_vis);
+
+    /* Band 2 is strictly clipped to [field_x..field_x+field_w, spine_bottom..field_y+field_h] */
+    set_clip(g, m.field_x, m.spine_bottom, m.field_w, m.field_h);
+
+    /* Layer 1: Stacked windows on active workspace */
+    if (g->snapshot_mode) {
+        for (int i = g->demo_win_count - 1; i >= 0; i--) {
+            const DemoWin *dw = &g->demo_wins[i];
+            if (!dw->active || dw->workspace != g->active_workspace) continue;
+            draw_ssd_frame_box(g, &m, dw->x, dw->y, dw->w, dw->h, dw->title, i == g->demo_focused_idx, dw->maximized);
+            draw_demo_window_interior(g, &m, dw);
+        }
+    } else {
+        for (int i = 0; i < nwin; i++) {
+            WlSurface *s = &g->clients[wins[i].ci].surfaces[wins[i].si];
+            if (s->has_ssd && !s->is_fullscreen) {
+                draw_ssd_frame(g, &m, wins[i].ci, wins[i].si, s);
+            }
+            composite_surface_and_subsurfaces(g, wins[i].ci, wins[i].si, s->x, s->y, 0);
+        }
+    }
+
+    /* Layer 2: Snap preview (while dragging window toward edge) */
+    draw_snap_preview(g, &m);
+
+    /* Layer 3: zwlr_layer_shell_v1 surfaces */
     for (int ci = 0; ci < WL_MAX_CLIENTS; ci++) {
         WlClient *c = &g->clients[ci];
         if (!c->active) continue;
         for (int si = 0; si < WL_MAX_SURFACES; si++) {
             WlSurface *s = &c->surfaces[si];
-            if (!s->in_use || !s->mapped || s->xdg_toplevel_id == 0) continue;
-            if (!include_minimized && s->is_minimized) continue;
-            if (cnt < cap) {
-                out[cnt].ci = ci;
-                out[cnt].si = si;
-                out[cnt].z = s->z_order;
-                cnt++;
+            if (s->in_use && s->mapped && s->layer_surf_id != 0) {
+                composite_surface_and_subsurfaces(g, ci, si, s->x, s->y, 0);
             }
         }
     }
-    /* Insertion sort ascending by z_order */
-    for (int i = 1; i < cnt; i++) {
-        WinRef k = out[i];
-        int j = i - 1;
-        while (j >= 0 && out[j].z > k.z) { out[j + 1] = out[j]; j--; }
-        out[j + 1] = k;
-    }
-    return cnt;
-}
 
-static void draw_top_panel(Comp *g) {
-    fill_rect(g, 0, 0, (int32_t)g->fb_w, PANEL_H, pack_bgrx(15, 23, 35));
-    fill_rect(g, 0, PANEL_H - 1, (int32_t)g->fb_w, 1, pack_bgrx(34, 49, 71));
+    /* Layer 4: Plank centred bottom dock (intellihide) */
+    draw_plank_dock(g, &m);
 
-    /* Left: Applications Button (x: 4..108) */
-    uint32_t app_bg = g->app_menu_open ? pack_bgrx(0, 180, 210) : pack_bgrx(22, 34, 52);
-    uint32_t app_fg = g->app_menu_open ? pack_bgrx(8, 14, 22)   : pack_bgrx(226, 232, 240);
-    fill_rect(g, 4, 4, 104, PANEL_H - 8, app_bg);
-    draw_rect_outline(g, 4, 4, 104, PANEL_H - 8, g->app_menu_open ? pack_bgrx(0, 229, 255) : pack_bgrx(42, 62, 88));
-    draw_text_5x7(g, 16, 12, "Applications", app_fg, 1, 90);
-
-    /* Center: Taskbar window tabs */
-    WinRef wins[32];
-    int nwin = collect_toplevels(g, wins, 32, true);
-    int32_t tx = 116;
-    int32_t right_reserved = 152;
-    int32_t avail_w = (int32_t)g->fb_w - tx - right_reserved;
-    int max_tabs = (nwin > 0 && avail_w > 80) ? nwin : 0;
-    if (max_tabs > 6) max_tabs = 6;
-    int32_t tab_w = (max_tabs > 0) ? (avail_w / max_tabs - 4) : 0;
-    if (tab_w > 170) tab_w = 170;
-    if (tab_w < 72) tab_w = 72;
-
-    for (int i = 0; i < max_tabs; i++) {
-        if (tx + tab_w > (int32_t)g->fb_w - right_reserved) break;
-        WlSurface *s = &g->clients[wins[i].ci].surfaces[wins[i].si];
-        bool is_act = (!s->is_minimized && g->active_win_ci == wins[i].ci && g->active_win_si == wins[i].si);
-        uint32_t bg = is_act ? pack_bgrx(24, 44, 68) : pack_bgrx(18, 28, 42);
-        fill_rect(g, tx, 4, tab_w, PANEL_H - 8, bg);
-        if (is_act) fill_rect(g, tx, PANEL_H - 5, tab_w, 2, pack_bgrx(0, 229, 255));
-        const char *lbl = s->title[0] ? s->title : (s->app_id[0] ? s->app_id : "Window");
-        draw_text_5x7(g, tx + 8, 12, lbl, s->is_minimized ? pack_bgrx(110, 128, 150) : pack_bgrx(226, 232, 240), 1, tab_w - 14);
-        tx += tab_w + 4;
-    }
-
-    /* Right: Transport pill + live Clock */
-    const char *badge = g->dmabuf_enabled ? "WL-DMA" : "WL-SHM";
-    int32_t bx = (int32_t)g->fb_w - 134;
-    fill_rect(g, bx, 6, 54, PANEL_H - 12, pack_bgrx(14, 42, 56));
-    draw_rect_outline(g, bx, 6, 54, PANEL_H - 12, pack_bgrx(0, 180, 210));
-    draw_text_5x7(g, bx + 8, 12, badge, pack_bgrx(0, 229, 255), 1, 44);
-
-    time_t now_t = time(NULL);
-    struct tm tm_now;
-    localtime_r(&now_t, &tm_now);
-    g->last_clock_min = tm_now.tm_min;
-    char clk[16];
-    snprintf(clk, sizeof(clk), "%02d:%02d", tm_now.tm_hour, tm_now.tm_min);
-    draw_text_5x7(g, (int32_t)g->fb_w - 64, 12, clk, pack_bgrx(226, 232, 240), 1, 56);
-}
-
-static void draw_app_menu(Comp *g) {
-    if (!g->app_menu_open) return;
-    int show = g->app_count;
-    int max_fit = ((int)g->fb_h - PANEL_H - 24) / MENU_ITEM_H;
-    if (show > max_fit) show = max_fit;
-    if (show < 1) show = 1;
-    int32_t mh = show * MENU_ITEM_H + 8;
-    int32_t mx = 4, my = PANEL_H + 2;
-
-    fill_rect(g, mx, my, MENU_W, mh, pack_bgrx(16, 24, 36));
-    draw_rect_outline(g, mx, my, MENU_W, mh, pack_bgrx(0, 200, 230));
-    for (int i = 0; i < show; i++) {
-        int32_t iy = my + 4 + i * MENU_ITEM_H;
-        if (i == g->app_menu_hover) {
-            fill_rect(g, mx + 3, iy, MENU_W - 6, MENU_ITEM_H - 2, pack_bgrx(18, 54, 76));
+    /* Layer 5: Wayland xdg_popup menus */
+    for (int ci = 0; ci < WL_MAX_CLIENTS; ci++) {
+        WlClient *c = &g->clients[ci];
+        if (!c->active) continue;
+        for (int si = 0; si < WL_MAX_SURFACES; si++) {
+            WlSurface *s = &c->surfaces[si];
+            if (s->in_use && s->mapped && s->xdg_popup_id != 0) {
+                composite_surface_and_subsurfaces(g, ci, si, s->x, s->y, 0);
+            }
         }
-        draw_text_5x7(g, mx + 12, iy + 9, g->apps[i].name, pack_bgrx(241, 245, 249), 1, MENU_W - 66);
-        draw_text_5x7(g, mx + MENU_W - 50, iy + 9, g->apps[i].category, pack_bgrx(100, 148, 178), 1, 44);
     }
-}
 
-static const char *k_ctx_labels[4] = {
-    "Open Terminal",
-    "Launch Kdenlive",
-    "File Manager",
-    "Applications Menu"
-};
+    /* Layer 6: Right-welded toast notifications */
+    draw_toast_stack(g, &m);
 
-static void draw_ctx_menu(Comp *g) {
-    if (!g->ctx_menu_open) return;
-    int32_t mh = 4 * MENU_ITEM_H + 8;
-    int32_t mx = g->ctx_menu_x, my = g->ctx_menu_y;
-    if (mx + CTX_MENU_W > (int32_t)g->fb_w) mx = (int32_t)g->fb_w - CTX_MENU_W - 4;
-    if (my + mh > (int32_t)g->fb_h) my = (int32_t)g->fb_h - mh - 4;
-    if (my < PANEL_H + 2) my = PANEL_H + 2;
-    g->ctx_menu_x = mx; g->ctx_menu_y = my;
-
-    fill_rect(g, mx, my, CTX_MENU_W, mh, pack_bgrx(16, 24, 36));
-    draw_rect_outline(g, mx, my, CTX_MENU_W, mh, pack_bgrx(0, 200, 230));
-    for (int i = 0; i < 4; i++) {
-        int32_t iy = my + 4 + i * MENU_ITEM_H;
-        if (i == g->ctx_menu_hover) {
-            fill_rect(g, mx + 3, iy, CTX_MENU_W - 6, MENU_ITEM_H - 2, pack_bgrx(18, 54, 76));
+    /* Layer 7: Scrim strictly below spine + Single active L1 welded sheet or Multitasking view */
+    if (g->active_sheet != SHEET_NONE) {
+        if (g->active_sheet == SHEET_MULTITASKING) {
+            draw_multitasking_view(g, &m);
+        } else {
+            /* Scrim sits strictly below Wingpanel (y >= spine_bottom) */
+            fill_rect(g, m.field_x, m.spine_bottom, m.field_w, m.field_h, pal->scrim);
+            if (g->active_sheet == SHEET_APPS) draw_apps_sheet(g, &m);
+            else draw_indicator_popover(g, &m);
         }
-        draw_text_5x7(g, mx + 12, iy + 9, k_ctx_labels[i], pack_bgrx(241, 245, 249), 1, CTX_MENU_W - 20);
     }
+
+    /* Layer 8: Pointer-anchored 2dp context menu (still clipped below spine) */
+    draw_ctx_menu(g, &m);
+
+    /* Layer 9 (FINAL): Band 1 — Wingpanel Top Spine (NEVER covered by anything in Band 2!) */
+    reset_clip(g);
+    draw_wingpanel(g, &m);
 }
 
 /* Check if a single fullscreen DMA-BUF surface qualifies for zero-CPU-copy Host Vulkan scanout */
 static int find_direct_dmabuf_scanout(Comp *g, int *out_ci, int *out_si) {
-    if (!g->dmabuf_enabled || g->app_menu_open || g->ctx_menu_open) return -1;
-    /* Ensure no popups or layer surfaces overlay it */
+    /* In DATUM shell, Wingpanel spine is never covered; direct full-screen bypass only if no shell chrome is open and buffer fills fb */
+    if (!g->dmabuf_enabled || g->active_sheet != SHEET_NONE || g->ctx_menu_open) return -1;
     for (int ci = 0; ci < WL_MAX_CLIENTS; ci++) {
         WlClient *c = &g->clients[ci];
         if (!c->active) continue;
@@ -1614,10 +3384,9 @@ static void present_frame_if_ready(Comp *g, bool force) {
 
     uint64_t now = now_ns();
     if (!force && (g->frame_seq - g->ack_seq) >= MAX_IN_FLIGHT && (now - g->last_commit_ns) < ACK_WATCHDOG_NS) {
-        return; /* Paced smoothly to Android SurfaceControl VSync release credits */
+        return;
     }
 
-    /* Direct zero-CPU-copy Host Vulkan DMA-BUF scanout fast path for fullscreen DMA-BUF apps */
     int dci = -1, dsi = -1;
     int direct_fd = find_direct_dmabuf_scanout(g, &dci, &dsi);
     if (direct_fd >= 0) {
@@ -1652,54 +3421,7 @@ static void present_frame_if_ready(Comp *g, bool force) {
         }
     }
 
-    /* Full multi-layer composited desktop path -> fb_map -> PKT_FRAME_COMMIT */
-    draw_wallpaper(g);
-
-    /* Layer 1: Stacked xdg_toplevel windows in ascending Z order */
-    WinRef wins[32];
-    int nwin = collect_toplevels(g, wins, 32, false);
-    bool any_fullscreen = false;
-    for (int i = 0; i < nwin; i++) {
-        WlSurface *s = &g->clients[wins[i].ci].surfaces[wins[i].si];
-        if (s->is_fullscreen) any_fullscreen = true;
-        if (s->has_ssd && !s->is_fullscreen) {
-            draw_ssd_frame(g, wins[i].ci, wins[i].si, s);
-        }
-        composite_surface_and_subsurfaces(g, wins[i].ci, wins[i].si, s->x, s->y, 0);
-    }
-
-    /* Layer 2: zwlr_layer_shell_v1 surfaces */
-    for (int ci = 0; ci < WL_MAX_CLIENTS; ci++) {
-        WlClient *c = &g->clients[ci];
-        if (!c->active) continue;
-        for (int si = 0; si < WL_MAX_SURFACES; si++) {
-            WlSurface *s = &c->surfaces[si];
-            if (s->in_use && s->mapped && s->layer_surf_id != 0) {
-                composite_surface_and_subsurfaces(g, ci, si, s->x, s->y, 0);
-            }
-        }
-    }
-
-    /* Layer 3: Built-in Top Panel (unless a window is explicitly fullscreen) */
-    if (!any_fullscreen) {
-        draw_top_panel(g);
-    }
-
-    /* Layer 4: Wayland xdg_popup menus */
-    for (int ci = 0; ci < WL_MAX_CLIENTS; ci++) {
-        WlClient *c = &g->clients[ci];
-        if (!c->active) continue;
-        for (int si = 0; si < WL_MAX_SURFACES; si++) {
-            WlSurface *s = &c->surfaces[si];
-            if (s->in_use && s->mapped && s->xdg_popup_id != 0) {
-                composite_surface_and_subsurfaces(g, ci, si, s->x, s->y, 0);
-            }
-        }
-    }
-
-    /* Layer 5: Built-in Applications Launcher & Desktop Context Menus */
-    draw_app_menu(g);
-    draw_ctx_menu(g);
+    compose_desktop_scene(g);
 
     g->frame_seq++;
     PresentPacket pkt;
@@ -1730,7 +3452,6 @@ static void present_frame_if_ready(Comp *g, bool force) {
             g->hwc_fd = -1;
             g->hwc_rx_len = 0;
         }
-        /* Keep scene_dirty=true to retry on next poll */
     } else {
         g->last_commit_ns = now;
         g->scene_dirty = false;
@@ -1831,7 +3552,7 @@ static void dismiss_all_popups(Comp *g) {
     if (changed) mark_dirty_full(g);
 }
 
-/* Pick topmost Wayland surface under (px, py) */
+/* Pick topmost Wayland surface under (px, py) on active workspace */
 static bool pick_surface(Comp *g, int32_t px, int32_t py, int *out_ci, int *out_si, int32_t *out_lx, int32_t *out_ly) {
     /* 1. Popups first */
     for (int ci = WL_MAX_CLIENTS - 1; ci >= 0; ci--) {
@@ -1863,14 +3584,13 @@ static bool pick_surface(Comp *g, int32_t px, int32_t py, int *out_ci, int *out_
             }
         }
     }
-    /* 3. Toplevels in descending Z order (checking child subsurfaces first!) */
+    /* 3. Toplevels on active workspace in descending Z order (checking child subsurfaces first!) */
     WinRef wins[32];
-    int nwin = collect_toplevels(g, wins, 32, false);
+    int nwin = collect_toplevels(g, wins, 32, false, g->active_workspace);
     for (int i = nwin - 1; i >= 0; i--) {
         int ci = wins[i].ci, si = wins[i].si;
         WlClient *c = &g->clients[ci];
         WlSurface *s = &c->surfaces[si];
-        /* Check child subsurfaces on this toplevel */
         for (int subi = WL_MAX_SURFACES - 1; subi >= 0; subi--) {
             WlSurface *sub = &c->surfaces[subi];
             if (sub->in_use && sub->mapped && sub->subsurf_id != 0 && sub->parent_surf_idx == si && sub->w > 0 && sub->h > 0) {
@@ -1891,155 +3611,629 @@ static bool pick_surface(Comp *g, int32_t px, int32_t py, int *out_ci, int *out_
     return false;
 }
 
-static bool handle_shell_click(Comp *g, int32_t btn, bool down) {
-    int32_t px = g->ptr_x, py = g->ptr_y;
+static bool rect_contains(RectI r, int32_t px, int32_t py) {
+    return px >= r.x && py >= r.y && px < r.x + r.w && py < r.y + r.h;
+}
 
-    /* End active drag/resize on button release */
-    if (!down && g->drag_mode != DRAG_NONE) {
-        int dci = g->drag_ci, dsi = g->drag_si;
-        g->drag_mode = DRAG_NONE;
-        if (dci >= 0 && dsi >= 0 && g->clients[dci].active) {
-            WlSurface *s = &g->clients[dci].surfaces[dsi];
-            if (s->in_use && s->xdg_toplevel_id != 0) {
-                wl_configure_toplevel(g, dci, dsi, s->w, s->h);
+static void open_desktop_ctx_menu(Comp *g, int32_t px, int32_t py) {
+    g->ctx_count = 0;
+    g->ctx_target_ci = -1;
+    g->ctx_target_si = -1;
+    g->ctx_target_app = -1;
+    snprintf(g->ctx_items[g->ctx_count].label, sizeof(g->ctx_items[0].label), "Open terminal");
+    g->ctx_items[g->ctx_count++].action = CTX_OPEN_TERM;
+    snprintf(g->ctx_items[g->ctx_count].label, sizeof(g->ctx_items[0].label), "Open files");
+    g->ctx_items[g->ctx_count++].action = CTX_OPEN_FILES;
+    snprintf(g->ctx_items[g->ctx_count].label, sizeof(g->ctx_items[0].label), "Applications");
+    g->ctx_items[g->ctx_count++].action = CTX_OPEN_APPS;
+    snprintf(g->ctx_items[g->ctx_count].label, sizeof(g->ctx_items[0].label), "Multitasking view");
+    g->ctx_items[g->ctx_count++].action = CTX_OPEN_MULTITASK;
+    snprintf(g->ctx_items[g->ctx_count].label, sizeof(g->ctx_items[0].label),
+             g->is_paper ? "Switch to Graphite matte" : "Switch to Drafting paper");
+    g->ctx_items[g->ctx_count++].action = CTX_TOGGLE_THEME;
+    g->ctx_menu_open = true;
+    g->ctx_menu_x = px;
+    g->ctx_menu_y = py;
+    g->ctx_menu_hover = -1;
+    mark_dirty_full(g);
+}
+
+static void open_window_ctx_menu(Comp *g, int ci, int si, int32_t px, int32_t py) {
+    WlSurface *s = &g->clients[ci].surfaces[si];
+    int next_ws = (s->workspace % g->workspace_count) + 1;
+    g->ctx_count = 0;
+    g->ctx_target_ci = ci;
+    g->ctx_target_si = si;
+    g->ctx_target_app = -1;
+    snprintf(g->ctx_items[g->ctx_count].label, sizeof(g->ctx_items[0].label), "Snap left half");
+    g->ctx_items[g->ctx_count++].action = CTX_WIN_SNAP_LHALF;
+    snprintf(g->ctx_items[g->ctx_count].label, sizeof(g->ctx_items[0].label), "Snap right half");
+    g->ctx_items[g->ctx_count++].action = CTX_WIN_SNAP_RHALF;
+    snprintf(g->ctx_items[g->ctx_count].label, sizeof(g->ctx_items[0].label), "Snap left 1/3");
+    g->ctx_items[g->ctx_count++].action = CTX_WIN_SNAP_LTHIRD;
+    snprintf(g->ctx_items[g->ctx_count].label, sizeof(g->ctx_items[0].label), "Snap centre 1/3");
+    g->ctx_items[g->ctx_count++].action = CTX_WIN_SNAP_CTHIRD;
+    snprintf(g->ctx_items[g->ctx_count].label, sizeof(g->ctx_items[0].label), "Snap right 1/3");
+    g->ctx_items[g->ctx_count++].action = CTX_WIN_SNAP_RTHIRD;
+    snprintf(g->ctx_items[g->ctx_count].label, sizeof(g->ctx_items[0].label), s->is_maximized ? "Restore" : "Maximise");
+    g->ctx_items[g->ctx_count++].action = CTX_WIN_MAX;
+    snprintf(g->ctx_items[g->ctx_count].label, sizeof(g->ctx_items[0].label), "Move to Workspace %d", next_ws);
+    g->ctx_items[g->ctx_count++].action = CTX_WIN_NEXT_WS;
+    snprintf(g->ctx_items[g->ctx_count].label, sizeof(g->ctx_items[0].label), "Close window");
+    g->ctx_items[g->ctx_count++].action = CTX_WIN_CLOSE;
+    g->ctx_menu_open = true;
+    g->ctx_menu_x = px;
+    g->ctx_menu_y = py;
+    g->ctx_menu_hover = -1;
+    mark_dirty_full(g);
+}
+
+static void open_dock_ctx_menu(Comp *g, int app_idx, int32_t px, int32_t py) {
+    if (app_idx < 0 || app_idx >= g->app_count) return;
+    bool pinned = is_app_pinned(g, app_idx);
+    g->ctx_count = 0;
+    g->ctx_target_ci = -1;
+    g->ctx_target_si = -1;
+    g->ctx_target_app = app_idx;
+    snprintf(g->ctx_items[g->ctx_count].label, sizeof(g->ctx_items[0].label), "Open %.36s", g->apps[app_idx].name);
+    g->ctx_items[g->ctx_count++].action = CTX_DOCK_OPEN;
+    snprintf(g->ctx_items[g->ctx_count].label, sizeof(g->ctx_items[0].label), pinned ? "Unpin from dock" : "Pin to dock");
+    g->ctx_items[g->ctx_count++].action = CTX_DOCK_PIN_TOGGLE;
+    g->ctx_menu_open = true;
+    g->ctx_menu_x = px;
+    g->ctx_menu_y = py;
+    g->ctx_menu_hover = -1;
+    mark_dirty_full(g);
+}
+
+static void execute_ctx_action(Comp *g, CtxAction act) {
+    switch (act) {
+        case CTX_OPEN_TERM: {
+            const char *term = bin_exists("foot") ? "foot" : bin_exists("xfce4-terminal") ? "xfce4-terminal"
+                             : bin_exists("mate-terminal") ? "mate-terminal" : bin_exists("qterminal") ? "qterminal" : "foot";
+            spawn_detached_app(term);
+            break;
+        }
+        case CTX_OPEN_FILES: {
+            const char *fm = bin_exists("thunar") ? "thunar" : bin_exists("caja") ? "caja"
+                           : bin_exists("pcmanfm-qt") ? "pcmanfm-qt" : bin_exists("nautilus") ? "nautilus" : "dolphin";
+            spawn_detached_app(fm);
+            break;
+        }
+        case CTX_OPEN_APPS:
+            open_sheet(g, SHEET_APPS);
+            break;
+        case CTX_OPEN_MULTITASK:
+            open_sheet(g, SHEET_MULTITASKING);
+            break;
+        case CTX_TOGGLE_THEME:
+            datum_toggle_theme(g);
+            break;
+        case CTX_WIN_SNAP_LHALF:
+        case CTX_WIN_SNAP_RHALF:
+        case CTX_WIN_SNAP_LTHIRD:
+        case CTX_WIN_SNAP_CTHIRD:
+        case CTX_WIN_SNAP_RTHIRD:
+        case CTX_WIN_MAX:
+        case CTX_WIN_NEXT_WS:
+        case CTX_WIN_CLOSE: {
+            int ci = g->ctx_target_ci, si = g->ctx_target_si;
+            if (ci >= 0 && ci < WL_MAX_CLIENTS && si >= 0 && si < WL_MAX_SURFACES && g->clients[ci].active) {
+                WlSurface *s = &g->clients[ci].surfaces[si];
+                if (s->in_use && s->xdg_toplevel_id != 0) {
+                    if (act == CTX_WIN_SNAP_LHALF) snap_toplevel_window(g, ci, si, SNAP_LEFT_HALF);
+                    else if (act == CTX_WIN_SNAP_RHALF) snap_toplevel_window(g, ci, si, SNAP_RIGHT_HALF);
+                    else if (act == CTX_WIN_SNAP_LTHIRD) snap_toplevel_window(g, ci, si, SNAP_LEFT_THIRD);
+                    else if (act == CTX_WIN_SNAP_CTHIRD) snap_toplevel_window(g, ci, si, SNAP_CENTER_THIRD);
+                    else if (act == CTX_WIN_SNAP_RTHIRD) snap_toplevel_window(g, ci, si, SNAP_RIGHT_THIRD);
+                    else if (act == CTX_WIN_MAX) snap_toplevel_window(g, ci, si, s->is_maximized ? SNAP_NONE : SNAP_MAX);
+                    else if (act == CTX_WIN_NEXT_WS) {
+                        s->workspace = (s->workspace % g->workspace_count) + 1;
+                        reconcile_workspaces(g);
+                        wl_focus_next_topmost(g);
+                        mark_dirty_full(g);
+                    } else if (act == CTX_WIN_CLOSE) {
+                        wl_send_msg(g, ci, s->xdg_toplevel_id, 1 /* close */, NULL, 0, -1);
+                    }
+                }
             }
+            break;
         }
-        mark_dirty_full(g);
-        return true;
+        case CTX_DOCK_OPEN:
+            launch_or_focus_app(g, g->ctx_target_app);
+            break;
+        case CTX_DOCK_PIN_TOGGLE:
+            toggle_dock_pin(g, g->ctx_target_app);
+            break;
+        default:
+            break;
     }
+}
 
-    /* Applications menu click */
-    if (g->app_menu_open) {
-        if (!down) return true;
-        int show = g->app_count;
-        int max_fit = ((int)g->fb_h - PANEL_H - 24) / MENU_ITEM_H;
-        if (show > max_fit) show = max_fit;
-        int32_t mx = 4, my = PANEL_H + 2, mh = show * MENU_ITEM_H + 8;
-        if (px >= mx && px < mx + MENU_W && py >= my && py < my + mh) {
-            int idx = (py - (my + 4)) / MENU_ITEM_H;
-            g->app_menu_open = false;
-            mark_dirty_full(g);
-            if (idx >= 0 && idx < show) spawn_detached_app(g->apps[idx].exec_cmd);
-            return true;
-        }
-        g->app_menu_open = false;
-        mark_dirty_full(g);
-        /* Fall through if clicking Applications toggle button */
-        if (py < PANEL_H && px >= 4 && px <= 108) return true;
-    }
+static bool handle_sheet_click(Comp *g, const DatumMetrics *m, int32_t btn, bool down) {
+    int32_t px = g->ptr_x, py = g->ptr_y;
+    if (g->active_sheet == SHEET_NONE) return false;
+    if (py < m->spine_bottom) return false; /* Let Wingpanel handle clicks on Band 1 */
 
-    /* Right-click desktop context menu */
-    if (g->ctx_menu_open) {
-        if (!down) return true;
-        int32_t mx = g->ctx_menu_x, my = g->ctx_menu_y, mh = 4 * MENU_ITEM_H + 8;
-        if (px >= mx && px < mx + CTX_MENU_W && py >= my && py < my + mh) {
-            int idx = (py - (my + 4)) / MENU_ITEM_H;
-            g->ctx_menu_open = false;
-            mark_dirty_full(g);
-            if (idx == 0) {
-                const char *term = bin_exists("foot") ? "foot" : bin_exists("xfce4-terminal") ? "xfce4-terminal"
-                                 : bin_exists("mate-terminal") ? "mate-terminal" : bin_exists("qterminal") ? "qterminal" : "xterm";
-                spawn_detached_app(term);
-            } else if (idx == 1) {
-                if (bin_exists("kdenlive")) spawn_detached_app("kdenlive");
-            } else if (idx == 2) {
-                const char *fm = bin_exists("thunar") ? "thunar" : bin_exists("caja") ? "caja"
-                               : bin_exists("pcmanfm-qt") ? "pcmanfm-qt" : "dolphin";
-                spawn_detached_app(fm);
-            } else if (idx == 3) {
-                populate_launcher_apps(g);
-                g->app_menu_open = true;
-                g->app_menu_hover = -1;
+    if (g->active_sheet == SHEET_MULTITASKING) {
+        int32_t hdr_h = m->titlebar_h + dpx(g, 10);
+        int32_t ws_h = dpx(g, g->is_tv ? 92 : 72);
+        int32_t ws_y = m->field_y + m->field_h - ws_h;
+        int32_t stage_y = m->field_y + hdr_h;
+        int32_t stage_h = ws_y - stage_y;
+        int ws_cnt = g->workspace_count;
+        if (ws_cnt < 2) ws_cnt = 2;
+        int32_t tile_w = m->field_w / ws_cnt;
+
+        /* Release drag of a window preview onto a workspace tile */
+        if (!down) {
+            if (g->mt_drag_ci >= 0 && g->mt_drag_si >= 0) {
+                if (py >= ws_y && py < ws_y + ws_h && px >= m->field_x && px < m->field_x + m->field_w) {
+                    int target_ws = ((px - m->field_x) / (tile_w > 0 ? tile_w : 1)) + 1;
+                    if (target_ws < 1) target_ws = 1;
+                    if (target_ws > ws_cnt) target_ws = ws_cnt;
+                    if (g->clients[g->mt_drag_ci].active) {
+                        WlSurface *s = &g->clients[g->mt_drag_ci].surfaces[g->mt_drag_si];
+                        if (s->in_use && s->xdg_toplevel_id != 0) {
+                            s->workspace = target_ws;
+                            reconcile_workspaces(g);
+                            wl_focus_next_topmost(g);
+                        }
+                    }
+                }
+                g->mt_drag_ci = -1;
+                g->mt_drag_si = -1;
+                g->mt_hover_ws = -1;
                 mark_dirty_full(g);
             }
             return true;
         }
-        g->ctx_menu_open = false;
-        mark_dirty_full(g);
-    }
+        if (btn != 1) return true;
 
-    /* Top Panel click */
-    if (py < PANEL_H) {
-        if (!down) return true;
-        dismiss_all_popups(g);
-        if (px >= 4 && px <= 108) {
-            populate_launcher_apps(g);
-            g->app_menu_open = !g->app_menu_open;
-            g->app_menu_hover = -1;
-            mark_dirty_full(g);
+        /* Close Multitasking button in top-right of header */
+        int32_t close_w = dpx(g, 76);
+        int32_t close_x = m->field_x + m->field_w - close_w - dpx(g, 16);
+        if (py < stage_y && px >= close_x && px < close_x + close_w) {
+            close_sheets(g);
             return true;
         }
-        /* Taskbar tab click */
-        WinRef wins[32];
-        int nwin = collect_toplevels(g, wins, 32, true);
-        int32_t tx = 116;
-        int32_t right_reserved = 152;
-        int32_t avail_w = (int32_t)g->fb_w - tx - right_reserved;
-        int max_tabs = (nwin > 6) ? 6 : nwin;
-        int32_t tab_w = (max_tabs > 0) ? (avail_w / max_tabs - 4) : 0;
-        if (tab_w > 170) tab_w = 170;
-        if (tab_w < 72) tab_w = 72;
-        for (int i = 0; i < max_tabs; i++) {
-            if (px >= tx && px < tx + tab_w) {
-                wl_set_keyboard_focus(g, wins[i].ci, wins[i].si);
-                return true;
+
+        /* Bottom dynamic workspace strip click */
+        if (py >= ws_y && py < ws_y + ws_h) {
+            int target_ws = ((px - m->field_x) / (tile_w > 0 ? tile_w : 1)) + 1;
+            if (target_ws < 1) target_ws = 1;
+            if (target_ws > ws_cnt) target_ws = ws_cnt;
+            switch_workspace(g, target_ws);
+            return true;
+        }
+
+        /* Window preview cards on active workspace */
+        WinRef wins[16];
+        int nwin = collect_toplevels(g, wins, 16, true, g->active_workspace);
+        if (nwin > 0 && stage_h > dpx(g, 80)) {
+            int cols = m->is_narrow ? 1 : (nwin <= 2 ? nwin : 3);
+            if (cols < 1) cols = 1;
+            int rows = (nwin + cols - 1) / cols;
+            int32_t pad = dpx(g, 18);
+            int32_t gap = dpx(g, 14);
+            int32_t card_w = (m->field_w - pad * 2 - gap * (cols - 1)) / cols;
+            int32_t card_h = (stage_h - pad * 2 - gap * (rows - 1)) / rows;
+            if (card_h > dpx(g, 240)) card_h = dpx(g, 240);
+            int32_t head_h = dpx(g, g->is_tv ? 36 : 30);
+
+            for (int i = 0; i < nwin; i++) {
+                int r = i / cols, col = i % cols;
+                int32_t cx = m->field_x + pad + col * (card_w + gap);
+                int32_t cy = stage_y + pad + r * (card_h + gap);
+                RectI card = { cx, cy, card_w, card_h };
+                if (rect_contains(card, px, py)) {
+                    int ci = wins[i].ci, si = wins[i].si;
+                    WlSurface *s = &g->clients[ci].surfaces[si];
+                    /* Close button on top-right of preview header */
+                    if (py < cy + head_h && px >= cx + card_w - head_h) {
+                        wl_send_msg(g, ci, s->xdg_toplevel_id, 1 /* close */, NULL, 0, -1);
+                        return true;
+                    }
+                    /* Quick move-to-next-workspace button adjacent to close */
+                    int32_t mv_w = dpx(g, 52);
+                    if (py < cy + head_h && px >= cx + card_w - head_h - mv_w - dpx(g, 4)) {
+                        s->workspace = (s->workspace % g->workspace_count) + 1;
+                        reconcile_workspaces(g);
+                        wl_focus_next_topmost(g);
+                        mark_dirty_full(g);
+                        return true;
+                    }
+                    /* Click preview body -> focus window & exit multitasking, or start drag if moving */
+                    if (py < cy + head_h) {
+                        g->mt_drag_ci = ci;
+                        g->mt_drag_si = si;
+                        return true;
+                    }
+                    s->is_minimized = false;
+                    wl_set_keyboard_focus(g, ci, si);
+                    close_sheets(g);
+                    return true;
+                }
             }
-            tx += tab_w + 4;
         }
         return true;
     }
 
-    /* SSD Titlebar & Resize-corner hit-testing (topmost window first) */
-    if (down && btn == 1) {
+    if (!down) return true;
+
+    if (g->active_sheet == SHEET_APPS) {
+        RectI sr = rect_apps_sheet(g, m);
+        if (!rect_contains(sr, px, py)) {
+            close_sheets(g);
+            return true;
+        }
+        int32_t pad = dpx(g, 12);
+        int32_t search_h = dpx(g, g->is_tv ? 42 : 34);
+        int32_t tabs_y = sr.y + pad + search_h + pad;
+        int32_t tabs_h = dpx(g, g->is_tv ? 40 : 34);
+        int32_t list_y = tabs_y + tabs_h;
+        int32_t list_h = sr.y + sr.h - list_y;
+
+        /* Segmented tabs: Grid | Categories */
+        if (py >= tabs_y && py < list_y && btn == 1) {
+            int new_tab = (px < sr.x + sr.w / 2) ? 0 : 1;
+            if (new_tab != g->apps_tab) {
+                g->apps_tab = new_tab;
+                g->apps_scroll = 0;
+                mark_dirty_full(g);
+            }
+            return true;
+        }
+
+        if (py >= list_y && py < sr.y + sr.h && list_h > 0) {
+            int filtered[MAX_LAUNCHER_APPS];
+            int fcnt = collect_filtered_apps(g, filtered, MAX_LAUNCHER_APPS);
+            if (g->apps_tab == 0) {
+                /* 2-column machined grid */
+                int cols = 2;
+                int32_t cell_w = sr.w / cols;
+                int32_t cell_h = dpx(g, g->is_tv ? 72 : 60);
+                int col = (px - sr.x) / (cell_w > 0 ? cell_w : 1);
+                int row = (py - list_y) / (cell_h > 0 ? cell_h : 1);
+                if (col >= 0 && col < cols && row >= 0) {
+                    int idx = row * cols + col;
+                    if (idx >= 0 && idx < fcnt) {
+                        int aidx = filtered[idx];
+                        if (btn == 3 && g->apps[aidx].wayland_ok) {
+                            open_dock_ctx_menu(g, aidx, px, py);
+                        } else if (btn == 1 && g->apps[aidx].wayland_ok) {
+                            close_sheets(g);
+                            launch_or_focus_app(g, aidx);
+                        }
+                    }
+                }
+            } else {
+                /* Categories list: mirror draw_apps_sheet row walk */
+                static const char *k_cats[6] = { "System", "Files", "Media", "Development", "Web", "Utilities" };
+                int32_t cat_h = dpx(g, g->is_tv ? 30 : 24);
+                int32_t row_h = dpx(g, g->is_tv ? 46 : 38);
+                int32_t cur_y = list_y;
+                for (int c = 0; c < 6; c++) {
+                    int cat_items[MAX_LAUNCHER_APPS];
+                    int cn = 0;
+                    for (int i = 0; i < fcnt; i++) {
+                        int ai = filtered[i];
+                        bool match = (strcasecmp(g->apps[ai].category, k_cats[c]) == 0);
+                        if (c == 5 && !match) {
+                            bool known = false;
+                            for (int k = 0; k < 5; k++) {
+                                if (strcasecmp(g->apps[ai].category, k_cats[k]) == 0) known = true;
+                            }
+                            if (!known) match = true;
+                        }
+                        if (match) cat_items[cn++] = ai;
+                    }
+                    if (cn == 0) continue;
+                    cur_y += cat_h;
+                    for (int j = 0; j < cn; j++) {
+                        if (py >= cur_y && py < cur_y + row_h) {
+                            int aidx = cat_items[j];
+                            if (btn == 3 && g->apps[aidx].wayland_ok) {
+                                open_dock_ctx_menu(g, aidx, px, py);
+                            } else if (btn == 1 && g->apps[aidx].wayland_ok) {
+                                close_sheets(g);
+                                launch_or_focus_app(g, aidx);
+                            }
+                            return true;
+                        }
+                        cur_y += row_h;
+                    }
+                }
+            }
+        }
+        return true;
+    }
+
+    /* Right-welded indicator popovers */
+    int32_t hdr_h = dpx(g, g->is_tv ? 52 : 44);
+    int32_t row_h = dpx(g, g->is_tv ? 58 : 48);
+    int32_t foot_h = dpx(g, g->is_tv ? 54 : 46);
+
+    if (g->active_sheet == SHEET_NETWORK) {
+        RectI sr = rect_popover_sheet(g, m, hdr_h + row_h * 3);
+        if (!rect_contains(sr, px, py)) { close_sheets(g); return true; }
+        if (btn == 1) {
+            int32_t y1 = sr.y + hdr_h;
+            int32_t y2 = y1 + row_h;
+            int32_t y3 = y2 + row_h;
+            if (py >= y1 && py < y2) {
+                datum_query_radio_async(g, "wifi panel");
+                close_sheets(g);
+            } else if (py >= y2 && py < y3) {
+                datum_query_radio_async(g, "bt panel");
+                close_sheets(g);
+            } else if (py >= y3 && py < sr.y + sr.h) {
+                datum_refresh_network_status(g);
+                mark_dirty_full(g);
+            }
+        }
+        return true;
+    }
+
+    if (g->active_sheet == SHEET_SOUND) {
+        RectI sr = rect_popover_sheet(g, m, hdr_h + row_h * 2);
+        if (!rect_contains(sr, px, py)) { close_sheets(g); return true; }
+        if (btn == 1) {
+            int32_t y1 = sr.y + hdr_h;
+            int32_t y2 = y1 + row_h;
+            if (py >= y1 && py < y2) {
+                int32_t bx = sr.x + dpx(g, 16);
+                int32_t bw = sr.w - dpx(g, 32);
+                if (bw > 0) {
+                    int pct = ((px - bx) * 100) / bw;
+                    if (pct < 0) pct = 0;
+                    if (pct > 100) pct = 100;
+                    datum_apply_volume(g, pct, false);
+                }
+            } else if (py >= y2 && py < sr.y + sr.h) {
+                datum_apply_volume(g, g->volume_pct, !g->audio_muted);
+            }
+        }
+        return true;
+    }
+
+    if (g->active_sheet == SHEET_BATTERY) {
+        RectI sr = rect_popover_sheet(g, m, hdr_h + row_h * 2);
+        if (!rect_contains(sr, px, py)) { close_sheets(g); return true; }
+        if (btn == 1) {
+            int32_t y1 = sr.y + hdr_h;
+            int32_t y2 = y1 + row_h;
+            if (py >= y1 && py < y2) {
+                g->power_profile_idx = (g->power_profile_idx + 1) % 3;
+                mark_dirty_full(g);
+            }
+        }
+        return true;
+    }
+
+    if (g->active_sheet == SHEET_NOTIFICATIONS) {
+        int show_n = g->notif_count;
+        if (show_n > 4) show_n = 4;
+        int32_t list_h = (show_n > 0 ? show_n : 1) * row_h;
+        RectI sr = rect_popover_sheet(g, m, hdr_h + row_h + list_h + foot_h);
+        if (!rect_contains(sr, px, py)) { close_sheets(g); return true; }
+        if (btn == 1) {
+            int32_t dnd_y = sr.y + hdr_h;
+            int32_t fy = sr.y + sr.h - foot_h;
+            if (py < dnd_y && px >= sr.x + sr.w - dpx(g, 92)) {
+                g->notif_count = 0;
+                g->unread_notifs = 0;
+                g->toast_expire_ns = 0ull;
+                mark_dirty_full(g);
+            } else if (py >= dnd_y && py < dnd_y + row_h) {
+                g->dnd_enabled = !g->dnd_enabled;
+                if (g->dnd_enabled) g->toast_expire_ns = 0ull;
+                mark_dirty_full(g);
+            } else if (py >= fy) {
+                if (px < sr.x + sr.w / 2) {
+                    push_notification(g, "DATUM shell check", "Welded notifications active", true);
+                } else {
+                    close_sheets(g);
+                }
+            }
+        }
+        return true;
+    }
+
+    if (g->active_sheet == SHEET_SESSION) {
+        RectI sr = rect_popover_sheet(g, m, hdr_h + row_h * 4 + foot_h);
+        if (!rect_contains(sr, px, py)) { close_sheets(g); return true; }
+        if (btn == 1) {
+            int32_t y0 = sr.y + hdr_h;
+            int32_t fy = sr.y + sr.h - foot_h;
+            if (py < y0 && px >= sr.x + sr.w - dpx(g, 80)) {
+                close_sheets(g);
+            } else if (py >= y0 && py < y0 + row_h) {
+                datum_toggle_theme(g);
+            } else if (py >= y0 + row_h && py < y0 + row_h * 2) {
+                g->is_tv = !g->is_tv;
+                mark_dirty_full(g);
+            } else if (py >= y0 + row_h * 2 && py < y0 + row_h * 3) {
+                g->safe_inset = !g->safe_inset;
+                mark_dirty_full(g);
+            } else if (py >= y0 + row_h * 3 && py < fy) {
+                open_sheet(g, SHEET_MULTITASKING);
+            } else if (py >= fy) {
+                close_sheets(g);
+                if (px < sr.x + sr.w / 2) {
+                    datum_send_host_power("suspend");
+                } else {
+                    datum_send_host_power("poweroff");
+                }
+            }
+        }
+        return true;
+    }
+
+    return true;
+}
+
+static bool handle_shell_click(Comp *g, int32_t btn, bool down) {
+    int32_t px = g->ptr_x, py = g->ptr_y;
+    DatumMetrics m;
+    datum_compute_metrics(g, &m);
+
+    /* End active window drag / snap commit / resize */
+    if (!down && g->drag_mode != DRAG_NONE) {
+        int dci = g->drag_ci, dsi = g->drag_si;
+        DragMode prev_mode = g->drag_mode;
+        SnapMode snap = g->pending_snap;
+        g->drag_mode = DRAG_NONE;
+        g->snap_preview_visible = false;
+        g->pending_snap = SNAP_NONE;
+        if (dci >= 0 && dsi >= 0 && g->clients[dci].active) {
+            WlSurface *s = &g->clients[dci].surfaces[dsi];
+            if (s->in_use && s->xdg_toplevel_id != 0) {
+                if (prev_mode == DRAG_MOVE && snap != SNAP_NONE) {
+                    snap_toplevel_window(g, dci, dsi, snap);
+                } else {
+                    wl_configure_toplevel(g, dci, dsi, s->w, s->h);
+                }
+            }
+        }
+        mark_dirty_full(g);
+        return true;
+    }
+
+    /* End dock drag reorder / click */
+    if (!down && g->dock_drag_idx >= 0) {
+        DockEntry entries[MAX_DOCK_PINNED + 8];
+        int dcnt = build_dock_items(g, entries, MAX_DOCK_PINNED + 8);
+        int idx = g->dock_drag_idx;
+        bool was_dragging = g->dock_dragging;
+        g->dock_drag_idx = -1;
+        g->dock_dragging = false;
+        if (!was_dragging && idx >= 0 && idx < dcnt) {
+            if (entries[idx].app_idx >= 0) {
+                launch_or_focus_app(g, entries[idx].app_idx);
+            } else if (entries[idx].win_ci >= 0 && entries[idx].win_si >= 0) {
+                WlSurface *ws = &g->clients[entries[idx].win_ci].surfaces[entries[idx].win_si];
+                if (ws->workspace >= 1 && ws->workspace != g->active_workspace) {
+                    g->active_workspace = ws->workspace;
+                }
+                wl_set_keyboard_focus(g, entries[idx].win_ci, entries[idx].win_si);
+            }
+        }
+        mark_dirty_full(g);
+        return true;
+    }
+
+    /* Pointer-anchored context menu */
+    if (g->ctx_menu_open) {
+        if (!down) return true;
+        int32_t item_h = dpx(g, g->is_tv ? 38 : 32);
+        int32_t mw = dpx(g, g->is_tv ? 240 : 210);
+        int32_t mh = g->ctx_count * item_h + dpx(g, 8);
+        RectI cr = { g->ctx_menu_x, g->ctx_menu_y, mw, mh };
+        if (rect_contains(cr, px, py)) {
+            int idx = (py - (cr.y + dpx(g, 4))) / (item_h > 0 ? item_h : 1);
+            CtxAction act = (idx >= 0 && idx < g->ctx_count) ? g->ctx_items[idx].action : CTX_NONE;
+            g->ctx_menu_open = false;
+            mark_dirty_full(g);
+            execute_ctx_action(g, act);
+            return true;
+        }
+        g->ctx_menu_open = false;
+        mark_dirty_full(g);
+        return true;
+    }
+
+    /* Band 1 — Wingpanel top spine (ALWAYS reachable, NEVER covered) */
+    if (py >= m.frame_y && py < m.spine_bottom && px >= m.frame_x && px < m.frame_x + m.frame_w) {
+        if (!down) return true;
+        dismiss_all_popups(g);
+        if (btn == 1) {
+            if (rect_contains(rect_wingpanel_apps(&m), px, py)) {
+                open_sheet(g, SHEET_APPS);
+                return true;
+            }
+            static const DatumSheet k_ind_sheets[5] = {
+                SHEET_NETWORK, SHEET_SOUND, SHEET_BATTERY, SHEET_NOTIFICATIONS, SHEET_SESSION
+            };
+            for (int i = 0; i < 5; i++) {
+                if (rect_contains(rect_wingpanel_ind(&m, i), px, py)) {
+                    open_sheet(g, k_ind_sheets[i]);
+                    return true;
+                }
+            }
+        }
+        return true;
+    }
+
+    /* Active L1 welded sheet or Multitasking view (strictly below spine) */
+    if (g->active_sheet != SHEET_NONE) {
+        return handle_sheet_click(g, &m, btn, down);
+    }
+
+    /* Centred Plank dock (if visible) */
+    if (!is_dock_hidden(g, &m)) {
+        DockEntry entries[MAX_DOCK_PINNED + 8];
+        int dcnt = build_dock_items(g, entries, MAX_DOCK_PINNED + 8);
+        if (dcnt > 0) {
+            RectI dr = rect_plank_dock(g, &m, dcnt);
+            if (rect_contains(dr, px, py)) {
+                if (!down) return true;
+                dismiss_all_popups(g);
+                int idx = (px - (dr.x + 1)) / (m.dock_tile > 0 ? m.dock_tile : 1);
+                if (idx >= 0 && idx < dcnt) {
+                    if (btn == 1) {
+                        g->dock_drag_idx = idx;
+                        g->dock_dragging = false;
+                        g->dock_drag_start_x = px;
+                    } else if (btn == 3 && entries[idx].app_idx >= 0) {
+                        open_dock_ctx_menu(g, entries[idx].app_idx, px, py);
+                    }
+                }
+                return true;
+            }
+        }
+    }
+
+    /* Pantheon SSD Titlebar & Resize-corner hit-testing (topmost window on active workspace first) */
+    if (down && (btn == 1 || btn == 3)) {
         WinRef wins[32];
-        int nwin = collect_toplevels(g, wins, 32, false);
+        int nwin = collect_toplevels(g, wins, 32, false, g->active_workspace);
         for (int i = nwin - 1; i >= 0; i--) {
             int ci = wins[i].ci, si = wins[i].si;
             WlSurface *s = &g->clients[ci].surfaces[si];
             if (!s->has_ssd || s->is_fullscreen) continue;
-            int32_t ty = s->y - TITLEBAR_H;
-            int32_t tw = (s->w < 120) ? 120 : s->w;
+            int32_t ty = s->y - m.titlebar_h;
+            int32_t tw = (s->w < dpx(g, 140)) ? dpx(g, 140) : s->w;
             if (px >= s->x && px < s->x + tw && py >= ty && py < s->y) {
                 dismiss_all_popups(g);
                 wl_set_keyboard_focus(g, ci, si);
-                /* Close button */
-                if (px >= s->x + tw - 26 && px < s->x + tw - 4) {
+                if (btn == 3) {
+                    open_window_ctx_menu(g, ci, si, px, py);
+                    return true;
+                }
+                /* Pantheon layout: Close on LEFT */
+                if (px >= s->x && px < s->x + m.titlebar_h) {
                     wl_send_msg(g, ci, s->xdg_toplevel_id, 1 /* close */, NULL, 0, -1);
                     return true;
                 }
-                /* Maximize / Restore button */
-                if (px >= s->x + tw - 52 && px < s->x + tw - 30) {
-                    if (!s->is_maximized) {
-                        s->saved_x = s->x; s->saved_y = s->y; s->saved_w = s->w; s->saved_h = s->h;
-                        s->is_maximized = true;
-                        s->x = 0; s->y = PANEL_H + TITLEBAR_H;
-                        wl_configure_toplevel(g, ci, si, (int32_t)g->fb_w, (int32_t)g->fb_h - PANEL_H - TITLEBAR_H);
-                    } else {
-                        s->is_maximized = false;
-                        s->x = s->saved_x; s->y = s->saved_y;
-                        wl_configure_toplevel(g, ci, si, s->saved_w > 200 ? s->saved_w : 960, s->saved_h > 150 ? s->saved_h : 540);
-                    }
-                    mark_dirty_full(g);
+                /* Pantheon layout: Maximise / Restore on RIGHT */
+                if (px >= s->x + tw - m.titlebar_h && px < s->x + tw) {
+                    snap_toplevel_window(g, ci, si, s->is_maximized ? SNAP_NONE : SNAP_MAX);
                     return true;
                 }
-                /* Minimize button */
-                if (px >= s->x + tw - 78 && px < s->x + tw - 56) {
-                    s->is_minimized = true;
-                    mark_dirty_full(g);
-                    return true;
-                }
-                /* Drag titlebar to move */
-                if (!s->is_maximized) {
-                    g->drag_mode = DRAG_MOVE;
-                    g->drag_ci = ci; g->drag_si = si;
-                    g->drag_start_px = px; g->drag_start_py = py;
-                    g->drag_orig_x = s->x; g->drag_orig_y = s->y;
-                }
+                /* Titlebar drag to move (or drag down out of maximised) */
+                g->drag_mode = DRAG_MOVE;
+                g->drag_ci = ci; g->drag_si = si;
+                g->drag_start_px = px; g->drag_start_py = py;
+                g->drag_orig_x = s->x; g->drag_orig_y = s->y;
+                g->pending_snap = SNAP_NONE;
+                g->snap_preview_visible = false;
                 return true;
             }
-            /* Bottom-right 14x14 resize grip */
-            if (!s->is_maximized && px >= s->x + s->w - 14 && px <= s->x + s->w + 4 &&
-                py >= s->y + s->h - 14 && py <= s->y + s->h + 4) {
+            /* Bottom-right resize grip */
+            if (btn == 1 && !s->is_maximized &&
+                px >= s->x + s->w - dpx(g, 14) && px <= s->x + s->w + dpx(g, 4) &&
+                py >= s->y + s->h - dpx(g, 14) && py <= s->y + s->h + dpx(g, 4)) {
                 wl_set_keyboard_focus(g, ci, si);
                 g->drag_mode = DRAG_RESIZE;
                 g->drag_ci = ci; g->drag_si = si;
@@ -2072,7 +4266,7 @@ static void wl_pointer_leave_current(Comp *g) {
 
 static void wl_focus_next_topmost(Comp *g) {
     WinRef wins[32];
-    int nwin = collect_toplevels(g, wins, 32, false);
+    int nwin = collect_toplevels(g, wins, 32, false, g->active_workspace);
     if (nwin > 0) {
         wl_set_keyboard_focus(g, wins[nwin - 1].ci, wins[nwin - 1].si);
     } else {
@@ -2080,6 +4274,23 @@ static void wl_focus_next_topmost(Comp *g) {
         g->active_win_ci = -1;
         g->active_win_si = -1;
     }
+}
+
+static char evdev_to_search_char(uint32_t evdev, bool shift) {
+    static const char k_row1[12] = "1234567890-=";
+    static const char k_qwer[10] = "qwertyuiop";
+    static const char k_asdf[9]  = "asdfghjkl";
+    static const char k_zxcv[7]  = "zxcvbnm";
+    char ch = 0;
+    if (evdev >= 2u && evdev <= 13u) ch = k_row1[evdev - 2u];
+    else if (evdev >= 16u && evdev <= 25u) ch = k_qwer[evdev - 16u];
+    else if (evdev >= 30u && evdev <= 38u) ch = k_asdf[evdev - 30u];
+    else if (evdev >= 44u && evdev <= 50u) ch = k_zxcv[evdev - 44u];
+    else if (evdev == 57u) ch = ' ';
+    else if (evdev == 52u) ch = '.';
+    else if (evdev == 53u) ch = '/';
+    if (ch >= 'a' && ch <= 'z' && shift) ch = (char)(ch - 'a' + 'A');
+    return ch;
 }
 
 static void handle_hwc_input(Comp *g, const InputMsg *m) {
@@ -2112,6 +4323,9 @@ static void handle_hwc_input(Comp *g, const InputMsg *m) {
         return;
     }
 
+    DatumMetrics dm;
+    datum_compute_metrics(g, &dm);
+
     if (m->type == IN_MOUSE_MOVE) {
         g->ptr_x = m->a;
         g->ptr_y = m->b;
@@ -2120,22 +4334,40 @@ static void handle_hwc_input(Comp *g, const InputMsg *m) {
         if (g->ptr_x >= (int32_t)g->fb_w) g->ptr_x = (int32_t)g->fb_w - 1;
         if (g->ptr_y >= (int32_t)g->fb_h) g->ptr_y = (int32_t)g->fb_h - 1;
 
-        /* Active window drag or resize */
+        /* Active window drag (with halves/thirds snap preview) or resize */
         if (g->drag_mode != DRAG_NONE && g->drag_ci >= 0 && g->drag_si >= 0 && g->clients[g->drag_ci].active) {
             WlSurface *s = &g->clients[g->drag_ci].surfaces[g->drag_si];
             if (s->in_use) {
                 int32_t dx = g->ptr_x - g->drag_start_px;
                 int32_t dy = g->ptr_y - g->drag_start_py;
                 if (g->drag_mode == DRAG_MOVE) {
+                    if (s->is_maximized && (abs(dx) > dpx(g, 8) || abs(dy) > dpx(g, 8))) {
+                        s->is_maximized = false;
+                        s->snap_mode = SNAP_NONE;
+                        int32_t rw = s->saved_w > dpx(g, 240) ? s->saved_w : (dm.field_w * 56) / 100;
+                        int32_t rh = s->saved_h > dpx(g, 180) ? s->saved_h : (dm.field_h * 64) / 100;
+                        g->drag_orig_x = g->ptr_x - rw / 2;
+                        g->drag_orig_y = dm.spine_bottom + (s->has_ssd ? dm.titlebar_h : 0);
+                        g->drag_start_px = g->ptr_x;
+                        g->drag_start_py = g->ptr_y;
+                        wl_configure_toplevel(g, g->drag_ci, g->drag_si, rw, rh);
+                        dx = 0; dy = 0;
+                    }
                     s->x = g->drag_orig_x + dx;
                     s->y = g->drag_orig_y + dy;
-                    int32_t min_y = s->has_ssd ? (PANEL_H + TITLEBAR_H) : PANEL_H;
+                    int32_t min_y = dm.spine_bottom + (s->has_ssd ? dm.titlebar_h : 0);
                     if (s->y < min_y) s->y = min_y;
+                    RectI snap_r = { 0, 0, 0, 0 };
+                    SnapMode sm = detect_snap_zone(g, &dm, g->ptr_x, g->ptr_y, &snap_r);
+                    g->pending_snap = sm;
+                    g->snap_preview_visible = (sm != SNAP_NONE);
+                    g->snap_rx = snap_r.x; g->snap_ry = snap_r.y;
+                    g->snap_rw = snap_r.w; g->snap_rh = snap_r.h;
                 } else if (g->drag_mode == DRAG_RESIZE) {
                     int32_t nw = g->drag_orig_w + dx;
                     int32_t nh = g->drag_orig_h + dy;
-                    if (nw < 320) nw = 320;
-                    if (nh < 200) nh = 200;
+                    if (nw < dpx(g, 260)) nw = dpx(g, 260);
+                    if (nh < dpx(g, 180)) nh = dpx(g, 180);
                     wl_configure_toplevel(g, g->drag_ci, g->drag_si, nw, nh);
                 }
                 mark_dirty_full(g);
@@ -2144,33 +4376,116 @@ static void handle_hwc_input(Comp *g, const InputMsg *m) {
             g->drag_mode = DRAG_NONE;
         }
 
-        /* Menu hover highlights */
-        if (g->app_menu_open) {
-            wl_pointer_leave_current(g);
-            int hov = -1;
-            int show = g->app_count;
-            int max_fit = ((int)g->fb_h - PANEL_H - 24) / MENU_ITEM_H;
-            if (show > max_fit) show = max_fit;
-            if (g->ptr_x >= 4 && g->ptr_x < 4 + MENU_W && g->ptr_y >= PANEL_H + 6 && g->ptr_y < PANEL_H + 6 + show * MENU_ITEM_H) {
-                hov = (g->ptr_y - (PANEL_H + 6)) / MENU_ITEM_H;
+        /* Dock drag-to-reorder pinned items */
+        if (g->dock_drag_idx >= 0) {
+            if (abs(g->ptr_x - g->dock_drag_start_x) >= dpx(g, 10)) g->dock_dragging = true;
+            if (g->dock_dragging && g->dock_drag_idx < g->dock_pinned_count) {
+                DockEntry entries[MAX_DOCK_PINNED + 8];
+                int dcnt = build_dock_items(g, entries, MAX_DOCK_PINNED + 8);
+                RectI dr = rect_plank_dock(g, &dm, dcnt);
+                int target = (g->ptr_x - (dr.x + 1)) / (dm.dock_tile > 0 ? dm.dock_tile : 1);
+                if (target < 0) target = 0;
+                if (target >= g->dock_pinned_count) target = g->dock_pinned_count - 1;
+                if (target != g->dock_drag_idx) {
+                    int tmp = g->dock_pinned[g->dock_drag_idx];
+                    g->dock_pinned[g->dock_drag_idx] = g->dock_pinned[target];
+                    g->dock_pinned[target] = tmp;
+                    g->dock_drag_idx = target;
+                    mark_dirty_full(g);
+                }
             }
-            if (hov != g->app_menu_hover) { g->app_menu_hover = hov; mark_dirty_rect(g, 0, PANEL_H, MENU_W + 12, show * MENU_ITEM_H + 16); }
-            load_default_cursor_sprite(g, true);
             return;
         }
+
+        /* Multitasking window drag hover feedback over dynamic workspace strip */
+        if (g->active_sheet == SHEET_MULTITASKING && g->mt_drag_ci >= 0) {
+            int32_t ws_h = dpx(g, g->is_tv ? 92 : 72);
+            int32_t ws_y = dm.field_y + dm.field_h - ws_h;
+            int hov_ws = -1;
+            if (g->ptr_y >= ws_y && g->ptr_y < ws_y + ws_h && g->workspace_count > 0) {
+                int32_t tw = dm.field_w / g->workspace_count;
+                hov_ws = ((g->ptr_x - dm.field_x) / (tw > 0 ? tw : 1)) + 1;
+                if (hov_ws < 1) hov_ws = 1;
+                if (hov_ws > g->workspace_count) hov_ws = g->workspace_count;
+            }
+            if (hov_ws != g->mt_hover_ws) {
+                g->mt_hover_ws = hov_ws;
+                mark_dirty_full(g);
+            }
+            return;
+        }
+
+        /* Plank dock intellihide bottom-edge hotzone & hover */
+        bool prev_rev = g->dock_hover_reveal;
+        if (g->ptr_y >= dm.field_y + dm.field_h - dpx(g, 10)) {
+            g->dock_hover_reveal = true;
+        } else if (g->dock_hover_reveal && g->ptr_y < dm.field_y + dm.field_h - dm.dock_h - dpx(g, 12)) {
+            g->dock_hover_reveal = false;
+        }
+        if (g->dock_hover_reveal != prev_rev) mark_dirty_full(g);
+
+        /* Spine hover tracking */
+        int new_shov = -1;
+        if (g->ptr_y >= dm.frame_y && g->ptr_y < dm.spine_bottom) {
+            if (rect_contains(rect_wingpanel_apps(&dm), g->ptr_x, g->ptr_y)) new_shov = 0;
+            else {
+                for (int i = 0; i < 5; i++) {
+                    if (rect_contains(rect_wingpanel_ind(&dm, i), g->ptr_x, g->ptr_y)) {
+                        new_shov = 1 + i;
+                        break;
+                    }
+                }
+            }
+        }
+        if (new_shov != g->spine_hover) {
+            g->spine_hover = new_shov;
+            mark_dirty_rect(g, dm.frame_x, dm.frame_y, dm.frame_w, dm.spine_h);
+        }
+
+        /* Context menu hover */
         if (g->ctx_menu_open) {
             wl_pointer_leave_current(g);
+            int32_t item_h = dpx(g, g->is_tv ? 38 : 32);
+            int32_t mw = dpx(g, g->is_tv ? 240 : 210);
+            int32_t mh = g->ctx_count * item_h + dpx(g, 8);
             int hov = -1;
-            if (g->ptr_x >= g->ctx_menu_x && g->ptr_x < g->ctx_menu_x + CTX_MENU_W &&
-                g->ptr_y >= g->ctx_menu_y + 4 && g->ptr_y < g->ctx_menu_y + 4 + 4 * MENU_ITEM_H) {
-                hov = (g->ptr_y - (g->ctx_menu_y + 4)) / MENU_ITEM_H;
+            if (g->ptr_x >= g->ctx_menu_x && g->ptr_x < g->ctx_menu_x + mw &&
+                g->ptr_y >= g->ctx_menu_y + dpx(g, 4) && g->ptr_y < g->ctx_menu_y + mh - dpx(g, 4)) {
+                hov = (g->ptr_y - (g->ctx_menu_y + dpx(g, 4))) / (item_h > 0 ? item_h : 1);
             }
-            if (hov != g->ctx_menu_hover) { g->ctx_menu_hover = hov; mark_dirty_rect(g, g->ctx_menu_x, g->ctx_menu_y, CTX_MENU_W, 4 * MENU_ITEM_H + 8); }
+            if (hov != g->ctx_menu_hover) {
+                g->ctx_menu_hover = hov;
+                mark_dirty_rect(g, g->ctx_menu_x, g->ctx_menu_y, mw, mh);
+            }
             load_default_cursor_sprite(g, true);
             return;
         }
 
-        if (g->ptr_y < PANEL_H) {
+        /* When any L1 sheet or Wingpanel is under pointer, keep pointer out of Wayland clients */
+        if (g->active_sheet != SHEET_NONE || g->ptr_y < dm.spine_bottom) {
+            wl_pointer_leave_current(g);
+            load_default_cursor_sprite(g, true);
+            return;
+        }
+
+        /* Dock hover highlight */
+        int new_dhov = -1;
+        if (!is_dock_hidden(g, &dm)) {
+            DockEntry entries[MAX_DOCK_PINNED + 8];
+            int dcnt = build_dock_items(g, entries, MAX_DOCK_PINNED + 8);
+            if (dcnt > 0) {
+                RectI dr = rect_plank_dock(g, &dm, dcnt);
+                if (rect_contains(dr, g->ptr_x, g->ptr_y)) {
+                    new_dhov = (g->ptr_x - (dr.x + 1)) / (dm.dock_tile > 0 ? dm.dock_tile : 1);
+                    if (new_dhov < 0 || new_dhov >= dcnt) new_dhov = -1;
+                }
+            }
+        }
+        if (new_dhov != g->dock_hover_idx) {
+            g->dock_hover_idx = new_dhov;
+            mark_dirty_full(g);
+        }
+        if (new_dhov >= 0) {
             wl_pointer_leave_current(g);
             load_default_cursor_sprite(g, true);
             return;
@@ -2220,16 +4535,9 @@ static void handle_hwc_input(Comp *g, const InputMsg *m) {
         int pci = -1, psi = -1;
         int32_t lx = 0, ly = 0;
         if (!pick_surface(g, g->ptr_x, g->ptr_y, &pci, &psi, &lx, &ly)) {
-            /* Clicked empty desktop background */
             if (down) {
                 dismiss_all_popups(g);
-                if (btn == 3) {
-                    g->ctx_menu_open = true;
-                    g->ctx_menu_x = g->ptr_x;
-                    g->ctx_menu_y = g->ptr_y;
-                    g->ctx_menu_hover = -1;
-                    mark_dirty_full(g);
-                }
+                if (btn == 3) open_desktop_ctx_menu(g, g->ptr_x, g->ptr_y);
             }
             return;
         }
@@ -2287,18 +4595,101 @@ static void handle_hwc_input(Comp *g, const InputMsg *m) {
         }
         bool mods_changed = (g->kbd_mods != old_dep) || (g->kbd_mods_locked != old_lck);
 
-        /* Escape closes open shell menus */
-        if (evdev == 1u && down && (g->app_menu_open || g->ctx_menu_open)) {
-            g->app_menu_open = false; g->ctx_menu_open = false;
-            mark_dirty_full(g);
-            return;
+        bool super_held = (g->kbd_mods & 0x40u) != 0u;
+        bool alt_held   = (g->kbd_mods & 0x08u) != 0u;
+        bool shift_held = (g->kbd_mods & 0x01u) != 0u;
+
+        /* Part B3 global shell shortcuts */
+        if (down) {
+            /* Esc dismisses context menu or any open L1 sheet */
+            if (evdev == 1u && (g->ctx_menu_open || g->active_sheet != SHEET_NONE)) {
+                g->ctx_menu_open = false;
+                close_sheets(g);
+                return;
+            }
+            /* Super+Down or Alt+M toggles Multitasking View (also triggered by 3-finger swipe up!) */
+            if ((super_held && evdev == 108u) || (alt_held && evdev == 50u)) {
+                open_sheet(g, SHEET_MULTITASKING);
+                return;
+            }
+            /* Super+Space opens Applications Menu */
+            if (super_held && evdev == 57u) {
+                open_sheet(g, SHEET_APPS);
+                return;
+            }
+            /* Super+Left / Super+Right / Super+Up snaps focused window (halves & thirds cycle) */
+            if (super_held && (evdev == 105u || evdev == 106u || evdev == 103u) &&
+                g->active_win_ci >= 0 && g->active_win_si >= 0 && g->clients[g->active_win_ci].active) {
+                WlSurface *s = &g->clients[g->active_win_ci].surfaces[g->active_win_si];
+                if (s->in_use && s->xdg_toplevel_id != 0) {
+                    if (evdev == 103u) {
+                        snap_toplevel_window(g, g->active_win_ci, g->active_win_si,
+                                             s->is_maximized ? SNAP_NONE : SNAP_MAX);
+                    } else if (evdev == 105u) {
+                        SnapMode next = (s->snap_mode == SNAP_LEFT_HALF) ? SNAP_LEFT_THIRD
+                                      : (s->snap_mode == SNAP_LEFT_THIRD) ? SNAP_LEFT_TWO_THIRDS
+                                      : SNAP_LEFT_HALF;
+                        snap_toplevel_window(g, g->active_win_ci, g->active_win_si, next);
+                    } else if (evdev == 106u) {
+                        SnapMode next = (s->snap_mode == SNAP_RIGHT_HALF) ? SNAP_RIGHT_THIRD
+                                      : (s->snap_mode == SNAP_RIGHT_THIRD) ? SNAP_RIGHT_TWO_THIRDS
+                                      : SNAP_RIGHT_HALF;
+                        snap_toplevel_window(g, g->active_win_ci, g->active_win_si, next);
+                    }
+                    return;
+                }
+            }
+            /* Super+1..8 switches workspace directly */
+            if (super_held && evdev >= 2u && evdev <= 9u) {
+                int ws = (int)(evdev - 1u);
+                if (ws >= 1 && ws <= g->workspace_count) {
+                    switch_workspace(g, ws);
+                    return;
+                }
+            }
+            /* Applications menu live search typing (search field focused on open!) */
+            if (g->active_sheet == SHEET_APPS && !super_held && !alt_held && !(g->kbd_mods & 0x04u)) {
+                size_t qlen = strlen(g->apps_query);
+                if (evdev == 14u /* BackSpace */) {
+                    if (qlen > 0) {
+                        g->apps_query[qlen - 1] = '\0';
+                        mark_dirty_full(g);
+                    }
+                    return;
+                } else if (evdev == 28u /* Return */) {
+                    int filtered[MAX_LAUNCHER_APPS];
+                    int fcnt = collect_filtered_apps(g, filtered, MAX_LAUNCHER_APPS);
+                    for (int i = 0; i < fcnt; i++) {
+                        if (g->apps[filtered[i]].wayland_ok) {
+                            close_sheets(g);
+                            launch_or_focus_app(g, filtered[i]);
+                            break;
+                        }
+                    }
+                    return;
+                } else if (evdev == 15u /* Tab */) {
+                    g->apps_tab = g->apps_tab ? 0 : 1;
+                    mark_dirty_full(g);
+                    return;
+                } else {
+                    char ch = evdev_to_search_char(evdev, shift_held);
+                    if (ch != 0 && qlen + 1 < sizeof(g->apps_query)) {
+                        g->apps_query[qlen] = ch;
+                        g->apps_query[qlen + 1] = '\0';
+                        mark_dirty_full(g);
+                        return;
+                    }
+                }
+            }
         }
+
+        /* Never leak key events into background windows while an L1 sheet is open */
+        if (g->active_sheet != SHEET_NONE) return;
 
         int kci = g->kbd_ci;
         if (kci < 0 || kci >= WL_MAX_CLIENTS || !g->clients[kci].active || g->clients[kci].keyboard_id == 0) {
-            /* Pick topmost active window */
             WinRef wins[8];
-            int nwin = collect_toplevels(g, wins, 8, false);
+            int nwin = collect_toplevels(g, wins, 8, false, g->active_workspace);
             if (nwin > 0) {
                 wl_set_keyboard_focus(g, wins[nwin - 1].ci, wins[nwin - 1].si);
                 kci = g->kbd_ci;
@@ -2351,25 +4742,34 @@ static void wl_close_client(Comp *g, int ci) {
     if (g->kbd_ci == ci) g->kbd_ci = -1;
     if (g->active_win_ci == ci) { g->active_win_ci = -1; g->active_win_si = -1; }
     if (g->drag_ci == ci) g->drag_mode = DRAG_NONE;
+    if (g->mt_drag_ci == ci) { g->mt_drag_ci = -1; g->mt_drag_si = -1; }
     if (g->sel_ci == ci) g->sel_ci = -1;
+    reconcile_workspaces(g);
+    wl_focus_next_topmost(g);
     mark_dirty_full(g);
 }
 
 static void place_new_toplevel(Comp *g, WlSurface *s, int32_t *out_w, int32_t *out_h) {
-    int32_t work_h = (int32_t)g->fb_h - PANEL_H - TITLEBAR_H;
-    int32_t w = ((int32_t)g->fb_w * 82) / 100;
+    DatumMetrics m;
+    datum_compute_metrics(g, &m);
+    s->workspace = g->active_workspace;
+    s->snap_mode = SNAP_NONE;
+    int32_t work_h = m.field_h - m.titlebar_h - m.dock_h - dpx(g, 16);
+    if (work_h < dpx(g, 200)) work_h = m.field_h - m.titlebar_h - dpx(g, 16);
+    int32_t w = (m.field_w * 72) / 100;
     int32_t h = (work_h * 84) / 100;
-    if (w < 640 && (int32_t)g->fb_w > 640) w = 640;
-    if (h < 420 && work_h > 420) h = 420;
-    if (w > (int32_t)g->fb_w - 24) w = (int32_t)g->fb_w - 24;
-    if (h > work_h - 16) h = work_h - 16;
+    if (m.is_narrow) w = m.field_w - dpx(g, 16);
+    if (w < dpx(g, 520) && m.field_w > dpx(g, 560)) w = dpx(g, 520);
+    if (h < dpx(g, 360) && work_h > dpx(g, 380)) h = dpx(g, 360);
+    if (w > m.field_w - dpx(g, 16)) w = m.field_w - dpx(g, 16);
+    if (h > work_h) h = work_h;
 
-    int step = (g->cascade_idx++ % 5) * 26;
-    int32_t x = ((int32_t)g->fb_w - w) / 2 + step - 40;
-    int32_t y = PANEL_H + TITLEBAR_H + 12 + step;
-    if (x < 8) x = 8;
-    if (x + w > (int32_t)g->fb_w - 8) x = (int32_t)g->fb_w - w - 8;
-    if (y + h > (int32_t)g->fb_h - 8) y = PANEL_H + TITLEBAR_H + 8;
+    int step = (g->cascade_idx++ % 5) * dpx(g, 24);
+    int32_t x = m.field_x + (m.field_w - w) / 2 + step - dpx(g, 36);
+    int32_t y = m.field_y + m.titlebar_h + dpx(g, 16) + step;
+    if (x < m.field_x + dpx(g, 8)) x = m.field_x + dpx(g, 8);
+    if (x + w > m.field_x + m.field_w - dpx(g, 8)) x = m.field_x + m.field_w - w - dpx(g, 8);
+    if (y + h > m.field_y + m.field_h - dpx(g, 8)) y = m.field_y + m.titlebar_h + dpx(g, 8);
     s->x = x; s->y = y;
     s->saved_x = x; s->saved_y = y; s->saved_w = w; s->saved_h = h;
     *out_w = w; *out_h = h;
@@ -2700,18 +5100,22 @@ static void wl_dispatch(Comp *g, int ci, uint32_t obj_id, uint16_t op, const uin
                     if (s->xdg_toplevel_id != 0 && !s->configured) {
                         int32_t iw = 960, ih = 540;
                         place_new_toplevel(g, s, &iw, &ih);
-                        wl_set_keyboard_focus(g, ci, si);
+                        g->active_win_ci = ci;
+                        g->active_win_si = si;
                         wl_configure_toplevel(g, ci, si, iw, ih);
+                        wl_set_keyboard_focus(g, ci, si);
                     }
                     if (s->layer_surf_id != 0 && !s->configured) {
-                        uint32_t lw = (s->layer_req_w > 0) ? (uint32_t)s->layer_req_w : g->fb_w;
+                        DatumMetrics lm;
+                        datum_compute_metrics(g, &lm);
+                        uint32_t lw = (s->layer_req_w > 0) ? (uint32_t)s->layer_req_w : (uint32_t)lm.field_w;
                         uint32_t lh = (s->layer_req_h > 0) ? (uint32_t)s->layer_req_h : 32u;
-                        if (s->layer_anchor & 2u /* bottom */) s->y = (int32_t)g->fb_h - (int32_t)lh;
-                        else s->y = PANEL_H;
-                        if ((s->layer_anchor & 4u) && !(s->layer_anchor & 8u)) s->x = 0;
-                        else if ((s->layer_anchor & 8u) && !(s->layer_anchor & 4u)) s->x = (int32_t)g->fb_w - (int32_t)lw;
-                        else s->x = ((int32_t)g->fb_w - (int32_t)lw) / 2;
-                        if (s->x < 0) s->x = 0;
+                        if (s->layer_anchor & 2u /* bottom */) s->y = lm.field_y + lm.field_h - (int32_t)lh;
+                        else s->y = lm.spine_bottom;
+                        if ((s->layer_anchor & 4u) && !(s->layer_anchor & 8u)) s->x = lm.field_x;
+                        else if ((s->layer_anchor & 8u) && !(s->layer_anchor & 4u)) s->x = lm.field_x + lm.field_w - (int32_t)lw;
+                        else s->x = lm.field_x + (lm.field_w - (int32_t)lw) / 2;
+                        if (s->x < lm.field_x) s->x = lm.field_x;
                         uint32_t cfg[3] = { ++c->next_serial, lw, lh };
                         wl_send_msg(g, ci, s->layer_surf_id, 0 /* configure */, cfg, 3, -1);
                         s->configured = true;
@@ -2747,18 +5151,23 @@ static void wl_dispatch(Comp *g, int ci, uint32_t obj_id, uint16_t op, const uin
                                 }
                             } else {
                                 if (first_map && s->xdg_toplevel_id != 0) {
+                                    if (s->workspace < 1) s->workspace = g->active_workspace;
+                                    reconcile_workspaces(g);
                                     wl_set_keyboard_focus(g, ci, si);
                                     mark_dirty_full(g);
                                 } else if (s->subsurf_id != 0 && s->parent_surf_idx >= 0) {
                                     WlSurface *ps = &c->surfaces[s->parent_surf_idx];
                                     mark_dirty_rect(g, ps->x + s->sub_x, ps->y + s->sub_y, s->w, s->h);
                                 } else {
-                                    mark_dirty_rect(g, s->x - 2, s->y - TITLEBAR_H - 2, s->w + 4, s->h + TITLEBAR_H + 4);
+                                    DatumMetrics dm;
+                                    datum_compute_metrics(g, &dm);
+                                    mark_dirty_rect(g, s->x - 2, s->y - dm.titlebar_h - 2, s->w + 4, s->h + dm.titlebar_h + 4);
                                 }
                             }
                         } else if (s->pending_buf_idx == -1 && s->mapped) {
                             s->mapped = false;
                             s->committed_buf_idx = -1;
+                            reconcile_workspaces(g);
                             mark_dirty_full(g);
                         }
                     } else if (s->mapped && !s->is_cursor_role) {
@@ -2838,10 +5247,12 @@ static void wl_dispatch(Comp *g, int ci, uint32_t obj_id, uint16_t op, const uin
                     if (pos->anchor == 4 || pos->anchor == 7 || pos->anchor == 8) rx = pos->ax + pos->aw + pos->ox; /* right */
                 }
                 int32_t gx = par_x + rx, gy = par_y + ry;
-                if (gx + rw > (int32_t)g->fb_w) gx = (int32_t)g->fb_w - rw - 4;
-                if (gy + rh > (int32_t)g->fb_h) gy = (int32_t)g->fb_h - rh - 4;
-                if (gx < 0) gx = 0;
-                if (gy < PANEL_H) gy = PANEL_H;
+                DatumMetrics pm;
+                datum_compute_metrics(g, &pm);
+                if (gx + rw > pm.field_x + pm.field_w) gx = pm.field_x + pm.field_w - rw - 4;
+                if (gy + rh > pm.field_y + pm.field_h) gy = pm.field_y + pm.field_h - rh - 4;
+                if (gx < pm.field_x) gx = pm.field_x;
+                if (gy < pm.spine_bottom) gy = pm.spine_bottom;
                 ps->x = gx; ps->y = gy;
                 uint32_t pp[4] = { (uint32_t)(gx - par_x), (uint32_t)(gy - par_y), (uint32_t)rw, (uint32_t)rh };
                 wl_send_msg(g, ci, args[0], 0 /* xdg_popup::configure */, pp, 4, -1);
@@ -2860,12 +5271,15 @@ static void wl_dispatch(Comp *g, int ci, uint32_t obj_id, uint16_t op, const uin
             {
                 int si = o->aux;
                 WlSurface *s = &c->surfaces[si];
+                DatumMetrics m;
+                datum_compute_metrics(g, &m);
                 if (op == 0) {
                     bool was_active = (g->active_win_ci == ci && g->active_win_si == si);
                     s->xdg_toplevel_id = 0;
                     s->mapped = false;
                     if (g->drag_mode != DRAG_NONE && g->drag_ci == ci && g->drag_si == si) g->drag_mode = DRAG_NONE;
                     wl_del_obj(g, ci, obj_id);
+                    reconcile_workspaces(g);
                     if (was_active) {
                         g->active_win_ci = -1; g->active_win_si = -1;
                         wl_focus_next_topmost(g);
@@ -2873,7 +5287,7 @@ static void wl_dispatch(Comp *g, int ci, uint32_t obj_id, uint16_t op, const uin
                     mark_dirty_full(g);
                 }
                 else if (op == 2) { read_wl_str(args, nwords, s->title, sizeof(s->title)); mark_dirty_full(g); }
-                else if (op == 3) { read_wl_str(args, nwords, s->app_id, sizeof(s->app_id)); }
+                else if (op == 3) { read_wl_str(args, nwords, s->app_id, sizeof(s->app_id)); mark_dirty_full(g); }
                 else if (op == 5) { /* move (CSD drag!) */
                     if (!s->is_maximized && !s->is_fullscreen) {
                         g->drag_mode = DRAG_MOVE;
@@ -2888,20 +5302,24 @@ static void wl_dispatch(Comp *g, int ci, uint32_t obj_id, uint16_t op, const uin
                         g->drag_start_px = g->ptr_x; g->drag_start_py = g->ptr_y;
                         g->drag_orig_w = s->w; g->drag_orig_h = s->h;
                     }
-                } else if (op == 9) { /* set_maximized */
+                } else if (op == 9) { /* set_maximized: fills strictly from spine to bottom edge */
                     s->saved_x = s->x; s->saved_y = s->y; s->saved_w = s->w; s->saved_h = s->h;
                     s->is_maximized = true;
-                    s->x = 0; s->y = PANEL_H + (s->has_ssd ? TITLEBAR_H : 0);
-                    wl_configure_toplevel(g, ci, si, (int32_t)g->fb_w, (int32_t)g->fb_h - s->y);
+                    s->snap_mode = SNAP_MAX;
+                    s->x = m.field_x;
+                    s->y = m.field_y + (s->has_ssd ? m.titlebar_h : 0);
+                    wl_configure_toplevel(g, ci, si, m.field_w, m.field_y + m.field_h - s->y);
                 } else if (op == 10) { /* unset_maximized */
                     s->is_maximized = false;
+                    s->snap_mode = SNAP_NONE;
                     s->x = s->saved_x; s->y = s->saved_y;
                     wl_configure_toplevel(g, ci, si, s->saved_w > 200 ? s->saved_w : 960, s->saved_h > 150 ? s->saved_h : 540);
-                } else if (op == 11) { /* set_fullscreen */
+                } else if (op == 11) { /* set_fullscreen: spine never covered in DATUM shell */
                     s->saved_x = s->x; s->saved_y = s->y; s->saved_w = s->w; s->saved_h = s->h;
                     s->is_fullscreen = true;
-                    s->x = 0; s->y = 0;
-                    wl_configure_toplevel(g, ci, si, (int32_t)g->fb_w, (int32_t)g->fb_h);
+                    s->x = m.field_x;
+                    s->y = m.field_y;
+                    wl_configure_toplevel(g, ci, si, m.field_w, m.field_h);
                 } else if (op == 12) { /* unset_fullscreen */
                     s->is_fullscreen = false;
                     s->x = s->saved_x; s->y = s->saved_y;
@@ -3040,9 +5458,11 @@ static void wl_dispatch(Comp *g, int ci, uint32_t obj_id, uint16_t op, const uin
                 WlSurface *s = &c->surfaces[o->aux];
                 if (op == 0 && nwords >= 2) { s->layer_req_w = (int32_t)args[0]; s->layer_req_h = (int32_t)args[1]; }
                 else if (op == 1 && nwords >= 1) {
+                    DatumMetrics m;
+                    datum_compute_metrics(g, &m);
                     s->layer_anchor = args[0];
-                    if (s->layer_anchor & 2u /* bottom */) s->y = (int32_t)g->fb_h - (s->layer_req_h > 0 ? s->layer_req_h : 36);
-                    else s->y = PANEL_H;
+                    if (s->layer_anchor & 2u /* bottom */) s->y = m.field_y + m.field_h - (s->layer_req_h > 0 ? s->layer_req_h : 36);
+                    else s->y = m.spine_bottom;
                 }
                 else if (op == 2 && nwords >= 1) { s->layer_excl = (int32_t)args[0]; }
                 else if (op == 7) {
@@ -3138,10 +5558,174 @@ static void wl_process_rx(Comp *g, int ci) {
 }
 
 /* ==================== MAIN EVENT LOOP ==================== */
+static int compute_idle_poll_timeout_ms(const Comp *g) {
+    if (g->scene_dirty || g->sheet_anim_active) return 8;
+    uint64_t now = now_ns();
+    int best_ms = -1;
+    if (g->toast_expire_ns > 0ull) {
+        if (g->toast_expire_ns <= now) return 0;
+        uint64_t rem_ms = (g->toast_expire_ns - now) / 1000000ull + 10ull;
+        best_ms = (rem_ms > 60000ull) ? 60000 : (int)rem_ms;
+    }
+    struct timespec rt;
+    clock_gettime(CLOCK_REALTIME, &rt);
+    struct tm tm_now;
+    localtime_r(&rt.tv_sec, &tm_now);
+    int ms_to_min = (60 - tm_now.tm_sec) * 1000 - (int)(rt.tv_nsec / 1000000L) + 50;
+    if (ms_to_min < 250) ms_to_min = 250;
+    if (ms_to_min > 60500) ms_to_min = 60500;
+    if (best_ms < 0 || ms_to_min < best_ms) best_ms = ms_to_min;
+    return best_ms;
+}
+
+static void datum_tick_timers(Comp *g) {
+    uint64_t now = now_ns();
+    if (g->sheet_anim_active) {
+        uint64_t elapsed_ms = (now >= g->sheet_anim_start_ns)
+            ? ((now - g->sheet_anim_start_ns) / 1000000ull)
+            : (uint64_t)DATUM_MOTION_SHEET_MS;
+        if (elapsed_ms >= (uint64_t)DATUM_MOTION_SHEET_MS) {
+            g->sheet_anim_active = false;
+        }
+        mark_dirty_full(g);
+    }
+    if (g->toast_expire_ns > 0ull && now >= g->toast_expire_ns) {
+        g->toast_expire_ns = 0ull;
+        mark_dirty_full(g);
+    }
+    time_t now_t = time(NULL);
+    struct tm tm_now;
+    localtime_r(&now_t, &tm_now);
+    if (tm_now.tm_min != g->last_clock_min) {
+        DatumMetrics m;
+        datum_compute_metrics(g, &m);
+        mark_dirty_rect(g, m.frame_x, m.frame_y, m.frame_w, m.spine_h);
+    }
+}
+
+static int run_snapshot_mode(Comp *g, const char *ppm_path, const char *scene) {
+    g->snapshot_mode = true;
+    g->fb_px = (uint32_t *)calloc((size_t)g->fb_w * (size_t)g->fb_h, sizeof(uint32_t));
+    if (!g->fb_px) return 1;
+
+    DatumMetrics m;
+    datum_compute_metrics(g, &m);
+
+    /* Deterministic launcher catalog (including muted X11-only entries) for visual audit */
+    g->app_count = 0;
+    add_launcher_app_full(g, "Foot terminal", "foot", "System", "Wayland · foot", ICON_TERMINAL, true);
+    add_launcher_app_full(g, "Files", "thunar", "Files", "GTK4 · Wayland", ICON_FILES, true);
+    add_launcher_app_full(g, "System monitor", "htop", "Utilities", "Qt6 · Wayland", ICON_MONITOR, true);
+    add_launcher_app_full(g, "Kdenlive", "kdenlive", "Media", "Qt6 · Wayland", ICON_MEDIA, true);
+    add_launcher_app_full(g, "GIMP 2.10", "gimp", "Media", "Needs Thin or Fat", ICON_X11, false);
+    add_launcher_app_full(g, "Legacy CAD viewer", "xterm", "Development", "Needs Thin or Fat", ICON_X11, false);
+    datum_init_default_dock(g);
+
+    g->wifi_online = true;
+    snprintf(g->wifi_summary, sizeof(g->wifi_summary), "Host bridge · 5 GHz");
+    snprintf(g->wifi_detail, sizeof(g->wifi_detail), "Wayland %s transport active", g->dmabuf_enabled ? "DMA-BUF" : "SHM");
+    g->battery_pct = 84;
+    g->battery_charging = false;
+    snprintf(g->battery_status, sizeof(g->battery_status), "Discharging");
+    g->volume_pct = 68;
+    g->audio_muted = false;
+    g->notif_count = 0;
+    g->unread_notifs = 0;
+    push_notification(g, "Overlay mounted", "/opt/entropic/datum active", false);
+    push_notification(g, "Wayland lane active", "presentd Pantheon under DATUM", false);
+
+    /* Representative floating windows with Pantheon SSD frames */
+    g->demo_win_count = 2;
+    g->demo_focused_idx = 0;
+    g->active_workspace = 1;
+    int32_t w1 = (m.field_w * 46) / 100;
+    int32_t h1 = (m.field_h * 58) / 100;
+    if (m.is_narrow) {
+        w1 = m.field_w - dpx(g, 24);
+        h1 = (m.field_h * 46) / 100;
+    }
+    if (w1 < dpx(g, 240)) w1 = dpx(g, 240);
+    if (h1 < dpx(g, 180)) h1 = dpx(g, 180);
+
+    DemoWin *dw0 = &g->demo_wins[0];
+    memset(dw0, 0, sizeof(*dw0));
+    dw0->active = true;
+    dw0->workspace = 1;
+    dw0->x = m.field_x + dpx(g, 28);
+    dw0->y = m.field_y + m.titlebar_h + dpx(g, 24);
+    dw0->w = w1;
+    dw0->h = h1;
+    snprintf(dw0->title, sizeof(dw0->title), "Foot terminal");
+    snprintf(dw0->app_id, sizeof(dw0->app_id), "foot");
+    dw0->icon = ICON_TERMINAL;
+    dw0->kind = 0;
+
+    DemoWin *dw1 = &g->demo_wins[1];
+    memset(dw1, 0, sizeof(*dw1));
+    dw1->active = true;
+    dw1->workspace = 1;
+    dw1->x = m.field_x + m.field_w - w1 - dpx(g, 28);
+    dw1->y = m.field_y + m.titlebar_h + dpx(g, 64);
+    if (m.is_narrow) {
+        dw1->x = m.field_x + dpx(g, 12);
+        dw1->y = dw0->y + dw0->h + m.titlebar_h + dpx(g, 16);
+        dw1->h = m.field_h - (dw1->y - m.field_y) - m.dock_h - dpx(g, 16);
+        if (dw1->h < dpx(g, 120)) dw1->active = false;
+    }
+    dw1->w = w1;
+    if (!m.is_narrow) dw1->h = h1;
+    snprintf(dw1->title, sizeof(dw1->title), "Files");
+    snprintf(dw1->app_id, sizeof(dw1->app_id), "thunar");
+    dw1->icon = ICON_FILES;
+    dw1->kind = 1;
+
+    reconcile_workspaces(g);
+
+    if (scene && strcmp(scene, "apps") == 0) {
+        g->active_sheet = SHEET_APPS;
+        g->apps_tab = 0;
+        g->apps_query[0] = '\0';
+    } else if (scene && strcmp(scene, "multitasking") == 0) {
+        g->active_sheet = SHEET_MULTITASKING;
+    } else if (scene && strcmp(scene, "indicators") == 0) {
+        g->active_sheet = SHEET_SOUND;
+    } else if (scene && strcmp(scene, "session") == 0) {
+        g->active_sheet = SHEET_SESSION;
+    } else if (scene && strcmp(scene, "notifications") == 0) {
+        g->active_sheet = SHEET_NOTIFICATIONS;
+    } else {
+        g->active_sheet = SHEET_NONE;
+    }
+    g->sheet_anim_active = false;
+
+    compose_desktop_scene(g);
+
+    FILE *fp = fopen(ppm_path, "wb");
+    if (!fp) {
+        free(g->fb_px);
+        g->fb_px = NULL;
+        return 1;
+    }
+    fprintf(fp, "P6\n%u %u\n255\n", g->fb_w, g->fb_h);
+    for (size_t i = 0; i < (size_t)g->fb_w * (size_t)g->fb_h; i++) {
+        uint32_t px = g->fb_px[i];
+        uint8_t rgb[3] = {
+            (uint8_t)((px >> 16) & 0xFFu),
+            (uint8_t)((px >> 8) & 0xFFu),
+            (uint8_t)(px & 0xFFu)
+        };
+        fwrite(rgb, 1, 3, fp);
+    }
+    fclose(fp);
+    free(g->fb_px);
+    g->fb_px = NULL;
+    return 0;
+}
+
 int main(int argc, char **argv) {
     g_boot_ns = now_ns();
     if (argc >= 2 && strcmp(argv[1], "--version") == 0) {
-        printf("entropic-wl-presentd-v1\n");
+        printf("entropic-wl-presentd-v2-datum-pantheon\n");
         return 0;
     }
 
@@ -3161,9 +5745,45 @@ int main(int argc, char **argv) {
     g->active_win_si = -1;
     g->sel_ci = -1;
     g->last_clock_min = -1;
+    g->spine_hover = -1;
+    g->dock_hover_idx = -1;
+    g->dock_drag_idx = -1;
+    g->apps_hover = -1;
+    g->ctx_menu_hover = -1;
+    g->ctx_target_ci = -1;
+    g->ctx_target_si = -1;
+    g->ctx_target_app = -1;
+    g->mt_drag_ci = -1;
+    g->mt_drag_si = -1;
+    g->mt_hover_ws = -1;
+    g->demo_focused_idx = -1;
+    g->active_workspace = 1;
+    g->workspace_count = 2;
+    g->volume_pct = 68;
+    g->power_profile_idx = 1;
+    g->battery_pct = -1;
+    snprintf(g->wifi_summary, sizeof(g->wifi_summary), "Host bridge");
+    snprintf(g->battery_status, sizeof(g->battery_status), "Host power");
     for (int i = 0; i < WL_MAX_CLIENTS; i++) { g->clients[i].fd = -1; g->clients[i].cursor_surf_idx = -1; }
     snprintf(g->hwc_sock_path, sizeof(g->hwc_sock_path), "/tmp/entropic/entropic-display.sock");
     snprintf(g->wl_sock_path, sizeof(g->wl_sock_path), "/tmp/entropic/wayland-0");
+
+    /* Load Part B2 / C6 environment defaults from SynthProcGenerator.kt */
+    g->ui_density = 1.0f;
+    const char *env_dens = getenv("ENTROPIC_UI_DENSITY");
+    if (env_dens && env_dens[0]) {
+        float d = (float)atof(env_dens);
+        if (d >= 0.75f && d <= 4.0f) g->ui_density = d;
+    }
+    const char *env_tv = getenv("ENTROPIC_UI_TV");
+    if (env_tv && strcmp(env_tv, "1") == 0) g->is_tv = true;
+    const char *env_theme = getenv("ENTROPIC_DATUM_THEME");
+    if (env_theme && strcasecmp(env_theme, "paper") == 0) g->is_paper = true;
+    const char *env_inset = getenv("ENTROPIC_UI_SAFE_INSET");
+    if (env_inset && strcmp(env_inset, "1") == 0) g->safe_inset = true;
+
+    const char *snapshot_ppm = NULL;
+    const char *snapshot_scene = "desktop";
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--width") == 0 && i + 1 < argc) g->fb_w = (uint32_t)atoi(argv[++i]);
@@ -3173,6 +5793,16 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--wl-sock") == 0 && i + 1 < argc) snprintf(g->wl_sock_path, sizeof(g->wl_sock_path), "%s", argv[++i]);
         else if (strcmp(argv[i], "--dmabuf") == 0) g->dmabuf_enabled = true;
         else if (strcmp(argv[i], "--shm") == 0) g->dmabuf_enabled = false;
+        else if (strcmp(argv[i], "--density") == 0 && i + 1 < argc) {
+            float d = (float)atof(argv[++i]);
+            if (d >= 0.75f && d <= 4.0f) g->ui_density = d;
+        }
+        else if (strcmp(argv[i], "--tv") == 0) g->is_tv = true;
+        else if (strcmp(argv[i], "--paper") == 0) g->is_paper = true;
+        else if (strcmp(argv[i], "--graphite") == 0) g->is_paper = false;
+        else if (strcmp(argv[i], "--safe-inset") == 0) g->safe_inset = true;
+        else if (strcmp(argv[i], "--render-snapshot") == 0 && i + 1 < argc) snapshot_ppm = argv[++i];
+        else if (strcmp(argv[i], "--snapshot-scene") == 0 && i + 1 < argc) snapshot_scene = argv[++i];
     }
     if (g->fb_w < 320 || g->fb_w > 4096) g->fb_w = 1280;
     if (g->fb_h < 240 || g->fb_h > 4096) g->fb_h = 720;
@@ -3181,6 +5811,12 @@ int main(int argc, char **argv) {
     g->fb_bytes = (size_t)g->fb_stride * (size_t)g->fb_h;
     g->ptr_x = (int32_t)(g->fb_w / 2u);
     g->ptr_y = (int32_t)(g->fb_h / 2u);
+
+    if (snapshot_ppm) {
+        int rc = run_snapshot_mode(g, snapshot_ppm, snapshot_scene);
+        free(g);
+        return rc;
+    }
 
     signal(SIGINT, on_sig);
     signal(SIGTERM, on_sig);
@@ -3192,6 +5828,7 @@ int main(int argc, char **argv) {
     g->ctrl_fd = create_shm_arena("entropic-wl-ctrl", "/dev/shm/.entropic_ctrl_arena", CTRL_TOTAL_BYTES, &ctrl_m);
     if (g->fb_fd < 0 || g->ctrl_fd < 0 || !fb_m || !ctrl_m) {
         wlog("FATAL: failed allocating shm arenas (errno=%d)", errno);
+        free(g);
         return 1;
     }
     g->fb_px = (uint32_t *)fb_m;
@@ -3215,24 +5852,23 @@ int main(int argc, char **argv) {
     g->wl_listen_fd  = bind_unix_listener(g->wl_sock_path);
     if (g->hwc_listen_fd < 0 || g->wl_listen_fd < 0) {
         wlog("FATAL: socket bind failed (hwc=%d wl=%d errno=%d)", g->hwc_listen_fd, g->wl_listen_fd, errno);
+        free(g);
         return 1;
     }
 
     populate_launcher_apps(g);
+    datum_init_default_dock(g);
+    push_notification(g, "DATUM shell ready", "Pantheon layout on Wayland HWC", false);
+    g->unread_notifs = 0; /* Keep initial spine clean until new events arrive */
     mark_dirty_full(g);
-    wlog("READY %ux%u@%dHz mode=%s apps=%d hwc=%s wl=%s",
-         g->fb_w, g->fb_h, g->refresh_hz, g->dmabuf_enabled ? "WAYLAND_DMABUF" : "WAYLAND_SHM",
+    wlog("READY %ux%u@%dHz density=%.2f tv=%d theme=%s mode=%s apps=%d hwc=%s wl=%s",
+         g->fb_w, g->fb_h, g->refresh_hz, g->ui_density, g->is_tv ? 1 : 0,
+         g->is_paper ? "paper" : "graphite",
+         g->dmabuf_enabled ? "WAYLAND_DMABUF" : "WAYLAND_SHM",
          g->app_count, g->hwc_sock_path, g->wl_sock_path);
 
     while (g_running) {
-        /* Update top-panel clock once per minute */
-        time_t now_t = time(NULL);
-        struct tm tm_now;
-        localtime_r(&now_t, &tm_now);
-        if (tm_now.tm_min != g->last_clock_min) {
-            mark_dirty_rect(g, (int32_t)g->fb_w - 80, 0, 80, PANEL_H);
-        }
-
+        datum_tick_timers(g);
         present_frame_if_ready(g, false);
 
         struct pollfd pfds[3 + WL_MAX_CLIENTS];
@@ -3262,7 +5898,7 @@ int main(int argc, char **argv) {
             }
         }
 
-        int timeout_ms = g->scene_dirty ? 8 : 500;
+        int timeout_ms = compute_idle_poll_timeout_ms(g);
         int pr = poll(pfds, (nfds_t)nfds, timeout_ms);
         if (pr <= 0) continue;
 

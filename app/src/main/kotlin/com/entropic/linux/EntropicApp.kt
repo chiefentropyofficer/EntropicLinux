@@ -6,7 +6,19 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.content.Context
 import android.os.Process
+import android.system.ErrnoException
+import android.system.Os
+import android.system.OsConstants
 import java.io.File
+import java.io.IOException
+import java.nio.file.FileVisitOption
+import java.nio.file.FileVisitResult
+import java.nio.file.Files
+import java.nio.file.NoSuchFileException
+import java.nio.file.Path
+import java.nio.file.SimpleFileVisitor
+import java.nio.file.attribute.BasicFileAttributes
+import java.util.EnumSet
 
 object EntropicContracts {
     const val CHANNEL_SESSION = "entropic_session_channel"
@@ -73,6 +85,8 @@ object EntropicContracts {
     const val FILE_SILICON_BLUEPRINT = "silicon-blueprint.json"
     const val FILE_ELIMINATION_CHAMBER = "elimination-chamber.json"
     const val FILE_GLOVEBOX_SHM = "cube_glovebox.shm"
+    const val FILE_WEB_AUTH_TOKEN = "web_auth.token"
+    const val WEB_AUTH_USER = "entropic"
     const val DISPLAY_NUMBER = ":0"
 
     const val ACTION_SUSPEND_NODE = "com.entropic.linux.action.SUSPEND_NODE"
@@ -222,6 +236,247 @@ object EntropicContracts {
         val pid = Process.myPid()
         val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
         return am?.runningAppProcesses?.firstOrNull { it.pid == pid }?.processName ?: context.packageName
+    }
+
+    private enum class CleanupPathVerdict { SAFE, NOT_FOUND, REJECTED }
+
+    /**
+     * Walks [relPath] segment-by-segment under [root] using POSIX lstat() exclusively.
+     * Returns the resolved [File] ONLY if [root] and every directory component along [relPath]
+     * is a real directory (never a symlink) on the same filesystem device (`st_dev`).
+     */
+    fun resolveSafeSubdirNoFollow(root: File, relPath: String): File? {
+        val rootNorm = runCatching { root.toPath().toAbsolutePath().normalize() }.getOrNull() ?: return null
+        val rootStat = try {
+            Os.stat(rootNorm.toString())
+        } catch (_: Throwable) {
+            return null
+        }
+        if (!OsConstants.S_ISDIR(rootStat.st_mode)) return null
+        val rootDev = rootStat.st_dev
+        val segments = relPath.split('/').filter { it.isNotEmpty() }
+        if (segments.isEmpty()) return rootNorm.toFile()
+        var cur = rootNorm
+        for (seg in segments) {
+            if (seg == "." || seg == "..") return null
+            cur = cur.resolve(seg)
+            val st = try {
+                Os.lstat(cur.toString())
+            } catch (_: Throwable) {
+                return null
+            }
+            if (OsConstants.S_ISLNK(st.st_mode) || !OsConstants.S_ISDIR(st.st_mode) || st.st_dev != rootDev) {
+                return null
+            }
+        }
+        return cur.toFile()
+    }
+
+    private fun validateCleanupParents(normPath: Path, allowedRoot: File?): CleanupPathVerdict {
+        val parent = normPath.parent ?: return CleanupPathVerdict.REJECTED
+        if (allowedRoot != null) {
+            val allowedNorm = runCatching { allowedRoot.toPath().toAbsolutePath().normalize() }.getOrNull()
+                ?: return CleanupPathVerdict.REJECTED
+            val allowedCanon = runCatching { allowedRoot.canonicalFile.toPath().normalize() }.getOrNull()
+                ?: return CleanupPathVerdict.REJECTED
+            val rootBase = when {
+                normPath.startsWith(allowedNorm) -> allowedNorm
+                normPath.startsWith(allowedCanon) -> allowedCanon
+                else -> return CleanupPathVerdict.REJECTED
+            }
+            if (normPath == rootBase) return CleanupPathVerdict.REJECTED
+
+            val rootStat = try {
+                Os.stat(rootBase.toString())
+            } catch (_: Throwable) {
+                return CleanupPathVerdict.REJECTED
+            }
+            if (!OsConstants.S_ISDIR(rootStat.st_mode)) return CleanupPathVerdict.REJECTED
+            val rootDev = rootStat.st_dev
+
+            val rel = rootBase.relativize(normPath)
+            if (rel.nameCount < 1) return CleanupPathVerdict.REJECTED
+
+            // Walk every parent directory strictly between allowedRoot and target using lstat().
+            // Reject immediately if ANY parent directory component is a symlink or crosses st_dev.
+            var cur = rootBase
+            for (i in 0 until rel.nameCount - 1) {
+                val seg = rel.getName(i).toString()
+                if (seg == "." || seg == "..") return CleanupPathVerdict.REJECTED
+                cur = cur.resolve(seg)
+                val st = try {
+                    Os.lstat(cur.toString())
+                } catch (e: ErrnoException) {
+                    return if (e.errno == OsConstants.ENOENT) CleanupPathVerdict.NOT_FOUND else CleanupPathVerdict.REJECTED
+                } catch (_: Throwable) {
+                    return CleanupPathVerdict.REJECTED
+                }
+                if (OsConstants.S_ISLNK(st.st_mode) || !OsConstants.S_ISDIR(st.st_mode) || st.st_dev != rootDev) {
+                    return CleanupPathVerdict.REJECTED
+                }
+            }
+
+            // Defense-in-depth canonical prefix check on verified parent
+            val parentCanon = runCatching { parent.toFile().canonicalFile.toPath().normalize() }.getOrNull()
+                ?: return CleanupPathVerdict.REJECTED
+            val resolvedNoFollow = parentCanon.resolve(normPath.fileName)
+            if (!resolvedNoFollow.startsWith(allowedCanon) || resolvedNoFollow == allowedCanon) {
+                return CleanupPathVerdict.REJECTED
+            }
+            return CleanupPathVerdict.SAFE
+        }
+
+        // No allowedRoot specified: walk all parent components from filesystem root and reject any symlinked parent.
+        val fsRoot = normPath.root ?: return CleanupPathVerdict.REJECTED
+        var cur = fsRoot
+        for (i in 0 until parent.nameCount) {
+            cur = cur.resolve(parent.getName(i))
+            val st = try {
+                Os.lstat(cur.toString())
+            } catch (e: ErrnoException) {
+                return if (e.errno == OsConstants.ENOENT) CleanupPathVerdict.NOT_FOUND else CleanupPathVerdict.REJECTED
+            } catch (_: Throwable) {
+                return CleanupPathVerdict.REJECTED
+            }
+            if (OsConstants.S_ISLNK(st.st_mode) || !OsConstants.S_ISDIR(st.st_mode)) {
+                return CleanupPathVerdict.REJECTED
+            }
+        }
+        return CleanupPathVerdict.SAFE
+    }
+
+    /**
+     * Symlink-safe, mount-boundary-safe recursive deletion.
+     *
+     * Kotlin's [File.deleteRecursively] follows symlinks via POSIX stat(), which causes
+     * uninstalling or cleaning a Linux rootfs containing symlinks to /sdcard/DCIM, /sdcard/Download,
+     * /sdcard/Documents, or /sdcard/Movies to delete the user's Android storage files.
+     *
+     * Safety invariants:
+     *  - Refuses forbidden host/system paths and paths outside [allowedRoot] (when provided).
+     *  - Walks every ancestor component via POSIX lstat() and rejects cleanup paths with symlinked parents.
+     *  - Uses [Files.walkFileTree] with no-follow semantics plus POSIX lstat() + st_dev verification
+     *    so symlinks are unlinked directly and filesystem/mount boundaries are never crossed.
+     *  - Relaxes read-only directory permissions (0700) only on verified same-device real directories.
+     */
+    fun deleteTreeSafely(target: File, allowedRoot: File? = null): Boolean {
+        val normPath = runCatching { target.toPath().toAbsolutePath().normalize() }.getOrNull() ?: return false
+        val pathStr = normPath.toString()
+        if (pathStr == "/" ||
+            pathStr == "/sdcard" || pathStr.startsWith("/sdcard/") ||
+            pathStr == "/storage" || pathStr.startsWith("/storage/") ||
+            pathStr == "/mnt" || pathStr.startsWith("/mnt/") ||
+            pathStr == "/system" || pathStr.startsWith("/system/") ||
+            pathStr == "/vendor" || pathStr.startsWith("/vendor/") ||
+            pathStr == "/proc" || pathStr.startsWith("/proc/") ||
+            pathStr == "/sys" || pathStr.startsWith("/sys/") ||
+            pathStr == "/dev" || pathStr.startsWith("/dev/")
+        ) {
+            return false
+        }
+
+        when (validateCleanupParents(normPath, allowedRoot)) {
+            CleanupPathVerdict.NOT_FOUND -> return true
+            CleanupPathVerdict.REJECTED -> return false
+            CleanupPathVerdict.SAFE -> Unit
+        }
+
+        val rootStat = try {
+            Os.lstat(pathStr)
+        } catch (e: ErrnoException) {
+            return e.errno == OsConstants.ENOENT
+        } catch (_: Throwable) {
+            return false
+        }
+
+        if (OsConstants.S_ISLNK(rootStat.st_mode) || !OsConstants.S_ISDIR(rootStat.st_mode)) {
+            return unlinkEntryNoFollow(pathStr)
+        }
+
+        val rootDev = rootStat.st_dev
+        var allOk = true
+
+        runCatching {
+            Files.walkFileTree(
+                normPath,
+                EnumSet.noneOf(FileVisitOption::class.java),
+                Int.MAX_VALUE,
+                object : SimpleFileVisitor<Path>() {
+                    override fun preVisitDirectory(dir: Path, attrs: BasicFileAttributes): FileVisitResult {
+                        val dirStr = dir.toString()
+                        val st = try {
+                            Os.lstat(dirStr)
+                        } catch (e: ErrnoException) {
+                            if (e.errno != OsConstants.ENOENT) allOk = false
+                            return FileVisitResult.SKIP_SUBTREE
+                        } catch (_: Throwable) {
+                            allOk = false
+                            return FileVisitResult.SKIP_SUBTREE
+                        }
+                        if (attrs.isSymbolicLink || OsConstants.S_ISLNK(st.st_mode) || !OsConstants.S_ISDIR(st.st_mode)) {
+                            if (!unlinkEntryNoFollow(dirStr)) allOk = false
+                            return FileVisitResult.SKIP_SUBTREE
+                        }
+                        if (st.st_dev != rootDev) {
+                            // Never descend across a filesystem / mount boundary.
+                            allOk = false
+                            return FileVisitResult.SKIP_SUBTREE
+                        }
+                        if ((st.st_mode and 0x1C0) != 0x1C0) {
+                            runCatching { Os.chmod(dirStr, (st.st_mode and 0x1FF) or 0x1C0) }
+                        }
+                        return FileVisitResult.CONTINUE
+                    }
+
+                    override fun visitFile(file: Path, attrs: BasicFileAttributes): FileVisitResult {
+                        if (!unlinkEntryNoFollow(file.toString())) allOk = false
+                        return FileVisitResult.CONTINUE
+                    }
+
+                    override fun visitFileFailed(file: Path, exc: IOException?): FileVisitResult {
+                        if (exc is NoSuchFileException) return FileVisitResult.CONTINUE
+                        val fileStr = file.toString()
+                        val st = runCatching { Os.lstat(fileStr) }.getOrNull()
+                        if (st != null && (OsConstants.S_ISLNK(st.st_mode) || !OsConstants.S_ISDIR(st.st_mode))) {
+                            if (!unlinkEntryNoFollow(fileStr)) allOk = false
+                        } else {
+                            allOk = false
+                        }
+                        return FileVisitResult.CONTINUE
+                    }
+
+                    override fun postVisitDirectory(dir: Path, exc: IOException?): FileVisitResult {
+                        if (exc != null && exc !is NoSuchFileException) allOk = false
+                        if (!unlinkEntryNoFollow(dir.toString())) allOk = false
+                        return FileVisitResult.CONTINUE
+                    }
+                }
+            )
+        }.onFailure {
+            allOk = false
+        }
+
+        return allOk && runCatching {
+            Os.lstat(pathStr)
+            false
+        }.getOrElse { err ->
+            (err as? ErrnoException)?.errno == OsConstants.ENOENT
+        }
+    }
+
+    private fun unlinkEntryNoFollow(absPath: String): Boolean {
+        return try {
+            Os.remove(absPath)
+            true
+        } catch (e: ErrnoException) {
+            if (e.errno == OsConstants.ENOENT) {
+                true
+            } else {
+                runCatching { Files.deleteIfExists(File(absPath).toPath()); true }.getOrDefault(false)
+            }
+        } catch (_: Throwable) {
+            runCatching { Files.deleteIfExists(File(absPath).toPath()); true }.getOrDefault(false)
+        }
     }
 }
 

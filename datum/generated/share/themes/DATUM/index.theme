@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=X-GNOME-Metatheme
+Name=DATUM
+Comment=ENTROPIC // DATUM Graphite Matte
+Encoding=UTF-8
+
+[X-GNOME-Metatheme]
+GtkTheme=DATUM
+MetacityTheme=DATUM
+IconTheme=Papirus-Dark
+CursorTheme=Adwaita

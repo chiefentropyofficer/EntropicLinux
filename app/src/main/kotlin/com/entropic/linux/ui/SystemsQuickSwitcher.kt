@@ -22,6 +22,8 @@ import com.entropic.linux.data.PrefsStore
 import com.entropic.linux.runtime.EntropicSessionService
 import com.entropic.linux.runtime.EntropicUiCompanion
 import com.entropic.linux.runtime.LiveHydrantSnapshot
+import com.entropic.linux.ui.datum.DatumDrawables
+import com.entropic.linux.ui.datum.DatumTokens
 import kotlin.math.min
 
 /**
@@ -75,16 +77,16 @@ object SystemsQuickSwitcher {
         val card = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(14), dp(12), dp(14), dp(12))
-            background = com.entropic.linux.ui.datum.DatumDrawables.hairlineBorder(
+            background = DatumDrawables.hairlineBorder(
                 context = activity,
-                bgColor = com.entropic.linux.ui.datum.DatumTokens.PLATE,
+                bgColor = DatumTokens.PLATE,
                 top = false,
                 bottom = true,
                 left = true,
                 right = true,
-                ruleColor = com.entropic.linux.ui.datum.DatumTokens.RULE_ACTIVE,
-                freeCornerBottomLeftDp = com.entropic.linux.ui.datum.DatumTokens.RADIUS_WELL_DP,
-                freeCornerBottomRightDp = com.entropic.linux.ui.datum.DatumTokens.RADIUS_WELL_DP
+                ruleColor = DatumTokens.RULE_ACTIVE,
+                freeCornerBottomLeftDp = DatumTokens.RADIUS_WELL_DP,
+                freeCornerBottomRightDp = DatumTokens.RADIUS_WELL_DP
             )
             elevation = 0f
         }
@@ -104,7 +106,7 @@ object SystemsQuickSwitcher {
             typeface = Typeface.MONOSPACE
             setTypeface(Typeface.MONOSPACE, Typeface.BOLD)
             letterSpacing = 0f
-            setTextColor(Color.parseColor("#E05A2B"))
+            setTextColor(DatumTokens.INK)
         })
         titleCol.addView(TextView(activity).apply {
             val parts = buildList {
@@ -114,7 +116,7 @@ object SystemsQuickSwitcher {
             }
             text = parts.joinToString(" • ")
             textSize = 11f
-            setTextColor(Color.parseColor("#9E9C94"))
+            setTextColor(DatumTokens.INK_SECONDARY)
         })
         header.addView(titleCol)
 
@@ -123,12 +125,12 @@ object SystemsQuickSwitcher {
                 text = "EntropicUI"
                 textSize = 10f
                 setTypeface(null, Typeface.BOLD)
-                setTextColor(Color.parseColor("#7DA678"))
+                setTextColor(DatumTokens.PROVEN)
                 setPadding(dp(8), dp(3), dp(8), dp(3))
                 background = GradientDrawable().apply {
-                    setColor(Color.parseColor("#247DA678"))
-                    cornerRadius = dpF(2f)
-                    setStroke(dp(1), Color.parseColor("#667DA678"))
+                    setColor(DatumTokens.withAlpha(DatumTokens.PROVEN, 0x24))
+                    cornerRadius = dpF(DatumTokens.RADIUS_WELL_DP)
+                    setStroke(dp(1), DatumTokens.withAlpha(DatumTokens.PROVEN, 0x66))
                 }
             })
         }
@@ -139,7 +141,7 @@ object SystemsQuickSwitcher {
             card.addView(TextView(activity).apply {
                 text = "No Linux distributions installed yet. Open Systems to deploy your first workstation."
                 textSize = 12f
-                setTextColor(Color.parseColor("#9E9C94"))
+                setTextColor(DatumTokens.INK_SECONDARY)
                 setPadding(0, dp(14), 0, dp(12))
             })
         } else {
@@ -154,33 +156,33 @@ object SystemsQuickSwitcher {
                 val displayName = cfg.customLabel.ifBlank { def.displayName }
 
                 val statusTick = when {
-                    isRunning -> com.entropic.linux.ui.datum.DatumTokens.PROVEN
-                    isPaused -> com.entropic.linux.ui.datum.DatumTokens.CAUTION
-                    isCurrent -> com.entropic.linux.ui.datum.DatumTokens.SIGNAL
+                    isRunning -> DatumTokens.PROVEN
+                    isPaused -> DatumTokens.CAUTION
+                    isCurrent -> DatumTokens.SIGNAL
                     else -> Color.TRANSPARENT
                 }
                 val rowIdle = if (statusTick != Color.TRANSPARENT) {
-                    com.entropic.linux.ui.datum.DatumDrawables.selectionRow(
+                    DatumDrawables.selectionRow(
                         context = activity,
-                        bgColor = com.entropic.linux.ui.datum.DatumTokens.PLATE,
-                        signalWash = if (isCurrent) com.entropic.linux.ui.datum.DatumTokens.SIGNAL_WASH else Color.TRANSPARENT,
+                        bgColor = DatumTokens.PLATE,
+                        signalWash = if (isCurrent) DatumTokens.SIGNAL_WASH else Color.TRANSPARENT,
                         signalColor = statusTick,
-                        bottomRuleColor = com.entropic.linux.ui.datum.DatumTokens.RULE
+                        bottomRuleColor = DatumTokens.RULE
                     )
                 } else {
-                    com.entropic.linux.ui.datum.DatumDrawables.hairlineBorder(
+                    DatumDrawables.hairlineBorder(
                         context = activity,
                         bgColor = Color.TRANSPARENT,
                         bottom = true,
-                        ruleColor = com.entropic.linux.ui.datum.DatumTokens.RULE
+                        ruleColor = DatumTokens.RULE
                     )
                 }
-                val rowHover = com.entropic.linux.ui.datum.DatumDrawables.selectionRow(
+                val rowHover = DatumDrawables.selectionRow(
                     context = activity,
-                    bgColor = com.entropic.linux.ui.datum.DatumTokens.PLATE_HOVER,
-                    signalWash = com.entropic.linux.ui.datum.DatumTokens.SIGNAL_WASH,
-                    signalColor = if (statusTick != Color.TRANSPARENT) statusTick else com.entropic.linux.ui.datum.DatumTokens.SIGNAL,
-                    bottomRuleColor = com.entropic.linux.ui.datum.DatumTokens.RULE
+                    bgColor = DatumTokens.PLATE_HOVER,
+                    signalWash = DatumTokens.SIGNAL_WASH,
+                    signalColor = if (statusTick != Color.TRANSPARENT) statusTick else DatumTokens.SIGNAL,
+                    bottomRuleColor = DatumTokens.RULE
                 )
 
                 val row = LinearLayout(activity).apply {
@@ -206,7 +208,7 @@ object SystemsQuickSwitcher {
                     text = displayName
                     textSize = 13f
                     setTypeface(null, Typeface.BOLD)
-                    setTextColor(Color.parseColor("#ECEAE4"))
+                    setTextColor(DatumTokens.INK)
                     maxLines = 1
                     ellipsize = TextUtils.TruncateAt.END
                 })
@@ -216,7 +218,7 @@ object SystemsQuickSwitcher {
                         isPaused -> add("Suspended")
                         else -> add("Ready")
                     }
-                    add(if (cfg.guiTier == GuiTier.FAT) "FatGUI" else "ThinGUI")
+                    add(cfg.guiTier.shortBadge)
                     if (hyd != null && hyd.rssMb > 0L) add("${hyd.rssMb} MB")
                     if (hyd != null && hyd.pidCount > 0) add("${hyd.pidCount} PIDs")
                 }
@@ -225,13 +227,11 @@ object SystemsQuickSwitcher {
                     textSize = 10.5f
                     typeface = Typeface.MONOSPACE
                     setTextColor(
-                        Color.parseColor(
-                            when {
-                                isRunning -> "#7DA678"
-                                isPaused -> "#D4A14A"
-                                else -> "#9E9C94"
-                            }
-                        )
+                        when {
+                            isRunning -> DatumTokens.PROVEN
+                            isPaused -> DatumTokens.CAUTION
+                            else -> DatumTokens.INK_SECONDARY
+                        }
                     )
                     maxLines = 1
                     ellipsize = TextUtils.TruncateAt.END
@@ -241,7 +241,7 @@ object SystemsQuickSwitcher {
                 // Quick actions
                 if (isRunning || isPaused) {
                     if (isRunning) {
-                        row.addView(makeMiniBtn(activity, "Pause", "#22252A", "#D4A14A", "#D4A14A") {
+                        row.addView(makeMiniBtn(activity, "Pause", DatumTokens.PLATE_HOVER, DatumTokens.CAUTION, DatumTokens.CAUTION) {
                             dismiss()
                             onSuspend(def.id)
                         }.apply {
@@ -250,7 +250,7 @@ object SystemsQuickSwitcher {
                             ).apply { marginStart = dp(5) }
                         })
                     }
-                    row.addView(makeMiniBtn(activity, "Stop", "#0A0B0C", "#C94A4A", "#C94A4A") {
+                    row.addView(makeMiniBtn(activity, "Stop", DatumTokens.WELL, DatumTokens.STOP, DatumTokens.STOP) {
                         dismiss()
                         onStop(def.id)
                     }.apply {
@@ -259,7 +259,7 @@ object SystemsQuickSwitcher {
                         ).apply { marginStart = dp(5) }
                     })
                 } else {
-                    row.addView(makeMiniBtn(activity, "2D", "#22252A", "#9E9C94", "#474C54") {
+                    row.addView(makeMiniBtn(activity, "2D", DatumTokens.PLATE_HOVER, DatumTokens.INK_SECONDARY, DatumTokens.RULE_ACTIVE) {
                         dismiss()
                         onLaunch(def.id, true)
                     }.apply {
@@ -273,9 +273,9 @@ object SystemsQuickSwitcher {
                     makeMiniBtn(
                         activity,
                         if (isRunning || isPaused) "Open" else "Launch",
-                        "#22252A",
-                        "#E05A2B",
-                        "#E05A2B"
+                        DatumTokens.SIGNAL,
+                        DatumTokens.SIGNAL_FG,
+                        DatumTokens.SIGNAL
                     ) {
                         dismiss()
                         onLaunch(def.id, false)
@@ -317,7 +317,7 @@ object SystemsQuickSwitcher {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
             ).apply { topMargin = dp(12) }
         }
-        footer.addView(makeMiniBtn(activity, "Manage Systems", "#22252A", "#ECEAE4", "#2A2D32") {
+        footer.addView(makeMiniBtn(activity, "Manage systems", DatumTokens.PLATE_HOVER, DatumTokens.INK, DatumTokens.RULE) {
             dismiss()
             onOpenManage(currentDistroId)
         }.apply {
@@ -327,7 +327,7 @@ object SystemsQuickSwitcher {
         })
 
         if (uiInstalled) {
-            footer.addView(makeMiniBtn(activity, "EntropicUI Home", "#191B1E", "#7DA678", "#7DA678") {
+            footer.addView(makeMiniBtn(activity, "EntropicUI home", DatumTokens.PLATE, DatumTokens.PROVEN, DatumTokens.PROVEN) {
                 dismiss()
                 if (!EntropicUiCompanion.openEntropicUiDesktop(activity)) {
                     Toast.makeText(activity, "Unable to open EntropicUI", Toast.LENGTH_SHORT).show()
@@ -369,26 +369,26 @@ object SystemsQuickSwitcher {
 
         val hasLive = liveCount > 0
         val label = when {
-            hasLive -> "● Systems ($liveCount Live) ▾"
-            installedCount > 0 -> "Systems ($installedCount) ▾"
-            else -> "Systems ▾"
+            hasLive -> "Systems ($liveCount live)"
+            installedCount > 0 -> "Systems ($installedCount)"
+            else -> "Systems"
         }
         val idleBg = GradientDrawable().apply {
-            setColor(Color.parseColor(if (hasLive) "#247DA678" else "#191B1E"))
-            cornerRadius = dpF(2f)
-            setStroke(dp(1), Color.parseColor(if (hasLive) "#7DA678" else "#2A2D32"))
+            setColor(if (hasLive) DatumTokens.withAlpha(DatumTokens.PROVEN, 0x24) else DatumTokens.PLATE)
+            cornerRadius = dpF(DatumTokens.RADIUS_WELL_DP)
+            setStroke(dp(1), if (hasLive) DatumTokens.PROVEN else DatumTokens.RULE)
         }
         val hoverBg = GradientDrawable().apply {
-            setColor(Color.parseColor("#2A2D32"))
-            cornerRadius = dpF(2f)
-            setStroke(dp(1), Color.parseColor("#E05A2B"))
+            setColor(DatumTokens.PLATE_HOVER)
+            cornerRadius = dpF(DatumTokens.RADIUS_WELL_DP)
+            setStroke(dp(1), DatumTokens.RULE_ACTIVE)
         }
         return TextView(context).apply {
             text = label
             textSize = 11.5f
             typeface = Typeface.MONOSPACE
             setTypeface(Typeface.MONOSPACE, Typeface.BOLD)
-            setTextColor(Color.parseColor(if (hasLive) "#7DA678" else "#ECEAE4"))
+            setTextColor(if (hasLive) DatumTokens.PROVEN else DatumTokens.INK)
             setPadding(dp(10), dp(5), dp(10), dp(5))
             EntropicUiCompanion.attachDesktopHover(this, idleBg, hoverBg)
             setOnClickListener { onClick(it) }
@@ -401,21 +401,21 @@ object SystemsQuickSwitcher {
         fun dpF(v: Float): Float = v * d
 
         val idleBg = GradientDrawable().apply {
-            setColor(Color.parseColor("#191B1E"))
-            cornerRadius = dpF(2f)
-            setStroke(dp(1), Color.parseColor("#474C54"))
+            setColor(DatumTokens.PLATE)
+            cornerRadius = dpF(DatumTokens.RADIUS_WELL_DP)
+            setStroke(dp(1), DatumTokens.RULE_ACTIVE)
         }
         val hoverBg = GradientDrawable().apply {
-            setColor(Color.parseColor("#2A2D32"))
-            cornerRadius = dpF(2f)
-            setStroke(dp(1), Color.parseColor("#E05A2B"))
+            setColor(DatumTokens.PLATE_HOVER)
+            cornerRadius = dpF(DatumTokens.RADIUS_WELL_DP)
+            setStroke(dp(1), DatumTokens.RULE_ACTIVE)
         }
         return TextView(context).apply {
             text = "EntropicUI"
             textSize = 11.5f
             typeface = Typeface.MONOSPACE
             setTypeface(Typeface.MONOSPACE, Typeface.BOLD)
-            setTextColor(Color.parseColor("#E05A2B"))
+            setTextColor(DatumTokens.INK)
             setPadding(dp(10), dp(5), dp(10), dp(5))
             EntropicUiCompanion.attachDesktopHover(this, idleBg, hoverBg)
             setOnClickListener { onClick() }
@@ -425,9 +425,9 @@ object SystemsQuickSwitcher {
     private fun makeMiniBtn(
         context: Context,
         label: String,
-        bgHex: String,
-        fgHex: String,
-        strokeHex: String,
+        bgColor: Int,
+        fgColor: Int,
+        strokeColor: Int,
         onClick: () -> Unit
     ): TextView {
         val d = context.resources.displayMetrics.density
@@ -435,20 +435,20 @@ object SystemsQuickSwitcher {
         fun dpF(v: Float): Float = v * d
 
         val idle = GradientDrawable().apply {
-            setColor(Color.parseColor(bgHex))
-            cornerRadius = dpF(2f)
-            setStroke(dp(1), Color.parseColor(strokeHex))
+            setColor(bgColor)
+            cornerRadius = dpF(DatumTokens.RADIUS_WELL_DP)
+            setStroke(dp(1), strokeColor)
         }
         val hover = GradientDrawable().apply {
-            setColor(Color.parseColor("#2A2D32"))
-            cornerRadius = dpF(2f)
-            setStroke(dp(1), Color.parseColor("#E05A2B"))
+            setColor(DatumTokens.PLATE_HOVER)
+            cornerRadius = dpF(DatumTokens.RADIUS_WELL_DP)
+            setStroke(dp(1), DatumTokens.RULE_ACTIVE)
         }
         return TextView(context).apply {
             text = label
             textSize = 11f
             setTypeface(null, Typeface.BOLD)
-            setTextColor(Color.parseColor(fgHex))
+            setTextColor(fgColor)
             setPadding(dp(8), dp(5), dp(8), dp(5))
             EntropicUiCompanion.attachDesktopHover(this, idle, hover)
             setOnClickListener { onClick() }

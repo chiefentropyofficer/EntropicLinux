@@ -19,7 +19,7 @@ import com.entropic.linux.ui.console.ConsoleActivity
 import com.entropic.linux.ui.desktop.DesktopActivity
 import java.io.File
 
-class DistroLaunchTrampolineActivity : Activity() {
+open class DistroLaunchTrampolineActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -27,15 +27,16 @@ class DistroLaunchTrampolineActivity : Activity() {
         val prefs = PrefsStore(this)
         val catalog = DistroCatalog(this)
         val gate = PermissionGate(this, prefs)
-        val distroId = resolveTargetDistroId(catalog)
+
+        val isInternalCaller = isInternalAppCaller()
+        val isTrustedCaller = isInternalCaller || isTrustedCompanionCaller()
+        val distroId = resolveTargetDistroId(catalog, isInternalCaller, isTrustedCaller)
 
         if (distroId.isNullOrBlank()) {
             routeToConsole(null, openRecovery = false)
             return
         }
 
-        val isInternalCaller = isInternalAppCaller()
-        val isTrustedCaller = isInternalCaller || isTrustedCompanionCaller()
         val uiAction = if (isTrustedCaller) {
             intent.getStringExtra(EntropicContracts.EXTRA_UI_ACTION)?.uppercase().orEmpty()
         } else {
@@ -131,23 +132,49 @@ class DistroLaunchTrampolineActivity : Activity() {
     private fun isInternalAppCaller(): Boolean {
         if (callingPackage == packageName) return true
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            if (runCatching { launchedFromPackage == packageName }.getOrDefault(false)) return true
+            val fromUid = runCatching { launchedFromUid }.getOrDefault(-1)
+            val fromPkg = runCatching { launchedFromPackage }.getOrNull()
+            if (fromUid == android.os.Process.myUid() && fromPkg == packageName) return true
         }
-        return referrer?.host == packageName
+        return false
     }
 
     private fun isTrustedCompanionCaller(): Boolean {
+        // DistroControlTrampolineActivity is gated by AMS with protectionLevel="signature"
+        // permission com.entropic.linux.permission.CONTROL_SESSION across API 30-36.
+        if (this is DistroControlTrampolineActivity) return true
+
         val uiPkg = EntropicUiCompanion.PACKAGE_NAME
-        if (callingPackage == uiPkg) return true
+        if (callingPackage == uiPkg && hasMatchingSignature(uiPkg)) return true
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            if (runCatching { launchedFromPackage == uiPkg }.getOrDefault(false)) return true
+            val fromPkg = runCatching { launchedFromPackage }.getOrNull()
+            val fromUid = runCatching { launchedFromUid }.getOrDefault(-1)
+            if (fromPkg == uiPkg && fromUid > 0 && uidBelongsToPackage(fromUid, uiPkg) && hasMatchingSignature(uiPkg)) {
+                return true
+            }
         }
-        return referrer?.host == uiPkg
+        return false
     }
 
-    private fun resolveTargetDistroId(catalog: DistroCatalog): String? {
+    private fun hasMatchingSignature(otherPackage: String): Boolean = runCatching {
+        @Suppress("DEPRECATION")
+        packageManager.checkSignatures(packageName, otherPackage) == PackageManager.SIGNATURE_MATCH
+    }.getOrDefault(false)
+
+    private fun uidBelongsToPackage(uid: Int, expectedPackage: String): Boolean = runCatching {
+        packageManager.getPackagesForUid(uid)?.contains(expectedPackage) == true
+    }.getOrDefault(false)
+
+    private fun resolveTargetDistroId(
+        catalog: DistroCatalog,
+        isInternalCaller: Boolean,
+        isTrustedCaller: Boolean
+    ): String? {
         val extraId = intent.getStringExtra(EntropicContracts.EXTRA_DISTRO_ID)?.takeIf { it.isNotBlank() }
-        if (isInternalAppCaller() && extraId != null) {
+        if (isInternalCaller && extraId != null) {
+            return extraId
+        }
+        if (isTrustedCaller && extraId != null && catalog.findById(extraId) != null) {
             return extraId
         }
         // Accept pinned Home launcher shortcuts (ShortcutManagerCompat) ONLY for validated catalog distro IDs

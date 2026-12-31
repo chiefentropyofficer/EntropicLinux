@@ -38,13 +38,20 @@ object VramBudgetPolicy {
         return snapDownToRung(rawCap.coerceIn(64, 4096))
     }
 
-    fun computeGuiFloorMb(distro: DistroDefinition?, guiTier: GuiTier, wmSafe: Boolean): Int {
-        if (guiTier == GuiTier.THIN || distro?.supportsFatGui != true) return 64
-        val effectiveClass = if (wmSafe) "A" else distro.fatGuiClass.uppercase()
-        return when (effectiveClass) {
-            "B" -> 512
-            "A" -> 256
-            else -> 64
+    fun computeGuiFloorMb(distro: DistroDefinition?, guiTier: GuiTier, wmSafe: Boolean): Int = when (guiTier) {
+        GuiTier.ENTROPIC -> 128
+        GuiTier.THIN -> 64
+        GuiTier.FAT -> {
+            if (distro?.supportsFatGui != true) {
+                64
+            } else {
+                val effectiveClass = if (wmSafe) "A" else distro.fatGuiClass.uppercase()
+                when (effectiveClass) {
+                    "B" -> 512
+                    "A" -> 256
+                    else -> 64
+                }
+            }
         }
     }
 
@@ -67,6 +74,11 @@ object VramBudgetPolicy {
             }
             cfg.guiTier == GuiTier.FAT -> when {
                 totalMb >= 10_500 -> 2048
+                totalMb >= 4_800 -> 512
+                else -> 256
+            }
+            cfg.guiTier == GuiTier.ENTROPIC -> when {
+                totalMb >= 10_500 -> 1024
                 totalMb >= 4_800 -> 512
                 else -> 256
             }

@@ -15,7 +15,11 @@
     <color name="datum_proven">#7DA678</color>
     <color name="datum_caution">#D4A14A</color>
     <color name="datum_stop">#C94A4A</color>
+    <color name="datum_scrim">#8A000000</color>
     <color name="datum_hud_ground">#111214</color>
+    <color name="datum_hud_rule">#2A2D32</color>
+    <color name="datum_hud_ink">#ECEAE4</color>
+    <color name="datum_hud_ink_secondary">#9E9C94</color>
 
     <!-- Legacy aliases mapped directly to DATUM tokens for XML stability -->
     <color name="entropic_bg">@color/datum_ground</color>

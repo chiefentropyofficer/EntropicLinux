@@ -1,0 +1,97 @@
+{
+  "schema_version": 1,
+  "name": "ENTROPIC // DATUM",
+  "spec_authority": "DATUM GUI Build Spec (Part A §3, Part B2/B4/B5, Part C §1-4)",
+  "palettes": {
+    "graphite": {
+      "ground":        { "r": 17,  "g": 18,  "b": 20,  "a": 255, "role": "Flat primary canvas (warm matte, zero blue-navy tint)" },
+      "well":          { "r": 10,  "g": 11,  "b": 12,  "a": 255, "role": "Recessed trench (inputs, logs, terminal/telemetry output)" },
+      "plate":         { "r": 25,  "g": 27,  "b": 30,  "a": 255, "role": "Elevated welded sheet, drawer, or assigned surface tile" },
+      "plate_hover":   { "r": 34,  "g": 37,  "b": 42,  "a": 255, "role": "Pointer hover or tactile press plane" },
+      "rule":          { "r": 42,  "g": 45,  "b": 50,  "a": 255, "role": "Structural 1dp hairline divider" },
+      "rule_active":   { "r": 71,  "g": 76,  "b": 84,  "a": 255, "role": "Focused input, sheet boundary, or active control border" },
+      "ink":           { "r": 236, "g": 234, "b": 228, "a": 255, "role": "Primary text (eliminates harsh #FFFFFF glare)" },
+      "ink_secondary": { "r": 158, "g": 156, "b": 148, "a": 255, "role": "Secondary labels, placeholders, empty prompts, metadata, idle tray glyphs" },
+      "ink_muted":     { "r": 99,  "g": 97,  "b": 90,  "a": 255, "role": "Disabled controls only (3.02:1 on ground per Part B5)" },
+      "signal":        { "r": 224, "g": 90,  "b": 43,  "a": 255, "role": "Only live state, active selection, primary execute trigger" },
+      "signal_wash":   { "r": 224, "g": 90,  "b": 43,  "a": 36,  "role": "Flat tint for active row/tab (zero glow; alpha 0x24 = 0.141)" },
+      "proven":        { "r": 125, "g": 166, "b": 120, "a": 255, "role": "Verified, healthy, confirmed, or sealed state" },
+      "caution":       { "r": 212, "g": 161, "b": 74,  "a": 255, "role": "Probing, degraded, or fallback state" },
+      "stop":          { "r": 201, "g": 74,  "b": 74,  "a": 255, "role": "Error, fault, blocked, or destructive kill action" },
+      "scrim":         { "r": 0,   "g": 0,   "b": 0,   "a": 138, "role": "Backdrop dimming strictly below top spine (alpha 0x8A = 0.541)" }
+    },
+    "paper": {
+      "ground":        { "r": 236, "g": 233, "b": 226, "a": 255, "role": "Flat primary canvas (warm drafting paper)" },
+      "well":          { "r": 225, "g": 221, "b": 212, "a": 255, "role": "Recessed trench (inputs, logs, terminal/telemetry output)" },
+      "plate":         { "r": 246, "g": 244, "b": 239, "a": 255, "role": "Elevated welded sheet, drawer, or assigned surface tile" },
+      "plate_hover":   { "r": 229, "g": 225, "b": 215, "a": 255, "role": "Pointer hover or tactile press plane" },
+      "rule":          { "r": 200, "g": 195, "b": 184, "a": 255, "role": "Structural 1dp hairline divider" },
+      "rule_active":   { "r": 143, "g": 138, "b": 126, "a": 255, "role": "Focused input, sheet boundary, or active control border" },
+      "ink":           { "r": 23,  "g": 24,  "b": 26,  "a": 255, "role": "Primary text (eliminates harsh #000000 glare)" },
+      "ink_secondary": { "r": 82,  "g": 80,  "b": 74,  "a": 255, "role": "Secondary labels, placeholders, empty prompts, metadata, idle tray glyphs" },
+      "ink_muted":     { "r": 138, "g": 134, "b": 124, "a": 255, "role": "Disabled controls only" },
+      "signal":        { "r": 200, "g": 67,  "b": 26,  "a": 255, "role": "Only live state, active selection, primary execute trigger" },
+      "signal_wash":   { "r": 200, "g": 67,  "b": 26,  "a": 31,  "role": "Flat tint for active row/tab (zero glow; alpha 0x1F = 0.122)" },
+      "proven":        { "r": 75,  "g": 117, "b": 70,  "a": 255, "role": "Verified, healthy, confirmed, or sealed state" },
+      "caution":       { "r": 158, "g": 110, "b": 26,  "a": 255, "role": "Probing, degraded, or fallback state" },
+      "stop":          { "r": 166, "g": 46,  "b": 46,  "a": 255, "role": "Error, fault, blocked, or destructive kill action" },
+      "scrim":         { "r": 23,  "g": 24,  "b": 26,  "a": 102, "role": "Backdrop dimming strictly below top spine (alpha 0x66 = 0.400)" }
+    }
+  },
+  "hud": {
+    "ground":        { "r": 17,  "g": 18,  "b": 20,  "a": 255, "role": "Dark-locked floating HUD ground over live canvases" },
+    "rule":          { "r": 42,  "g": 45,  "b": 50,  "a": 255, "role": "Dark-locked floating HUD hairline rule" },
+    "ink":           { "r": 236, "g": 234, "b": 228, "a": 255, "role": "Dark-locked floating HUD primary text" },
+    "ink_secondary": { "r": 158, "g": 156, "b": 148, "a": 255, "role": "Dark-locked floating HUD secondary text" }
+  },
+  "spatial": {
+    "rail_height_phone_dp": 40,
+    "rail_height_tv_dp": 54,
+    "dock_height_phone_dp": 44,
+    "dock_height_tv_dp": 58,
+    "dock_tile_phone_dp": 44,
+    "dock_tile_tv_dp": 56,
+    "hud_height_dp": 32,
+    "window_titlebar_phone_dp": 32,
+    "window_titlebar_tv_dp": 40,
+    "outer_margin_x_phone_dp": 32,
+    "outer_margin_x_tv_dp": 44,
+    "outer_margin_y_phone_dp": 24,
+    "outer_margin_y_tv_dp": 32,
+    "sheet_min_width_dp": 320,
+    "sheet_max_width_dp": 420,
+    "max_measure_cap_dp": 440,
+    "compact_width_breakpoint_dp": 600,
+    "tv_safe_inset_dp": 16,
+    "radius_seam_dp": 0,
+    "radius_well_dp": 2,
+    "radius_button_dp": 4,
+    "rule_stroke_dp": 1,
+    "tick_stroke_dp": 2,
+    "motion_sheet_ms": 120,
+    "tv_scale_multiplier": 1.35
+  },
+  "typography": {
+    "human_family": "Sans",
+    "human_fallbacks": ["Inter", "Liberation Sans", "DejaVu Sans", "Noto Sans", "sans-serif"],
+    "instrument_family": "Monospace",
+    "instrument_fallbacks": ["JetBrains Mono", "Liberation Mono", "DejaVu Sans Mono", "Noto Sans Mono", "monospace"],
+    "scale": {
+      "t0_instrument": { "phone_sp": 11, "tv_sp": 15, "voice": "instrument" },
+      "t1_control":    { "phone_sp": 13, "tv_sp": 18, "voice": "human" },
+      "t2_row_title":  { "phone_sp": 15, "tv_sp": 20, "voice": "human" },
+      "t3_sheet_title":{ "phone_sp": 20, "tv_sp": 27, "voice": "human" }
+    }
+  },
+  "accessibility": {
+    "signal_on_fill_token": {
+      "graphite": "ground",
+      "paper": "plate"
+    },
+    "placeholder_token": "ink_secondary",
+    "disabled_only_token": "ink_muted",
+    "min_contrast_aa": 4.5,
+    "min_contrast_graphite_signal_on_fill": 5.0,
+    "min_contrast_paper_signal_on_fill": 4.4
+  }
+}

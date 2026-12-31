@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=X-GNOME-Metatheme
+Name=DATUM-Paper
+Comment=ENTROPIC // DATUM Drafting Paper
+Encoding=UTF-8
+
+[X-GNOME-Metatheme]
+GtkTheme=DATUM-Paper
+MetacityTheme=DATUM-Paper
+IconTheme=Papirus-Dark
+CursorTheme=Adwaita

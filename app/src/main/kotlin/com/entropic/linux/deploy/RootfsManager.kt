@@ -92,35 +92,39 @@ class RootfsManager(
             }
 
             onStageProgress(2, 7, "Acquiring rootfs (${artifacts.rootfsSourceLabel})")
+            if (!artifacts.rootfsIsLocalFile && !isValidSha256(artifacts.rootfsSha256)) {
+                val msg = "Refusing unverified remote rootfs (${artifacts.rootfsSourceLabel}): no published SHA-256 digest available."
+                onLog("[VERIFY:ERR] $msg")
+                recordFailure(distro, msg)
+                return@withContext DeployOutcome(false, distro.id, msg)
+            }
             val rootfsArchive = if (artifacts.rootfsIsLocalFile) {
                 File(artifacts.rootfsUrl)
             } else {
                 val ext = if (artifacts.rootfsUrl.endsWith(".tar.gz", true)) "tar.gz" else "tar.xz"
                 val dest = File(cacheDir, "${distro.id}-rootfs.$ext")
                 val cacheValid = dest.isFile && dest.length() > 0L &&
-                    !artifacts.rootfsSha256.isNullOrBlank() &&
+                    isValidSha256(artifacts.rootfsSha256) &&
                     sha256Hex(dest).equals(artifacts.rootfsSha256, ignoreCase = true)
                 if (cacheValid) {
                     onLog("[CACHE] Reusing verified ${dest.name} (${dest.length() / (1024 * 1024)} MB)")
                 } else {
-                    downloadResumable(artifacts.rootfsUrl, dest, "rootfs", onLog)
+                    downloadResumable(artifacts.rootfsUrl, dest, "rootfs", artifacts.rootfsSha256, onLog)
                 }
                 dest
             }
 
-            if (!artifacts.rootfsSha256.isNullOrBlank()) {
-                onLog("[VERIFY] Computing SHA-256 for ${rootfsArchive.name}...")
-                val actual = sha256Hex(rootfsArchive)
-                if (!actual.equals(artifacts.rootfsSha256, ignoreCase = true)) {
-                    rootfsArchive.delete()
-                    val msg = "SHA-256 mismatch! Expected=${artifacts.rootfsSha256.take(16)}..., actual=${actual.take(16)}..."
-                    onLog("[DEPLOY:ERR] $msg")
-                    recordFailure(distro, msg)
-                    return@withContext DeployOutcome(false, distro.id, msg)
-                }
-                onLog("[VERIFY] SHA-256 verified (${actual.take(16)}...).")
-            } else {
-                onLog("[VERIFY:WARN] No upstream SHA-256 available for local/direct archive; skipping digest check.")
+            if (!verifyArchiveDigest(
+                    archive = rootfsArchive,
+                    expectedSha256 = artifacts.rootfsSha256,
+                    label = "rootfs",
+                    isLocalFile = artifacts.rootfsIsLocalFile,
+                    onLog = onLog
+                )
+            ) {
+                val msg = "Rootfs SHA-256 verification failed for ${rootfsArchive.name}."
+                recordFailure(distro, msg)
+                return@withContext DeployOutcome(false, distro.id, msg)
             }
 
             onStageProgress(3, 7, "Installing isolated GPU driver vaults (never mutating /usr/lib)")
@@ -139,15 +143,23 @@ class RootfsManager(
                     installedKgslTag = artifacts.mesaTag.ifBlank { installedKgslTag }
                     onLog("[VAULT:kgsl] Already installed (${artifacts.mesaTag}); skipping re-download.")
                 } else if (!artifacts.mesaUrl.isNullOrBlank() && (caps.kgslExists || config.localMesaPath.isNotBlank())) {
-                    val kgslArchive = if (artifacts.mesaIsLocalFile) {
-                        File(artifacts.mesaUrl)
-                    } else {
-                        val dest = File(cacheDir, artifacts.mesaAssetName ?: "${distro.mesaAbiKey}-kgsl.tar.gz")
-                        runCatching { downloadResumable(artifacts.mesaUrl, dest, "kgsl", onLog); dest }.getOrNull()
-                    }
+                    val kgslArchive = acquireVerifiedDriverArchive(
+                        urlOrPath = artifacts.mesaUrl,
+                        isLocalFile = artifacts.mesaIsLocalFile,
+                        expectedSha256 = artifacts.mesaSha256,
+                        cacheFile = File(cacheDir, artifacts.mesaAssetName ?: "${distro.mesaAbiKey}-kgsl.tar.gz"),
+                        label = "kgsl",
+                        onLog = onLog
+                    )
                     val turnipArchive = if (!artifacts.turnipUrl.isNullOrBlank() && !artifacts.mesaIsLocalFile) {
-                        val dest = File(cacheDir, artifacts.turnipAssetName ?: "${distro.mesaAbiKey}-turnip.tar.gz")
-                        runCatching { downloadResumable(artifacts.turnipUrl, dest, "turnip", onLog); dest }.getOrNull()
+                        acquireVerifiedDriverArchive(
+                            urlOrPath = artifacts.turnipUrl,
+                            isLocalFile = false,
+                            expectedSha256 = artifacts.turnipSha256,
+                            cacheFile = File(cacheDir, artifacts.turnipAssetName ?: "${distro.mesaAbiKey}-turnip.tar.gz"),
+                            label = "turnip",
+                            onLog = onLog
+                        )
                     } else null
 
                     if (kgslArchive != null && kgslArchive.isFile) {
@@ -164,12 +176,14 @@ class RootfsManager(
                 }
 
                 if (!artifacts.panvkUrl.isNullOrBlank() && (caps.maliExists || config.localPanvkPath.isNotBlank())) {
-                    val panvkArchive = if (artifacts.panvkIsLocalFile) {
-                        File(artifacts.panvkUrl)
-                    } else {
-                        val dest = File(cacheDir, artifacts.panvkAssetName ?: "${distro.mesaAbiKey}-panvk.tar.gz")
-                        runCatching { downloadResumable(artifacts.panvkUrl, dest, "panvk", onLog); dest }.getOrNull()
-                    }
+                    val panvkArchive = acquireVerifiedDriverArchive(
+                        urlOrPath = artifacts.panvkUrl,
+                        isLocalFile = artifacts.panvkIsLocalFile,
+                        expectedSha256 = artifacts.panvkSha256,
+                        cacheFile = File(cacheDir, artifacts.panvkAssetName ?: "${distro.mesaAbiKey}-panvk.tar.gz"),
+                        label = "panvk",
+                        onLog = onLog
+                    )
                     if (panvkArchive != null && panvkArchive.isFile) {
                         val res = supervisor.vaultManager.installVaultFromArchive(
                             abiKey = distro.mesaAbiKey,
@@ -187,7 +201,7 @@ class RootfsManager(
             onStageProgress(4, 7, "Extracting rootfs into .staging")
             if (stagingDir.exists()) {
                 onLog("[DEPLOY] Clearing previous staging directory...")
-                stagingDir.deleteRecursively()
+                EntropicContracts.deleteTreeSafely(stagingDir, context.filesDir)
             }
             stagingDir.mkdirs()
 
@@ -247,6 +261,11 @@ class RootfsManager(
                 }
                 Os.chmod(fatGuiScript.absolutePath, 0x1ED)
             }
+            DatumOverlayManager.stageThemeSyncScript(context, runtimeDir)
+            val overlayResult = supervisor.datumOverlayManager.ensureInstalled(stagingDir, onLog)
+            if (!overlayResult.ok) {
+                onLog("[DATUM:WARN] ${overlayResult.detail}")
+            }
 
             val guiEligibility = com.entropic.linux.runtime.GuiTierSelector.evaluate(caps, distro)
             val effectiveFatClass = if (config.guiTier == com.entropic.linux.data.GuiTier.FAT) {
@@ -269,7 +288,7 @@ class RootfsManager(
                 "ENTROPIC_INIT_SYSTEM" to distro.initSystem,
                 "ENTROPIC_GUI_TIER" to config.guiTier.wireValue,
                 "ENTROPIC_FAT_CLASS" to effectiveFatClass,
-                "ENTROPIC_GUI_WM_SAFE" to if (config.guiWmSafe || effectiveFatClass != "B") "1" else "0"
+                "ENTROPIC_GUI_WM_SAFE" to if (config.guiTier != com.entropic.linux.data.GuiTier.FAT || config.guiWmSafe || effectiveFatClass != "B") "1" else "0"
             )
 
             val initResult = supervisor.runHeadlessCommand(
@@ -279,7 +298,8 @@ class RootfsManager(
                 synth = synth,
                 extraEnv = initEnv,
                 command = listOf("/bin/sh", "/tmp/entropic/entropic-floor-init.sh"),
-                workDir = "/root"
+                workDir = "/root",
+                includeUserMounts = false
             ) { line ->
                 onLog(line)
                 parseStageMarker(line)?.let { (st, tot, label) ->
@@ -300,7 +320,7 @@ class RootfsManager(
             val upperDir = EntropicContracts.distroUpperDir(context, distro.id)
             val oldBackup = File(distroRoot, "base.old")
 
-            if (oldBackup.exists()) oldBackup.deleteRecursively()
+            EntropicContracts.deleteTreeSafely(oldBackup, context.filesDir)
             if (baseDir.exists()) {
                 check(baseDir.renameTo(oldBackup)) { "Failed to move existing base/ aside before promotion" }
             }
@@ -308,7 +328,7 @@ class RootfsManager(
                 if (oldBackup.exists()) oldBackup.renameTo(baseDir)
                 error("Atomic rename of .staging -> base/ failed")
             }
-            oldBackup.deleteRecursively()
+            EntropicContracts.deleteTreeSafely(oldBackup, context.filesDir)
             upperDir.mkdirs()
             EntropicContracts.scratchDir(context, distro.id).mkdirs()
 
@@ -417,18 +437,33 @@ class RootfsManager(
             "No matching arm64 $vaultId release found for ABI '${distro.mesaAbiKey}'."
         )
 
-        val archive = File(cacheDir, hit.assetName)
-        runCatching { downloadResumable(hit.downloadUrl, archive, vaultId, onLog) }.onFailure { err ->
-            val msg = "Download failed: ${err.message}"
-            onLog("[VAULT:ERR] $msg")
-            return@withContext VaultInstallResult(false, vaultId, distro.mesaAbiKey, hit.tag, 0, msg)
-        }
+        val archive = acquireVerifiedDriverArchive(
+            urlOrPath = hit.downloadUrl,
+            isLocalFile = false,
+            expectedSha256 = hit.sha256,
+            cacheFile = File(cacheDir, hit.assetName),
+            label = vaultId,
+            onLog = onLog
+        ) ?: return@withContext VaultInstallResult(
+            false,
+            vaultId,
+            distro.mesaAbiKey,
+            hit.tag,
+            0,
+            "Refused $vaultId archive (${hit.assetName}): download or SHA-256 verification failed."
+        )
 
         val overlayFile = if (vaultId == "kgsl") {
             resolver.resolveDriverVaultOnly(distro, cfg, RegistryResolver.CHANNEL_TURNIP, onLog)
                 .getOrNull()?.let { t ->
-                    val dest = File(cacheDir, t.assetName)
-                    runCatching { downloadResumable(t.downloadUrl, dest, "turnip", onLog); dest }.getOrNull()
+                    acquireVerifiedDriverArchive(
+                        urlOrPath = t.downloadUrl,
+                        isLocalFile = false,
+                        expectedSha256 = t.sha256,
+                        cacheFile = File(cacheDir, t.assetName),
+                        label = "turnip",
+                        onLog = onLog
+                    )
                 }
         } else null
 
@@ -481,11 +516,14 @@ class RootfsManager(
                 onLog("[WIPE:WARN] Stop ${distro.displayName}'s active/suspended session before wiping it.")
                 return@withContext false
             }
-            onLog("[WIPE] Removing rootfs, overlay, hydrant state, and scratch for ${distro.displayName}...")
-            EntropicContracts.distroRootDir(context, distro.id).deleteRecursively()
-            EntropicContracts.distroStagingDir(context, distro.id).deleteRecursively()
-            EntropicContracts.scratchDir(context, distro.id).deleteRecursively()
-            EntropicContracts.nodeBaseDir(context, distro.id).deleteRecursively()
+            onLog("[WIPE] Removing rootfs, overlay, hydrant state, and scratch for ${distro.displayName} (symlink-safe; mounted Android folders untouched)...")
+            val rootOk = EntropicContracts.deleteTreeSafely(EntropicContracts.distroRootDir(context, distro.id), context.filesDir)
+            val stageOk = EntropicContracts.deleteTreeSafely(EntropicContracts.distroStagingDir(context, distro.id), context.filesDir)
+            val scratchOk = EntropicContracts.deleteTreeSafely(EntropicContracts.scratchDir(context, distro.id), context.filesDir)
+            val nodeOk = EntropicContracts.deleteTreeSafely(EntropicContracts.nodeBaseDir(context, distro.id), context.filesDir)
+            if (!rootOk || !stageOk || !scratchOk || !nodeOk) {
+                onLog("[WIPE:WARN] Some entries could not be deleted (root=$rootOk stage=$stageOk scratch=$scratchOk node=$nodeOk); external mounts were preserved untouched.")
+            }
 
             prefs.updateDistroConfig(distro.id, distro.defaultDe) {
                 it.copy(
@@ -499,7 +537,7 @@ class RootfsManager(
                 )
             }
             aliasManager.syncAllAliases()
-            onLog("[WIPE] Completed cleanly for ${distro.displayName} (shared GPU vaults preserved).")
+            onLog("[WIPE] Completed cleanly for ${distro.displayName} (shared GPU vaults and Android folders preserved).")
             com.entropic.linux.runtime.DistroStateHub.refreshNow(context)
             true
         }
@@ -573,17 +611,17 @@ class RootfsManager(
             }
             val stagingDir = EntropicContracts.distroStagingDir(context, distro.id)
             val baseDir = EntropicContracts.distroBaseDir(context, distro.id)
-            if (stagingDir.exists()) stagingDir.deleteRecursively()
+            EntropicContracts.deleteTreeSafely(stagingDir, context.filesDir)
             stagingDir.mkdirs()
             onLog("[SNAPSHOT] Restoring ${srcFile.name} (${srcFile.length() / (1024L * 1024L)} MB) into staging...")
             val rc = extractWithBsdtar(srcFile, stagingDir, onLog)
             if (rc != 0 || !File(stagingDir, "etc/entropic/profile.conf").isFile) {
-                stagingDir.deleteRecursively()
+                EntropicContracts.deleteTreeSafely(stagingDir, context.filesDir)
                 onLog("[SNAPSHOT:ERR] Restore failed or archive missing etc/entropic/profile.conf (exit=$rc).")
                 return@withContext false
             }
             val oldBackup = File(EntropicContracts.distroRootDir(context, distro.id), "base.old")
-            if (oldBackup.exists()) oldBackup.deleteRecursively()
+            EntropicContracts.deleteTreeSafely(oldBackup, context.filesDir)
             baseDir.parentFile?.mkdirs()
             if (baseDir.exists()) baseDir.renameTo(oldBackup)
             if (!stagingDir.renameTo(baseDir)) {
@@ -591,8 +629,8 @@ class RootfsManager(
                 onLog("[SNAPSHOT:ERR] Failed to promote restored rootfs atomically.")
                 return@withContext false
             }
-            oldBackup.deleteRecursively()
-            EntropicContracts.nodeBaseDir(context, distro.id).deleteRecursively()
+            EntropicContracts.deleteTreeSafely(oldBackup, context.filesDir)
+            EntropicContracts.deleteTreeSafely(EntropicContracts.nodeBaseDir(context, distro.id), context.filesDir)
             prefs.updateDistroConfig(distro.id, distro.defaultDe) {
                 it.copy(isDeployed = true, aliasEnabled = true, lastError = "")
             }
@@ -688,7 +726,7 @@ class RootfsManager(
         if (targetTier == com.entropic.linux.data.GuiTier.FAT && !elig.fatClassAEligible) {
             return@withContext DeployOutcome(false, distro.id, elig.autoThinReason)
         }
-        val wmSafe = (targetTier == com.entropic.linux.data.GuiTier.THIN) || !elig.fatClassBEligible
+        val wmSafe = (targetTier != com.entropic.linux.data.GuiTier.FAT) || !elig.fatClassBEligible
         val effectiveFatClass = if (targetTier == com.entropic.linux.data.GuiTier.FAT && !wmSafe) distro.fatGuiClass else "A"
         val cfg = prefs.getDistroConfig(distro.id, distro.defaultDe)
 
@@ -712,6 +750,11 @@ class RootfsManager(
             val msg = "Failed staging entropic-fatgui-apply.sh: ${err.message}"
             onLog("[GUI:ERR] $msg")
             return@withContext DeployOutcome(false, distro.id, msg)
+        }
+        DatumOverlayManager.stageThemeSyncScript(context, rtDir)
+        val overlayResult = supervisor.datumOverlayManager.ensureInstalled(baseDir, onLog)
+        if (!overlayResult.ok) {
+            onLog("[DATUM:WARN] ${overlayResult.detail}")
         }
 
         onStageProgress(1, 2, "Applying ${targetTier.displayLabel} on ${distro.displayName}")
@@ -745,8 +788,22 @@ class RootfsManager(
             }
         }
         if (result.exitCode == 0) {
+            val updatedCfg = cfg.copy(guiTier = targetTier, guiWmSafe = wmSafe)
+            val driverScorecard = com.entropic.linux.runtime.DisplayDriverSelector.probeAndSelect(
+                context = context,
+                distro = distro,
+                cfg = updatedCfg,
+                caps = caps,
+                effectivePipe = if (distro.libc.equals("musl", ignoreCase = true)) GpuPipe.SOFTWARE else (updatedCfg.latchedPipe ?: updatedCfg.gpuPipe),
+                onLog = onLog
+            )
             prefs.updateDistroConfig(distro.id, distro.defaultDe) {
-                it.copy(guiTier = targetTier, guiWmSafe = wmSafe)
+                it.copy(
+                    guiTier = targetTier,
+                    guiWmSafe = wmSafe,
+                    latchedDisplayDriver = driverScorecard.selected,
+                    displayDriverSummary = driverScorecard.summary
+                )
             }
             com.entropic.linux.runtime.DistroStateHub.refreshNow(context)
             DeployOutcome(true, distro.id, "Switched ${distro.displayName} to ${targetTier.displayLabel} (/home/entropic preserved).")
@@ -755,58 +812,194 @@ class RootfsManager(
         }
     }
 
-    private fun downloadResumable(url: String, dest: File, label: String, onLog: (String) -> Unit) {
-        val partFile = File(dest.parentFile, "${dest.name}.part")
-        var existingBytes = if (partFile.isFile) partFile.length() else 0L
+    private fun isValidSha256(digest: String?): Boolean {
+        val hex = digest?.trim()?.lowercase() ?: return false
+        return hex.length == 64 && hex.all { it in '0'..'9' || it in 'a'..'f' }
+    }
 
-        val reqBuilder = Request.Builder()
-            .url(url)
-            .header("User-Agent", "EntropicLinux/1.1 (Android; arm64-v8a)")
-        if (existingBytes > 0L) {
-            reqBuilder.header("Range", "bytes=$existingBytes-")
-            onLog("[DL:$label] Resuming from ${existingBytes / (1024 * 1024)} MB -> $url")
+    private fun verifyArchiveDigest(
+        archive: File,
+        expectedSha256: String?,
+        label: String,
+        isLocalFile: Boolean,
+        onLog: (String) -> Unit
+    ): Boolean {
+        if (!archive.isFile) {
+            onLog("[VERIFY:ERR] Missing $label archive: ${archive.name}")
+            return false
+        }
+        if (isLocalFile) {
+            val localHash = runCatching { sha256Hex(archive) }.getOrDefault("unavailable")
+            onLog("[VERIFY] User-selected local $label archive (${archive.name}, sha256=${localHash.take(16)}...).")
+            return true
+        }
+        if (!isValidSha256(expectedSha256)) {
+            runCatching { archive.delete() }
+            onLog("[VERIFY:ERR] Refusing unverified remote $label archive (${archive.name}): no published SHA-256 digest.")
+            return false
+        }
+        onLog("[VERIFY] Computing SHA-256 for $label (${archive.name})...")
+        val actual = sha256Hex(archive)
+        if (!actual.equals(expectedSha256, ignoreCase = true)) {
+            runCatching { archive.delete() }
+            onLog("[VERIFY:ERR] SHA-256 mismatch for $label! Expected=${expectedSha256.orEmpty().take(16)}..., actual=${actual.take(16)}...")
+            return false
+        }
+        onLog("[VERIFY] $label SHA-256 verified (${actual.take(16)}...).")
+        return true
+    }
+
+    private fun acquireVerifiedDriverArchive(
+        urlOrPath: String,
+        isLocalFile: Boolean,
+        expectedSha256: String?,
+        cacheFile: File,
+        label: String,
+        onLog: (String) -> Unit
+    ): File? {
+        if (isLocalFile) {
+            val local = File(urlOrPath)
+            return if (verifyArchiveDigest(local, null, label, isLocalFile = true, onLog = onLog)) local else null
+        }
+        if (!isValidSha256(expectedSha256)) {
+            onLog("[VERIFY:ERR] Skipping remote $label driver (${cacheFile.name}): no published SHA-256 digest.")
+            return null
+        }
+        val cacheValid = cacheFile.isFile && cacheFile.length() > 0L &&
+            runCatching { sha256Hex(cacheFile).equals(expectedSha256, ignoreCase = true) }.getOrDefault(false)
+        if (cacheValid) {
+            onLog("[CACHE] Reusing verified $label archive ${cacheFile.name}")
+            return cacheFile
+        }
+        val dlOk = runCatching {
+            downloadResumable(urlOrPath, cacheFile, label, expectedSha256, onLog)
+            true
+        }.onFailure { err ->
+            onLog("[VAULT:ERR] $label download failed: ${err.message}")
+        }.getOrDefault(false)
+        if (!dlOk) return null
+        return if (verifyArchiveDigest(cacheFile, expectedSha256, label, isLocalFile = false, onLog = onLog)) {
+            cacheFile
         } else {
-            onLog("[DL:$label] Downloading -> $url")
+            null
+        }
+    }
+
+    private fun sha256OfString(value: String): String {
+        val md = MessageDigest.getInstance("SHA-256")
+        return md.digest(value.toByteArray(Charsets.UTF_8)).joinToString("") { "%02x".format(it) }
+    }
+
+    private fun downloadResumable(
+        url: String,
+        dest: File,
+        label: String,
+        expectedSha256: String? = null,
+        onLog: (String) -> Unit
+    ) {
+        val parent = dest.parentFile ?: error("Missing parent directory for ${dest.name}")
+        val buildKey = sha256OfString("$url|${expectedSha256?.trim()?.lowercase().orEmpty()}").take(16)
+        val partFile = File(parent, "${dest.name}.$buildKey.part")
+        val etagFile = File(parent, "${dest.name}.$buildKey.etag")
+
+        // Purge any legacy or older-build partial files for this destination so a newer build
+        // can never append onto stale bytes from a previous release.
+        parent.list()?.forEach { name ->
+            val isStaleLegacy = name == "${dest.name}.part"
+            val isStalePart = name.startsWith("${dest.name}.") &&
+                (name.endsWith(".part") || name.endsWith(".etag")) &&
+                name != partFile.name &&
+                name != etagFile.name
+            if (isStaleLegacy || isStalePart) {
+                runCatching { File(parent, name).delete() }
+            }
         }
 
-        http.newCall(reqBuilder.build()).execute().use { resp ->
-            if (resp.code == 416) {
-                partFile.renameTo(dest)
-                return
-            }
-            if (!resp.isSuccessful) {
-                error("HTTP ${resp.code} downloading $label from $url")
-            }
-            val append = resp.code == 206 && existingBytes > 0L
-            if (!append) existingBytes = 0L
+        for (attempt in 1..2) {
+            var existingBytes = if (partFile.isFile) partFile.length() else 0L
+            val savedValidator = if (existingBytes > 0L && etagFile.isFile) {
+                runCatching { etagFile.readText().trim() }.getOrNull()?.takeIf { it.isNotBlank() }
+            } else null
 
-            val body = resp.body ?: error("Empty body for $url")
-            val totalBytes = if (body.contentLength() > 0L) body.contentLength() + existingBytes else -1L
-            var downloaded = existingBytes
-            var lastLoggedPct = -10
+            val reqBuilder = Request.Builder()
+                .url(url)
+                .header("User-Agent", "EntropicLinux/1.1 (Android; arm64-v8a)")
+            if (existingBytes > 0L) {
+                reqBuilder.header("Range", "bytes=$existingBytes-")
+                if (savedValidator != null) {
+                    reqBuilder.header("If-Range", savedValidator)
+                }
+                onLog("[DL:$label] Resuming build $buildKey from ${existingBytes / (1024 * 1024)} MB -> $url")
+            } else {
+                onLog("[DL:$label] Downloading build $buildKey -> $url")
+            }
 
-            BufferedInputStream(body.byteStream(), 65536).use { input ->
-                FileOutputStream(partFile, append).use { output ->
-                    val buf = ByteArray(65536)
-                    var read: Int
-                    while (input.read(buf).also { read = it } != -1) {
-                        output.write(buf, 0, read)
-                        downloaded += read
-                        if (totalBytes > 0L) {
-                            val pct = ((downloaded * 100L) / totalBytes).toInt()
-                            if (pct >= lastLoggedPct + 10 || pct == 100) {
-                                lastLoggedPct = pct
-                                onLog("[DL:$label] $pct% (${downloaded / (1024 * 1024)} / ${totalBytes / (1024 * 1024)} MB)")
+            var retryFresh = false
+            http.newCall(reqBuilder.build()).execute().use { resp ->
+                if (resp.code == 416) {
+                    val contentRange = resp.header("Content-Range").orEmpty()
+                    val remoteTotal = contentRange.substringAfter('/', "").toLongOrNull()
+                    if (remoteTotal != null && remoteTotal == existingBytes && existingBytes > 0L) {
+                        if (dest.exists()) dest.delete()
+                        check(partFile.renameTo(dest)) { "Failed to finalize download ${dest.name}" }
+                        runCatching { etagFile.delete() }
+                        return
+                    }
+                    // Partial file size does not match remote length — discard and restart cleanly from byte 0.
+                    runCatching { partFile.delete() }
+                    runCatching { etagFile.delete() }
+                    if (attempt < 2) {
+                        onLog("[DL:$label] Partial size mismatch (HTTP 416); restarting fresh download.")
+                        retryFresh = true
+                        return@use
+                    }
+                    error("HTTP 416 downloading $label from $url")
+                }
+                if (!resp.isSuccessful) {
+                    error("HTTP ${resp.code} downloading $label from $url")
+                }
+                val append = resp.code == 206 && existingBytes > 0L
+                if (!append) {
+                    existingBytes = 0L
+                    val validator = resp.header("ETag")?.takeIf { it.isNotBlank() }
+                        ?: resp.header("Last-Modified")?.takeIf { it.isNotBlank() }
+                    if (validator != null) {
+                        EntropicContracts.writeTextAtomic(etagFile, "$validator\n")
+                    } else {
+                        runCatching { etagFile.delete() }
+                    }
+                }
+
+                val body = resp.body ?: error("Empty body for $url")
+                val totalBytes = if (body.contentLength() > 0L) body.contentLength() + existingBytes else -1L
+                var downloaded = existingBytes
+                var lastLoggedPct = -10
+
+                BufferedInputStream(body.byteStream(), 65536).use { input ->
+                    FileOutputStream(partFile, append).use { output ->
+                        val buf = ByteArray(65536)
+                        var read: Int
+                        while (input.read(buf).also { read = it } != -1) {
+                            output.write(buf, 0, read)
+                            downloaded += read
+                            if (totalBytes > 0L) {
+                                val pct = ((downloaded * 100L) / totalBytes).toInt()
+                                if (pct >= lastLoggedPct + 10 || pct == 100) {
+                                    lastLoggedPct = pct
+                                    onLog("[DL:$label] $pct% (${downloaded / (1024 * 1024)} / ${totalBytes / (1024 * 1024)} MB)")
+                                }
                             }
                         }
+                        output.fd.sync()
                     }
-                    output.fd.sync()
                 }
             }
+            if (!retryFresh) break
         }
 
         if (dest.exists()) dest.delete()
         check(partFile.renameTo(dest)) { "Failed to finalize download ${dest.name}" }
+        runCatching { etagFile.delete() }
     }
 
     private fun extractWithBsdtar(archive: File, destDir: File, onLog: (String) -> Unit): Int {

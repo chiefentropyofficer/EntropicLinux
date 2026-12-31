@@ -35,14 +35,15 @@ EOFP
 
     # Pre-seed Pantheon-styled top bar + bottom Plank dock + Inter typography (works on Class A & B)
     _UHOME="/home/${ENTROPIC_USER:-entropic}"
-    mkdir -p "${_UHOME}/.config/autostart" "${_UHOME}/.config/gtk-3.0" 2>/dev/null || true
-    cat << 'EOFGTK' > "${_UHOME}/.config/gtk-3.0/settings.ini"
-[Settings]
-gtk-theme-name=io.elementary.stylesheet.blueberry
-gtk-icon-theme-name=elementary
-gtk-font-name=Inter 10
-gtk-application-prefer-dark-theme=1
-EOFGTK
+    mkdir -p "${_UHOME}/.config/autostart" 2>/dev/null || true
+    _sync_bin=""
+    [ -f /tmp/entropic/entropic-theme-sync.sh ] && _sync_bin="/tmp/entropic/entropic-theme-sync.sh"
+    [ -z "$_sync_bin" ] && [ -f /opt/entropic/datum/bin/entropic-theme-sync.sh ] && _sync_bin="/opt/entropic/datum/bin/entropic-theme-sync.sh"
+    if [ -n "$_sync_bin" ]; then
+        sh "$_sync_bin" --home "$_UHOME" --tier fat --de "${ENTROPIC_DE:-xfce}" \
+            --gtk-theme "io.elementary.stylesheet.blueberry" --icon-theme "elementary" \
+            --font "Inter 10" --prefer-dark 1 || true
+    fi
     cat << 'EOFDOCK' > "${_UHOME}/.config/autostart/entropic-plank.desktop"
 [Desktop Entry]
 Type=Application

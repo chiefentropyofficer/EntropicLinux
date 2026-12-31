@@ -1,0 +1,1721 @@
+#!/usr/bin/env python3
+"""
+ENTROPIC // DATUM Token & Font Compiler (Phase 1)
+
+Single source of truth: datum/datum-tokens.json (RGB and alpha stored separately).
+Generates:
+  - datum/generated/include/datum_tokens.h
+  - datum/generated/include/datum_fonts.h  (build-time 8-bit alpha glyph atlases)
+  - datum/generated/share/themes/DATUM/{index.theme,gtk-3.0/gtk.css,gtk-4.0/gtk.css,gtk-4.0/libadwaita-override.css}
+  - datum/generated/share/themes/DATUM-Paper/{index.theme,gtk-3.0/gtk.css,gtk-4.0/gtk.css,gtk-4.0/libadwaita-override.css}
+  - datum/generated/share/qt6ct/colors/{DATUM.conf,DATUM-Paper.conf}
+  - datum/generated/share/qt6ct/qss/{datum.qss,datum-paper.qss}
+  - datum/generated/etc/xdg/foot/{foot.ini,foot-paper.ini}
+  - datum/generated/etc/fonts/fonts.conf
+
+Usage:
+  python3 datum/compile_datum.py              # Build all generated outputs + run gates
+  python3 datum/compile_datum.py --check      # Verify outputs, Kotlin/XML parity, laws, contrast, and C pixel gate
+  python3 datum/compile_datum.py --render-gate /path/to/proof.png
+"""
+
+from __future__ import annotations
+
+import argparse
+import gzip
+import hashlib
+import io
+import json
+import math
+import os
+import re
+import subprocess
+import sys
+import tarfile
+import tempfile
+from pathlib import Path
+from typing import Dict, List, Tuple
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+DATUM_DIR = REPO_ROOT / "datum"
+TOKENS_JSON = DATUM_DIR / "datum-tokens.json"
+GEN_DIR = DATUM_DIR / "generated"
+FONTS_DIR = DATUM_DIR / "fonts"
+ASSETS_DIR = REPO_ROOT / "app/src/main/assets"
+THEME_SYNC_SH = ASSETS_DIR / "scripts/entropic-theme-sync.sh"
+WL_PRESENTD_SRC = ASSETS_DIR / "scripts/entropic-wl-presentd.c"
+WL_PRESENTD_BIN = GEN_DIR / "bin/entropic-wl-presentd"
+OVERLAY_TAR_GZ = ASSETS_DIR / "datum-overlay.tar.gz"
+OVERLAY_SHA256 = ASSETS_DIR / "datum-overlay.sha256"
+
+# Printable ASCII 0x20..0x7E plus essential DATUM shell punctuation
+EXTRA_CODEPOINTS = [
+    0x00B0,  # °
+    0x00B7,  # ·
+    0x00D7,  # ×
+    0x2014,  # —
+    0x2022,  # •
+    0x2026,  # …
+    0x2039,  # ‹
+    0x203A,  # ›
+]
+GLYPH_CODEPOINTS = list(range(0x20, 0x7F)) + EXTRA_CODEPOINTS
+
+HUMAN_FONT_CANDIDATES = [
+    str(FONTS_DIR / "Inter-Medium.ttf"),
+    str(FONTS_DIR / "LiberationSans-Regular.ttf"),
+    "/usr/share/fonts/truetype/inter/Inter-Medium.ttf",
+    "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+]
+HUMAN_BOLD_CANDIDATES = [
+    str(FONTS_DIR / "Inter-SemiBold.ttf"),
+    str(FONTS_DIR / "LiberationSans-Bold.ttf"),
+    "/usr/share/fonts/truetype/inter/Inter-SemiBold.ttf",
+    "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+]
+MONO_FONT_CANDIDATES = [
+    str(FONTS_DIR / "JetBrainsMono-Regular.ttf"),
+    str(FONTS_DIR / "LiberationMono-Regular.ttf"),
+    "/usr/share/fonts/truetype/jetbrains-mono/JetBrainsMono-Regular.ttf",
+    "/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
+]
+
+
+def hex_rgb(tok: dict) -> str:
+    return f"#{tok['r']:02X}{tok['g']:02X}{tok['b']:02X}"
+
+
+def hex_rgb_bare(tok: dict) -> str:
+    return f"{tok['r']:02x}{tok['g']:02x}{tok['b']:02x}"
+
+
+def hex_argb(tok: dict) -> str:
+    if tok["a"] == 255:
+        return hex_rgb(tok)
+    return f"#{tok['a']:02X}{tok['r']:02X}{tok['g']:02X}{tok['b']:02X}"
+
+
+def hex_argb8(tok: dict) -> str:
+    return f"#{tok['a']:02X}{tok['r']:02X}{tok['g']:02X}{tok['b']:02X}"
+
+
+def css_color(tok: dict) -> str:
+    """CSS ALWAYS gets #RRGGBB for opaque colors and rgba(r, g, b, a) for alpha colors (never #AARRGGBB)."""
+    if tok["a"] == 255:
+        return hex_rgb(tok)
+    alpha = tok["a"] / 255.0
+    return f"rgba({tok['r']}, {tok['g']}, {tok['b']}, {alpha:.3f})"
+
+
+def c_argb_u32(tok: dict) -> str:
+    val = ((tok["a"] & 0xFF) << 24) | ((tok["r"] & 0xFF) << 16) | ((tok["g"] & 0xFF) << 8) | (tok["b"] & 0xFF)
+    return f"0x{val:08X}u"
+
+
+def rel_luminance(tok: dict) -> float:
+    def ch(v: int) -> float:
+        s = v / 255.0
+        return s / 12.92 if s <= 0.03928 else ((s + 0.055) / 1.055) ** 2.4
+
+    return 0.2126 * ch(tok["r"]) + 0.7152 * ch(tok["g"]) + 0.0722 * ch(tok["b"])
+
+
+def contrast_ratio(fg: dict, bg: dict) -> float:
+    l1 = rel_luminance(fg)
+    l2 = rel_luminance(bg)
+    hi, lo = max(l1, l2), min(l1, l2)
+    return (hi + 0.05) / (lo + 0.05)
+
+
+def signal_fg_token(data: dict, pal_name: str) -> str:
+    spec = data["accessibility"]["signal_on_fill_token"]
+    return spec[pal_name] if isinstance(spec, dict) else spec
+
+
+def check_accessibility(data: dict) -> List[str]:
+    errors: List[str] = []
+    acc = data["accessibility"]
+    min_aa = float(acc["min_contrast_aa"])
+    min_g_sig = float(acc["min_contrast_graphite_signal_on_fill"])
+    min_p_sig = float(acc["min_contrast_paper_signal_on_fill"])
+
+    for pal_name, pal in data["palettes"].items():
+        sig_fg_key = signal_fg_token(data, pal_name)
+        cr_ink = contrast_ratio(pal["ink"], pal["ground"])
+        cr_sec = contrast_ratio(pal["ink_secondary"], pal["ground"])
+        cr_sig_fg = contrast_ratio(pal[sig_fg_key], pal["signal"])
+        cr_sig_ink = contrast_ratio(pal["ink"], pal["signal"])
+        cr_muted = contrast_ratio(pal["ink_muted"], pal["ground"])
+
+        if cr_ink < 7.0:
+            errors.append(f"[{pal_name}] ink on ground contrast {cr_ink:.2f} < 7.0")
+        if cr_sec < min_aa:
+            errors.append(f"[{pal_name}] ink_secondary on ground contrast {cr_sec:.2f} < {min_aa}")
+        if pal_name == "graphite":
+            if cr_sig_fg < min_g_sig:
+                errors.append(f"[graphite] {sig_fg_key} on signal contrast {cr_sig_fg:.2f} < {min_g_sig} (expected ~5.06)")
+            if not (2.9 <= cr_muted <= 3.2):
+                errors.append(f"[graphite] ink_muted on ground contrast {cr_muted:.2f} drifted from spec 3.02")
+            if cr_sig_ink >= min_aa:
+                errors.append(f"[graphite] unexpected ink on signal contrast {cr_sig_ink:.2f}")
+        elif pal_name == "paper":
+            if cr_sig_fg < min_p_sig:
+                errors.append(f"[paper] {sig_fg_key} on signal contrast {cr_sig_fg:.2f} < {min_p_sig}")
+
+    return errors
+
+
+def generate_datum_tokens_h(data: dict) -> str:
+    sp = data["spatial"]
+    ty = data["typography"]["scale"]
+    hud = data["hud"]
+
+    def emit_palette(cname: str, pal_name: str, pal: dict) -> str:
+        lines = [f"static const DatumPalette {cname} = {{"]
+        order = [
+            "ground", "well", "plate", "plate_hover",
+            "rule", "rule_active",
+            "ink", "ink_secondary", "ink_muted",
+            "signal", "signal_wash",
+            "proven", "caution", "stop", "scrim",
+        ]
+        for k in order:
+            t = pal[k]
+            lines.append(f"    .{k:<14} = {c_argb_u32(t)}, /* {hex_argb8(t)} r={t['r']} g={t['g']} b={t['b']} a={t['a']} */")
+        sig_fg_key = signal_fg_token(data, pal_name)
+        fg = pal[sig_fg_key]
+        lines.append(f"    .signal_fg      = {c_argb_u32(fg)}, /* Part B5: {sig_fg_key} on signal fill */")
+        lines.append(f"    .hud_ground     = {c_argb_u32(hud['ground'])},")
+        lines.append(f"    .hud_rule       = {c_argb_u32(hud['rule'])},")
+        lines.append(f"    .hud_ink        = {c_argb_u32(hud['ink'])},")
+        lines.append(f"    .hud_secondary  = {c_argb_u32(hud['ink_secondary'])},")
+        lines.append("};")
+        return "\n".join(lines)
+
+    return f"""/* Auto-generated by datum/compile_datum.py from datum/datum-tokens.json.
+ * DO NOT EDIT BY HAND. Zero raw hex or pack_bgrx literals belong outside this header.
+ *
+ * Framebuffer wire format: little-endian 32-bit BGRX8888 / ARGB8888 (0xAARRGGBB).
+ */
+#ifndef ENTROPIC_DATUM_TOKENS_H
+#define ENTROPIC_DATUM_TOKENS_H
+
+#include <stdint.h>
+
+typedef struct DatumPalette {{
+    uint32_t ground;
+    uint32_t well;
+    uint32_t plate;
+    uint32_t plate_hover;
+    uint32_t rule;
+    uint32_t rule_active;
+    uint32_t ink;
+    uint32_t ink_secondary;
+    uint32_t ink_muted;
+    uint32_t signal;
+    uint32_t signal_wash;   /* ARGB8888 with alpha in [31:24] */
+    uint32_t proven;
+    uint32_t caution;
+    uint32_t stop;
+    uint32_t scrim;         /* ARGB8888 with alpha in [31:24] */
+    uint32_t signal_fg;     /* Part B5: high-contrast text on signal fill */
+    uint32_t hud_ground;    /* Dark-locked HUD strip */
+    uint32_t hud_rule;
+    uint32_t hud_ink;
+    uint32_t hud_secondary;
+}} DatumPalette;
+
+{emit_palette("k_datum_graphite", "graphite", data["palettes"]["graphite"])}
+
+{emit_palette("k_datum_paper", "paper", data["palettes"]["paper"])}
+
+static inline const DatumPalette *datum_palette(int is_paper) {{
+    return is_paper ? &k_datum_paper : &k_datum_graphite;
+}}
+
+/* Spatial constants (dp) — Part A §4 & Part B2/B3 */
+#define DATUM_RAIL_H_PHONE_DP          {sp["rail_height_phone_dp"]}
+#define DATUM_RAIL_H_TV_DP             {sp["rail_height_tv_dp"]}
+#define DATUM_DOCK_H_PHONE_DP          {sp["dock_height_phone_dp"]}
+#define DATUM_DOCK_H_TV_DP             {sp["dock_height_tv_dp"]}
+#define DATUM_DOCK_TILE_PHONE_DP       {sp["dock_tile_phone_dp"]}
+#define DATUM_DOCK_TILE_TV_DP          {sp["dock_tile_tv_dp"]}
+#define DATUM_HUD_H_DP                 {sp["hud_height_dp"]}
+#define DATUM_TITLEBAR_H_PHONE_DP      {sp["window_titlebar_phone_dp"]}
+#define DATUM_TITLEBAR_H_TV_DP         {sp["window_titlebar_tv_dp"]}
+#define DATUM_MARGIN_X_PHONE_DP        {sp["outer_margin_x_phone_dp"]}
+#define DATUM_MARGIN_X_TV_DP           {sp["outer_margin_x_tv_dp"]}
+#define DATUM_MARGIN_Y_PHONE_DP        {sp["outer_margin_y_phone_dp"]}
+#define DATUM_MARGIN_Y_TV_DP           {sp["outer_margin_y_tv_dp"]}
+#define DATUM_SHEET_MIN_W_DP           {sp["sheet_min_width_dp"]}
+#define DATUM_SHEET_MAX_W_DP           {sp["sheet_max_width_dp"]}
+#define DATUM_MEASURE_CAP_DP           {sp["max_measure_cap_dp"]}
+#define DATUM_COMPACT_BREAKPOINT_DP    {sp["compact_width_breakpoint_dp"]}
+#define DATUM_TV_SAFE_INSET_DP         {sp["tv_safe_inset_dp"]}
+#define DATUM_RADIUS_SEAM_DP           {sp["radius_seam_dp"]}
+#define DATUM_RADIUS_WELL_DP           {sp["radius_well_dp"]}
+#define DATUM_RADIUS_BUTTON_DP         {sp["radius_button_dp"]}
+#define DATUM_RULE_STROKE_DP           {sp["rule_stroke_dp"]}
+#define DATUM_TICK_STROKE_DP           {sp["tick_stroke_dp"]}
+#define DATUM_MOTION_SHEET_MS          {sp["motion_sheet_ms"]}
+
+/* 4-step typographic scale (sp) — Part A §4.3 */
+#define DATUM_T0_PHONE_SP              {ty["t0_instrument"]["phone_sp"]}
+#define DATUM_T0_TV_SP                 {ty["t0_instrument"]["tv_sp"]}
+#define DATUM_T1_PHONE_SP              {ty["t1_control"]["phone_sp"]}
+#define DATUM_T1_TV_SP                 {ty["t1_control"]["tv_sp"]}
+#define DATUM_T2_PHONE_SP              {ty["t2_row_title"]["phone_sp"]}
+#define DATUM_T2_TV_SP                 {ty["t2_row_title"]["tv_sp"]}
+#define DATUM_T3_PHONE_SP              {ty["t3_sheet_title"]["phone_sp"]}
+#define DATUM_T3_TV_SP                 {ty["t3_sheet_title"]["tv_sp"]}
+
+/* Part B2 unit conversion: px = round(dp * density), hairlines >= 1px */
+static inline int32_t datum_dp_px(int32_t dp, float density) {{
+    if (density <= 0.0f) density = 1.0f;
+    float v = (float)dp * density;
+    int32_t px = (int32_t)(v >= 0.0f ? (v + 0.5f) : (v - 0.5f));
+    if (dp > 0 && px < 1) px = 1;
+    return px;
+}}
+
+static inline int32_t datum_clamp_radius_px(int32_t r_px, float density) {{
+    int32_t max_px = datum_dp_px(DATUM_RADIUS_BUTTON_DP, density);
+    if (r_px < 0) return 0;
+    return (r_px > max_px) ? max_px : r_px;
+}}
+
+/* Alpha-blend an ARGB8888 source (e.g. signal_wash or scrim) over an opaque BGRX8888 pixel. */
+static inline uint32_t datum_blend_bgrx(uint32_t dst_bgrx, uint32_t src_argb) {{
+    uint32_t a = (src_argb >> 24) & 0xFFu;
+    if (a == 0u) return dst_bgrx;
+    if (a == 255u) return 0xFF000000u | (src_argb & 0x00FFFFFFu);
+    uint32_t inv = 255u - a;
+    uint32_t sr = (src_argb >> 16) & 0xFFu;
+    uint32_t sg = (src_argb >> 8) & 0xFFu;
+    uint32_t sb = src_argb & 0xFFu;
+    uint32_t dr = (dst_bgrx >> 16) & 0xFFu;
+    uint32_t dg = (dst_bgrx >> 8) & 0xFFu;
+    uint32_t db = dst_bgrx & 0xFFu;
+    uint32_t rr = (sr * a + dr * inv + 127u) / 255u;
+    uint32_t rg = (sg * a + dg * inv + 127u) / 255u;
+    uint32_t rb = (sb * a + db * inv + 127u) / 255u;
+    return 0xFF000000u | (rr << 16) | (rg << 8) | rb;
+}}
+
+/* Blend opaque fg_bgrx with explicit 8-bit coverage alpha (for anti-aliased glyph rendering). */
+static inline uint32_t datum_blend_alpha_bgrx(uint32_t dst_bgrx, uint32_t fg_bgrx, uint8_t alpha) {{
+    uint32_t src_argb = ((uint32_t)alpha << 24) | (fg_bgrx & 0x00FFFFFFu);
+    return datum_blend_bgrx(dst_bgrx, src_argb);
+}}
+
+#endif /* ENTROPIC_DATUM_TOKENS_H */
+"""
+
+
+def find_font(candidates: List[str], label: str) -> str:
+    for p in candidates:
+        if os.path.isfile(p):
+            return p
+    raise RuntimeError(f"Could not find {label} font among: {candidates}")
+
+
+def generate_datum_fonts_h(data: dict) -> str:
+    from PIL import Image, ImageDraw, ImageFont
+
+    human_path = find_font(HUMAN_FONT_CANDIDATES, "human sans")
+    human_bold_path = find_font(HUMAN_BOLD_CANDIDATES, "human sans bold")
+    mono_path = find_font(MONO_FONT_CANDIDATES, "instrument mono")
+
+    sc = data["typography"]["scale"]
+    # Build-time alpha atlases for both 1x phone and 1.35x TV scales across the two voices
+    specs = [
+        ("t0_mono_1x", mono_path, sc["t0_instrument"]["phone_sp"], True),
+        ("t0_mono_tv", mono_path, sc["t0_instrument"]["tv_sp"], True),
+        ("t1_sans_1x", human_bold_path, sc["t1_control"]["phone_sp"], False),
+        ("t1_sans_tv", human_bold_path, sc["t1_control"]["tv_sp"], False),
+        ("t2_sans_1x", human_path, sc["t2_row_title"]["phone_sp"], False),
+        ("t2_sans_tv", human_path, sc["t2_row_title"]["tv_sp"], False),
+        ("t3_sans_1x", human_bold_path, sc["t3_sheet_title"]["phone_sp"], False),
+        ("t3_sans_tv", human_bold_path, sc["t3_sheet_title"]["tv_sp"], False),
+    ]
+
+    bitmap_pool = bytearray()
+    atlas_defs: List[str] = []
+
+    for atlas_name, font_path, px_size, is_mono in specs:
+        font = ImageFont.truetype(font_path, size=px_size)
+        ascent, descent = font.getmetrics()
+        line_height = ascent + descent
+
+        glyph_entries: List[str] = []
+        digit_advances = set()
+
+        for cp in GLYPH_CODEPOINTS:
+            ch = chr(cp)
+            adv = int(round(font.getlength(ch)))
+            if is_mono and ord("0") <= cp <= ord("9"):
+                digit_advances.add(adv)
+
+            bbox = font.getbbox(ch, anchor="ls")
+            if bbox is None or bbox[2] <= bbox[0] or bbox[3] <= bbox[1]:
+                glyph_entries.append(f"    {{ 0x{cp:04X}u, 0u, 0u, 0u, 0, 0, {adv} }},")
+                continue
+
+            x0, y0, x1, y1 = bbox
+            gw = x1 - x0
+            gh = y1 - y0
+            img = Image.new("L", (gw, gh), 0)
+            draw = ImageDraw.Draw(img)
+            draw.text((-x0, -y0), ch, font=font, fill=255, anchor="ls")
+            raw = img.tobytes()
+
+            offset = len(bitmap_pool)
+            bitmap_pool.extend(raw)
+            glyph_entries.append(
+                f"    {{ 0x{cp:04X}u, {offset}u, {gw}u, {gh}u, {x0}, {y0}, {adv} }},"
+            )
+
+        if is_mono and len(digit_advances) != 1:
+            raise AssertionError(
+                f"Instrument mono font {atlas_name} ({font_path}) is not tabular: digit advances={digit_advances}"
+            )
+
+        table_sym = f"k_datum_glyphs_{atlas_name}"
+        atlas_defs.append(
+            f"static const DatumGlyph {table_sym}[{len(GLYPH_CODEPOINTS)}] = {{\n"
+            + "\n".join(glyph_entries)
+            + "\n};\n\n"
+            + f"static const DatumFontAtlas k_datum_font_{atlas_name} = {{\n"
+            + f"    .px_size     = {px_size}u,\n"
+            + f"    .ascent      = {ascent},\n"
+            + f"    .descent     = {descent},\n"
+            + f"    .line_height = {line_height},\n"
+            + f"    .is_mono     = {1 if is_mono else 0},\n"
+            + f"    .glyph_count = {len(GLYPH_CODEPOINTS)}u,\n"
+            + f"    .glyphs      = {table_sym},\n"
+            + f"}};"
+        )
+
+    # Emit compact hex byte array (20 bytes per line)
+    pool_lines: List[str] = []
+    for i in range(0, len(bitmap_pool), 20):
+        chunk = bitmap_pool[i : i + 20]
+        pool_lines.append("    " + ", ".join(f"0x{b:02X}" for b in chunk) + ",")
+
+    return f"""/* Auto-generated by datum/compile_datum.py from system TrueType fonts via FreeType/Pillow.
+ * DO NOT EDIT BY HAND.
+ *
+ * Build-time 8-bit anti-aliased alpha glyph atlases replacing the 5x7 bitmap font in presentd:
+ *   - Human voice (sans-serif medium/regular): T1 (13/18px), T2 (15/20px), T3 (20/27px)
+ *   - Instrument voice (tabular monospace):    T0 (11/15px), equal digit advance verified
+ * Total alpha bitmap pool: {len(bitmap_pool)} bytes.
+ */
+#ifndef ENTROPIC_DATUM_FONTS_H
+#define ENTROPIC_DATUM_FONTS_H
+
+#include <stdint.h>
+#include <stddef.h>
+
+typedef struct DatumGlyph {{
+    uint32_t codepoint;
+    uint32_t bitmap_offset;
+    uint16_t width;
+    uint16_t height;
+    int16_t  xoff;      /* offset from pen x to left edge of glyph bitmap */
+    int16_t  yoff;      /* offset from baseline y to top edge of glyph bitmap (usually negative) */
+    int16_t  advance;   /* horizontal pen advance in pixels */
+}} DatumGlyph;
+
+typedef struct DatumFontAtlas {{
+    uint16_t          px_size;
+    int16_t           ascent;
+    int16_t           descent;
+    int16_t           line_height;
+    uint8_t           is_mono;
+    uint16_t          glyph_count;
+    const DatumGlyph *glyphs;
+}} DatumFontAtlas;
+
+static const uint8_t k_datum_font_alpha_pool[{len(bitmap_pool)}] = {{
+{chr(10).join(pool_lines)}
+}};
+
+{chr(10).join(atlas_defs)}
+
+static inline const DatumGlyph *datum_font_find_glyph(const DatumFontAtlas *font, uint32_t cp) {{
+    if (!font) return NULL;
+    /* Fast direct index for printable ASCII 0x20..0x7E */
+    if (cp >= 0x20u && cp <= 0x7Eu) {{
+        return &font->glyphs[cp - 0x20u];
+    }}
+    /* Linear scan over small extra Unicode punctuation table */
+    for (uint16_t i = 95u; i < font->glyph_count; i++) {{
+        if (font->glyphs[i].codepoint == cp) return &font->glyphs[i];
+    }}
+    return &font->glyphs[(uint32_t)'?' - 0x20u];
+}}
+
+static inline uint32_t datum_utf8_next(const char **p) {{
+    const unsigned char *s = (const unsigned char *)(*p);
+    if (!s || !*s) return 0u;
+    unsigned char c = *s++;
+    uint32_t cp = c;
+    if (c < 0x80u) {{
+        cp = c;
+    }} else if ((c & 0xE0u) == 0xC0u && (s[0] & 0xC0u) == 0x80u) {{
+        cp = ((uint32_t)(c & 0x1Fu) << 6) | (uint32_t)(s[0] & 0x3Fu);
+        s += 1;
+    }} else if ((c & 0xF0u) == 0xE0u && (s[0] & 0xC0u) == 0x80u && (s[1] & 0xC0u) == 0x80u) {{
+        cp = ((uint32_t)(c & 0x0Fu) << 12) | ((uint32_t)(s[0] & 0x3Fu) << 6) | (uint32_t)(s[1] & 0x3Fu);
+        s += 2;
+    }} else if ((c & 0xF8u) == 0xF0u && (s[0] & 0xC0u) == 0x80u && (s[1] & 0xC0u) == 0x80u && (s[2] & 0xC0u) == 0x80u) {{
+        cp = ((uint32_t)(c & 0x07u) << 18) | ((uint32_t)(s[0] & 0x3Fu) << 12) | ((uint32_t)(s[1] & 0x3Fu) << 6) | (uint32_t)(s[2] & 0x3Fu);
+        s += 3;
+    }} else {{
+        cp = (uint32_t)'?';
+    }}
+    *p = (const char *)s;
+    return cp;
+}}
+
+static inline int32_t datum_font_measure_utf8(const DatumFontAtlas *font, const char *utf8) {{
+    if (!font || !utf8) return 0;
+    int32_t w = 0;
+    const char *p = utf8;
+    uint32_t cp;
+    while ((cp = datum_utf8_next(&p)) != 0u) {{
+        const DatumGlyph *g = datum_font_find_glyph(font, cp);
+        if (g) w += g->advance;
+    }}
+    return w;
+}}
+
+static inline const DatumFontAtlas *datum_font_select(int level, int is_tv) {{
+    switch (level) {{
+        case 0: return is_tv ? &k_datum_font_t0_mono_tv : &k_datum_font_t0_mono_1x;
+        case 1: return is_tv ? &k_datum_font_t1_sans_tv : &k_datum_font_t1_sans_1x;
+        case 2: return is_tv ? &k_datum_font_t2_sans_tv : &k_datum_font_t2_sans_1x;
+        default: return is_tv ? &k_datum_font_t3_sans_tv : &k_datum_font_t3_sans_1x;
+    }}
+}}
+
+#endif /* ENTROPIC_DATUM_FONTS_H */
+"""
+
+
+def generate_index_theme(theme_name: str, comment: str) -> str:
+    return f"""[Desktop Entry]
+Type=X-GNOME-Metatheme
+Name={theme_name}
+Comment={comment}
+Encoding=UTF-8
+
+[X-GNOME-Metatheme]
+GtkTheme={theme_name}
+MetacityTheme={theme_name}
+IconTheme=Papirus-Dark
+CursorTheme=Adwaita
+"""
+
+
+def generate_gtk_css(data: dict, pal_name: str, gtk_major: int) -> str:
+    pal = data["palettes"][pal_name]
+    sp = data["spatial"]
+    c = {k: css_color(v) for k, v in pal.items()}
+    sig_fg = c[signal_fg_token(data, pal_name)]
+    r_seam = f"{sp['radius_seam_dp']}px"
+    r_well = f"{sp['radius_well_dp']}px"
+    r_btn = f"{sp['radius_button_dp']}px"
+
+    adw_defs = ""
+    if gtk_major == 4:
+        adw_defs = f"""
+/* libadwaita semantic variable bindings (GTK4) */
+@define-color window_bg_color {c["ground"]};
+@define-color window_fg_color {c["ink"]};
+@define-color view_bg_color {c["well"]};
+@define-color view_fg_color {c["ink"]};
+@define-color headerbar_bg_color {c["ground"]};
+@define-color headerbar_fg_color {c["ink"]};
+@define-color headerbar_border_color {c["rule"]};
+@define-color headerbar_backdrop_color {c["ground"]};
+@define-color headerbar_shade_color transparent;
+@define-color sidebar_bg_color {c["ground"]};
+@define-color sidebar_fg_color {c["ink"]};
+@define-color sidebar_backdrop_color {c["ground"]};
+@define-color sidebar_shade_color transparent;
+@define-color secondary_sidebar_bg_color {c["ground"]};
+@define-color secondary_sidebar_fg_color {c["ink"]};
+@define-color card_bg_color {c["plate"]};
+@define-color card_fg_color {c["ink"]};
+@define-color card_shade_color transparent;
+@define-color dialog_bg_color {c["plate"]};
+@define-color dialog_fg_color {c["ink"]};
+@define-color popover_bg_color {c["plate"]};
+@define-color popover_fg_color {c["ink"]};
+@define-color popover_shade_color transparent;
+@define-color shade_color {c["scrim"]};
+@define-color scrollbar_outline_color {c["rule"]};
+@define-color accent_bg_color {c["signal"]};
+@define-color accent_fg_color {sig_fg};
+@define-color accent_color {c["signal"]};
+@define-color success_bg_color {c["proven"]};
+@define-color success_fg_color {c["ground"]};
+@define-color success_color {c["proven"]};
+@define-color warning_bg_color {c["caution"]};
+@define-color warning_fg_color {c["ground"]};
+@define-color warning_color {c["caution"]};
+@define-color error_bg_color {c["stop"]};
+@define-color error_fg_color {c["ground"]};
+@define-color error_color {c["stop"]};
+"""
+
+    return f"""/* Auto-generated by datum/compile_datum.py from datum/datum-tokens.json.
+ * Theme: DATUM ({pal_name}) — GTK {gtk_major}
+ * Part A/B4/B5/C1 laws:
+ *   - All alpha colors use rgba() (never #AARRGGBB).
+ *   - Radii capped at {r_btn} max ({r_seam} seams, {r_well} wells/switches, {r_btn} buttons).
+ *   - Zero box-shadow, zero text-shadow, zero gradients, zero blur, zero ALL-CAPS.
+ *   - Switches & checkboxes remain neutral (rule_active + ink), never vermilion.
+ *   - Primary action uses signal fill with ground text (Part B5 contrast >= 4.5:1).
+ *   - Placeholders use ink_secondary; ink_muted is restricted strictly to :disabled.
+ */
+
+@define-color datum_ground {c["ground"]};
+@define-color datum_well {c["well"]};
+@define-color datum_plate {c["plate"]};
+@define-color datum_plate_hover {c["plate_hover"]};
+@define-color datum_rule {c["rule"]};
+@define-color datum_rule_active {c["rule_active"]};
+@define-color datum_ink {c["ink"]};
+@define-color datum_ink_secondary {c["ink_secondary"]};
+@define-color datum_ink_muted {c["ink_muted"]};
+@define-color datum_signal {c["signal"]};
+@define-color datum_signal_wash {c["signal_wash"]};
+@define-color datum_signal_fg {sig_fg};
+@define-color datum_proven {c["proven"]};
+@define-color datum_caution {c["caution"]};
+@define-color datum_stop {c["stop"]};
+@define-color datum_scrim {c["scrim"]};
+
+/* Standard GTK named colors */
+@define-color theme_bg_color @datum_ground;
+@define-color theme_fg_color @datum_ink;
+@define-color theme_base_color @datum_well;
+@define-color theme_text_color @datum_ink;
+@define-color theme_selected_bg_color @datum_signal_wash;
+@define-color theme_selected_fg_color @datum_ink;
+@define-color insensitive_bg_color @datum_ground;
+@define-color insensitive_fg_color @datum_ink_muted;
+@define-color insensitive_base_color @datum_well;
+@define-color theme_unfocused_bg_color @datum_ground;
+@define-color theme_unfocused_fg_color @datum_ink_secondary;
+@define-color theme_unfocused_base_color @datum_well;
+@define-color theme_unfocused_text_color @datum_ink_secondary;
+@define-color theme_unfocused_selected_bg_color @datum_plate_hover;
+@define-color theme_unfocused_selected_fg_color @datum_ink;
+@define-color borders @datum_rule;
+@define-color unfocused_borders @datum_rule;
+@define-color warning_color @datum_caution;
+@define-color error_color @datum_stop;
+@define-color success_color @datum_proven;
+{adw_defs}
+/* Flat reset: zero shadows, zero gradients; 1dp focus ring only when focused */
+* {{
+  background-image: none;
+  outline-style: none;
+  outline-width: 0px;
+}}
+
+*:{'focus-visible' if gtk_major == 4 else 'focus'} {{
+  outline-color: @datum_rule_active;
+  outline-style: solid;
+  outline-width: 1px;
+  outline-offset: -1px;
+}}
+
+window,
+.background,
+dialog,
+messagedialog {{
+  background-color: @datum_ground;
+  color: @datum_ink;
+  border-radius: {r_seam};
+}}
+
+/* Headers & sidebars: flat ground with 1px hairline seams, no cards */
+headerbar,
+.titlebar,
+menubar,
+toolbar,
+actionbar {{
+  background-color: @datum_ground;
+  color: @datum_ink;
+  border-radius: {r_seam};
+  border-bottom: 1px solid @datum_rule;
+  min-height: 36px;
+  padding: 0 8px;
+}}
+
+placessidebar,
+.sidebar,
+.navigation-sidebar,
+stacksidebar {{
+  background-color: @datum_ground;
+  color: @datum_ink;
+  border-right: 1px solid @datum_rule;
+  border-radius: {r_seam};
+}}
+
+/* Recessed wells: inputs, text views, lists, logs */
+entry,
+spinbutton,
+textview,
+textview text,
+treeview.view,
+.view,
+scrolledwindow > viewport,
+list,
+listview {{
+  background-color: @datum_well;
+  color: @datum_ink;
+  border-radius: {r_well};
+}}
+
+entry,
+spinbutton {{
+  border: 1px solid @datum_rule;
+  padding: 5px 8px;
+  caret-color: @datum_ink;
+}}
+
+entry:focus,
+entry:focus-within,
+spinbutton:focus,
+spinbutton:focus-within {{
+  border-color: @datum_rule_active;
+}}
+
+/* Part B5: placeholders use ink_secondary, never ink_muted */
+entry placeholder,
+text placeholder {{
+  color: @datum_ink_secondary;
+}}
+
+/* Buttons: 4dp max radius, plate fill, plate_hover on hover */
+button {{
+  background-color: @datum_plate;
+  color: @datum_ink;
+  border: 1px solid @datum_rule;
+  border-radius: {r_btn};
+  padding: 5px 12px;
+  min-height: 28px;
+}}
+
+button:hover {{
+  background-color: @datum_plate_hover;
+  border-color: @datum_rule_active;
+}}
+
+button:active,
+button:checked {{
+  background-color: @datum_plate_hover;
+  border-color: @datum_rule_active;
+}}
+
+button.flat {{
+  background-color: transparent;
+  border-color: transparent;
+}}
+
+button.flat:hover {{
+  background-color: @datum_plate_hover;
+  border-color: @datum_rule;
+}}
+
+/* Primary execute trigger: signal fill + ground text (Part B5 >= 4.5:1) */
+button.suggested-action {{
+  background-color: @datum_signal;
+  color: @datum_signal_fg;
+  border-color: @datum_signal;
+  font-weight: 600;
+}}
+
+button.suggested-action:hover {{
+  background-color: @datum_signal;
+  color: @datum_signal_fg;
+  border-color: @datum_rule_active;
+}}
+
+button.destructive-action {{
+  background-color: @datum_stop;
+  color: @datum_ground;
+  border-color: @datum_stop;
+  font-weight: 600;
+}}
+
+/* Switches, checkboxes, radios: machined 2px radius, strictly neutral ON state (NEVER signal) */
+switch {{
+  background-color: @datum_rule;
+  border: 1px solid @datum_rule;
+  border-radius: {r_well};
+  min-width: 36px;
+  min-height: 20px;
+  color: transparent;
+}}
+
+switch slider {{
+  background-color: @datum_ink_muted;
+  border-radius: {r_well};
+  min-width: 16px;
+  min-height: 16px;
+  margin: 1px;
+}}
+
+switch:checked {{
+  background-color: @datum_rule_active;
+  border-color: @datum_rule_active;
+}}
+
+switch:checked slider {{
+  background-color: @datum_ink;
+}}
+
+checkbutton check,
+radiobutton radio {{
+  background-color: @datum_well;
+  border: 1px solid @datum_rule;
+  border-radius: {r_well};
+  min-width: 16px;
+  min-height: 16px;
+}}
+
+checkbutton check:checked,
+radiobutton radio:checked {{
+  background-color: @datum_rule_active;
+  border-color: @datum_rule_active;
+  color: @datum_ink;
+}}
+
+/* Selected rows: 2px left signal tick + vermilion signal_wash */
+list row,
+listview > row {{
+  background-color: transparent;
+  color: @datum_ink;
+  border-bottom: 1px solid @datum_rule;
+  border-left: 2px solid transparent;
+  padding: 6px 12px;
+  border-radius: {r_seam};
+}}
+
+list row:hover,
+listview > row:hover {{
+  background-color: @datum_plate_hover;
+}}
+
+list row:selected,
+listview > row:selected,
+treeview.view:selected {{
+  background-color: @datum_signal_wash;
+  color: @datum_ink;
+  border-left: 2px solid @datum_signal;
+}}
+
+/* Tabs: hairline strip with 2px bottom signal underline + signal_wash */
+notebook header {{
+  background-color: @datum_ground;
+  border-bottom: 1px solid @datum_rule;
+}}
+
+notebook tab {{
+  background-color: transparent;
+  color: @datum_ink_secondary;
+  border-right: 1px solid @datum_rule;
+  border-bottom: 2px solid transparent;
+  border-radius: {r_seam};
+  padding: 6px 14px;
+}}
+
+notebook tab:hover {{
+  background-color: @datum_plate_hover;
+  color: @datum_ink;
+}}
+
+notebook tab:checked {{
+  background-color: @datum_signal_wash;
+  color: @datum_ink;
+  border-bottom: 2px solid @datum_signal;
+}}
+
+/* Seam-welded popovers & menus */
+popover,
+popover.background,
+popover > contents,
+menu,
+.context-menu {{
+  background-color: @datum_plate;
+  color: @datum_ink;
+  border: 1px solid @datum_rule_active;
+  border-radius: {r_well};
+  padding: 4px;
+}}
+
+menuitem,
+modelbutton {{
+  background-color: transparent;
+  color: @datum_ink;
+  border-radius: {r_seam};
+  padding: 6px 12px;
+}}
+
+menuitem:hover,
+modelbutton:hover {{
+  background-color: @datum_plate_hover;
+}}
+
+/* Separators, scrollbars, progress */
+separator {{
+  background-color: @datum_rule;
+  min-width: 1px;
+  min-height: 1px;
+}}
+
+scrollbar {{
+  background-color: @datum_ground;
+  border-left: 1px solid @datum_rule;
+}}
+
+scrollbar slider {{
+  background-color: @datum_rule_active;
+  border-radius: {r_seam};
+  min-width: 6px;
+  min-height: 24px;
+}}
+
+progressbar trough,
+scale trough {{
+  background-color: @datum_rule;
+  border-radius: {r_seam};
+  min-height: 4px;
+}}
+
+progressbar progress,
+scale highlight {{
+  background-color: @datum_signal;
+  border-radius: {r_seam};
+}}
+
+scale slider {{
+  background-color: @datum_ink;
+  border: 1px solid @datum_rule_active;
+  border-radius: {r_well};
+  min-width: 12px;
+  min-height: 12px;
+}}
+
+/* Disabled controls ONLY use ink_muted (Part B5) */
+*:disabled {{
+  color: @datum_ink_muted;
+  border-color: @datum_rule;
+}}
+"""
+
+
+def generate_libadwaita_override_css(data: dict, pal_name: str) -> str:
+    theme_dir = "DATUM-Paper" if pal_name == "paper" else "DATUM"
+    return f"""/* Auto-generated by datum/compile_datum.py — GTK4 / libadwaita DATUM bridge */
+@import url("/opt/entropic/datum/share/themes/{theme_dir}/gtk-4.0/gtk.css");
+"""
+
+
+def generate_qt6ct_colors(data: dict, pal_name: str) -> str:
+    """Qt color scheme uses #AARRGGBB strictly per Part C §1."""
+    pal = data["palettes"][pal_name]
+    h = {k: hex_argb8(v) for k, v in pal.items()}
+    sig_fg = h[signal_fg_token(data, pal_name)]
+    # QPalette 21 ColorRole order used by qt5ct/qt6ct:
+    # 0:WindowText, 1:Button, 2:Light, 3:Midlight, 4:Dark, 5:Mid, 6:Text, 7:BrightText,
+    # 8:ButtonText, 9:Base, 10:Window, 11:Shadow, 12:Highlight, 13:HighlightedText,
+    # 14:Link, 15:LinkVisited, 16:AlternateBase, 17:NoRole, 18:ToolTipBase,
+    # 19:ToolTipText, 20:PlaceholderText
+    active = [
+        h["ink"], h["plate"], h["rule_active"], h["plate_hover"], h["well"],
+        h["rule"], h["ink"], h["ink"], h["ink"], h["well"],
+        h["ground"], h["well"], h["signal_wash"], h["ink"],
+        h["signal"], h["caution"], h["plate"], h["ground"], h["plate"],
+        h["ink"], h["ink_secondary"],
+    ]
+    disabled = [
+        h["ink_muted"], h["plate"], h["rule"], h["plate"], h["well"],
+        h["rule"], h["ink_muted"], h["ink_muted"], h["ink_muted"], h["well"],
+        h["ground"], h["well"], h["rule"], h["ink_muted"],
+        h["ink_muted"], h["ink_muted"], h["plate"], h["ground"], h["plate"],
+        h["ink_muted"], h["ink_muted"],
+    ]
+    inactive = [
+        h["ink_secondary"], h["plate"], h["rule"], h["plate_hover"], h["well"],
+        h["rule"], h["ink"], h["ink"], h["ink_secondary"], h["well"],
+        h["ground"], h["well"], h["plate_hover"], h["ink"],
+        h["signal"], h["caution"], h["plate"], h["ground"], h["plate"],
+        h["ink"], h["ink_secondary"],
+    ]
+    return (
+        f"# Auto-generated by datum/compile_datum.py — Qt6/qt6ct DATUM ({pal_name}) palette (#AARRGGBB)\n"
+        f"# Primary action foreground: {sig_fg} on {h['signal']}\n"
+        "[ColorScheme]\n"
+        f"active_colors={', '.join(active)}\n"
+        f"disabled_colors={', '.join(disabled)}\n"
+        f"inactive_colors={', '.join(inactive)}\n"
+    )
+
+
+def generate_qt6_qss(data: dict, pal_name: str) -> str:
+    """Qt QSS supports #AARRGGBB directly (Part C §1) and enforces DATUM geometry & neutral toggles."""
+    pal = data["palettes"][pal_name]
+    sp = data["spatial"]
+    h = {k: hex_argb8(v) for k, v in pal.items()}
+    sig_fg = h[signal_fg_token(data, pal_name)]
+    r_seam = f"{sp['radius_seam_dp']}px"
+    r_well = f"{sp['radius_well_dp']}px"
+    r_btn = f"{sp['radius_button_dp']}px"
+    return f"""/* Auto-generated by datum/compile_datum.py — Qt6 DATUM ({pal_name}) stylesheet (#AARRGGBB) */
+QWidget {{
+  background-color: {h["ground"]};
+  color: {h["ink"]};
+  selection-background-color: {h["signal_wash"]};
+  selection-color: {h["ink"]};
+}}
+
+QMenuBar, QToolBar, QStatusBar {{
+  background-color: {h["ground"]};
+  color: {h["ink"]};
+  border-bottom: 1px solid {h["rule"]};
+}}
+
+QLineEdit, QPlainTextEdit, QTextEdit, QSpinBox, QComboBox, QAbstractItemView {{
+  background-color: {h["well"]};
+  color: {h["ink"]};
+  border: 1px solid {h["rule"]};
+  border-radius: {r_well};
+  padding: 4px 8px;
+}}
+
+QLineEdit:focus, QPlainTextEdit:focus, QTextEdit:focus, QComboBox:focus {{
+  border: 1px solid {h["rule_active"]};
+}}
+
+QPushButton, QToolButton {{
+  background-color: {h["plate"]};
+  color: {h["ink"]};
+  border: 1px solid {h["rule"]};
+  border-radius: {r_btn};
+  padding: 5px 12px;
+}}
+
+QPushButton:hover, QToolButton:hover {{
+  background-color: {h["plate_hover"]};
+  border-color: {h["rule_active"]};
+}}
+
+QPushButton:default {{
+  background-color: {h["signal"]};
+  color: {sig_fg};
+  border-color: {h["signal"]};
+}}
+
+/* Checkboxes & radios remain neutral (rule_active + ink), never vermilion */
+QCheckBox::indicator, QRadioButton::indicator {{
+  width: 14px;
+  height: 14px;
+  background-color: {h["well"]};
+  border: 1px solid {h["rule"]};
+  border-radius: {r_well};
+}}
+
+QCheckBox::indicator:checked, QRadioButton::indicator:checked {{
+  background-color: {h["rule_active"]};
+  border: 1px solid {h["ink"]};
+}}
+
+QAbstractItemView::item:selected {{
+  background-color: {h["signal_wash"]};
+  color: {h["ink"]};
+  border-left: 2px solid {h["signal"]};
+}}
+
+QTabBar::tab {{
+  background-color: {h["ground"]};
+  color: {h["ink_secondary"]};
+  border-right: 1px solid {h["rule"]};
+  border-bottom: 2px solid transparent;
+  border-radius: {r_seam};
+  padding: 6px 14px;
+}}
+
+QTabBar::tab:selected {{
+  background-color: {h["signal_wash"]};
+  color: {h["ink"]};
+  border-bottom: 2px solid {h["signal"]};
+}}
+
+QMenu {{
+  background-color: {h["plate"]};
+  color: {h["ink"]};
+  border: 1px solid {h["rule_active"]};
+  border-radius: {r_well};
+}}
+
+QMenu::item:selected {{
+  background-color: {h["plate_hover"]};
+}}
+
+QWidget:disabled {{
+  color: {h["ink_muted"]};
+}}
+"""
+
+
+def generate_foot_ini(data: dict, pal_name: str) -> str:
+    pal = data["palettes"][pal_name]
+    b = {k: hex_rgb_bare(v) for k, v in pal.items()}
+    sig_fg = b[signal_fg_token(data, pal_name)]
+    t0 = data["typography"]["scale"]["t0_instrument"]["phone_sp"]
+    # Part B4: Terminal uses well ground, ink text, tabular mono
+    return f"""# Auto-generated by datum/compile_datum.py — foot terminal DATUM ({pal_name})
+[main]
+font=monospace:size={t0}
+pad=10x8
+dpi-aware=yes
+
+[cursor]
+style=block
+color={b["well"]} {b["ink"]}
+
+[colors]
+alpha=1.0
+background={b["well"]}
+foreground={b["ink"]}
+selection-foreground={sig_fg}
+selection-background={b["signal"]}
+search-box-no-match={b["ground"]} {b["stop"]}
+search-box-match={b["ground"]} {b["proven"]}
+
+regular0={b["ground"]}
+regular1={b["stop"]}
+regular2={b["proven"]}
+regular3={b["caution"]}
+regular4={b["rule_active"]}
+regular5={b["signal"]}
+regular6={b["ink_secondary"]}
+regular7={b["ink"]}
+
+bright0={b["rule"]}
+bright1={b["stop"]}
+bright2={b["proven"]}
+bright3={b["caution"]}
+bright4={b["ink_secondary"]}
+bright5={b["signal"]}
+bright6={b["ink"]}
+bright7={b["ink"]}
+"""
+
+
+def generate_fonts_conf(data: dict) -> str:
+    """Part C §4: overlay fonts.conf includes /etc/fonts/fonts.conf; used via FONTCONFIG_FILE."""
+    human_list = [f for f in data["typography"]["human_fallbacks"] if f != "sans-serif"]
+    mono_list = [f for f in data["typography"]["instrument_fallbacks"] if f != "monospace"]
+    human_pref = "\n".join(f"      <family>{f}</family>" for f in data["typography"]["human_fallbacks"])
+    mono_pref = "\n".join(f"      <family>{f}</family>" for f in data["typography"]["instrument_fallbacks"])
+    human_top = "\n".join(f"      <string>{f}</string>" for f in human_list[:2])
+    mono_top = "\n".join(f"      <string>{f}</string>" for f in mono_list[:2])
+    return f"""<?xml version="1.0"?>
+<!DOCTYPE fontconfig SYSTEM "urn:fontconfig:fonts.dtd">
+<!-- Auto-generated by datum/compile_datum.py — Part C §4 -->
+<!-- Export FONTCONFIG_FILE=/opt/entropic/datum/etc/fonts/fonts.conf (never FONTCONFIG_PATH) -->
+<fontconfig>
+  <include ignore_missing="yes">/etc/fonts/fonts.conf</include>
+  <dir>/opt/entropic/datum/share/fonts</dir>
+
+  <match target="font">
+    <edit name="antialias" mode="assign"><bool>true</bool></edit>
+    <edit name="hinting" mode="assign"><bool>true</bool></edit>
+    <edit name="hintstyle" mode="assign"><const>hintslight</const></edit>
+    <edit name="rgba" mode="assign"><const>none</const></edit>
+  </match>
+
+  <!-- Override distro 60-latin.conf defaults for generic sans-serif / monospace without clobbering explicit families -->
+  <match target="pattern">
+    <test qual="any" name="family"><string>sans-serif</string></test>
+    <edit name="family" mode="prepend" binding="strong">
+{human_top}
+    </edit>
+  </match>
+
+  <match target="pattern">
+    <test qual="any" name="family"><string>monospace</string></test>
+    <edit name="family" mode="prepend" binding="strong">
+{mono_top}
+    </edit>
+  </match>
+
+  <alias>
+    <family>sans-serif</family>
+    <prefer>
+{human_pref}
+    </prefer>
+  </alias>
+
+  <alias>
+    <family>monospace</family>
+    <prefer>
+{mono_pref}
+    </prefer>
+  </alias>
+</fontconfig>
+"""
+
+
+def build_all_outputs(data: dict) -> Dict[Path, str]:
+    outputs: Dict[Path, str] = {}
+    outputs[GEN_DIR / "include/datum_tokens.h"] = generate_datum_tokens_h(data)
+    outputs[GEN_DIR / "include/datum_fonts.h"] = generate_datum_fonts_h(data)
+
+    for pal_name, dir_name, label in [
+        ("graphite", "DATUM", "ENTROPIC // DATUM Graphite Matte"),
+        ("paper", "DATUM-Paper", "ENTROPIC // DATUM Drafting Paper"),
+    ]:
+        tdir = GEN_DIR / "share/themes" / dir_name
+        outputs[tdir / "index.theme"] = generate_index_theme(dir_name, label)
+        outputs[tdir / "gtk-3.0/gtk.css"] = generate_gtk_css(data, pal_name, 3)
+        outputs[tdir / "gtk-4.0/gtk.css"] = generate_gtk_css(data, pal_name, 4)
+        outputs[tdir / "gtk-4.0/libadwaita-override.css"] = generate_libadwaita_override_css(data, pal_name)
+
+    outputs[GEN_DIR / "share/qt6ct/colors/DATUM.conf"] = generate_qt6ct_colors(data, "graphite")
+    outputs[GEN_DIR / "share/qt6ct/colors/DATUM-Paper.conf"] = generate_qt6ct_colors(data, "paper")
+    outputs[GEN_DIR / "share/qt6ct/qss/datum.qss"] = generate_qt6_qss(data, "graphite")
+    outputs[GEN_DIR / "share/qt6ct/qss/datum-paper.qss"] = generate_qt6_qss(data, "paper")
+
+    outputs[GEN_DIR / "etc/xdg/foot/foot.ini"] = generate_foot_ini(data, "graphite")
+    outputs[GEN_DIR / "etc/xdg/foot/foot-paper.ini"] = generate_foot_ini(data, "paper")
+    outputs[GEN_DIR / "etc/fonts/fonts.conf"] = generate_fonts_conf(data)
+    return outputs
+
+
+def audit_generated_laws(outputs: Dict[Path, str], data: dict) -> List[str]:
+    errors: List[str] = []
+    banned_css_patterns = [
+        (r"box-shadow\s*:", "box-shadow forbidden by DATUM Law 1"),
+        (r"text-shadow\s*:", "text-shadow forbidden by DATUM Law 1"),
+        (r"linear-gradient\s*\(|radial-gradient\s*\(", "gradient forbidden by DATUM Law 2"),
+        (r"backdrop-filter\s*:", "backdrop-filter blur forbidden by DATUM Law 1"),
+        (r"text-transform\s*:\s*uppercase", "ALL-CAPS forbidden by DATUM Law 3"),
+    ]
+    hex8_re = re.compile(r"#[0-9A-Fa-f]{8}\b")
+    radius_re = re.compile(r"border-radius\s*:\s*(\d+)px")
+
+    for path, content in outputs.items():
+        if path.suffix in (".css", ".qss"):
+            for pat, msg in banned_css_patterns:
+                if re.search(pat, content, re.IGNORECASE):
+                    errors.append(f"{path.relative_to(REPO_ROOT)}: {msg}")
+            for m in radius_re.finditer(content):
+                if int(m.group(1)) > 4:
+                    errors.append(f"{path.relative_to(REPO_ROOT)}: border-radius {m.group(1)}px > 4px")
+
+        if path.suffix == ".css":
+            if hex8_re.search(content):
+                errors.append(f"{path.relative_to(REPO_ROOT)}: 8-digit hex (#AARRGGBB/#RRGGBBAA) forbidden in CSS; use rgba()")
+            if "gtk.css" == path.name:
+                pal_key = "paper" if "DATUM-Paper" in str(path) else "graphite"
+                want_wash = css_color(data["palettes"][pal_key]["signal_wash"])
+                want_scrim = css_color(data["palettes"][pal_key]["scrim"])
+                if want_wash not in content:
+                    errors.append(f"{path.relative_to(REPO_ROOT)}: missing vermilion rgba wash {want_wash}")
+                if want_scrim not in content:
+                    errors.append(f"{path.relative_to(REPO_ROOT)}: missing rgba scrim {want_scrim}")
+
+    return errors
+
+
+def check_kotlin_and_xml_parity(data: dict) -> List[str]:
+    errors: List[str] = []
+    g = data["palettes"]["graphite"]
+    p = data["palettes"]["paper"]
+    hud = data["hud"]
+
+    expected_kt_constants = {
+        "HEX_GROUND": hex_argb(g["ground"]),
+        "HEX_WELL": hex_argb(g["well"]),
+        "HEX_PLATE": hex_argb(g["plate"]),
+        "HEX_PLATE_HOVER": hex_argb(g["plate_hover"]),
+        "HEX_RULE": hex_argb(g["rule"]),
+        "HEX_RULE_ACTIVE": hex_argb(g["rule_active"]),
+        "HEX_INK": hex_argb(g["ink"]),
+        "HEX_INK_SECONDARY": hex_argb(g["ink_secondary"]),
+        "HEX_INK_MUTED": hex_argb(g["ink_muted"]),
+        "HEX_SIGNAL": hex_argb(g["signal"]),
+        "HEX_SIGNAL_WASH": hex_argb(g["signal_wash"]),
+        "HEX_PROVEN": hex_argb(g["proven"]),
+        "HEX_CAUTION": hex_argb(g["caution"]),
+        "HEX_STOP": hex_argb(g["stop"]),
+        "HEX_SCRIM": hex_argb(g["scrim"]),
+        "HEX_PAPER_GROUND": hex_argb(p["ground"]),
+        "HEX_PAPER_WELL": hex_argb(p["well"]),
+        "HEX_PAPER_PLATE": hex_argb(p["plate"]),
+        "HEX_PAPER_PLATE_HOVER": hex_argb(p["plate_hover"]),
+        "HEX_PAPER_RULE": hex_argb(p["rule"]),
+        "HEX_PAPER_RULE_ACTIVE": hex_argb(p["rule_active"]),
+        "HEX_PAPER_INK": hex_argb(p["ink"]),
+        "HEX_PAPER_INK_SECONDARY": hex_argb(p["ink_secondary"]),
+        "HEX_PAPER_INK_MUTED": hex_argb(p["ink_muted"]),
+        "HEX_PAPER_SIGNAL": hex_argb(p["signal"]),
+        "HEX_PAPER_SIGNAL_WASH": hex_argb(p["signal_wash"]),
+        "HEX_PAPER_PROVEN": hex_argb(p["proven"]),
+        "HEX_PAPER_CAUTION": hex_argb(p["caution"]),
+        "HEX_PAPER_STOP": hex_argb(p["stop"]),
+        "HEX_PAPER_SCRIM": hex_argb(p["scrim"]),
+        "HEX_HUD_GROUND": hex_argb(hud["ground"]),
+        "HEX_HUD_RULE": hex_argb(hud["rule"]),
+        "HEX_HUD_INK": hex_argb(hud["ink"]),
+    }
+
+    kt_targets = [
+        REPO_ROOT / "app/src/main/kotlin/com/entropic/linux/ui/datum/DatumTokens.kt",
+        REPO_ROOT.parent / "EntropicUI/app/src/main/kotlin/com/entropic/ui/DatumTokens.kt",
+    ]
+    const_re = re.compile(r'const\s+val\s+(HEX_[A-Z0-9_]+)\s*=\s*"(#[0-9A-Fa-f]{6,8})"')
+
+    for kt_path in kt_targets:
+        if not kt_path.is_file():
+            continue
+        found = dict(const_re.findall(kt_path.read_text(encoding="utf-8")))
+        for k, want in expected_kt_constants.items():
+            got = found.get(k)
+            if got is None:
+                errors.append(f"{kt_path}: missing constant {k} (expected {want})")
+            elif got.upper() != want.upper():
+                errors.append(f"{kt_path}: {k} = {got}, expected {want}")
+
+    # Check EntropicLinux colors.xml
+    colors_xml = REPO_ROOT / "app/src/main/res/values/colors.xml"
+    if colors_xml.is_file():
+        xml_text = colors_xml.read_text(encoding="utf-8")
+        xml_map = dict(re.findall(r'<color\s+name="(datum_[a-z_]+)">(#[0-9A-Fa-f]{6,8})</color>', xml_text))
+        for tok_key, tok in g.items():
+            cname = f"datum_{tok_key}"
+            want = hex_argb(tok)
+            got = xml_map.get(cname)
+            if got is None:
+                errors.append(f"{colors_xml}: missing {cname} (expected {want})")
+            elif got.upper() != want.upper():
+                errors.append(f"{colors_xml}: {cname} = {got}, expected {want}")
+
+    # Verify zero raw hex literals in SystemsQuickSwitcher.kt
+    sqs = REPO_ROOT / "app/src/main/kotlin/com/entropic/linux/ui/SystemsQuickSwitcher.kt"
+    if sqs.is_file():
+        raw_hexes = re.findall(r'"#[0-9A-Fa-f]{6,8}"', sqs.read_text(encoding="utf-8"))
+        if raw_hexes:
+            errors.append(f"{sqs}: found {len(raw_hexes)} raw hex literal(s) outside DatumTokens: {raw_hexes[:5]}")
+
+    return errors
+
+
+def run_c_pixel_gate(render_png: Path | None = None) -> List[str]:
+    """Compile a C11 harness against generated datum_tokens.h & datum_fonts.h to prove Phase 1 exit gate."""
+    errors: List[str] = []
+    c_src = r"""
+#include <stdio.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#include "datum_tokens.h"
+#include "datum_fonts.h"
+
+static void put_px(uint32_t *fb, int w, int h, int x, int y, uint32_t col) {
+    if (x < 0 || y < 0 || x >= w || y >= h) return;
+    fb[y * w + x] = col;
+}
+
+static void fill_rect(uint32_t *fb, int w, int h, int x, int y, int rw, int rh, uint32_t col) {
+    for (int j = y; j < y + rh; j++) {
+        for (int i = x; i < x + rw; i++) {
+            put_px(fb, w, h, i, j, datum_blend_bgrx(fb[j * w + i], col));
+        }
+    }
+}
+
+static void draw_text(uint32_t *fb, int w, int h, const DatumFontAtlas *font, int x, int y_base, const char *s, uint32_t fg) {
+    int pen = x;
+    const char *p = s;
+    uint32_t cp;
+    while ((cp = datum_utf8_next(&p)) != 0u) {
+        const DatumGlyph *g = datum_font_find_glyph(font, cp);
+        if (!g) continue;
+        const uint8_t *bm = &k_datum_font_alpha_pool[g->bitmap_offset];
+        for (int row = 0; row < g->height; row++) {
+            for (int col = 0; col < g->width; col++) {
+                uint8_t a = bm[row * g->width + col];
+                if (a == 0u) continue;
+                int px = pen + g->xoff + col;
+                int py = y_base + g->yoff + row;
+                if (px >= 0 && py >= 0 && px < w && py < h) {
+                    fb[py * w + px] = datum_blend_alpha_bgrx(fb[py * w + px], fg, a);
+                }
+            }
+        }
+        pen += g->advance;
+    }
+}
+
+int main(int argc, char **argv) {
+    const DatumPalette *g = datum_palette(0);
+    const DatumPalette *p = datum_palette(1);
+
+    /* 1. Verify signal_wash blends VERMILION (red dominant over green & blue), NOT broken blue/cyan! */
+    uint32_t g_wash = datum_blend_bgrx(g->plate, g->signal_wash);
+    uint8_t wr = (g_wash >> 16) & 0xFFu, wg = (g_wash >> 8) & 0xFFu, wb = g_wash & 0xFFu;
+    if (!(wr > wg + 15 && wr > wb + 20)) {
+        fprintf(stderr, "FAIL: graphite signal_wash not vermilion! rgb=(%u,%u,%u)\n", wr, wg, wb);
+        return 1;
+    }
+    uint32_t p_wash = datum_blend_bgrx(p->plate, p->signal_wash);
+    uint8_t pwr = (p_wash >> 16) & 0xFFu, pwg = (p_wash >> 8) & 0xFFu, pwb = p_wash & 0xFFu;
+    if (!(pwr > pwg + 10 && pwr > pwb + 15)) {
+        fprintf(stderr, "FAIL: paper signal_wash not vermilion! rgb=(%u,%u,%u)\n", pwr, pwg, pwb);
+        return 1;
+    }
+
+    /* 2. Verify scrim actually dims plate (~54% dark on graphite, ~40% dim on paper) */
+    uint32_t g_scrim = datum_blend_bgrx(g->ink, g->scrim);
+    uint8_t gr = (g_scrim >> 16) & 0xFFu;
+    uint8_t ir = (g->ink >> 16) & 0xFFu;
+    if (!(gr < (ir / 2) && gr > (ir / 3))) {
+        fprintf(stderr, "FAIL: graphite scrim dimming out of range: ink_r=%u dimmed_r=%u\n", ir, gr);
+        return 1;
+    }
+    uint32_t p_scrim = datum_blend_bgrx(p->plate, p->scrim);
+    uint8_t pr = (p_scrim >> 16) & 0xFFu;
+    uint8_t pir = (p->plate >> 16) & 0xFFu;
+    if (!(pr < (pir * 7 / 10) && pr > (pir * 5 / 10))) {
+        fprintf(stderr, "FAIL: paper scrim dimming out of range: plate_r=%u dimmed_r=%u\n", pir, pr);
+        return 1;
+    }
+
+    /* 3. Verify tabular mono numerals have identical advance across 0..9 */
+    const DatumFontAtlas *m1 = datum_font_select(0, 0);
+    const DatumFontAtlas *mtv = datum_font_select(0, 1);
+    int16_t adv0 = datum_font_find_glyph(m1, '0')->advance;
+    int16_t adv0_tv = datum_font_find_glyph(mtv, '0')->advance;
+    for (uint32_t d = '1'; d <= '9'; d++) {
+        if (datum_font_find_glyph(m1, d)->advance != adv0 ||
+            datum_font_find_glyph(mtv, d)->advance != adv0_tv) {
+            fprintf(stderr, "FAIL: mono digits not tabular!\n");
+            return 1;
+        }
+    }
+
+    /* 4. Optional PPM proof render for visual verification */
+    if (argc > 1 && argv[1][0] != '\0') {
+        const int W = 720, H = 320;
+        uint32_t *fb = (uint32_t *)calloc((size_t)(W * H), sizeof(uint32_t));
+        for (int side = 0; side < 2; side++) {
+            const DatumPalette *pal = datum_palette(side);
+            int ox = side * 360;
+            fill_rect(fb, W, H, ox, 0, 360, H, pal->ground);
+            /* Band 1 spine */
+            fill_rect(fb, W, H, ox, 0, 360, DATUM_RAIL_H_PHONE_DP, pal->ground);
+            fill_rect(fb, W, H, ox, DATUM_RAIL_H_PHONE_DP - 1, 360, 1, pal->rule);
+            draw_text(fb, W, H, datum_font_select(1, 0), ox + 14, 25, "Applications", pal->ink);
+            draw_text(fb, W, H, datum_font_select(0, 0), ox + 150, 24, "14:22 · 0123456789", pal->ink);
+            /* Welded L1 sheet with selected row (2px vermilion tick + vermilion wash) */
+            fill_rect(fb, W, H, ox + 16, DATUM_RAIL_H_PHONE_DP, 220, 160, pal->plate);
+            fill_rect(fb, W, H, ox + 16, DATUM_RAIL_H_PHONE_DP, 220, 1, pal->rule_active);
+            fill_rect(fb, W, H, ox + 16, DATUM_RAIL_H_PHONE_DP + 159, 220, 1, pal->rule_active);
+            fill_rect(fb, W, H, ox + 16, DATUM_RAIL_H_PHONE_DP + 12, 220, 32, pal->signal_wash);
+            fill_rect(fb, W, H, ox + 16, DATUM_RAIL_H_PHONE_DP + 12, 2, 32, pal->signal);
+            draw_text(fb, W, H, datum_font_select(2, 0), ox + 28, DATUM_RAIL_H_PHONE_DP + 33, "Selected row (wash)", pal->ink);
+            /* Primary button (ground on signal) */
+            fill_rect(fb, W, H, ox + 28, DATUM_RAIL_H_PHONE_DP + 60, 140, 32, pal->signal);
+            draw_text(fb, W, H, datum_font_select(1, 0), ox + 44, DATUM_RAIL_H_PHONE_DP + 81, "Primary action", pal->signal_fg);
+            /* Neutral switch ON (rule_active + ink, NEVER vermilion) */
+            fill_rect(fb, W, H, ox + 28, DATUM_RAIL_H_PHONE_DP + 108, 36, 18, pal->rule_active);
+            fill_rect(fb, W, H, ox + 47, DATUM_RAIL_H_PHONE_DP + 110, 15, 14, pal->ink);
+            draw_text(fb, W, H, datum_font_select(1, 0), ox + 74, DATUM_RAIL_H_PHONE_DP + 122, "Neutral toggle", pal->ink_secondary);
+            /* Scrim strip below spine on right */
+            fill_rect(fb, W, H, ox + 250, DATUM_RAIL_H_PHONE_DP + 12, 94, 140, pal->plate);
+            draw_text(fb, W, H, datum_font_select(1, 0), ox + 260, DATUM_RAIL_H_PHONE_DP + 45, "Scrim", pal->ink);
+            fill_rect(fb, W, H, ox + 250, DATUM_RAIL_H_PHONE_DP + 12, 94, 140, pal->scrim);
+            /* Recessed well */
+            fill_rect(fb, W, H, ox + 16, 224, 328, 76, pal->well);
+            draw_text(fb, W, H, datum_font_select(3, 0), ox + 26, 256, side == 0 ? "Graphite Matte" : "Drafting Paper", pal->ink);
+            draw_text(fb, W, H, datum_font_select(0, 0), ox + 26, 282, "wash=vermilion  scrim=dimmed  tnum=ok", pal->proven);
+        }
+        FILE *f = fopen(argv[1], "wb");
+        if (f) {
+            fprintf(f, "P6\n%d %d\n255\n", W, H);
+            for (int i = 0; i < W * H; i++) {
+                uint32_t px = fb[i];
+                uint8_t rgb[3] = { (uint8_t)((px >> 16) & 0xFFu), (uint8_t)((px >> 8) & 0xFFu), (uint8_t)(px & 0xFFu) };
+                fwrite(rgb, 1, 3, f);
+            }
+            fclose(f);
+        }
+        free(fb);
+    }
+
+    printf("C_PIXEL_GATE OK: graphite_wash=(%u,%u,%u) paper_wash=(%u,%u,%u) scrim_r=%u/%u tabular_adv=%d/%d\n",
+           wr, wg, wb, pwr, pwg, pwb, gr, ir, adv0, adv0_tv);
+    return 0;
+}
+"""
+    with tempfile.TemporaryDirectory() as td:
+        td_path = Path(td)
+        src_file = td_path / "gate.c"
+        bin_file = td_path / "gate"
+        ppm_file = td_path / "proof.ppm"
+        src_file.write_text(c_src, encoding="utf-8")
+
+        cmd = [
+            "gcc", "-std=c11", "-Wall", "-Wextra", "-Werror",
+            f"-I{GEN_DIR / 'include'}",
+            str(src_file), "-o", str(bin_file),
+        ]
+        res = subprocess.run(cmd, capture_output=True, text=True)
+        if res.returncode != 0:
+            errors.append(f"C header compile failed:\n{res.stderr}")
+            return errors
+
+        run_args = [str(bin_file), str(ppm_file) if render_png else ""]
+        run_res = subprocess.run(run_args, capture_output=True, text=True)
+        if run_res.returncode != 0:
+            errors.append(f"C pixel gate failed:\n{run_res.stderr}")
+            return errors
+        print(run_res.stdout.strip())
+
+        if render_png and ppm_file.is_file():
+            from PIL import Image
+            render_png.parent.mkdir(parents=True, exist_ok=True)
+            Image.open(ppm_file).save(render_png)
+            print(f"Rendered Phase 1 visual gate proof -> {render_png}")
+
+    return errors
+
+
+def check_presentd_compliance() -> List[str]:
+    """Verify Part C §7: zero pack_bgrx/raw color literals/k_font5x7 in presentd.c and static aarch64 ELF binary."""
+    errors: List[str] = []
+    if not WL_PRESENTD_SRC.is_file():
+        errors.append(f"Missing {WL_PRESENTD_SRC}")
+        return errors
+
+    src = WL_PRESENTD_SRC.read_text(encoding="utf-8")
+    # Strip comments so docstrings citing the rule itself do not false-positive
+    src_no_comments = re.sub(r"/\*.*?\*/", "", src, flags=re.S)
+    src_no_comments = re.sub(r"//.*", "", src_no_comments)
+
+    if re.search(r"\bpack_bgrx\s*\(", src_no_comments):
+        errors.append(f"{WL_PRESENTD_SRC}: forbidden pack_bgrx() call found")
+    if re.search(r"\bk_font5x7\b", src_no_comments):
+        errors.append(f"{WL_PRESENTD_SRC}: forbidden legacy k_font5x7 table found")
+    if '"datum_tokens.h"' not in src or '"datum_fonts.h"' not in src:
+        errors.append(f"{WL_PRESENTD_SRC}: must include generated datum_tokens.h and datum_fonts.h")
+    css_hex = re.findall(r'"#[0-9A-Fa-f]{6,8}"', src_no_comments)
+    if css_hex:
+        errors.append(f"{WL_PRESENTD_SRC}: raw hex color literal(s) found: {css_hex[:5]}")
+    # Disallow 0xFFxxxxxx color literals (excluding Wayland server object ID bases 0xFF000000 / 0xFF100000)
+    bad_u32 = [
+        m for m in re.findall(r"0xFF[0-9A-Fa-f]{6}u?", src_no_comments, flags=re.I)
+        if m.upper().rstrip("U") not in ("0XFF000000", "0XFF100000")
+    ]
+    if bad_u32:
+        errors.append(f"{WL_PRESENTD_SRC}: raw 32-bit color hex literal(s) found: {bad_u32[:5]}")
+
+    if not WL_PRESENTD_BIN.is_file():
+        errors.append(f"Missing prebuilt static aarch64-musl binary: {WL_PRESENTD_BIN} (run ./native/build-presentd.sh)")
+    else:
+        raw = WL_PRESENTD_BIN.read_bytes()
+        if len(raw) < 64 or raw[:4] != b"\x7fELF" or raw[4] != 2 or raw[5] != 1:
+            errors.append(f"{WL_PRESENTD_BIN}: not a 64-bit little-endian ELF binary")
+        else:
+            e_machine = int.from_bytes(raw[18:20], "little")
+            if e_machine != 183:  # EM_AARCH64
+                errors.append(f"{WL_PRESENTD_BIN}: expected EM_AARCH64 (183), got {e_machine}")
+            e_phoff = int.from_bytes(raw[32:40], "little")
+            e_phentsize = int.from_bytes(raw[54:56], "little")
+            e_phnum = int.from_bytes(raw[56:58], "little")
+            for idx in range(e_phnum):
+                off = e_phoff + idx * e_phentsize
+                p_type = int.from_bytes(raw[off:off + 4], "little")
+                if p_type == 3:  # PT_INTERP
+                    errors.append(f"{WL_PRESENTD_BIN}: dynamically linked (PT_INTERP present); must be static musl")
+                    break
+    return errors
+
+
+def build_overlay_tarball(outputs: Dict[Path, str]) -> Tuple[bytes, str, int]:
+    """Build deterministic /opt/entropic/datum overlay tar.gz + SHA-256 (Part C §2-5, §7)."""
+    entries: Dict[str, Tuple[bytes, int]] = {}
+
+    # 1. Include all generated share/, etc/, and include/ assets (include/ supports fallback on-device compile)
+    for path, content in outputs.items():
+        rel = path.relative_to(GEN_DIR).as_posix()
+        if rel.startswith("share/") or rel.startswith("etc/") or rel.startswith("include/"):
+            entries[rel] = (content.encode("utf-8"), 0o644)
+
+    # 2. Include managed POSIX theme/config writer
+    if not THEME_SYNC_SH.is_file():
+        raise FileNotFoundError(f"Missing theme writer script: {THEME_SYNC_SH}")
+    entries["bin/entropic-theme-sync.sh"] = (THEME_SYNC_SH.read_bytes(), 0o755)
+
+    # 2b. Include prebuilt static aarch64-linux-musl entropic-wl-presentd (Part C §7)
+    if WL_PRESENTD_BIN.is_file():
+        entries["bin/entropic-wl-presentd"] = (WL_PRESENTD_BIN.read_bytes(), 0o755)
+
+    # 3. Include bundled SIL-OFL fonts + license under share/fonts/
+    if FONTS_DIR.is_dir():
+        for font_file in sorted(FONTS_DIR.iterdir()):
+            if font_file.is_file() and (font_file.suffix.lower() in (".ttf", ".otf") or font_file.name.startswith("LICENSE")):
+                entries[f"share/fonts/{font_file.name}"] = (font_file.read_bytes(), 0o644)
+
+    # 4. Generate sorted internal MANIFEST.sha256
+    manifest_lines = [
+        f"{hashlib.sha256(payload).hexdigest()}  {rel}"
+        for rel, (payload, _) in sorted(entries.items())
+    ]
+    entries["MANIFEST.sha256"] = (("\n".join(manifest_lines) + "\n").encode("utf-8"), 0o644)
+
+    # 5. Collect explicit parent directories in sorted order for clean bsdtar extraction
+    dirs = set()
+    for rel in entries:
+        parts = rel.split("/")[:-1]
+        for i in range(1, len(parts) + 1):
+            dirs.add("/".join(parts[:i]))
+
+    tar_buf = io.BytesIO()
+    with tarfile.open(fileobj=tar_buf, mode="w", format=tarfile.USTAR_FORMAT) as tf:
+        for d in sorted(dirs):
+            ti = tarfile.TarInfo(name=d)
+            ti.type = tarfile.DIRTYPE
+            ti.mode = 0o755
+            ti.uid = 0
+            ti.gid = 0
+            ti.uname = "root"
+            ti.gname = "root"
+            ti.mtime = 0
+            tf.addfile(ti)
+
+        for rel in sorted(entries):
+            payload, mode = entries[rel]
+            ti = tarfile.TarInfo(name=rel)
+            ti.type = tarfile.REGTYPE
+            ti.size = len(payload)
+            ti.mode = mode
+            ti.uid = 0
+            ti.gid = 0
+            ti.uname = "root"
+            ti.gname = "root"
+            ti.mtime = 0
+            tf.addfile(ti, io.BytesIO(payload))
+
+    gz_buf = io.BytesIO()
+    with gzip.GzipFile(filename="", mode="wb", fileobj=gz_buf, compresslevel=9, mtime=0) as gz:
+        gz.write(tar_buf.getvalue())
+
+    gz_bytes = gz_buf.getvalue()
+    sha_hex = hashlib.sha256(gz_bytes).hexdigest()
+    return gz_bytes, sha_hex, len(entries)
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="ENTROPIC // DATUM Token & Font Compiler")
+    ap.add_argument("--check", action="store_true", help="Verify generated files, overlay tarball, contrast, laws, parity, and C gate without modifying files")
+    ap.add_argument("--render-gate", type=Path, default=None, help="Render visual proof PNG from C headers")
+    args = ap.parse_args()
+
+    data = json.loads(TOKENS_JSON.read_text(encoding="utf-8"))
+
+    # 1. Accessibility & contrast gate
+    acc_errors = check_accessibility(data)
+    if acc_errors:
+        for e in acc_errors:
+            print(f"[CONTRAST:ERR] {e}", file=sys.stderr)
+        return 1
+
+    # 2. Generate all outputs in memory
+    outputs = build_all_outputs(data)
+
+    # 3. Law audit on generated outputs
+    law_errors = audit_generated_laws(outputs, data)
+    if law_errors:
+        for e in law_errors:
+            print(f"[LAW:ERR] {e}", file=sys.stderr)
+        return 1
+
+    # 3b. Build deterministic datum-overlay.tar.gz + sha256 in memory
+    overlay_bytes, overlay_sha, overlay_count = build_overlay_tarball(outputs)
+    expected_sha_txt = f"{overlay_sha}  datum-overlay.tar.gz\n"
+
+    # 4. Write or verify freshness
+    if args.check:
+        stale: List[str] = []
+        for path, expected in outputs.items():
+            if not path.is_file() or path.read_text(encoding="utf-8") != expected:
+                stale.append(str(path.relative_to(REPO_ROOT)))
+        if not OVERLAY_TAR_GZ.is_file() or OVERLAY_TAR_GZ.read_bytes() != overlay_bytes:
+            stale.append(str(OVERLAY_TAR_GZ.relative_to(REPO_ROOT)))
+        if not OVERLAY_SHA256.is_file() or OVERLAY_SHA256.read_text(encoding="utf-8") != expected_sha_txt:
+            stale.append(str(OVERLAY_SHA256.relative_to(REPO_ROOT)))
+        if stale:
+            print(f"[DRIFT:ERR] Generated files out of date (run python3 datum/compile_datum.py): {stale}", file=sys.stderr)
+            return 1
+    else:
+        for path, content in outputs.items():
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(content, encoding="utf-8")
+        OVERLAY_TAR_GZ.parent.mkdir(parents=True, exist_ok=True)
+        OVERLAY_TAR_GZ.write_bytes(overlay_bytes)
+        OVERLAY_SHA256.write_text(expected_sha_txt, encoding="utf-8")
+        print(
+            f"Generated {len(outputs)} DATUM artifacts under {GEN_DIR.relative_to(REPO_ROOT)}/ "
+            f"+ overlay tarball ({overlay_count} files, {len(overlay_bytes) // 1024} KiB, sha256={overlay_sha[:16]})"
+        )
+
+    # 5. Kotlin & XML parity check
+    parity_errors = check_kotlin_and_xml_parity(data)
+    if parity_errors:
+        for e in parity_errors:
+            print(f"[PARITY:ERR] {e}", file=sys.stderr)
+        return 1
+
+    # 5b. Part C §7 presentd source law & static aarch64-musl binary check
+    presentd_errors = check_presentd_compliance()
+    if presentd_errors:
+        for e in presentd_errors:
+            print(f"[PRESENTD:ERR] {e}", file=sys.stderr)
+        return 1
+
+    # 6. C11 compile & pixel gate (vermilion wash, scrim dim, tabular numerals)
+    c_errors = run_c_pixel_gate(args.render_gate)
+    if c_errors:
+        for e in c_errors:
+            print(f"[C-GATE:ERR] {e}", file=sys.stderr)
+        return 1
+
+    g = data["palettes"]["graphite"]
+    p = data["palettes"]["paper"]
+    g_fg = signal_fg_token(data, "graphite")
+    p_fg = signal_fg_token(data, "paper")
+    print(
+        f"DATUM COMPILER GATES PASSED: "
+        f"graphite({g_fg}/signal={contrast_ratio(g[g_fg], g['signal']):.2f}:1, ink/ground={contrast_ratio(g['ink'], g['ground']):.2f}:1, muted/ground={contrast_ratio(g['ink_muted'], g['ground']):.2f}:1) | "
+        f"paper({p_fg}/signal={contrast_ratio(p[p_fg], p['signal']):.2f}:1, ink/ground={contrast_ratio(p['ink'], p['ground']):.2f}:1) | "
+        f"overlay={overlay_sha[:16]} ({len(overlay_bytes) // 1024} KiB)"
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

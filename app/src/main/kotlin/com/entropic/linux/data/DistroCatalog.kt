@@ -44,8 +44,14 @@ class DistroCatalog(private val context: Context) {
         fun parseRegistryJson(rawJson: String, sourceLabel: String): RegistryPayload {
             val root = JSONObject(rawJson)
             val schemaVersion = root.optInt("schema_version", 1)
-            val lxcBaseUrl = root.optString("lxc_base_url", "https://images.linuxcontainers.org")
+            val rawLxcBaseUrl = root.optString("lxc_base_url", "https://images.linuxcontainers.org")
+                .trim()
                 .trimEnd('/')
+            val lxcBaseUrl = if (rawLxcBaseUrl.startsWith("https://", ignoreCase = true)) {
+                rawLxcBaseUrl
+            } else {
+                "https://images.linuxcontainers.org"
+            }
             val mesaPinnedTag = root.optString("mesa_pinned_tag", "latest")
             val array = root.optJSONArray("distros")
             val list = mutableListOf<DistroDefinition>()
@@ -68,6 +74,9 @@ class DistroCatalog(private val context: Context) {
                         directRootfsUrl = obj.optString("direct_rootfs_url").takeIf { it.isNotBlank() },
                         directRootfsSha256 = obj.optString("direct_rootfs_sha256").takeIf { it.isNotBlank() },
                         directMesaUrl = obj.optString("direct_mesa_url").takeIf { it.isNotBlank() },
+                        directMesaSha256 = obj.optString("direct_mesa_sha256").takeIf { it.isNotBlank() },
+                        directPanvkUrl = obj.optString("direct_panvk_url").takeIf { it.isNotBlank() },
+                        directPanvkSha256 = obj.optString("direct_panvk_sha256").takeIf { it.isNotBlank() },
                         pkgManager = obj.optString("pkg_manager", "apt").ifBlank { "apt" },
                         libc = obj.optString("libc", "glibc").ifBlank { "glibc" },
                         stabilityTier = obj.optString("stability_tier", if (DistroTier.fromWire(obj.optString("tier")) == DistroTier.CORE) "guaranteed" else "experimental").ifBlank { "guaranteed" },

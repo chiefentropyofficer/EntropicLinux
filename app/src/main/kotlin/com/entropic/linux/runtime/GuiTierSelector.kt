@@ -4,11 +4,13 @@ import com.entropic.linux.data.DistroDefinition
 import com.entropic.linux.data.GuiTier
 
 data class GuiEligibilityReport(
+    val entropicEligible: Boolean = true,
     val fatClassAEligible: Boolean,
     val fatClassBEligible: Boolean,
     val shouldPromptUser: Boolean,
     val recommendedTier: GuiTier,
     val effectiveFatClass: String, // "B", "A", or "none"
+    val defaultEntropicVramMb: Int,
     val defaultFatVramMb: Int,
     val defaultThinVramMb: Int,
     val hardwareBadge: String,
@@ -16,12 +18,13 @@ data class GuiEligibilityReport(
 )
 
 /**
- * Deterministic Pre-Deploy Hardware Gate for Fat GUI (beautified) vs Thin GUI (fast floor).
+ * Deterministic Pre-Deploy Hardware Gate for Entropic GUI (default DATUM Pantheon over Thin base),
+ * Thin GUI (fast lightweight DE), and Fat GUI (full native distro desktop).
  *
- * - If hardware fails the Fat Class A floor (or distro is Thin-only) -> silently defaults to Thin.
- * - If hardware passes Class A -> prompts user (Fat vs Thin + VRAM rung).
- * - If device passes Class A but fails Class B (e.g. 5.2 GB phone) -> pins Fat to Class A
- *   (identical wallpapers/themes/Wingpanel/Plank on xfwm4/marco, zero KMS compositor crashes).
+ * - All 22 distros default to [GuiTier.ENTROPIC] (Thin base DE + DATUM Pantheon Wayland shell
+ *   with instant offline fallback to DATUM-skinned Thin X11).
+ * - Users can override to [GuiTier.THIN] on any device or [GuiTier.FAT] when hardware passes
+ *   Class A/B floors.
  */
 object GuiTierSelector {
 
@@ -45,17 +48,30 @@ object GuiTierSelector {
             totalRamMb / 1024.0, gpuLabel, freeGb, maxVram
         )
 
+        val defThinVram = when {
+            totalRamMb >= 10_500 -> minOf(512, maxVram)
+            totalRamMb >= 5_500 -> minOf(256, maxVram)
+            else -> minOf(128, maxVram)
+        }
+        val defEntropicVram = when {
+            totalRamMb >= 10_500 -> minOf(1024, maxVram)
+            totalRamMb >= 4_800 -> minOf(512, maxVram)
+            else -> minOf(256, maxVram)
+        }.coerceAtLeast(minOf(128, maxVram))
+
         if (!distro.supportsFatGui || distro.fatGuiClass.equals("none", ignoreCase = true)) {
             return GuiEligibilityReport(
+                entropicEligible = true,
                 fatClassAEligible = false,
                 fatClassBEligible = false,
-                shouldPromptUser = false,
-                recommendedTier = GuiTier.THIN,
+                shouldPromptUser = true,
+                recommendedTier = GuiTier.ENTROPIC,
                 effectiveFatClass = "none",
+                defaultEntropicVramMb = defEntropicVram,
                 defaultFatVramMb = 256,
-                defaultThinVramMb = minOf(256, maxVram),
+                defaultThinVramMb = defThinVram,
                 hardwareBadge = hwBadge,
-                autoThinReason = "${distro.displayName} is optimized for Thin GUI."
+                autoThinReason = "${distro.displayName} does not support Fat GUI; Entropic GUI (default) or Thin GUI available."
             )
         }
 
@@ -91,22 +107,18 @@ object GuiTierSelector {
             else -> minOf(512, maxVram)
         }.coerceAtLeast(minOf(256, maxVram))
 
-        val defThinVram = when {
-            totalRamMb >= 10_500 -> minOf(512, maxVram)
-            totalRamMb >= 5_500 -> minOf(256, maxVram)
-            else -> minOf(128, maxVram)
-        }
-
         return GuiEligibilityReport(
+            entropicEligible = true,
             fatClassAEligible = classAOk,
             fatClassBEligible = classBOk,
-            shouldPromptUser = classAOk,
-            recommendedTier = if (classAOk) GuiTier.FAT else GuiTier.THIN,
+            shouldPromptUser = true,
+            recommendedTier = GuiTier.ENTROPIC,
             effectiveFatClass = effectiveClass,
+            defaultEntropicVramMb = defEntropicVram,
             defaultFatVramMb = defFatVram,
             defaultThinVramMb = defThinVram,
             hardwareBadge = hwBadge,
-            autoThinReason = if (classAOk) "" else "Auto-selected Thin GUI: ${reasons.joinToString("; ")}."
+            autoThinReason = if (classAOk) "" else "Fat GUI unavailable (${reasons.joinToString("; ")}); using Entropic GUI (default)."
         )
     }
 }

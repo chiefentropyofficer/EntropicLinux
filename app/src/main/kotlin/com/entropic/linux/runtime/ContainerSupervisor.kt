@@ -60,6 +60,8 @@ class ContainerSupervisor(private val context: Context) {
 
     val hardwareProbe: HardwareProbe = HardwareProbe(context)
     val vaultManager: GpuVaultManager = GpuVaultManager(context, bsdtarBin)
+    val datumOverlayManager: com.entropic.linux.deploy.DatumOverlayManager =
+        com.entropic.linux.deploy.DatumOverlayManager(context, bsdtarBin)
     val ladderResolver: GpuLadderResolver = GpuLadderResolver(context, prootBin, prootLoaderBin, vaultManager)
 
     @Volatile
@@ -195,6 +197,7 @@ class ContainerSupervisor(private val context: Context) {
         activePipe: GpuPipe = GpuPipe.SOFTWARE,
         abiKey: String = "",
         prootNoSeccomp: Boolean = false,
+        includeUserMounts: Boolean = true,
         onLine: (String) -> Unit
     ): CommandResult = withContext(Dispatchers.IO) {
         val safeEngine = if (engine == RuntimeEngine.UPROOT && detectUprootRole() != UprootBinaryRole.CONTAINER_ENGINE) {
@@ -239,7 +242,8 @@ class ContainerSupervisor(private val context: Context) {
             extraEnv = effectiveEnv,
             command = command,
             workDir = workDir,
-            isolatedHydrant = attachToHydrant
+            isolatedHydrant = attachToHydrant,
+            includeUserMounts = includeUserMounts
         )
 
         val proc = pb.start()
@@ -284,6 +288,8 @@ class ContainerSupervisor(private val context: Context) {
         }
 
         val nodeRuntime = EntropicContracts.nodeRuntimeDir(context, distroId).apply { mkdirs() }
+        runCatching { datumOverlayManager.ensureInstalled(baseDir) }
+        com.entropic.linux.deploy.DatumOverlayManager.stageThemeSyncScript(context, nodeRuntime)
         val entryScript = File(nodeRuntime, "entropic-session-entry.sh")
         context.assets.open("scripts/entropic-session-entry.sh").use { input ->
             entryScript.outputStream().use { output -> input.copyTo(output) }
@@ -357,6 +363,18 @@ class ContainerSupervisor(private val context: Context) {
                 hookOut.outputStream().use { output -> input.copyTo(output) }
             }
             Os.chmod(hookOut.absolutePath, 0x1ED)
+        }
+
+        val webAuthFile = File(nodeRuntime, EntropicContracts.FILE_WEB_AUTH_TOKEN)
+        if (launchMode == LaunchMode.HEADLESS_WEB) {
+            val tokenBytes = ByteArray(32)
+            java.security.SecureRandom().nextBytes(tokenBytes)
+            val tokenHex = tokenBytes.joinToString("") { "%02x".format(it) }
+            runCatching { webAuthFile.delete() }
+            EntropicContracts.writeTextAtomic(webAuthFile, "$tokenHex\n")
+            runCatching { Os.chmod(webAuthFile.absolutePath, 0x180) }
+        } else {
+            runCatching { webAuthFile.delete() }
         }
 
         val dispNum = EntropicContracts.nodeDisplayNum(distroId)
@@ -440,7 +458,8 @@ class ContainerSupervisor(private val context: Context) {
         extraEnv: Map<String, String>,
         command: List<String>,
         workDir: String,
-        isolatedHydrant: Boolean = false
+        isolatedHydrant: Boolean = false,
+        includeUserMounts: Boolean = true
     ): ProcessBuilder {
         val sharedTmp = if (isolatedHydrant) {
             EntropicContracts.nodeTmpDir(context, distroId).apply { mkdirs() }
@@ -501,15 +520,21 @@ class ContainerSupervisor(private val context: Context) {
         if (File("/sdcard").exists()) {
             binds += "/sdcard:/sdcard"
         }
-        runCatching {
-            val cfgMounts = PrefsStore(context).getDistroConfig(distroId).customMounts
-            for (rule in cfgMounts) {
-                val hostDir = File(rule.hostPath)
-                if (!hostDir.isDirectory || hostDir.absolutePath.contains(':')) continue
-                val safeName = rule.safeMountName().replace(':', '_')
-                val guestRel = if (rule.targetRoot == MountTargetRoot.HOME) "home/entropic/$safeName" else "mnt/$safeName"
-                File(rootfsDir, guestRel).mkdirs()
-                binds += "${hostDir.absolutePath}:/$guestRel"
+        if (includeUserMounts) {
+            runCatching {
+                val cfgMounts = PrefsStore(context).getDistroConfig(distroId).customMounts
+                for (rule in cfgMounts) {
+                    val hostDir = File(rule.hostPath)
+                    if (!hostDir.isDirectory || hostDir.absolutePath.contains(':')) continue
+                    val safeName = rule.safeMountName().replace(':', '_')
+                    val guestRel = if (rule.targetRoot == MountTargetRoot.HOME) "home/entropic/$safeName" else "mnt/$safeName"
+                    val mountPoint = File(rootfsDir, guestRel)
+                    val mpStat = runCatching { Os.lstat(mountPoint.absolutePath) }.getOrNull()
+                    if (mpStat == null) {
+                        mountPoint.mkdirs()
+                    }
+                    binds += "${hostDir.absolutePath}:/$guestRel"
+                }
             }
         }
 

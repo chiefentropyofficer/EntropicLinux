@@ -735,17 +735,24 @@ class LandingActivity : AppCompatActivity() {
                     addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
             })
         }
+        if (cfg.guiTier != GuiTier.ENTROPIC) {
+            items += "Switch to Entropic GUI (Default · DATUM Pantheon)" to {
+                openApplyGuiTierInConsole(def.id, GuiTier.ENTROPIC.wireValue)
+            }
+        }
+        if (cfg.guiTier != GuiTier.THIN) {
+            items += "Switch to Thin GUI (Fast lightweight)" to {
+                openApplyGuiTierInConsole(def.id, GuiTier.THIN.wireValue)
+            }
+        }
         if (def.supportsFatGui) {
             if (cfg.guiTier == GuiTier.FAT) {
-                items += "Rebuild / Apply Full Fat GUI" to {
-                    openApplyGuiTierInConsole(def.id, "fat")
-                }
-                items += "Switch to Thin GUI (Fast Floor)" to {
-                    openApplyGuiTierInConsole(def.id, "thin")
+                items += "Rebuild full Fat GUI" to {
+                    openApplyGuiTierInConsole(def.id, GuiTier.FAT.wireValue)
                 }
             } else {
-                items += "Switch to Fat GUI (Full Native Desktop)" to {
-                    openApplyGuiTierInConsole(def.id, "fat")
+                items += "Switch to Fat GUI (Full native desktop)" to {
+                    openApplyGuiTierInConsole(def.id, GuiTier.FAT.wireValue)
                 }
             }
         }

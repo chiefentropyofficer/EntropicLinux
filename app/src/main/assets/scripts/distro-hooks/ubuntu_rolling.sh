@@ -215,15 +215,14 @@ distro_post_deploy_beautify() {
     _ico_t="Adwaita"
     [ -d /usr/share/icons/Papirus-Dark ] && _ico_t="Papirus-Dark"
     [ -d /usr/share/icons/Yaru ] && _ico_t="Yaru"
-    for _gd in "${_uhome}/.config/gtk-3.0" "${_uhome}/.config/gtk-4.0"; do
-        cat << EGTKEOF > "${_gd}/settings.ini"
-[Settings]
-gtk-theme-name=${_gtk_t}
-gtk-icon-theme-name=${_ico_t}
-gtk-font-name=Ubuntu 11
-gtk-application-prefer-dark-theme=1
-EGTKEOF
-    done
+    _sync_bin=""
+    [ -f /tmp/entropic/entropic-theme-sync.sh ] && _sync_bin="/tmp/entropic/entropic-theme-sync.sh"
+    [ -z "$_sync_bin" ] && [ -f /opt/entropic/datum/bin/entropic-theme-sync.sh ] && _sync_bin="/opt/entropic/datum/bin/entropic-theme-sync.sh"
+    if [ -n "$_sync_bin" ]; then
+        sh "$_sync_bin" --home "$_uhome" --tier fat --de mate \
+            --gtk-theme "$_gtk_t" --icon-theme "$_ico_t" \
+            --font "Ubuntu 11" --prefer-dark 1 || true
+    fi
     chown -R "${ENTROPIC_USER:-entropic}:${ENTROPIC_USER:-entropic}" "${_uhome}/.config" 2>/dev/null || true
     printf '[FATGUI:OK] Ubuntu Rolling Full Desktop ready (gtk=%s icons=%s plank=%s)\n' \
         "$_gtk_t" "$_ico_t" "$(command -v plank || echo missing)"
@@ -516,14 +515,22 @@ EOF
 
     _gui_tier="${ENTROPIC_GUI_TIER:-thin}"
     mkdir -p "${HOME}/.config/gtk-3.0" "${HOME}/.config/dconf" "${HOME}/.config/autostart"
+    _sync_bin=""
+    [ -f /tmp/entropic/entropic-theme-sync.sh ] && _sync_bin="/tmp/entropic/entropic-theme-sync.sh"
+    [ -z "$_sync_bin" ] && [ -f /opt/entropic/datum/bin/entropic-theme-sync.sh ] && _sync_bin="/opt/entropic/datum/bin/entropic-theme-sync.sh"
     if [ "$_gui_tier" = "fat" ]; then
-        cat << 'ECSS' > "${HOME}/.config/gtk-3.0/gtk.css"
-.mate-panel-menu-bar, PanelToplevel { background-color: #16141B; color: #F2F2F2; border-bottom: 1px solid #2A2533; font-family: "Ubuntu", sans-serif; font-weight: 500; }
+        _ub_css='.mate-panel-menu-bar, PanelToplevel { background-color: #16141B; color: #F2F2F2; border-bottom: 1px solid #2A2533; font-family: "Ubuntu", sans-serif; font-weight: 500; }
 .mate-panel-menu-bar button, PanelToplevel button { background-color: transparent; color: #F2F2F2; border: none; border-radius: 4px; padding: 2px 8px; }
-.mate-panel-menu-bar button:hover, .mate-panel-menu-bar button:checked, PanelToplevel button:hover, PanelToplevel button:checked { background-color: #E95420; color: #FFFFFF; }
-ECSS
+.mate-panel-menu-bar button:hover, .mate-panel-menu-bar button:checked, PanelToplevel button:hover, PanelToplevel button:checked { background-color: #E95420; color: #FFFFFF; }'
+        export ENTROPIC_EXTRA_GTK3_CSS="$_ub_css"
+        if [ -n "$_sync_bin" ]; then
+            ( . "$_sync_bin" && datum_write_managed_css "${HOME}/.config/gtk-3.0/gtk.css" "$_ub_css" ) || true
+        fi
     else
-        rm -f "${HOME}/.config/gtk-3.0/gtk.css" 2>/dev/null || true
+        unset ENTROPIC_EXTRA_GTK3_CSS
+        if [ -n "$_sync_bin" ]; then
+            sh "$_sync_bin" --home "$HOME" --tier "$_gui_tier" --de mate || true
+        fi
     fi
 
     if command -v gsettings >/dev/null 2>&1; then
@@ -567,10 +574,16 @@ ECSS
             _gset org.mate.caja.desktop computer-icon-visible false
             entropic_seed_resolute_left_dock
         else
-            _gset org.mate.interface gtk-theme 'Adwaita'
+            _datum_root="${ENTROPIC_DATUM_ROOT:-/opt/entropic/datum}"
+            _mate_gtk="Adwaita"
+            if [ -d "${_datum_root}/share/themes/DATUM/gtk-3.0" ]; then
+                _mate_gtk="DATUM"
+                [ "${ENTROPIC_DATUM_THEME:-graphite}" = "paper" ] && [ -d "${_datum_root}/share/themes/DATUM-Paper/gtk-3.0" ] && _mate_gtk="DATUM-Paper"
+            fi
+            _gset org.mate.interface gtk-theme "$_mate_gtk"
             _gset org.mate.Marco.general theme 'Entropic-Yaru'
             _gset org.mate.background color-shading-type 'solid'
-            _gset org.mate.background primary-color '#1A1F2B'
+            _gset org.mate.background primary-color '#111214'
             _gset org.mate.background picture-filename ''
             unset ENTROPIC_FAT_DOCK ENTROPIC_PLANK_CUSTOM
         fi

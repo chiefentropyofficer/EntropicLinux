@@ -36,10 +36,14 @@ import android.view.ViewGroup
 import android.view.WindowInsets
 import android.view.WindowInsetsController
 import android.view.inputmethod.InputMethodManager
+import android.webkit.CookieManager
+import android.webkit.HttpAuthHandler
 import android.webkit.WebChromeClient
+import android.webkit.WebResourceRequest
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import android.webkit.WebViewDatabase
 import android.widget.Button
 import android.widget.FrameLayout
 import android.widget.LinearLayout
@@ -291,6 +295,13 @@ class DesktopActivity : AppCompatActivity() {
             }
             override fun onFourFingerBonk() {
                 uiHandler.post { toggleSoftKeyboard() }
+            }
+            override fun onThreeFingerSwipeUp() {
+                // Part B3: three-finger swipe up triggers Pantheon Multitasking View (Super+Down)
+                displayBridge.sendKeyEvent(133, true)  // LWIN (Super_L)
+                displayBridge.sendKeyEvent(116, true)  // DOWN
+                displayBridge.sendKeyEvent(116, false)
+                displayBridge.sendKeyEvent(133, false)
             }
             override fun onOneHandActionMenu(viewX: Float, viewY: Float) {
                 uiHandler.post { showOneHandPill(viewX, viewY) }
@@ -838,6 +849,9 @@ class DesktopActivity : AppCompatActivity() {
         desktopSurfaceHost.removeAllViews()
 
         if (activeLaunchMode == LaunchMode.HEADLESS_WEB) {
+            runCatching { WebViewDatabase.getInstance(this).clearHttpAuthUsernamePassword() }
+            runCatching { CookieManager.getInstance().removeSessionCookies(null) }
+            var authAttempts = 0
             val wv = WebView(this).apply {
                 setLayerType(View.LAYER_TYPE_HARDWARE, null)
                 setBackgroundColor(Color.parseColor("#111214"))
@@ -847,12 +861,42 @@ class DesktopActivity : AppCompatActivity() {
                     useWideViewPort = true
                     loadWithOverviewMode = true
                     builtInZoomControls = false
+                    allowFileAccess = false
+                    allowContentAccess = false
                     cacheMode = WebSettings.LOAD_NO_CACHE
                 }
                 webChromeClient = WebChromeClient()
                 webViewClient = object : WebViewClient() {
+                    override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
+                        val u = request?.url ?: return true
+                        val allowed = u.scheme == "http" &&
+                            u.host == "127.0.0.1" &&
+                            (u.port == 8080 || u.port == 7681)
+                        return !allowed
+                    }
+
+                    override fun onReceivedHttpAuthRequest(
+                        view: WebView?,
+                        handler: HttpAuthHandler?,
+                        host: String?,
+                        realm: String?
+                    ) {
+                        if (handler == null || host != "127.0.0.1" || authAttempts >= 2) {
+                            handler?.cancel()
+                            return
+                        }
+                        val token = readBrowserSessionToken()
+                        if (token.isNullOrBlank()) {
+                            handler.cancel()
+                            return
+                        }
+                        authAttempts++
+                        handler.proceed(EntropicContracts.WEB_AUTH_USER, token)
+                    }
+
                     override fun onPageFinished(view: WebView?, url: String?) {
                         if (!url.isNullOrBlank() && url.startsWith("http://127.0.0.1:")) {
+                            authAttempts = 0
                             liveFramesReceived = true
                             if (currentPhase != EntropicSessionService.PHASE_PAUSED && currentPhase != EntropicSessionService.PHASE_STOPPING) {
                                 desktopFallbackOverlay.visibility = View.GONE
@@ -909,6 +953,43 @@ class DesktopActivity : AppCompatActivity() {
         desktopFallbackOverlay.visibility = if (liveFramesReceived) View.GONE else View.VISIBLE
     }
 
+    private fun readBrowserSessionToken(): String? {
+        val tokenFile = File(EntropicContracts.nodeRuntimeDir(this, distroId), EntropicContracts.FILE_WEB_AUTH_TOKEN)
+        if (!tokenFile.isFile) return null
+        return runCatching { tokenFile.readText().trim() }.getOrNull()?.takeIf { it.isNotBlank() }
+    }
+
+    private fun seedCodeServerSessionCookie(token: String) {
+        runCatching {
+            val conn = (java.net.URL("http://127.0.0.1:8080/login").openConnection() as java.net.HttpURLConnection).apply {
+                requestMethod = "POST"
+                instanceFollowRedirects = false
+                connectTimeout = 1000
+                readTimeout = 1500
+                doOutput = true
+                setRequestProperty("Origin", "http://127.0.0.1:8080")
+                setRequestProperty("Content-Type", "application/x-www-form-urlencoded")
+            }
+            try {
+                val formBody = "password=${java.net.URLEncoder.encode(token, "UTF-8")}"
+                conn.outputStream.use { it.write(formBody.toByteArray(Charsets.UTF_8)) }
+                val setCookies = conn.headerFields.entries
+                    .filter { it.key?.equals("Set-Cookie", ignoreCase = true) == true }
+                    .flatMap { it.value.orEmpty() }
+                if (setCookies.isNotEmpty()) {
+                    val cm = CookieManager.getInstance()
+                    cm.setAcceptCookie(true)
+                    for (cookie in setCookies) {
+                        cm.setCookie("http://127.0.0.1:8080", cookie)
+                    }
+                    cm.flush()
+                }
+            } finally {
+                conn.disconnect()
+            }
+        }
+    }
+
     private fun probeLocalWebEndpoints(forceReload: Boolean = false) {
         if (activeLaunchMode != LaunchMode.HEADLESS_WEB || webProbeRunning) return
         if (!forceReload && liveFramesReceived && activeWebUrl.isNotBlank()) return
@@ -916,7 +997,7 @@ class DesktopActivity : AppCompatActivity() {
         Thread({
             try {
                 val ports = listOf(8080, 7681)
-                var chosenUrl: String? = null
+                var chosenPort = -1
                 for (p in ports) {
                     val ok = runCatching {
                         Socket().use { s ->
@@ -925,12 +1006,17 @@ class DesktopActivity : AppCompatActivity() {
                         }
                     }.getOrDefault(false)
                     if (ok) {
-                        chosenUrl = "http://127.0.0.1:$p/"
+                        chosenPort = p
                         break
                     }
                 }
-                if (chosenUrl != null) {
-                    val url = chosenUrl
+                if (chosenPort > 0) {
+                    val token = readBrowserSessionToken()
+                    if (token.isNullOrBlank()) return@Thread
+                    if (chosenPort == 8080) {
+                        seedCodeServerSessionCookie(token)
+                    }
+                    val url = "http://127.0.0.1:$chosenPort/"
                     uiHandler.post {
                         if (activeLaunchMode == LaunchMode.HEADLESS_WEB && hardwareWebView != null) {
                             if (forceReload || activeWebUrl != url) {
@@ -1062,31 +1148,10 @@ class DesktopActivity : AppCompatActivity() {
 
         window.decorView.setOnApplyWindowInsetsListener { v, insets ->
             val cutout = insets.displayCutout
-            if (cutout != null) {
-                val safeTop = cutout.safeInsetTop
-                val safeRight = cutout.safeInsetRight
-                val safeLeft = cutout.safeInsetLeft
-                (hudTriggerZone.layoutParams as? FrameLayout.LayoutParams)?.let { lp ->
-                    val newEnd = (14 * d).toInt() + safeRight
-                    val newTop = safeTop
-                    if (lp.marginEnd != newEnd || lp.topMargin != newTop) {
-                        lp.marginEnd = newEnd
-                        lp.topMargin = newTop
-                        hudTriggerZone.layoutParams = lp
-                    }
-                }
-                (desktopHudBar.layoutParams as? FrameLayout.LayoutParams)?.let { lp ->
-                    val newTop = (26 * d).toInt() + safeTop
-                    val newStart = (8 * d).toInt() + safeLeft
-                    val newEnd = (8 * d).toInt() + safeRight
-                    if (lp.topMargin != newTop || lp.marginStart != newStart || lp.marginEnd != newEnd) {
-                        lp.topMargin = newTop
-                        lp.marginStart = newStart
-                        lp.marginEnd = newEnd
-                        desktopHudBar.layoutParams = lp
-                    }
-                }
-            }
+            val safeTop = cutout?.safeInsetTop ?: 0
+            val safeRight = cutout?.safeInsetRight ?: 0
+            val safeLeft = cutout?.safeInsetLeft ?: 0
+            applyHudSpineClearance(safeTop, safeLeft, safeRight)
             val imeVisible = insets.isVisible(WindowInsets.Type.ime())
             val imeBottom = insets.getInsets(WindowInsets.Type.ime()).bottom
             if (imeVisible) {
@@ -1853,6 +1918,8 @@ class DesktopActivity : AppCompatActivity() {
         }
         btnHudConsole.setOnClickListener { openManager() }
         btnHudShutdown.setOnClickListener { sendGracefulShutdown() }
+        applyHudSpineClearance()
+        toggleHud(forceHide = true)
     }
 
     private fun promptResolutionPicker() {
@@ -1908,14 +1975,67 @@ class DesktopActivity : AppCompatActivity() {
             .show()
     }
 
+    private fun isEntropicTierActive(targetId: String = distroId): Boolean {
+        val def = catalog.findById(targetId)
+        val cfg = prefs.getDistroConfig(targetId, def?.defaultDe ?: DesktopFlavor.XFCE)
+        return cfg.guiTier == com.entropic.linux.data.GuiTier.ENTROPIC
+    }
+
+    private fun isTvUiMode(): Boolean {
+        val uiMode = resources.configuration.uiMode and android.content.res.Configuration.UI_MODE_TYPE_MASK
+        if (uiMode == android.content.res.Configuration.UI_MODE_TYPE_TELEVISION) return true
+        return runCatching { packageManager.hasSystemFeature(PackageManager.FEATURE_LEANBACK) }.getOrDefault(false)
+    }
+
+    private fun applyHudSpineClearance(safeTop: Int = 0, safeLeft: Int = 0, safeRight: Int = 0) {
+        val d = resources.displayMetrics.density
+        val entropic = isEntropicTierActive()
+        val spinePx = if (entropic) {
+            val railDp = if (isTvUiMode()) {
+                com.entropic.linux.ui.datum.DatumTokens.RAIL_HEIGHT_TV_DP
+            } else {
+                com.entropic.linux.ui.datum.DatumTokens.RAIL_HEIGHT_PHONE_DP
+            }
+            com.entropic.linux.ui.datum.DatumTokens.dp(this, railDp)
+        } else {
+            (26 * d).toInt()
+        }
+        (hudTriggerZone.layoutParams as? FrameLayout.LayoutParams)?.let { lp ->
+            val newEnd = (if (entropic) (4 * d).toInt() else (14 * d).toInt()) + safeRight
+            val newTop = safeTop
+            if (lp.marginEnd != newEnd || lp.topMargin != newTop) {
+                lp.marginEnd = newEnd
+                lp.topMargin = newTop
+                hudTriggerZone.layoutParams = lp
+            }
+        }
+        (desktopHudBar.layoutParams as? FrameLayout.LayoutParams)?.let { lp ->
+            val newTop = spinePx + safeTop
+            val newStart = if (entropic) safeLeft else (8 * d).toInt() + safeLeft
+            val newEnd = if (entropic) safeRight else (8 * d).toInt() + safeRight
+            if (lp.topMargin != newTop || lp.marginStart != newStart || lp.marginEnd != newEnd) {
+                lp.topMargin = newTop
+                lp.marginStart = newStart
+                lp.marginEnd = newEnd
+                desktopHudBar.layoutParams = lp
+            }
+        }
+    }
+
     private fun toggleHud(forceHide: Boolean = false) {
         val show = !forceHide && desktopHudBar.visibility != View.VISIBLE
-        desktopHudBar.visibility = if (show) View.VISIBLE else View.GONE
         if (show) {
+            val cutout = window.decorView.rootWindowInsets?.displayCutout
+            applyHudSpineClearance(
+                safeTop = cutout?.safeInsetTop ?: 0,
+                safeLeft = cutout?.safeInsetLeft ?: 0,
+                safeRight = cutout?.safeInsetRight ?: 0
+            )
             refreshHudNodeChips()
         } else {
             desktopHudSecondaryScroll.visibility = View.GONE
         }
+        desktopHudBar.visibility = if (show) View.VISIBLE else View.GONE
     }
 
     private fun isWaylandSelected(targetId: String = distroId): Boolean {
@@ -1924,7 +2044,11 @@ class DesktopActivity : AppCompatActivity() {
         val effective = if (cfg.displayDriver != com.entropic.linux.data.DisplayDriver.AUTO) {
             cfg.displayDriver
         } else {
-            cfg.latchedDisplayDriver ?: com.entropic.linux.data.DisplayDriver.X11_ZINK_HWC
+            cfg.latchedDisplayDriver ?: if (cfg.guiTier == com.entropic.linux.data.GuiTier.ENTROPIC) {
+                com.entropic.linux.data.DisplayDriver.WAYLAND_SHM
+            } else {
+                com.entropic.linux.data.DisplayDriver.X11_ZINK_HWC
+            }
         }
         return effective.isWayland
     }

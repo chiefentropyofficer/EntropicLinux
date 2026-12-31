@@ -42,7 +42,7 @@ class GpuVaultManager(
 
     fun removeVault(abiKey: String, vaultId: String): Boolean {
         val dir = vaultDir(abiKey, vaultId)
-        return !dir.exists() || dir.deleteRecursively()
+        return com.entropic.linux.EntropicContracts.deleteTreeSafely(dir, context.filesDir)
     }
 
     fun installVaultFromArchive(
@@ -69,13 +69,13 @@ class GpuVaultManager(
         val target = File(abiDir, vaultId)
         val backup = File(abiDir, "$vaultId.old")
 
-        if (staging.exists()) staging.deleteRecursively()
+        com.entropic.linux.EntropicContracts.deleteTreeSafely(staging, context.filesDir)
         staging.mkdirs()
 
         onLog("[VAULT:$vaultId] Extracting ${baseArchive.name} into isolated staging...")
         val baseCode = runBsdtarExtract(baseArchive, staging, onLog)
         if (baseCode != 0) {
-            staging.deleteRecursively()
+            com.entropic.linux.EntropicContracts.deleteTreeSafely(staging, context.filesDir)
             val msg = "libbsdtar.so failed extracting ${baseArchive.name} (exit=$baseCode)"
             onLog("[VAULT:ERR] $msg")
             return VaultInstallResult(false, vaultId, abiKey, tag, 0, msg)
@@ -94,7 +94,7 @@ class GpuVaultManager(
             File(staging, "usr/lib").isDirectory
 
         if (sanitizedIcds == 0 && !hasDriOrLib) {
-            staging.deleteRecursively()
+            com.entropic.linux.EntropicContracts.deleteTreeSafely(staging, context.filesDir)
             val msg = "Vault rejected: no usable Vulkan ICDs or driver libs found inside ${baseArchive.name}."
             onLog("[VAULT:ERR] $msg")
             return VaultInstallResult(false, vaultId, abiKey, tag, 0, msg)
@@ -112,21 +112,21 @@ class GpuVaultManager(
         }
         File(staging, MARKER_FILE).writeText(markerObj.toString(2))
 
-        if (backup.exists()) backup.deleteRecursively()
+        com.entropic.linux.EntropicContracts.deleteTreeSafely(backup, context.filesDir)
         if (target.exists() && !target.renameTo(backup)) {
-            staging.deleteRecursively()
+            com.entropic.linux.EntropicContracts.deleteTreeSafely(staging, context.filesDir)
             val msg = "Could not swap previous $vaultId vault aside."
             onLog("[VAULT:ERR] $msg")
             return VaultInstallResult(false, vaultId, abiKey, tag, 0, msg)
         }
         if (!staging.renameTo(target)) {
             if (backup.exists()) backup.renameTo(target)
-            staging.deleteRecursively()
+            com.entropic.linux.EntropicContracts.deleteTreeSafely(staging, context.filesDir)
             val msg = "Atomic rename failed for $vaultId vault."
             onLog("[VAULT:ERR] $msg")
             return VaultInstallResult(false, vaultId, abiKey, tag, 0, msg)
         }
-        backup.deleteRecursively()
+        com.entropic.linux.EntropicContracts.deleteTreeSafely(backup, context.filesDir)
 
         val summary = "Vault '$vaultId' ($abiKey, tag=$tag) ready — $sanitizedIcds ICD manifest(s) sanitized."
         onLog("[VAULT:OK] $summary")

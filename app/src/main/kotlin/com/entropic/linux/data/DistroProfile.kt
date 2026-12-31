@@ -110,19 +110,24 @@ data class FolderMountRule(
     val targetRoot: MountTargetRoot = MountTargetRoot.MNT,
     val mountName: String
 ) {
-    fun safeMountName(): String =
-        mountName.trim().replace(Regex("[^A-Za-z0-9._-]"), "_").ifBlank { "shared" }
+    fun safeMountName(): String {
+        val cleaned = mountName.trim()
+            .replace(Regex("[^A-Za-z0-9._-]"), "_")
+            .trimStart('.')
+        return if (cleaned.isBlank() || cleaned == "." || cleaned == "..") "shared" else cleaned
+    }
 
     fun guestPath(): String = "${targetRoot.guestBase}/${safeMountName()}"
 }
 
-enum class GuiTier(val wireValue: String, val displayLabel: String) {
-    THIN("thin", "Thin GUI (Fast Lightweight)"),
-    FAT("fat", "Fat GUI (Beautified Full Desktop)");
+enum class GuiTier(val wireValue: String, val displayLabel: String, val shortBadge: String) {
+    ENTROPIC("entropic", "Entropic GUI (Default · DATUM Pantheon)", "Entropic GUI"),
+    THIN("thin", "Thin GUI (Fast Lightweight)", "Thin GUI"),
+    FAT("fat", "Fat GUI (Beautified Full Desktop)", "Fat GUI");
 
     companion object {
         fun fromWire(value: String?): GuiTier =
-            entries.firstOrNull { it.wireValue.equals(value, ignoreCase = true) } ?: THIN
+            entries.firstOrNull { it.wireValue.equals(value, ignoreCase = true) } ?: ENTROPIC
     }
 }
 
@@ -149,7 +154,9 @@ data class DistroDefinition(
     val directRootfsUrl: String? = null,
     val directRootfsSha256: String? = null,
     val directMesaUrl: String? = null,
+    val directMesaSha256: String? = null,
     val directPanvkUrl: String? = null,
+    val directPanvkSha256: String? = null,
     val pkgManager: String = "apt",
     val libc: String = "glibc",
     val stabilityTier: String = "guaranteed",
@@ -175,8 +182,8 @@ data class DistroRuntimeConfig(
     val uprootVerified: Boolean = false,
     val useOverlayUpper: Boolean = true,
     val deFlavor: DesktopFlavor = DesktopFlavor.XFCE,
-    val guiTier: GuiTier = GuiTier.THIN,
-    val guiWmSafe: Boolean = false,
+    val guiTier: GuiTier = GuiTier.ENTROPIC,
+    val guiWmSafe: Boolean = true,
     val vramBudgetMb: Int = 0, // 0 = Algorithmic Auto
     val vramEnforcement: VramEnforcement = VramEnforcement.ADVISORY,
     val gpuPipe: GpuPipe = GpuPipe.TURNIP_ZINK,
@@ -239,12 +246,15 @@ data class ResolvedArtifacts(
     val mesaTag: String?,
     val mesaAssetName: String?,
     val mesaIsLocalFile: Boolean,
+    val mesaSha256: String? = null,
     val turnipUrl: String? = null,
     val turnipTag: String? = null,
     val turnipAssetName: String? = null,
+    val turnipSha256: String? = null,
     val panvkUrl: String? = null,
     val panvkTag: String? = null,
     val panvkAssetName: String? = null,
     val panvkIsLocalFile: Boolean = false,
+    val panvkSha256: String? = null,
     val resolvedAtEpochMs: Long = System.currentTimeMillis()
 )

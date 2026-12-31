@@ -150,16 +150,19 @@ class PrefsStore(private val context: Context) {
             }
         }
 
+        val isDeployed = d.optBoolean("is_deployed", false)
+        val defaultGuiTier = if (isDeployed) GuiTier.THIN else GuiTier.ENTROPIC
+
         return DistroRuntimeConfig(
             distroId = distroId,
-            isDeployed = d.optBoolean("is_deployed", false),
+            isDeployed = isDeployed,
             aliasEnabled = d.optBoolean("alias_enabled", false),
             runtimeEngine = RuntimeEngine.fromWire(d.optString("runtime_engine", RuntimeEngine.PROOT.wireValue)),
             uprootVerified = d.optBoolean("uproot_verified", false),
             useOverlayUpper = d.optBoolean("use_overlay_upper", true),
             deFlavor = DesktopFlavor.fromWire(d.optString("de_flavor", defaultDe.wireValue)),
-            guiTier = GuiTier.fromWire(d.optString("gui_tier", GuiTier.THIN.wireValue)),
-            guiWmSafe = d.optBoolean("gui_wm_safe", false),
+            guiTier = GuiTier.fromWire(d.optString("gui_tier", defaultGuiTier.wireValue)),
+            guiWmSafe = d.optBoolean("gui_wm_safe", defaultGuiTier != GuiTier.FAT),
             vramBudgetMb = d.optInt("vram_budget_mb", 0).coerceIn(0, 4096),
             vramEnforcement = VramEnforcement.fromWire(d.optString("vram_enforcement", VramEnforcement.STRICT.wireValue)),
             gpuPipe = GpuPipe.fromWire(pipeWire),

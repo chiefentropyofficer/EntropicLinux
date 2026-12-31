@@ -70,7 +70,8 @@ object DisplayDriverSelector {
         if (cfg.displayDriver != DisplayDriver.AUTO) {
             val chamberBlocked = chamber != null && !chamber.isDriverSupported(cfg.displayDriver)
             val forced = when {
-                chamberBlocked -> chamber?.bestSurvivingDriver(preferX11ForDesktop = true) ?: DisplayDriver.X11_ZINK_HWC
+                chamberBlocked -> chamber?.bestSurvivingDriver(preferX11ForDesktop = cfg.guiTier != com.entropic.linux.data.GuiTier.ENTROPIC)
+                    ?: DisplayDriver.X11_ZINK_HWC
                 cfg.displayDriver.isWayland && !hwcLoaded -> DisplayDriver.WEBVIEW_FLOOR
                 else -> cfg.displayDriver
             }
@@ -86,7 +87,33 @@ object DisplayDriverSelector {
         val candidates = mutableListOf<Pair<DisplayDriver, Double>>()
         fun chamberAllows(d: DisplayDriver): Boolean = chamber == null || chamber.isDriverSupported(d)
 
-        // Hard Reliability Gate: in AUTO mode, keep X11-native desktops (XFCE/MATE/LXQt) on X11_ZINK_HWC
+        // Part C: GuiTier.ENTROPIC runs the DATUM Pantheon Wayland shell (entropic-wl-presentd) directly;
+        // prefer WAYLAND_DMABUF -> WAYLAND_SHM without requiring a third-party Wayland compositor (labwc/sway).
+        if (cfg.guiTier == com.entropic.linux.data.GuiTier.ENTROPIC && hwcLoaded && hasAsurface) {
+            val entropicDriver = when {
+                chamberAllows(DisplayDriver.WAYLAND_DMABUF) && hasHostDmabuf && effectivePipe != GpuPipe.SOFTWARE ->
+                    DisplayDriver.WAYLAND_DMABUF
+                chamberAllows(DisplayDriver.WAYLAND_SHM) ->
+                    DisplayDriver.WAYLAND_SHM
+                else -> null
+            }
+            if (entropicDriver != null) {
+                val score = if (entropicDriver == DisplayDriver.WAYLAND_DMABUF) 0.99 else 0.95
+                val summary = "${entropicDriver.displayLabel} (Entropic GUI Wayland, score=${"%.2f".format(score)}, vkDmabuf=${if (hasHostDmabuf) "yes" else "no"}, pipe=${effectivePipe.wireValue})"
+                onLog("[DRIVER:PROBE] Selected $summary")
+                return DisplayDriverScorecard(
+                    selected = entropicDriver,
+                    score = score,
+                    hostVkCaps = vkCaps,
+                    hasGuestWayland = true,
+                    hasGuestXwayland = hasGuestXwayland,
+                    hasGuestXvfb = hasGuestXvfb,
+                    summary = summary
+                )
+            }
+        }
+
+        // Hard Reliability Gate: in AUTO mode for Thin/Fat, keep X11-native desktops (XFCE/MATE/LXQt) on X11_ZINK_HWC
         // unless a native Wayland compositor/DE is installed; explicit Wayland picks are honored above.
         // 1. Native Wayland + DMA-BUF Zero-Copy (guest entropic-wl-presentd -> Host Vulkan PKT_DMABUF_COMMIT)
         if (chamberAllows(DisplayDriver.WAYLAND_DMABUF) && hwcLoaded && hasAsurface && hasHostDmabuf && hasGuestWayland && hasNativeWaylandDe && effectivePipe != GpuPipe.SOFTWARE) {

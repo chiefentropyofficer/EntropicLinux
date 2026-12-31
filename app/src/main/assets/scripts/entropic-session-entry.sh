@@ -40,18 +40,37 @@ run_pinned() {
 }
 
 if [ "$LAUNCH_MODE" = "headless_web" ]; then
-    printf '[ENTROPIC:WEB] Starting Zero-X11 Hardware WebView mode on 127.0.0.1\n'
+    printf '[ENTROPIC:WEB] Starting authenticated Zero-X11 Hardware WebView mode on 127.0.0.1\n'
+    TOKEN_FILE="/tmp/entropic/web_auth.token"
+    WEB_TOKEN=""
+    if [ -f "$TOKEN_FILE" ] && [ ! -L "$TOKEN_FILE" ]; then
+        WEB_TOKEN="$(tr -d '\r\n' < "$TOKEN_FILE" 2>/dev/null || true)"
+    fi
+    if [ -z "$WEB_TOKEN" ]; then
+        # Standalone fallback: generate 256-bit hex secret with 0600 perms
+        WEB_TOKEN="$(od -An -tx1 -N32 /dev/urandom 2>/dev/null | tr -d ' \n\r' || true)"
+        if [ -n "$WEB_TOKEN" ]; then
+            (umask 077; printf '%s\n' "$WEB_TOKEN" > "$TOKEN_FILE")
+            chmod 600 "$TOKEN_FILE" 2>/dev/null || true
+        fi
+    fi
+    if [ -z "$WEB_TOKEN" ]; then
+        printf '[ENTROPIC:WEB:ERR] Failed to initialize per-session browser authentication secret; refusing unauthenticated shell.\n'
+        exit 1
+    fi
+
     HAS_TTYD=0
     HAS_CODE=0
     command -v ttyd >/dev/null 2>&1 && HAS_TTYD=1
     command -v code-server >/dev/null 2>&1 && HAS_CODE=1
     if [ "$HAS_CODE" = "1" ] && [ "$HAS_TTYD" = "1" ]; then
-        code-server --bind-addr 127.0.0.1:8080 --auth none &
-        run_pinned ttyd -W -p 7681 -i 127.0.0.1 /bin/bash
+        PASSWORD="$WEB_TOKEN" code-server --bind-addr 127.0.0.1:8080 --auth password &
+        run_pinned ttyd -W -O -c "entropic:${WEB_TOKEN}" -p 7681 -i 127.0.0.1 /bin/bash
     elif [ "$HAS_TTYD" = "1" ]; then
-        run_pinned ttyd -W -p 7681 -i 127.0.0.1 /bin/bash
+        run_pinned ttyd -W -O -c "entropic:${WEB_TOKEN}" -p 7681 -i 127.0.0.1 /bin/bash
     elif [ "$HAS_CODE" = "1" ]; then
-        run_pinned code-server --bind-addr 127.0.0.1:8080 --auth none
+        export PASSWORD="$WEB_TOKEN"
+        run_pinned code-server --bind-addr 127.0.0.1:8080 --auth password
     fi
     printf '[ENTROPIC:WEB] Install ttyd or code-server inside this distro to serve http://127.0.0.1:7681\n'
     while true; do sleep 3600; done
@@ -329,8 +348,12 @@ if [ "${ENTROPIC_DISPLAY_DRIVER:-}" = "wayland_dmabuf" ] || [ "${ENTROPIC_DISPLA
     [ -z "$_WL_CC" ] && command -v clang >/dev/null 2>&1 && _WL_CC="clang"
     [ -z "$_WL_CC" ] && command -v cc >/dev/null 2>&1 && _WL_CC="cc"
     WL_COMP_BIN="/usr/local/bin/entropic-wl-presentd"
+    WL_PREBUILT_BIN="${ENTROPIC_DATUM_ROOT:-/opt/entropic/datum}/bin/entropic-wl-presentd"
     WL_COMP_SRC="/tmp/entropic/entropic-wl-presentd.c"
     WL_COMP_VER="/usr/local/share/entropic-wl-presentd.ver"
+    if [ -x "$WL_PREBUILT_BIN" ]; then
+        WL_COMP_BIN="$WL_PREBUILT_BIN"
+    fi
     if [ -z "$_WL_CC" ] && [ ! -x "$WL_COMP_BIN" ]; then
         if command -v apt-get >/dev/null 2>&1; then
             export DEBIAN_FRONTEND=noninteractive
@@ -348,11 +371,12 @@ if [ "${ENTROPIC_DISPLAY_DRIVER:-}" = "wayland_dmabuf" ] || [ "${ENTROPIC_DISPLA
 
     if [ -n "$_WL_CC" ]; then
         mkdir -p /usr/local/bin /usr/local/lib /usr/local/share 2>/dev/null || true
-        if [ -f "$WL_COMP_SRC" ]; then
+        if [ "$WL_COMP_BIN" != "$WL_PREBUILT_BIN" ] && [ -f "$WL_COMP_SRC" ]; then
             _WL_CH="$(cksum "$WL_COMP_SRC" | awk '{print $1"-"$2}')"
             if [ ! -x "$WL_COMP_BIN" ] || [ "$(cat "$WL_COMP_VER" 2>/dev/null || true)" != "$_WL_CH" ]; then
                 printf '[ENTROPIC:WAYLAND] Compiling entropic-wl-presentd (pure C11, zero external -dev deps)...\n'
-                if env -u LD_LIBRARY_PATH -u LD_PRELOAD "$_WL_CC" -O2 -Wall -Wextra "$WL_COMP_SRC" \
+                _WL_INC="${ENTROPIC_DATUM_ROOT:-/opt/entropic/datum}/include"
+                if env -u LD_LIBRARY_PATH -u LD_PRELOAD "$_WL_CC" -std=c11 -O2 -Wall -Wextra -I"$_WL_INC" "$WL_COMP_SRC" \
                     -o "${WL_COMP_BIN}.tmp.$$" -lm -lpthread >/tmp/entropic/wl-build.log 2>&1; then
                     mv -f "${WL_COMP_BIN}.tmp.$$" "$WL_COMP_BIN"
                     chmod 0755 "$WL_COMP_BIN"
@@ -387,6 +411,11 @@ if [ "${ENTROPIC_DISPLAY_DRIVER:-}" = "wayland_dmabuf" ] || [ "${ENTROPIC_DISPLA
 
     if [ ! -x "$WL_COMP_BIN" ]; then
         printf '[ENTROPIC:WAYLAND:WARN] entropic-wl-presentd unavailable; falling back cleanly to X11 HWC lane\n'
+        unset WAYLAND_DISPLAY
+        export XDG_SESSION_TYPE="x11"
+        export GDK_BACKEND="x11"
+        export QT_QPA_PLATFORM="xcb"
+        export SDL_VIDEODRIVER="x11"
     else
         # Start session D-Bus
         WL_DBUS_PID=""
@@ -422,6 +451,14 @@ if [ "${ENTROPIC_DISPLAY_DRIVER:-}" = "wayland_dmabuf" ] || [ "${ENTROPIC_DISPLA
             export SDL_VIDEODRIVER="wayland,x11"
         fi
 
+        # Sync DATUM managed theme (GTK3/GTK4/libadwaita/qt6ct/foot) without clobbering user CSS
+        _wl_sync_bin=""
+        [ -f /tmp/entropic/entropic-theme-sync.sh ] && _wl_sync_bin="/tmp/entropic/entropic-theme-sync.sh"
+        [ -z "$_wl_sync_bin" ] && [ -f /opt/entropic/datum/bin/entropic-theme-sync.sh ] && _wl_sync_bin="/opt/entropic/datum/bin/entropic-theme-sync.sh"
+        if [ -n "$_wl_sync_bin" ]; then
+            sh "$_wl_sync_bin" --home "$HOME" --tier "${ENTROPIC_GUI_TIER:-entropic}" --de "$DE_FLAVOR" || true
+        fi
+
         # Arm Bi-Directional Glovebox + UMA VRAM + V4L2 shims for all apps launched from Wayland shell
         _WL_PRELOAD=""
         [ -f /usr/local/lib/libentropic_shm.so ] && _WL_PRELOAD="/usr/local/lib/libentropic_shm.so"
@@ -438,9 +475,19 @@ if [ "${ENTROPIC_DISPLAY_DRIVER:-}" = "wayland_dmabuf" ] || [ "${ENTROPIC_DISPLA
         fi
 
         if command -v dbus-update-activation-environment >/dev/null 2>&1 && [ -n "${DBUS_SESSION_BUS_ADDRESS:-}" ]; then
+            export XDG_DATA_DIRS="${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
             dbus-update-activation-environment \
-                WAYLAND_DISPLAY XDG_RUNTIME_DIR XDG_SESSION_TYPE GDK_BACKEND QT_QPA_PLATFORM \
-                MOZ_ENABLE_WAYLAND HOME USER LANG NO_AT_BRIDGE 2>/dev/null || true
+                WAYLAND_DISPLAY XDG_RUNTIME_DIR XDG_SESSION_TYPE XDG_DATA_DIRS GDK_BACKEND QT_QPA_PLATFORM \
+                MOZ_ENABLE_WAYLAND ENTROPIC_GUI_TIER ENTROPIC_DATUM_ROOT ENTROPIC_DATUM_ACTIVE \
+                ENTROPIC_DATUM_THEME ENTROPIC_UI_DENSITY ENTROPIC_UI_TV \
+                HOME USER LANG NO_AT_BRIDGE 2>/dev/null || true
+            for _wdv in GTK_THEME FONTCONFIG_FILE QT_QPA_PLATFORMTHEME QT_STYLE_OVERRIDE; do
+                eval "_wdval=\"\${${_wdv}:-}\""
+                if [ -n "$_wdval" ]; then
+                    env -u LD_PRELOAD -u LD_LIBRARY_PATH DBUS_SESSION_BUS_ADDRESS="$DBUS_SESSION_BUS_ADDRESS" \
+                        "${_wdv}=${_wdval}" dbus-update-activation-environment "$_wdv" 2>/dev/null || true
+                fi
+            done
         fi
 
         # Launch unified guest Wayland Compositor & Stacking Desktop Shell (zero forced Terminal!)
@@ -457,7 +504,7 @@ if [ "${ENTROPIC_DISPLAY_DRIVER:-}" = "wayland_dmabuf" ] || [ "${ENTROPIC_DISPLA
                 "$WL_MODE_FLAG" >/tmp/entropic/wl-presentd.log 2>&1 &
             WL_COMP_PID=$!
             printf '%s\n%s\n' "${WL_DBUS_PID:-}" "$WL_COMP_PID" | awk 'NF>0' > /tmp/entropic/session.pids 2>/dev/null || true
-            printf '[ENTROPIC:WAYLAND] Started entropic-wl-presentd (%sx%s@%sHz %s, pid=%s)\n' "$WL_W" "$WL_H" "$WL_HZ" "$WL_MODE_FLAG" "$WL_COMP_PID"
+            printf '[ENTROPIC:WAYLAND] Started %s (%sx%s@%sHz %s tier=%s pid=%s)\n' "$WL_COMP_BIN" "$WL_W" "$WL_H" "$WL_HZ" "$WL_MODE_FLAG" "${ENTROPIC_GUI_TIER:-entropic}" "$WL_COMP_PID"
             set +e
             wait "$WL_COMP_PID"
             WL_RC=$?
@@ -1309,11 +1356,12 @@ if [ -f /tmp/entropic/distro-hook.sh ]; then
     fi
 fi
 
-# Universal FatGUI / ThinGUI runtime applicator (genuine full native desktop across ALL 22 distros)
+# Universal 3-way EntropicGUI / ThinGUI / FatGUI runtime applicator across ALL 22 distros
 entropic_apply_universal_gui_tier() {
-    _tier="${ENTROPIC_GUI_TIER:-thin}"
+    _tier="${ENTROPIC_GUI_TIER:-entropic}"
     mkdir -p "${HOME}/.config/gtk-3.0" "${HOME}/.config/gtk-4.0" /usr/share/backgrounds 2>/dev/null || true
-    if [ "$_tier" = "fat" ]; then
+    case "$_tier" in
+    fat)
         if [ ! -s /usr/share/backgrounds/entropic-fat-wallpaper.png ] && command -v base64 >/dev/null 2>&1; then
             base64 -d << 'EFATPNG' > /usr/share/backgrounds/entropic-fat-wallpaper.png 2>/dev/null || rm -f /usr/share/backgrounds/entropic-fat-wallpaper.png
 iVBORw0KGgoAAAANSUhEUgAAACAAAAASCAYAAAA6yNxSAAAAAXNSR0IArs4c6QAAAARnQU1BAACxjwv8YQUAAAAJcEhZcwAADsMAAA7DAcdvqGQAAATBSURBVEhLddPnVxpZGMdx3t0yDWtQBFFBkF5VFJQiXUCMLbGkmGw2W7K7//+L3z73DqA5e/bF58wwnDPf596Z8SzlB1jK9bGY7ZEu6WDhFa+S68Kb78Ip9uCUBrAPhrDLY1iVCayTtzDr1zCbtzBb72F07mH0HmH0HyH7T4SOvQfIznvI1h1k8xqyNoGsjCDLfXh0NNOZamMh3XJlWvAq2TacXAdOQQ3Qp/g5xUdu/JTijRsKv4PRfYAx+AA5+gR58Qw5+QpxOTX5AjH+DDH8ANF/gOjcQTSvIE7GNEC6jUUVTJ1NNeGdSZ/BoSGcXBt2oQO71INFA1jHY5gnl7TyGxgqTiuWw48UptDbbxDX3yFufwe/m7r9DfzmV/CrX8AvPoOfP4F334HTEJ6FZBOuBryJuitZh6OkGnDSTdjZM9j5Niw1wOE5TDUArd5o0gC05VKtfPzsxlXs3Z/g93+BP/7teqDze7p2R/9dz4Z4AG/f0gAqGK+R0zlHSZBkDXaqDjvThJVrwSp2YB70YR6NYNAOqAH0sz2nraVtF1ff3BXf/9Bh9vQP2AeijjQEe/8HGO0Eu3wGGz6CdWkA794JvDGlCidWmbP3qrDjJHECK1WDlWnAzLdglrowygMY1TFk/a1+sfRzpWfP6Xnzm++0AxR6+AH2SFGNzu/p2t13sOuvYBefwAb3YO1rGiBKwd1jcjRnK1GXtXcMiwYxk6cwM3UY+TMYpQ69wQNIGkLQEKLtDsFHH2mIZ73N7JZWSlvuovDNN7CrLxT/CEbbzzo3YI0JPE6kDCd8qNnhgzlLiZDdQ5jRMkwaxEhUYaRPYeQakKU25GEPojKEoM9KnF27L9aABhk+gY0ppFY6ISo6omsq3LsDa12B1cdgFfoMnR0Kbu+TEinC3irC2irA2laKMHdIuAQzsg8jeggjfgSZqkJma5CFJsR+G4K+Z1EdgtcuwBuX4GdX9ILRCtUqFdpqHW1OwGojsGofrNwGKzXgUUE7VCB5WJu5qSzMmRDZysHYzsMIF2HsliBjB5B6kApE5gQiX4coNsEP2uDlLvhRD5xWxysDvUrtqOtG95tgxRpYtgKWOqQBVDCYJRlYASUNM5CCuUHoaChBspmGEcpAbmUhd/KQkQJktARBw4h4GSJ5BJGugGer4LkTcgqedzH6rYOZYx1l8X2wWAEskoFHRzfShIL+JEnAXI9rhv+VjThkIEGSkEESSkFspSG2sxDhHEQkD7FbAI+SWPEnOhbNUzALFk6DbSfBQntgwSgNoKLr0+janmasxaaic3JmnfhjmtjYgwiQYFzjmwnw0M9YKA62qWIxsEAUbCMC5t8BW9sG84XgmUVNHwV9FPPtwnijRKbCkP+xA+ELv1gLg7+2ruzQ+SzkxtibTbDVINhKAGx5g/hpAB0ls+iqEiY7kCvKNtmaEyuhVzY1/pOgxpZVZBpa8pN1sEVlDWxB8YF5ffC8hN2oMYsuU3A55FqikBYkAYhFZUPjmh98QVnXdMCrqMibF87MqstepQFUmKKGjr4KU1Cq4KIyDS4ofggvhbQ1l+Mj05vTTZm98v8sZXnO87JasjQNz6ILyktUh52XILcVCuqbTm9sLhF1/D/q/5kl/AsDPj2VWJ3p7AAAAABJRU5ErkJggg==
@@ -1341,15 +1389,9 @@ EFATPNG
         elif fc-list : family 2>/dev/null | grep -qi '^Noto Sans$'; then _font_n="Noto Sans 10"
         fi
 
-        for _gd in "${HOME}/.config/gtk-3.0" "${HOME}/.config/gtk-4.0"; do
-            cat << EGTKEOF > "${_gd}/settings.ini" 2>/dev/null || true
-[Settings]
-gtk-theme-name=${_gtk_t}
-gtk-icon-theme-name=${_ico_t}
-gtk-font-name=${_font_n}
-gtk-application-prefer-dark-theme=1
-EGTKEOF
-        done
+        _sync_bin=""
+        [ -f /tmp/entropic/entropic-theme-sync.sh ] && _sync_bin="/tmp/entropic/entropic-theme-sync.sh"
+        [ -z "$_sync_bin" ] && [ -f /opt/entropic/datum/bin/entropic-theme-sync.sh ] && _sync_bin="/opt/entropic/datum/bin/entropic-theme-sync.sh"
 
         # Recursive native distro wallpaper discovery (excludes 32px emergency fallbacks)
         _wall="/usr/share/backgrounds/entropic-fat-wallpaper.png"
@@ -1364,6 +1406,8 @@ EGTKEOF
             _found_wall="$(find /usr/share/backgrounds \( -type f -o -type l \) \( -iname '*.jpg' -o -iname '*.png' \) ! -name 'entropic-*' 2>/dev/null | head -n 1 || true)"
         fi
         [ -n "$_found_wall" ] && [ -s "$_found_wall" ] && _wall="$_found_wall"
+
+        _extra_gtk3_css="${ENTROPIC_EXTRA_GTK3_CSS:-}"
 
         case "$DE_FLAVOR" in
             xfce)
@@ -1386,19 +1430,6 @@ EGTKEOF
   </property>
 </channel>
 EXFWMEOF
-
-                cat << EXSETEOF > "${_xfd}/xsettings.xml" 2>/dev/null || true
-<?xml version="1.0" encoding="UTF-8"?>
-<channel name="xsettings" version="1.0">
-  <property name="Net" type="empty">
-    <property name="ThemeName" type="string" value="${_gtk_t}"/>
-    <property name="IconThemeName" type="string" value="${_ico_t}"/>
-  </property>
-  <property name="Gtk" type="empty">
-    <property name="FontName" type="string" value="${_font_n}"/>
-  </property>
-</channel>
-EXSETEOF
 
                 # Sleek single dark 32px desktop top bar (Whisker Menu if installed, else applicationsmenu; removes clunky bottom panel)
                 _xf_menu="applicationsmenu"
@@ -1484,11 +1515,11 @@ EXPNLEOF
 </channel>
 EXDTEOF
 
-                cat << 'EXFCSS' > "${HOME}/.config/gtk-3.0/gtk.css" 2>/dev/null || true
-.xfce4-panel { background-color: #111214; color: #ECEAE4; border-bottom: 1px solid #2A2D32; }
+                if [ -z "$_extra_gtk3_css" ]; then
+                    _extra_gtk3_css=".xfce4-panel { background-color: #111214; color: #ECEAE4; border-bottom: 1px solid #2A2D32; }
 .xfce4-panel button { background: transparent; color: #ECEAE4; border: none; border-radius: 2px; padding: 2px 8px; }
-.xfce4-panel button:hover, .xfce4-panel button:checked { background-color: #22252A; color: #E05A2B; }
-EXFCSS
+.xfce4-panel button:hover, .xfce4-panel button:checked { background-color: #22252A; color: #E05A2B; }"
+                fi
                 ;;
             mate)
                 if [ "${ENTROPIC_DISTRO_ID:-}" != "ubuntu_lts" ] && [ "${ENTROPIC_DISTRO_ID:-}" != "ubuntu_rolling" ] && command -v gsettings >/dev/null 2>&1; then
@@ -1541,6 +1572,12 @@ EPCMEOF
                 ;;
         esac
 
+        if [ -n "$_sync_bin" ]; then
+            sh "$_sync_bin" --home "$HOME" --tier fat --de "$DE_FLAVOR" \
+                --gtk-theme "$_gtk_t" --icon-theme "$_ico_t" --font "$_font_n" \
+                --prefer-dark 1 --extra-gtk3-css "$_extra_gtk3_css" || true
+        fi
+
         # Seed Plank dock unless distro hook already installed a custom dock (e.g. Ubuntu Left-edge Ubuntu-Dark Dock)
         if command -v plank >/dev/null 2>&1 && [ "${ENTROPIC_PLANK_CUSTOM:-0}" != "1" ]; then
             export ENTROPIC_FAT_DOCK="plank"
@@ -1591,11 +1628,28 @@ EPLANKEOF
         fi
         printf '[ENTROPIC:GUI] tier=fat de=%s gtk=%s icons=%s wall=%s dock=%s(custom=%s)\n' \
             "$DE_FLAVOR" "$_gtk_t" "$_ico_t" "$_wall" "${ENTROPIC_FAT_DOCK:-none}" "${ENTROPIC_PLANK_CUSTOM:-0}"
-    else
-        unset ENTROPIC_FAT_DOCK ENTROPIC_PLANK_CUSTOM
-        rm -f "${HOME}/.config/gtk-3.0/gtk.css" 2>/dev/null || true
-        printf '[ENTROPIC:GUI] tier=thin de=%s\n' "$DE_FLAVOR"
-    fi
+        ;;
+    entropic)
+        unset ENTROPIC_FAT_DOCK ENTROPIC_PLANK_CUSTOM ENTROPIC_EXTRA_GTK3_CSS
+        _sync_bin=""
+        [ -f /tmp/entropic/entropic-theme-sync.sh ] && _sync_bin="/tmp/entropic/entropic-theme-sync.sh"
+        [ -z "$_sync_bin" ] && [ -f /opt/entropic/datum/bin/entropic-theme-sync.sh ] && _sync_bin="/opt/entropic/datum/bin/entropic-theme-sync.sh"
+        if [ -n "$_sync_bin" ]; then
+            sh "$_sync_bin" --home "$HOME" --tier entropic --de "$DE_FLAVOR" || true
+        fi
+        printf '[ENTROPIC:GUI] tier=entropic de=%s datum=%s (X11 base fallback)\n' "$DE_FLAVOR" "${ENTROPIC_DATUM_THEME:-graphite}"
+        ;;
+    thin|*)
+        unset ENTROPIC_FAT_DOCK ENTROPIC_PLANK_CUSTOM ENTROPIC_EXTRA_GTK3_CSS
+        _sync_bin=""
+        [ -f /tmp/entropic/entropic-theme-sync.sh ] && _sync_bin="/tmp/entropic/entropic-theme-sync.sh"
+        [ -z "$_sync_bin" ] && [ -f /opt/entropic/datum/bin/entropic-theme-sync.sh ] && _sync_bin="/opt/entropic/datum/bin/entropic-theme-sync.sh"
+        if [ -n "$_sync_bin" ]; then
+            sh "$_sync_bin" --home "$HOME" --tier thin --de "$DE_FLAVOR" || true
+        fi
+        printf '[ENTROPIC:GUI] tier=thin de=%s datum=%s\n' "$DE_FLAVOR" "${ENTROPIC_DATUM_THEME:-graphite}"
+        ;;
+    esac
 }
 entropic_apply_universal_gui_tier || true
 
@@ -1608,7 +1662,7 @@ if command -v dbus-update-activation-environment >/dev/null 2>&1 && [ -n "${DBUS
         XDG_CURRENT_DESKTOP="${XDG_CURRENT_DESKTOP:-}" \
         DESKTOP_SESSION="${DESKTOP_SESSION:-}" \
         XDG_DATA_DIRS="$XDG_DATA_DIRS" \
-        GDK_BACKEND=x11 QT_QPA_PLATFORM="${QT_QPA_PLATFORM:-xcb}" QT_X11_NO_MITSHM=0 \
+        GDK_BACKEND="${GDK_BACKEND:-x11}" QT_QPA_PLATFORM="${QT_QPA_PLATFORM:-xcb}" QT_X11_NO_MITSHM=0 \
         QT_XCB_GL_INTEGRATION="${QT_XCB_GL_INTEGRATION:-}" \
         SDL_AUDIODRIVER=alsa AUDIODEV=default \
         LIBGL_DRI3_DISABLE="${LIBGL_DRI3_DISABLE:-1}" \
@@ -1625,6 +1679,11 @@ if command -v dbus-update-activation-environment >/dev/null 2>&1 && [ -n "${DBUS
         FD_DEV_FEATURES="${FD_DEV_FEATURES:-}" \
         GVFS_DISABLE_FUSE=1 GIO_USE_VOLUME_MONITOR=unix GIO_USE_VFS=local \
         GTK_A11Y=none GTK_USE_PORTAL=0 PULSE_AUTOSPAWN=0 PIPEWIRE_RUNTIME_DIR=/nonexistent \
+        ENTROPIC_DATUM_ROOT="${ENTROPIC_DATUM_ROOT:-/opt/entropic/datum}" \
+        ENTROPIC_DATUM_ACTIVE="${ENTROPIC_DATUM_ACTIVE:-1}" \
+        ENTROPIC_DATUM_THEME="${ENTROPIC_DATUM_THEME:-graphite}" \
+        ENTROPIC_UI_DENSITY="${ENTROPIC_UI_DENSITY:-1.0}" \
+        ENTROPIC_UI_TV="${ENTROPIC_UI_TV:-0}" \
         HOME="$HOME" USER="$USER" LANG="${LANG:-C.UTF-8}" NO_AT_BRIDGE="${NO_AT_BRIDGE:-1}" \
         dbus-update-activation-environment \
         DISPLAY XDG_RUNTIME_DIR XDG_SESSION_TYPE XDG_CURRENT_DESKTOP DESKTOP_SESSION XDG_DATA_DIRS \
@@ -1633,8 +1692,18 @@ if command -v dbus-update-activation-environment >/dev/null 2>&1 && [ -n "${DBUS
         VK_ICD_FILENAMES VK_DRIVER_FILES LIBGL_DRIVERS_PATH __EGL_VENDOR_LIBRARY_DIRS \
         MESA_VK_WSI_DEBUG MESA_VK_WSI_PRESENT_MODE TU_DEBUG ZINK_DESCRIPTORS FD_DEV_FEATURES \
         GVFS_DISABLE_FUSE GIO_USE_VOLUME_MONITOR GIO_USE_VFS \
-        GTK_A11Y GTK_USE_PORTAL PULSE_AUTOSPAWN PIPEWIRE_RUNTIME_DIR HOME USER LANG NO_AT_BRIDGE \
+        GTK_A11Y GTK_USE_PORTAL PULSE_AUTOSPAWN PIPEWIRE_RUNTIME_DIR \
+        ENTROPIC_DATUM_ROOT ENTROPIC_DATUM_ACTIVE ENTROPIC_DATUM_THEME ENTROPIC_UI_DENSITY ENTROPIC_UI_TV \
+        HOME USER LANG NO_AT_BRIDGE \
         2>/dev/null || true
+
+    for _dv in GTK_THEME FONTCONFIG_FILE QT_QPA_PLATFORMTHEME QT_STYLE_OVERRIDE; do
+        eval "_dval=\"\${${_dv}:-}\""
+        if [ -n "$_dval" ]; then
+            env -u LD_PRELOAD -u LD_LIBRARY_PATH DBUS_SESSION_BUS_ADDRESS="$DBUS_SESSION_BUS_ADDRESS" \
+                "${_dv}=${_dval}" dbus-update-activation-environment "$_dv" 2>/dev/null || true
+        fi
+    done
 fi
 
 case "$DE_FLAVOR" in

@@ -232,15 +232,14 @@ distro_post_deploy_beautify() {
     _ico_t="Adwaita"
     [ -d /usr/share/icons/Papirus-Dark ] && _ico_t="Papirus-Dark"
     [ -d /usr/share/icons/Yaru ] && _ico_t="Yaru"
-    for _gd in "${_uhome}/.config/gtk-3.0" "${_uhome}/.config/gtk-4.0"; do
-        cat << EGTKEOF > "${_gd}/settings.ini"
-[Settings]
-gtk-theme-name=${_gtk_t}
-gtk-icon-theme-name=${_ico_t}
-gtk-font-name=Ubuntu 11
-gtk-application-prefer-dark-theme=1
-EGTKEOF
-    done
+    _sync_bin=""
+    [ -f /tmp/entropic/entropic-theme-sync.sh ] && _sync_bin="/tmp/entropic/entropic-theme-sync.sh"
+    [ -z "$_sync_bin" ] && [ -f /opt/entropic/datum/bin/entropic-theme-sync.sh ] && _sync_bin="/opt/entropic/datum/bin/entropic-theme-sync.sh"
+    if [ -n "$_sync_bin" ]; then
+        sh "$_sync_bin" --home "$_uhome" --tier fat --de mate \
+            --gtk-theme "$_gtk_t" --icon-theme "$_ico_t" \
+            --font "Ubuntu 11" --prefer-dark 1 || true
+    fi
     chown -R "${ENTROPIC_USER:-entropic}:${ENTROPIC_USER:-entropic}" "${_uhome}/.config" 2>/dev/null || true
     printf '[FATGUI:OK] Ubuntu 24.04 Full Desktop ready (gtk=%s icons=%s wall=%s brisk=%s plank=%s)\n' \
         "$_gtk_t" "$_ico_t" "$(entropic_find_ubuntu_wallpaper)" "$(entropic_detect_brisk_iid || echo fallback)" "$(command -v plank || echo missing)"
@@ -248,9 +247,11 @@ EGTKEOF
 
 entropic_write_noble_gtk_css() {
     mkdir -p "${HOME}/.config/gtk-3.0" 2>/dev/null || true
+    _sync_bin=""
+    [ -f /tmp/entropic/entropic-theme-sync.sh ] && _sync_bin="/tmp/entropic/entropic-theme-sync.sh"
+    [ -z "$_sync_bin" ] && [ -f /opt/entropic/datum/bin/entropic-theme-sync.sh ] && _sync_bin="/opt/entropic/datum/bin/entropic-theme-sync.sh"
     if [ "${ENTROPIC_GUI_TIER:-thin}" = "fat" ]; then
-        cat << 'ECSS' > "${HOME}/.config/gtk-3.0/gtk.css"
-/* Authentic Ubuntu 24.04 Top Bar & Brisk Launcher styling */
+        _noble_css='/* Authentic Ubuntu 24.04 Top Bar & Brisk Launcher styling */
 .mate-panel-menu-bar,
 PanelToplevel {
     background-color: #16141B;
@@ -279,10 +280,16 @@ PanelToplevel button:checked {
     color: #F2F2F2;
     border: 1px solid #3A3347;
     border-radius: 8px;
-}
-ECSS
+}'
+        export ENTROPIC_EXTRA_GTK3_CSS="$_noble_css"
+        if [ -n "$_sync_bin" ]; then
+            ( . "$_sync_bin" && datum_write_managed_css "${HOME}/.config/gtk-3.0/gtk.css" "$_noble_css" ) || true
+        fi
     else
-        rm -f "${HOME}/.config/gtk-3.0/gtk.css" 2>/dev/null || true
+        unset ENTROPIC_EXTRA_GTK3_CSS
+        if [ -n "$_sync_bin" ]; then
+            sh "$_sync_bin" --home "$HOME" --tier "${ENTROPIC_GUI_TIER:-thin}" --de mate || true
+        fi
     fi
 }
 
@@ -585,11 +592,17 @@ entropic_distro_prepare() {
             printf '[ENTROPIC:HOOK:ubuntu_lts] Full Ubuntu 24.04 Fat GUI active (gtk=%s icons=%s wall=%s dock=left:%s)\n' \
                 "$_gtk_t" "$_ico_t" "$_wall" "${ENTROPIC_FAT_DOCK:-none}"
         else
-            _gset org.mate.interface gtk-theme 'Adwaita'
+            _datum_root="${ENTROPIC_DATUM_ROOT:-/opt/entropic/datum}"
+            _mate_gtk="Adwaita"
+            if [ -d "${_datum_root}/share/themes/DATUM/gtk-3.0" ]; then
+                _mate_gtk="DATUM"
+                [ "${ENTROPIC_DATUM_THEME:-graphite}" = "paper" ] && [ -d "${_datum_root}/share/themes/DATUM-Paper/gtk-3.0" ] && _mate_gtk="DATUM-Paper"
+            fi
+            _gset org.mate.interface gtk-theme "$_mate_gtk"
             _gset org.mate.interface icon-theme 'Adwaita'
             _gset org.mate.Marco.general theme 'Menta'
             _gset org.mate.background color-shading-type 'solid'
-            _gset org.mate.background primary-color '#16202C'
+            _gset org.mate.background primary-color '#111214'
             _gset org.mate.background picture-filename ''
             unset ENTROPIC_FAT_DOCK ENTROPIC_PLANK_CUSTOM
         fi

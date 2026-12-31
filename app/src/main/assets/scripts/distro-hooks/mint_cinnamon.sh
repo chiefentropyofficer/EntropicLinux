@@ -13,14 +13,13 @@ distro_post_deploy_beautify() {
             cinnamon-core nemo 2>/dev/null || true
     fi
     _UHOME="/home/${ENTROPIC_USER:-entropic}"
-    mkdir -p "${_UHOME}/.config/gtk-3.0" 2>/dev/null || true
-    cat << 'EOFGTK' > "${_UHOME}/.config/gtk-3.0/settings.ini"
-[Settings]
-gtk-theme-name=Arc-Dark
-gtk-icon-theme-name=Papirus-Dark
-gtk-font-name=Ubuntu 10
-gtk-application-prefer-dark-theme=1
-EOFGTK
+    _sync_bin=""
+    [ -f /tmp/entropic/entropic-theme-sync.sh ] && _sync_bin="/tmp/entropic/entropic-theme-sync.sh"
+    [ -z "$_sync_bin" ] && [ -f /opt/entropic/datum/bin/entropic-theme-sync.sh ] && _sync_bin="/opt/entropic/datum/bin/entropic-theme-sync.sh"
+    if [ -n "$_sync_bin" ]; then
+        sh "$_sync_bin" --home "$_UHOME" --tier fat --de "${ENTROPIC_DE:-xfce}" \
+            --gtk-theme "Arc-Dark" --icon-theme "Papirus-Dark" --font "Ubuntu 10" --prefer-dark 1 || true
+    fi
     chown -R "${ENTROPIC_USER:-entropic}:${ENTROPIC_USER:-entropic}" "${_UHOME}/.config" 2>/dev/null || true
     apt-get clean 2>/dev/null || true
 }

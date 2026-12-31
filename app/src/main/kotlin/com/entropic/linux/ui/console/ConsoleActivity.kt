@@ -315,7 +315,7 @@ class ConsoleActivity : AppCompatActivity() {
                 ?.takeIf { it.isNotBlank() }
                 ?: prefs.getGlobalSettings().activeDistroId
             val targetDef = catalog.findById(targetId)
-            val tier = if (applyGuiTier.equals("fat", ignoreCase = true)) GuiTier.FAT else GuiTier.THIN
+            val tier = GuiTier.fromWire(applyGuiTier)
             if (targetDef != null) {
                 rootConsole.post { applyGuiTierForDistro(targetDef, tier) }
             }
@@ -1339,12 +1339,17 @@ class ConsoleActivity : AppCompatActivity() {
                 val openManage: () -> Unit = {
                     val hasSnap = rootfsManager.snapshotFileFor(def.id).isFile
                     val actions = mutableListOf<Pair<String, () -> Unit>>()
+                    if (cfg.guiTier != GuiTier.ENTROPIC) {
+                        actions += "Switch to Entropic GUI (Default · DATUM Pantheon)" to { applyGuiTierForDistro(def, GuiTier.ENTROPIC) }
+                    }
+                    if (cfg.guiTier != GuiTier.THIN) {
+                        actions += "Switch to Thin GUI (Fast lightweight)" to { applyGuiTierForDistro(def, GuiTier.THIN) }
+                    }
                     if (def.supportsFatGui) {
                         if (cfg.guiTier == GuiTier.FAT) {
-                            actions += "Rebuild / Apply Full Fat GUI" to { applyGuiTierForDistro(def, GuiTier.FAT) }
-                            actions += "Switch to Thin GUI (Fast Floor)" to { applyGuiTierForDistro(def, GuiTier.THIN) }
+                            actions += "Rebuild full Fat GUI" to { applyGuiTierForDistro(def, GuiTier.FAT) }
                         } else {
-                            actions += "Switch to Fat GUI (Full Native Desktop)" to { applyGuiTierForDistro(def, GuiTier.FAT) }
+                            actions += "Switch to Fat GUI (Full native desktop)" to { applyGuiTierForDistro(def, GuiTier.FAT) }
                         }
                     }
                     actions += "Build Hardware Adapter (Quick)" to { openQuickAdapterBuilder(def, buildMode = "quick") }
@@ -1391,54 +1396,35 @@ class ConsoleActivity : AppCompatActivity() {
     private fun beginGuidedDeploy(def: DistroDefinition, caps: DeviceCaps) {
         if (deployInProgress) return
         val elig = com.entropic.linux.runtime.GuiTierSelector.evaluate(caps, def)
-        if (!elig.shouldPromptUser) {
-            prefs.updateDistroConfig(def.id, def.defaultDe) {
-                it.copy(
-                    guiTier = com.entropic.linux.data.GuiTier.THIN,
-                    guiWmSafe = true,
-                    vramBudgetMb = 0
-                )
-            }
-            appendShellLine("[GUI:GATE] ${elig.autoThinReason}")
-            checkStorageAndDeploy(def, caps, com.entropic.linux.data.GuiTier.THIN)
-            return
+        val fatLabel = def.fatDeLabel.ifBlank { "Beautified full desktop" }
+        val tierOptions = mutableListOf<Pair<String, GuiTier>>()
+        tierOptions += "Entropic GUI (Default · DATUM Pantheon on ${def.defaultDe.displayLabel}, Auto ${elig.defaultEntropicVramMb} MB VRAM)" to GuiTier.ENTROPIC
+        tierOptions += "Thin GUI (Fast lightweight ${def.defaultDe.displayLabel}, Auto ${elig.defaultThinVramMb} MB VRAM)" to GuiTier.THIN
+        if (elig.fatClassAEligible) {
+            val classTag = if (elig.fatClassBEligible) "Class B" else "Class A safe"
+            tierOptions += "Fat GUI ($fatLabel · $classTag, ~${def.estFatDiskGb} GB disk, Auto ${elig.defaultFatVramMb} MB VRAM)" to GuiTier.FAT
         }
-
-        val fatLabel = def.fatDeLabel.ifBlank { "Beautified Full Desktop" }
-        val classNote = if (elig.fatClassBEligible) {
-            "Hardware supports full accelerated Class B compositor + auto-safe failover."
-        } else {
-            "Hardware pins Fat GUI to compositor-safe Class A (full wallpapers/themes/dock, zero KMS crashes)."
-        }
+        var selectedIdx = 0
         AlertDialog.Builder(this)
-            .setTitle("Choose Desktop Experience — ${def.displayName}")
-            .setMessage(
-                "${elig.hardwareBadge}\n\n" +
-                    "• Fat GUI: $fatLabel (~${def.estFatRamMb} MB RAM, ~${def.estFatDiskGb} GB disk, Auto ${elig.defaultFatVramMb} MB VRAM)\n" +
-                    "  $classNote\n\n" +
-                    "• Thin GUI: Fast Lightweight ${def.defaultDe.displayLabel} (~${def.estThinRamMb} MB RAM, ~2.0 GB disk, Auto ${elig.defaultThinVramMb} MB VRAM)"
-            )
-            .setPositiveButton("Fat GUI (Beautified)") { dlg, _ ->
-                dlg.dismiss()
-                prefs.updateDistroConfig(def.id, def.defaultDe) {
-                    it.copy(
-                        guiTier = com.entropic.linux.data.GuiTier.FAT,
-                        guiWmSafe = !elig.fatClassBEligible,
-                        vramBudgetMb = 0
-                    )
-                }
-                checkStorageAndDeploy(def, caps, com.entropic.linux.data.GuiTier.FAT)
+            .setTitle("Install ${def.displayName} — GUI tier")
+            .setSingleChoiceItems(tierOptions.map { it.first }.toTypedArray(), 0) { _, which ->
+                selectedIdx = which
             }
-            .setNeutralButton("Thin GUI (Fast)") { dlg, _ ->
+            .setPositiveButton("Install") { dlg, _ ->
                 dlg.dismiss()
+                val chosenTier = tierOptions.getOrNull(selectedIdx)?.second ?: GuiTier.ENTROPIC
+                val wmSafe = (chosenTier != GuiTier.FAT) || !elig.fatClassBEligible
                 prefs.updateDistroConfig(def.id, def.defaultDe) {
                     it.copy(
-                        guiTier = com.entropic.linux.data.GuiTier.THIN,
-                        guiWmSafe = true,
+                        guiTier = chosenTier,
+                        guiWmSafe = wmSafe,
                         vramBudgetMb = 0
                     )
                 }
-                checkStorageAndDeploy(def, caps, com.entropic.linux.data.GuiTier.THIN)
+                if (chosenTier != GuiTier.FAT && elig.autoThinReason.isNotBlank()) {
+                    appendShellLine("[GUI:GATE] ${elig.autoThinReason}")
+                }
+                checkStorageAndDeploy(def, caps, chosenTier)
             }
             .setNegativeButton("Cancel", null)
             .show()
@@ -1453,7 +1439,7 @@ class ConsoleActivity : AppCompatActivity() {
         val b = AlertDialog.Builder(this)
             .setTitle("Free Up Storage Space")
             .setMessage(
-                "${def.displayName} (${tier.wireValue.replaceFirstChar { it.uppercase() }} GUI) requires ${audit.formatGb(audit.requiredBytes)}, " +
+                "${def.displayName} (${tier.shortBadge}) requires ${audit.formatGb(audit.requiredBytes)}, " +
                     "but only ${audit.formatGb(audit.freeBytes)} is free (short by ${audit.formatGb(audit.deficitBytes)}).\n\n" +
                     "Reclaimable EntropicLinux package/download caches: ${audit.formatGb(audit.reclaimableBytes)}."
             )
@@ -1467,12 +1453,12 @@ class ConsoleActivity : AppCompatActivity() {
                 if (after.isSufficientNow) startDeployment(def) else checkStorageAndDeploy(def, freshCaps, tier)
             }
         } else if (tier == com.entropic.linux.data.GuiTier.FAT) {
-            b.setPositiveButton("Use Thin GUI Instead") { dlg, _ ->
+            b.setPositiveButton("Use Entropic GUI instead") { dlg, _ ->
                 dlg.dismiss()
                 prefs.updateDistroConfig(def.id, def.defaultDe) {
-                    it.copy(guiTier = com.entropic.linux.data.GuiTier.THIN, guiWmSafe = true)
+                    it.copy(guiTier = com.entropic.linux.data.GuiTier.ENTROPIC, guiWmSafe = true)
                 }
-                checkStorageAndDeploy(def, caps, com.entropic.linux.data.GuiTier.THIN)
+                checkStorageAndDeploy(def, caps, com.entropic.linux.data.GuiTier.ENTROPIC)
             }
         }
         b.setNeutralButton("Open Android Storage") { _, _ ->
@@ -2749,12 +2735,12 @@ class ConsoleActivity : AppCompatActivity() {
             activeDriver = activeDrvForVram
         )
         vramCard.addView(TextView(this).apply {
-            val skinTag = if (activeCfg.guiTier == com.entropic.linux.data.GuiTier.FAT) {
-                "Fat GUI (${if (activeCfg.guiWmSafe) "Class A Safe" else "Class B Accelerated"})"
-            } else {
-                "Thin GUI (Fast Floor)"
+            val skinTag = when (activeCfg.guiTier) {
+                com.entropic.linux.data.GuiTier.ENTROPIC -> "Entropic GUI (DATUM Pantheon · Wayland)"
+                com.entropic.linux.data.GuiTier.FAT -> "Fat GUI (${if (activeCfg.guiWmSafe) "Class A Safe" else "Class B Accelerated"})"
+                com.entropic.linux.data.GuiTier.THIN -> "Thin GUI (Fast lightweight)"
             }
-            text = "${vramPlan.summary}\nEnforcement: ${activeCfg.vramEnforcement.displayLabel}\nGUI Skin: $skinTag"
+            text = "${vramPlan.summary}\nEnforcement: ${activeCfg.vramEnforcement.displayLabel}\nGUI tier: $skinTag"
             setTextColor(ContextCompat.getColor(context, R.color.entropic_text_secondary))
             textSize = 12f
             setPadding(0, dp(2), 0, dp(8))
@@ -2766,7 +2752,7 @@ class ConsoleActivity : AppCompatActivity() {
             for (rung in com.entropic.linux.runtime.VramBudgetPolicy.RUNGS_MB) {
                 val tag = when {
                     rung > vramPlan.maxSafeVramMb -> "$rung MB  [Locked — exceeds safe RAM cap]"
-                    rung < vramPlan.guiFloorMb -> "$rung MB  [Below ${activeCfg.guiTier.wireValue.replaceFirstChar { it.uppercase() }} GUI floor]"
+                    rung < vramPlan.guiFloorMb -> "$rung MB  [Below ${activeCfg.guiTier.shortBadge} floor]"
                     else -> "$rung MB"
                 }
                 choices += tag to rung
@@ -2781,7 +2767,7 @@ class ConsoleActivity : AppCompatActivity() {
                         return@setSingleChoiceItems
                     }
                     if (chosenMb > 0 && chosenMb < vramPlan.guiFloorMb) {
-                        Toast.makeText(this, "Minimum for ${activeCfg.guiTier.wireValue.replaceFirstChar { it.uppercase() }} GUI is ${vramPlan.guiFloorMb} MB.", Toast.LENGTH_LONG).show()
+                        Toast.makeText(this, "Minimum for ${activeCfg.guiTier.shortBadge} is ${vramPlan.guiFloorMb} MB.", Toast.LENGTH_LONG).show()
                         return@setSingleChoiceItems
                     }
                     prefs.updateDistroConfig(activeDef.id, activeDef.defaultDe) { it.copy(vramBudgetMb = chosenMb) }
@@ -2809,21 +2795,33 @@ class ConsoleActivity : AppCompatActivity() {
             Toast.makeText(this, "VRAM Enforcement: ${next.displayLabel}", Toast.LENGTH_SHORT).show()
             refreshAllUi()
         }
-        if (activeDef.supportsFatGui) {
-            vramBtns += makeActionButton(
-                if (activeCfg.guiTier == GuiTier.FAT) "Switch to Thin GUI" else "Switch to Fat GUI",
-                BtnTone.OUTLINED
-            ) {
-                val nextTier = if (activeCfg.guiTier == GuiTier.FAT) GuiTier.THIN else GuiTier.FAT
-                applyGuiTierForDistro(activeDef, nextTier)
+        vramBtns += makeActionButton("GUI tier: ${activeCfg.guiTier.shortBadge}", BtnTone.OUTLINED) {
+            val options = mutableListOf<Pair<String, GuiTier>>()
+            options += GuiTier.ENTROPIC.displayLabel to GuiTier.ENTROPIC
+            options += GuiTier.THIN.displayLabel to GuiTier.THIN
+            if (activeDef.supportsFatGui) {
+                options += GuiTier.FAT.displayLabel to GuiTier.FAT
             }
-            if (activeCfg.guiTier == GuiTier.FAT &&
-                activeCfg.isDeployed &&
-                EntropicContracts.isDistroFilesystemReady(this, activeDef.id)
-            ) {
-                vramBtns += makeActionButton("Rebuild Full Fat GUI", BtnTone.TONAL) {
-                    applyGuiTierForDistro(activeDef, GuiTier.FAT)
+            val currentIdx = options.indexOfFirst { it.second == activeCfg.guiTier }.coerceAtLeast(0)
+            AlertDialog.Builder(this)
+                .setTitle("GUI tier — ${activeDef.displayName}")
+                .setSingleChoiceItems(options.map { it.first }.toTypedArray(), currentIdx) { dlg, idx ->
+                    dlg.dismiss()
+                    val chosen = options[idx].second
+                    if (chosen != activeCfg.guiTier || chosen == GuiTier.FAT) {
+                        applyGuiTierForDistro(activeDef, chosen)
+                    }
                 }
+                .setNegativeButton("Close", null)
+                .show()
+        }
+        if (activeDef.supportsFatGui &&
+            activeCfg.guiTier == GuiTier.FAT &&
+            activeCfg.isDeployed &&
+            EntropicContracts.isDistroFilesystemReady(this, activeDef.id)
+        ) {
+            vramBtns += makeActionButton("Rebuild full Fat GUI", BtnTone.TONAL) {
+                applyGuiTierForDistro(activeDef, GuiTier.FAT)
             }
         }
         vramCard.addView(makeScrollableButtonRow(vramBtns))
@@ -3452,7 +3450,7 @@ class ConsoleActivity : AppCompatActivity() {
             prefs.updateDistroConfig(def.id, def.defaultDe) {
                 it.copy(
                     guiTier = targetTier,
-                    guiWmSafe = (targetTier == GuiTier.THIN) || !elig.fatClassBEligible
+                    guiWmSafe = (targetTier != GuiTier.FAT) || !elig.fatClassBEligible
                 )
             }
             Toast.makeText(this, "GUI Skin set to ${targetTier.displayLabel} (will apply on deploy).", Toast.LENGTH_LONG).show()

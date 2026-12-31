@@ -1,0 +1,9 @@
+b632e3fe5fbdd6d60ce20ec2215e8a83a320cfe0f1b83ae786760f09de143f2b  app/src/main/cpp/entropic_hwc.c
+4cdecb3dd2fa704b72daa1b5714c72048b0517834bb43795cb62970e38847f59  app/src/main/cpp/entropic_wl.c
+7b4c28c23201befc2349901c67c85825de3367ba47de3879ea038b628a6be960  app/src/main/jniLibs/arm64-v8a/libentropic_hwc.so
+dfec3c5d1e68a518c289cc3edf396808f195d48c4d402976e6b5079b1b15c7e9  app/src/main/jniLibs/arm64-v8a/libentropic_wl.so
+5d970cda91871c361fe1bb0b4602d9d7ab8571f7fa7c6231d8c67db4cf84d40a  app/src/main/jniLibs/arm64-v8a/libbsdtar.so
+f3154aad70b2928e3a57be3e4e966d2574904425fd63e717b9aa55933cfaf08c  app/src/main/jniLibs/arm64-v8a/libbusybox.so
+829063030a5aee9cbfaf144fe4f5411fbf7dfa00b193ab0dd4d27d154cb5a2bc  app/src/main/jniLibs/arm64-v8a/libproot.so
+2ab748a4c576d8befaccba9de1f92179659106d2c77105c1286d33f358143298  app/src/main/jniLibs/arm64-v8a/libproot-loader.so
+ab905bf47f2a366510c80926f6275dbb3ed229accc3f20a116036dd348df9422  app/src/main/jniLibs/arm64-v8a/libuproot.so
