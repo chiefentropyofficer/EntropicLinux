@@ -6,6 +6,7 @@ import android.content.pm.PackageManager
 import android.hardware.display.DisplayManager
 import android.os.Build
 import android.os.StatFs
+import android.os.SystemClock
 import android.system.Os
 import android.system.OsConstants
 import android.view.Display
@@ -352,19 +353,39 @@ class HardwareProbe(private val context: Context) {
         )
     }
 
-    private fun probeSocViaGpud(uprootBin: File): JSONObject? = runCatching {
-        val proc = ProcessBuilder(uprootBin.absolutePath, "--probe-soc", "--json")
-            .redirectErrorStream(true)
-            .start()
-        if (!proc.waitFor(800L, TimeUnit.MILLISECONDS)) {
-            proc.destroyForcibly()
-            return@runCatching null
+    // SoC identity is a per-boot hardware invariant: probe libuproot.so once per process and cache.
+    // probe() runs on the main thread from ConsoleActivity.refreshAllUi() and LandingActivity
+    // .renderLaunchpad(), each re-triggered every ~1.5s by DistroStateHub polling — re-forking the
+    // gpud child on every tick stalled the UI thread up to 800ms per poll (ANR risk). A failed
+    // probe is retried only after SOC_PROBE_RETRY_MS so a transient stall can't poison the cache
+    // for the whole process lifetime.
+    @Volatile private var cachedSocJson: JSONObject? = null
+    @Volatile private var lastSocProbeFailureMs: Long = 0L
+
+    private fun probeSocViaGpud(uprootBin: File): JSONObject? {
+        cachedSocJson?.let { return it }
+        val now = SystemClock.elapsedRealtime()
+        if (lastSocProbeFailureMs != 0L && (now - lastSocProbeFailureMs) < SOC_PROBE_RETRY_MS) return null
+        val json = runCatching {
+            val proc = ProcessBuilder(uprootBin.absolutePath, "--probe-soc", "--json")
+                .redirectErrorStream(true)
+                .start()
+            if (!proc.waitFor(800L, TimeUnit.MILLISECONDS)) {
+                proc.destroyForcibly()
+                return@runCatching null
+            }
+            val text = proc.inputStream.bufferedReader().use { it.readText() }.trim()
+            val jsonStart = text.indexOf('{')
+            if (jsonStart < 0) return@runCatching null
+            JSONObject(text.substring(jsonStart))
+        }.getOrNull()
+        if (json != null) {
+            cachedSocJson = json
+        } else {
+            lastSocProbeFailureMs = now
         }
-        val text = proc.inputStream.bufferedReader().use { it.readText() }.trim()
-        val jsonStart = text.indexOf('{')
-        if (jsonStart < 0) return@runCatching null
-        JSONObject(text.substring(jsonStart))
-    }.getOrNull()
+        return json
+    }
 
     private fun detectOemProfile(mfg: String, brand: String): OemProfile {
         val id = "$mfg $brand".lowercase(Locale.US)
@@ -442,5 +463,6 @@ class HardwareProbe(private val context: Context) {
         const val CONSTRAINED_RAM_CEILING_BYTES = 4_400_000_000L
         const val PRO_RAM_FLOOR_BYTES = 7_700_000_000L
         private const val VULKAN_1_1_VERSION = 0x401000
+        private const val SOC_PROBE_RETRY_MS = 30_000L
     }
 }

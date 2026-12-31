@@ -16,19 +16,43 @@ data class RegistryPayload(
 
 class DistroCatalog(private val context: Context) {
 
+    // loadRegistry() is invoked through allDistros()/findById() on every UI refresh tick
+    // (ConsoleActivity.refreshAllUi / LandingActivity.renderLaunchpad, ~1.5s DistroStateHub
+    // polling), and re-reading + re-parsing the full registry JSON on the main thread each time
+    // is wasted work. Cache keyed on the remote-override file stamp (mtime + length): the
+    // bundled fallback is immutable, and any rewrite of the remote registry changes the stamp
+    // and invalidates instantly. Cache fields are written together; the benign race only
+    // costs a concurrent re-parse.
+    private var cachedRegistry: RegistryPayload? = null
+    private var cachedRegistryStamp: Long = Long.MIN_VALUE
+
     fun loadRegistry(): RegistryPayload {
         val remoteOverride = File(EntropicContracts.configDir(context), EntropicContracts.FILE_REMOTE_REGISTRY)
-        if (remoteOverride.isFile && remoteOverride.length() > 32L) {
+        val overrideUsable = remoteOverride.isFile && remoteOverride.length() > 32L
+        val stamp = if (overrideUsable) remoteOverride.lastModified() * 31L + remoteOverride.length() else 0L
+        if (stamp == cachedRegistryStamp) {
+            return cachedRegistry ?: parseRegistryJson(bundledFallbackJson(), "bundled-fallback")
+        }
+        if (overrideUsable) {
             runCatching {
                 val parsed = parseRegistryJson(remoteOverride.readText(), "remote-override")
-                if (parsed.distros.isNotEmpty()) return parsed
+                if (parsed.distros.isNotEmpty()) {
+                    cachedRegistry = parsed
+                    cachedRegistryStamp = stamp
+                    return parsed
+                }
             }
         }
-        val bundledJson = context.assets.open("registry-fallback.json")
+        val bundled = parseRegistryJson(bundledFallbackJson(), "bundled-fallback")
+        cachedRegistry = bundled
+        cachedRegistryStamp = stamp
+        return bundled
+    }
+
+    private fun bundledFallbackJson(): String =
+        context.assets.open("registry-fallback.json")
             .bufferedReader()
             .use { it.readText() }
-        return parseRegistryJson(bundledJson, "bundled-fallback")
-    }
 
     fun allDistros(): List<DistroDefinition> = loadRegistry().distros
 
