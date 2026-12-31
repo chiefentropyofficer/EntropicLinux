@@ -44,6 +44,9 @@ else
         trap 'rm -rf "$WORK"' EXIT
         rm -rf "$MUSL_PREFIX"
         curl -fsSL "https://musl.libc.org/releases/musl-${MUSL_VER}.tar.gz" -o "$WORK/musl.tar.gz"
+        if [ "$MUSL_VER" = "1.2.5" ]; then
+            echo "a9a118bbe84d8764da0ea0d28b3ab3fae8477fc7e4085d90102b8596fc7c75e4  $WORK/musl.tar.gz" | sha256sum -c -
+        fi
         tar -xzf "$WORK/musl.tar.gz" -C "$WORK"
         (
             cd "$WORK/musl-${MUSL_VER}"
