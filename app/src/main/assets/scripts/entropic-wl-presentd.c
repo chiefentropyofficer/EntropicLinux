@@ -991,8 +991,8 @@ static uint32_t push_notification_pkg_r(Comp *g, uint32_t replaces, const char *
     g->notifs[slot].urgency = urgency;
     if (g->active_sheet != SHEET_NOTIFICATIONS) g->unread_notifs++;
     bool allow_toast = show_toast && (!g->dnd_enabled || urgency >= 2);
-    if (rmode == 1) allow_toast = false;
-    else if (rmode == 2 && urgency < 2) allow_toast = false;
+    if (rmode == 1 && urgency < 2) allow_toast = false; /* urgent only */
+    else if (rmode == 2) allow_toast = false;           /* silent / banner off */
     if (allow_toast) {
         g->toast_expire_ns = now_ns() + 4000000000ull;
     }
@@ -1308,6 +1308,10 @@ static void open_sheet(Comp *g, DatumSheet sh) {
     } else if (sh == SHEET_NOTIFICATIONS) {
         g->unread_notifs = 0;
         g->toast_expire_ns = 0ull;
+    } else if (sh == SHEET_SETTINGS) {
+        g->settings_query[0] = '\0';
+        g->settings_query_len = 0;
+        g->settings_scroll = 0;
     } else if (sh == SHEET_MULTITASKING) {
         reconcile_workspaces(g);
     }
@@ -5186,6 +5190,33 @@ static void handle_hwc_input(Comp *g, const InputMsg *m) {
                     if (ch != 0 && qlen + 1 < sizeof(g->apps_query)) {
                         g->apps_query[qlen] = ch;
                         g->apps_query[qlen + 1] = '\0';
+                        mark_dirty_full(g);
+                        return;
+                    }
+                }
+            }
+            /* Super+I: toggle right-welded Settings sheet */
+            if (super_held && !alt_held && !(g->kbd_mods & 0x04u) && evdev == 23u /* I */) {
+                open_sheet(g, SHEET_SETTINGS);
+                return;
+            }
+            /* Settings sheet live semantic search typing */
+            if (g->active_sheet == SHEET_SETTINGS && !super_held && !alt_held && !(g->kbd_mods & 0x04u)) {
+                size_t qlen = (size_t)(g->settings_query_len > 0 ? g->settings_query_len : 0);
+                if (evdev == 14u /* BackSpace */) {
+                    if (qlen > 0) {
+                        qlen--;
+                        g->settings_query[qlen] = '\0';
+                        g->settings_query_len = (int)qlen;
+                        mark_dirty_full(g);
+                    }
+                    return;
+                } else {
+                    char ch = evdev_to_search_char(evdev, shift_held);
+                    if (ch != 0 && qlen + 1 < sizeof(g->settings_query)) {
+                        g->settings_query[qlen] = ch;
+                        g->settings_query[qlen + 1] = '\0';
+                        g->settings_query_len = (int)(qlen + 1);
                         mark_dirty_full(g);
                         return;
                     }
