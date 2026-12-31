@@ -229,6 +229,14 @@
                 android:value="Runs a user-initiated rootless ARM64 Linux desktop container, headless X11 shared-memory presenter, Kotlin MediaCodec VA-API bridge, and AAudio PCM sink." />
         </service>
 
+        <receiver
+            android:name=".runtime.EntropicNotificationReceiver"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="com.entropic.linux.action.FORWARD_NOTIFICATION" />
+            </intent-filter>
+        </receiver>
+
         <provider
             android:name="com.entropic.linux.ui.CrashReportProvider"
             android:authorities="com.entropic.linux.crashreport"

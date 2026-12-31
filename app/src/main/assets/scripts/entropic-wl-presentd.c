@@ -4130,6 +4130,14 @@ static bool handle_sheet_click(Comp *g, const DatumMetrics *m, int32_t btn, bool
                 g->dnd_enabled = !g->dnd_enabled;
                 if (g->dnd_enabled) g->toast_expire_ns = 0ull;
                 mark_dirty_full(g);
+            } else if (py >= dnd_y + row_h && py < fy && show_n > 0) {
+                int idx = (py - (dnd_y + row_h)) / row_h;
+                if (idx >= 0 && idx < show_n) {
+                    if (g->notifs[idx].android_pkg[0]) {
+                        emit_android_open_hook(g->notifs[idx].android_pkg);
+                    }
+                    close_sheets(g);
+                }
             } else if (py >= fy) {
                 if (px < sr.x + sr.w / 2) {
                     push_notification(g, "DATUM shell check", "Welded notifications active", true);

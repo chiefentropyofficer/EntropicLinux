@@ -1589,6 +1589,26 @@ class EntropicSessionService : Service() {
                     closeValveAndSuspend(node.distroId, keepAttachedSlot = false, explicit = true)
                 }
             }
+
+            val openReqFile = File(node.runtimeDir, "android-open.req")
+            if (openReqFile.isFile) {
+                val targetPkg = runCatching { openReqFile.readText().trim() }.getOrNull().orEmpty()
+                runCatching { openReqFile.delete() }
+                if (targetPkg.isNotBlank()) {
+                    logLine("[NOTIFY] Guest '${node.distroId}' requested opening Android package '$targetPkg'.")
+                    runCatching {
+                        val launchIntent = packageManager.getLaunchIntentForPackage(targetPkg)
+                        if (launchIntent != null) {
+                            launchIntent.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+                            startActivity(launchIntent)
+                        } else {
+                            logLine("[NOTIFY] No launch intent found for '$targetPkg'.")
+                        }
+                    }.onFailure { err ->
+                        logLine("[NOTIFY] Failed to launch '$targetPkg': ${err.message}")
+                    }
+                }
+            }
         }
     }
 
