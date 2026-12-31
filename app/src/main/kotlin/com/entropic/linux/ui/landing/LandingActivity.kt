@@ -244,6 +244,13 @@ class LandingActivity : AppCompatActivity() {
                 receiverRegistered = true
             }
         }
+        // Drain deferred alias toggles here too: previously only ConsoleActivity.onResume synced
+        // them, so a toggle deferred during a live session stayed pending forever for users who
+        // only revisited Landing/Desktop afterwards (manifest icon missing while prefs said
+        // enabled, self-healing only on the next Console visit).
+        if (prefs.getGlobalSettings().pendingAliasSync && !EntropicContracts.isSessionLive(this)) {
+            aliasManager.syncAllAliases()
+        }
         lifecycleScope.launch(Dispatchers.IO) {
             DistroStateHub.refreshNow(this@LandingActivity)
         }
@@ -825,8 +832,8 @@ class LandingActivity : AppCompatActivity() {
                 layoutParams = LinearLayout.LayoutParams(dp(30), dp(30)).apply { marginEnd = dp(8) }
         })
         val titleCol = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                orientation = LinearLayout.VERTICAL
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
         titleCol.addView(TextView(this).apply {
                 text = label
