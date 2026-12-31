@@ -509,7 +509,7 @@ if [ "${ENTROPIC_DISPLAY_DRIVER:-}" = "wayland_dmabuf" ] || [ "${ENTROPIC_DISPLA
                 --wl-sock /tmp/entropic/wayland-0 \
                 "$WL_MODE_FLAG" >/tmp/entropic/wl-presentd.log 2>&1 &
             WL_COMP_PID=$!
-            printf '%s\n%s\n' "${WL_DBUS_PID:-}" "$WL_COMP_PID" | awk 'NF>0' > /tmp/entropic/session.pids 2>/dev/null || true
+            printf '%s\n%s\n%s\n' "$$" "${WL_DBUS_PID:-}" "$WL_COMP_PID" | awk 'NF>0' > /tmp/entropic/session.pids 2>/dev/null || true
             printf '[ENTROPIC:WAYLAND] Started %s (%sx%s@%sHz %s tier=%s pid=%s)\n' "$WL_COMP_BIN" "$WL_W" "$WL_H" "$WL_HZ" "$WL_MODE_FLAG" "${ENTROPIC_GUI_TIER:-entropic}" "$WL_COMP_PID"
             set +e
             wait "$WL_COMP_PID"
@@ -584,34 +584,34 @@ if [ "$NEED_BUILD" = "1" ]; then
             export DEBIAN_FRONTEND=noninteractive
             apt-get update -y || true
             apt-get -o Dpkg::Options::=--force-unsafe-io install -y --no-install-recommends \
-                xvfb gcc libc6-dev libx11-dev libxext-dev libxdamage-dev libxfixes-dev libxtst-dev libxrandr-dev
+                xvfb gcc libc6-dev libx11-dev libxext-dev libxdamage-dev libxfixes-dev libxtst-dev libxrandr-dev || true
         fi
     elif command -v apk >/dev/null 2>&1; then
         if ! command -v Xvfb >/dev/null 2>&1 || [ -z "$GUEST_CC" ] || [ "$X11_DEV_OK" != "1" ]; then
             if [ "${ENTROPIC_DISTRO_ID:-}" = "chimera_arm64" ] || grep -qi 'chimera' /etc/os-release 2>/dev/null; then
-                apk add --no-cache xserver-xorg-xvfb clang musl-devel libx11-devel libxext-devel libxdamage-devel libxfixes-devel libxtst-devel libxrandr-devel
+                apk add --no-cache xserver-xorg-xvfb clang musl-devel libx11-devel libxext-devel libxdamage-devel libxfixes-devel libxtst-devel libxrandr-devel || true
             else
-                apk add --no-cache xvfb gcc musl-dev libx11-dev libxext-dev libxdamage-dev libxfixes-dev libxtst-dev libxrandr-dev
+                apk add --no-cache xvfb gcc musl-dev libx11-dev libxext-dev libxdamage-dev libxfixes-dev libxtst-dev libxrandr-dev || true
             fi
         fi
     elif command -v xbps-install >/dev/null 2>&1; then
         if ! command -v Xvfb >/dev/null 2>&1 || [ -z "$GUEST_CC" ] || [ "$X11_DEV_OK" != "1" ]; then
             DEV_LIBC="glibc-devel"; [ "$IS_MUSL" = "1" ] && DEV_LIBC="musl-devel"
-            xbps-install -Sy xorg-server-xvfb gcc "$DEV_LIBC" libX11-devel libXext-devel libXdamage-devel libXfixes-devel libXtst-devel libXrandr-devel
+            xbps-install -Sy xorg-server-xvfb gcc "$DEV_LIBC" libX11-devel libXext-devel libXdamage-devel libXfixes-devel libXtst-devel libXrandr-devel || true
         fi
     elif command -v pacman >/dev/null 2>&1; then
         if ! command -v Xvfb >/dev/null 2>&1 || [ -z "$GUEST_CC" ] || [ "$X11_DEV_OK" != "1" ]; then
             sed -i 's/^[[:space:]]*CheckSpace/#CheckSpace/' /etc/pacman.conf 2>/dev/null || true
             grep -q '^DisableSandbox' /etc/pacman.conf 2>/dev/null || sed -i '/^\[options\]/a DisableSandbox' /etc/pacman.conf 2>/dev/null || true
-            pacman -Sy --noconfirm --needed xorg-server-xvfb gcc libx11 libxext libxdamage libxfixes libxtst libxrandr
+            pacman -Sy --noconfirm --needed xorg-server-xvfb gcc libx11 libxext libxdamage libxfixes libxtst libxrandr || true
         fi
     elif command -v dnf >/dev/null 2>&1; then
         if ! command -v Xvfb >/dev/null 2>&1 || [ -z "$GUEST_CC" ] || [ "$X11_DEV_OK" != "1" ]; then
-            dnf -y --setopt=tsflags=nodocs --setopt=install_weak_deps=False install xorg-x11-server-Xvfb gcc glibc-devel libX11-devel libXext-devel libXdamage-devel libXfixes-devel libXtst-devel libXrandr-devel
+            dnf -y --setopt=tsflags=nodocs --setopt=install_weak_deps=False install xorg-x11-server-Xvfb gcc glibc-devel libX11-devel libXext-devel libXdamage-devel libXfixes-devel libXtst-devel libXrandr-devel || true
         fi
     elif command -v zypper >/dev/null 2>&1; then
         if ! command -v Xvfb >/dev/null 2>&1 || [ -z "$GUEST_CC" ] || [ "$X11_DEV_OK" != "1" ]; then
-            ZYPP_SINGLE_RPMTRANS=0 zypper --non-interactive install --no-recommends xorg-x11-server-extra gcc glibc-devel libX11-devel libXext-devel libXdamage-devel libXfixes-devel libXtst-devel libXrandr-devel
+            ZYPP_SINGLE_RPMTRANS=0 zypper --non-interactive install --no-recommends xorg-x11-server-extra gcc glibc-devel libX11-devel libXext-devel libXdamage-devel libXfixes-devel libXtst-devel libXrandr-devel || true
         fi
     elif command -v emerge >/dev/null 2>&1; then
         if ! command -v Xvfb >/dev/null 2>&1 || [ -z "$GUEST_CC" ] || [ "$X11_DEV_OK" != "1" ]; then
@@ -1230,7 +1230,7 @@ if [ "${ENTROPIC_SAFE_GRAPHICS:-0}" != "1" ]; then
     _GLX_X11_REND=""
     if command -v glxinfo >/dev/null 2>&1; then
         _GLX_OUT="$(glxinfo -B 2>&1 || true)"
-        _GLX_X11_REND="$(printf '%s\n' "$_GLX_OUT" | grep -i 'OpenGL renderer string' | head -n 1 || true)"
+        _GLX_X11_REND="$(printf '%s\n' "_GLX_OUT" | grep -i 'OpenGL renderer string' | head -n 1 || true)"
         if printf '%s' "$_GLX_X11_REND" | grep -qiE 'zink|adreno|turnip|freedreno|mali|panvk|virgl' && \
            ! printf '%s' "$_GLX_X11_REND" | grep -qiE 'llvmpipe|softpipe|swrast'; then
             _GLX_X11_OK=1
