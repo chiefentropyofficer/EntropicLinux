@@ -487,6 +487,7 @@ typedef struct {
     char title[48];
     char body[96];
     char time_str[12];
+    char android_pkg[96];
 } NotifItem;
 
 typedef enum {
@@ -914,7 +915,16 @@ static void datum_refresh_battery_status(Comp *g) {
     }
 }
 
-static void push_notification(Comp *g, const char *title, const char *body, bool show_toast) {
+static void emit_android_open_hook(const char *pkg) {
+    if (!pkg || !pkg[0]) return;
+    mkdir("/tmp/entropic", 0777);
+    FILE *f = fopen("/tmp/entropic/android-open.req", "w");
+    if (!f) return;
+    fprintf(f, "%s\n", pkg);
+    fclose(f);
+}
+
+static void push_notification_pkg(Comp *g, const char *title, const char *body, bool show_toast, const char *android_pkg) {
     if (g->notif_count >= MAX_NOTIFS) g->notif_count = MAX_NOTIFS - 1;
     for (int i = g->notif_count; i > 0; i--) g->notifs[i] = g->notifs[i - 1];
     g->notif_count++;
@@ -924,11 +934,61 @@ static void push_notification(Comp *g, const char *title, const char *body, bool
     snprintf(g->notifs[0].title, sizeof(g->notifs[0].title), "%s", title ? title : "Notice");
     snprintf(g->notifs[0].body, sizeof(g->notifs[0].body), "%s", body ? body : "");
     snprintf(g->notifs[0].time_str, sizeof(g->notifs[0].time_str), "%02d:%02d", tm_now.tm_hour, tm_now.tm_min);
+    if (android_pkg && android_pkg[0]) {
+        snprintf(g->notifs[0].android_pkg, sizeof(g->notifs[0].android_pkg), "%s", android_pkg);
+    } else {
+        g->notifs[0].android_pkg[0] = '\0';
+    }
     if (g->active_sheet != SHEET_NOTIFICATIONS) g->unread_notifs++;
     if (show_toast && !g->dnd_enabled) {
         g->toast_expire_ns = now_ns() + 4000000000ull;
     }
     mark_dirty_full(g);
+}
+
+static void push_notification(Comp *g, const char *title, const char *body, bool show_toast) {
+    push_notification_pkg(g, title, body, show_toast, NULL);
+}
+
+static void wl_trim_crlf(char *s) {
+    size_t l = strlen(s);
+    while (l > 0 && (s[l - 1] == '\n' || s[l - 1] == '\r')) s[--l] = '\0';
+}
+
+/* Spool fallback matching X11 shell: /tmp/entropic/notify/<name> = app\nsummary\nbody\nurgency(0-2)\nandroid_pkg(optional) */
+static void spool_scan(Comp *g) {
+    DIR *d = opendir("/tmp/entropic/notify");
+    if (!d) return;
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL) {
+        if (de->d_name[0] == '.') continue;
+        char p[320];
+        snprintf(p, sizeof(p), "/tmp/entropic/notify/%s", de->d_name);
+        FILE *f = fopen(p, "r");
+        if (!f) continue;
+        char a[48] = "", s[96] = "", b[200] = "", u[8] = "1", pkg[96] = "";
+        if (fgets(a, sizeof(a), f)) {
+            wl_trim_crlf(a);
+            if (fgets(s, sizeof(s), f)) {
+                wl_trim_crlf(s);
+                if (fgets(b, sizeof(b), f)) {
+                    wl_trim_crlf(b);
+                    if (fgets(u, sizeof(u), f)) {
+                        wl_trim_crlf(u);
+                        if (fgets(pkg, sizeof(pkg), f)) wl_trim_crlf(pkg);
+                    }
+                }
+            }
+        }
+        fclose(f);
+        unlink(p);
+        char combined[192];
+        if (a[0] && s[0]) snprintf(combined, sizeof(combined), "%s: %s", a, s);
+        else snprintf(combined, sizeof(combined), "%s", s[0] ? s : (a[0] ? a : "Notice"));
+        bool show_toast = (atoi(u) >= 1);
+        push_notification_pkg(g, combined, b, show_toast, pkg[0] ? pkg : NULL);
+    }
+    closedir(d);
 }
 
 static void close_sheets(Comp *g) {
@@ -5917,6 +5977,7 @@ int main(int argc, char **argv) {
 
     while (g_running) {
         datum_tick_timers(g);
+        spool_scan(g);
         present_frame_if_ready(g, false);
 
         struct pollfd pfds[3 + WL_MAX_CLIENTS];

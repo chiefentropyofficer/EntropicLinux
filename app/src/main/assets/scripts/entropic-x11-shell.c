@@ -172,7 +172,7 @@ typedef struct { int32_t x, y, w, h; int ws; uint32_t wid; } OvRect;
 #define MAX_NOTIFS 64
 #define MAX_RULES  24
 #define MAX_SRES   24
-typedef struct { uint32_t id; char app[48]; char summary[96]; char body[200]; int urgency; time_t when; bool read; } Notif;
+typedef struct { uint32_t id; char app[48]; char summary[96]; char body[200]; char android_pkg[96]; int urgency; time_t when; bool read; } Notif;
 typedef struct { char app[48]; int mode; } NotifRule;
 typedef struct { char title[80]; char sub[96]; int kind; int arg; int score; } SRes;
 
@@ -1477,7 +1477,16 @@ static int unread_count(const ShellState *st) {
     return n;
 }
 
-static uint32_t notify_post(ShellState *st, const char *app, uint32_t replaces, const char *summary, const char *body, int urgency) {
+static void emit_android_open_hook(const char *pkg) {
+    if (!pkg || !pkg[0]) return;
+    mkdir("/tmp/entropic", 0777);
+    FILE *f = fopen("/tmp/entropic/android-open.req", "w");
+    if (!f) return;
+    fprintf(f, "%s\n", pkg);
+    fclose(f);
+}
+
+static uint32_t notify_post_pkg(ShellState *st, const char *app, uint32_t replaces, const char *summary, const char *body, int urgency, const char *android_pkg) {
     if (!app || !app[0]) app = "System";
     int mode = rule_mode(st, app);
     uint32_t id = replaces ? replaces : st->note_next++;
@@ -1493,11 +1502,16 @@ static uint32_t notify_post(ShellState *st, const char *app, uint32_t replaces, 
     snprintf(n->app, sizeof(n->app), "%s", app);
     snprintf(n->summary, sizeof(n->summary), "%s", summary ? summary : "");
     snprintf(n->body, sizeof(n->body), "%s", body ? body : "");
+    if (android_pkg && android_pkg[0]) snprintf(n->android_pkg, sizeof(n->android_pkg), "%s", android_pkg);
     bool toast = !st->dnd && (mode == 0 || (mode == 1 && urgency == 2));
     if (toast) { st->toast_pending = true; st->toast_idx = (int)(n - st->notes); }
     st->panel.dirty = true;
     st->ncw.dirty = true;
     return id;
+}
+
+static uint32_t notify_post(ShellState *st, const char *app, uint32_t replaces, const char *summary, const char *body, int urgency) {
+    return notify_post_pkg(st, app, replaces, summary, body, urgency, NULL);
 }
 
 /* --- minimal D-Bus wire encoder/decoder --- */
@@ -1679,7 +1693,7 @@ static void dbus_pump(ShellState *st) {
     }
 }
 
-/* Spool fallback: any process may drop /tmp/entropic/notify/<name> = app\nsummary\nbody\nurgency(0-2) */
+/* Spool fallback: any process may drop /tmp/entropic/notify/<name> = app\nsummary\nbody\nurgency(0-2)\nandroid_pkg(optional) */
 static void spool_scan(ShellState *st) {
     DIR *d = opendir("/tmp/entropic/notify");
     if (!d) return;
@@ -1689,11 +1703,11 @@ static void spool_scan(ShellState *st) {
         char p[320]; snprintf(p, sizeof(p), "/tmp/entropic/notify/%s", de->d_name);
         FILE *f = fopen(p, "r");
         if (!f) continue;
-        char a[48] = "", s[96] = "", b[200] = "", u[8] = "1";
-        if (fgets(a, sizeof(a), f)) { trim_crlf(a); if (fgets(s, sizeof(s), f)) { trim_crlf(s); if (fgets(b, sizeof(b), f)) { trim_crlf(b); if (fgets(u, sizeof(u), f)) trim_crlf(u); } } }
+        char a[48] = "", s[96] = "", b[200] = "", u[8] = "1", pkg[96] = "";
+        if (fgets(a, sizeof(a), f)) { trim_crlf(a); if (fgets(s, sizeof(s), f)) { trim_crlf(s); if (fgets(b, sizeof(b), f)) { trim_crlf(b); if (fgets(u, sizeof(u), f)) { trim_crlf(u); if (fgets(pkg, sizeof(pkg), f)) trim_crlf(pkg); } } } }
         fclose(f);
         unlink(p);
-        notify_post(st, a, 0, s, b, atoi(u));
+        notify_post_pkg(st, a, 0, s, b, atoi(u), pkg[0] ? pkg : NULL);
     }
     closedir(d);
 }
@@ -2883,6 +2897,8 @@ static void nc_click(ShellState *st, int32_t ex, int32_t ey, uint8_t btn) {
                     for (int i = st->note_n - 1; i >= 0; i--) if (!strcasecmp(st->notes[i].app, app)) { memmove(&st->notes[i], &st->notes[i + 1], sizeof(Notif) * (size_t)(st->note_n - i - 1)); st->note_n--; }
                 }
                 save_config(st);
+            } else if (st->notes[idx].android_pkg[0]) {
+                emit_android_open_hook(st->notes[idx].android_pkg);
             }
             st->ncw.dirty = true; st->panel.dirty = true;
         }
