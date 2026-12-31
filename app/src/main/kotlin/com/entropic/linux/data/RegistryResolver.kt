@@ -492,7 +492,7 @@ class RegistryResolver(
         val req = Request.Builder().url(url).header("User-Agent", USER_AGENT).build()
         http.newCall(req).execute().use { resp ->
             if (!resp.isSuccessful) return@use null
-            val firstToken = resp.body?.string()?.trim()?.split(Regex("\\s+"))?.FirstOrNull()
+            val firstToken = resp.body?.string()?.trim()?.split(Regex("\\s+"))?.firstOrNull()
             normalizeSha256(firstToken)
         }
     }.getOrNull()
