@@ -20,6 +20,10 @@ EOF
     done
 }
 
+distro_post_deploy_beautify() {
+    entropic_datum_deps
+}
+
 entropic_distro_prepare() {
     entropic_datum_deps
     export XDG_SESSION_TYPE="x11"

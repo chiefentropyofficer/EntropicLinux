@@ -9,6 +9,10 @@
 #   5. Relies on global POSIX bwrap-shim in entropic-session-entry.sh for Kali rolling Glycin loaders.
 #   6. Hydrant-scoped watchdog (hydrant_pgrep + run_clean_gui_proc) rescuing xfwm4, xfce4-panel, xfdesktop.
 
+distro_post_deploy_beautify() {
+    entropic_datum_deps
+}
+
 entropic_distro_prepare() {
     entropic_datum_deps
     export XDG_SESSION_TYPE="x11"

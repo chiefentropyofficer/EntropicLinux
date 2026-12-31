@@ -2,6 +2,10 @@
 # Bespoke runtime hook: Devuan 6 Excalibur (SysVinit + XFCE4)
 # Proven baseline: uncomposited xfwm4 + DPMS off + hydrant-scoped watchdog.
 
+distro_post_deploy_beautify() {
+    entropic_datum_deps
+}
+
 entropic_distro_prepare() {
     entropic_datum_deps
     if [ "${ENTROPIC_DISPLAY_DRIVER:-}" = "wayland_dmabuf" ] || [ "${ENTROPIC_DISPLAY_DRIVER:-}" = "wayland_shm" ]; then

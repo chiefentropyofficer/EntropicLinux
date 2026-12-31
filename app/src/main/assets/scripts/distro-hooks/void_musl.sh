@@ -2,6 +2,10 @@
 # Bespoke runtime hook: Void Linux ARM64 (musl + runit + xbps + XFCE4)
 # Strict musl ABI isolation from glibc GPU vaults; prefers native musl Mesa/Freedreno ICDs.
 
+distro_post_deploy_beautify() {
+    entropic_datum_deps
+}
+
 entropic_distro_prepare() {
     entropic_datum_deps
     export XDG_SESSION_TYPE="x11"

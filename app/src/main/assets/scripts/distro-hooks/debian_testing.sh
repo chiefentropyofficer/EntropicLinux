@@ -9,6 +9,10 @@
 #   5. Relies on global POSIX bwrap-shim in entropic-session-entry.sh for Debian Forky Glycin loaders.
 #   6. Hydrant-scoped watchdog verifying openbox, visible lxqt-panel, and pcmanfm-qt desktop.
 
+distro_post_deploy_beautify() {
+    entropic_datum_deps
+}
+
 entropic_distro_prepare() {
     entropic_datum_deps
     export XDG_SESSION_TYPE="x11"

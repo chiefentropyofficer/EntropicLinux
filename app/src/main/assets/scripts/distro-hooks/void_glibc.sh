@@ -2,6 +2,10 @@
 # Bespoke runtime hook: Void Linux ARM64 (glibc + runit + xbps + XFCE4)
 # Systemd-free architecture matching Devuan 6 baseline with direct glibc Turnip+Zink vault access.
 
+distro_post_deploy_beautify() {
+    entropic_datum_deps
+}
+
 entropic_distro_prepare() {
     entropic_datum_deps
     export XDG_SESSION_TYPE="x11"

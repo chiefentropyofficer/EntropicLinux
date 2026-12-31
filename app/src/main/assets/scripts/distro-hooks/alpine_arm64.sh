@@ -2,6 +2,10 @@
 # Bespoke runtime hook: Alpine Linux ARM64 (musl + OpenRC + apk + XFCE4)
 # Enforces strict musl ABI isolation from glibc GPU vaults and wires native musl Mesa/Freedreno ICDs.
 
+distro_post_deploy_beautify() {
+    entropic_datum_deps
+}
+
 entropic_distro_prepare() {
     entropic_datum_deps
     export XDG_SESSION_TYPE="x11"

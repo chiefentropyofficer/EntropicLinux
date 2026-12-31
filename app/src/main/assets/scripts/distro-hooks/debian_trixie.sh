@@ -9,6 +9,10 @@
 #      pcmanfm-qt solid backdrop + icons.
 #   5. Hydrant-scoped watchdog (hydrant_pgrep + run_clean_gui_proc) rescuing openbox, lxqt-panel, pcmanfm-qt.
 
+distro_post_deploy_beautify() {
+    entropic_datum_deps
+}
+
 entropic_distro_prepare() {
     entropic_datum_deps
     export XDG_SESSION_TYPE="x11"
