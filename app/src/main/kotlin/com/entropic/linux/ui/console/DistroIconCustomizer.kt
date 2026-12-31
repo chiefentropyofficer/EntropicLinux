@@ -207,6 +207,12 @@ object DistroIconCustomizer {
             ).apply {
                 action = android.content.Intent.ACTION_VIEW
                 putExtra(com.entropic.linux.EntropicContracts.EXTRA_DISTRO_ID, def.id)
+                // Per-install secret proving this shortcut was minted by us: the exported
+                // trampoline only auto-starts ACTION_VIEW launches that carry it.
+                putExtra(
+                    com.entropic.linux.EntropicContracts.EXTRA_LAUNCH_TOKEN,
+                    com.entropic.linux.EntropicContracts.pinnedLaunchToken(activity)
+                )
                 addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
             }
             val pinBmp = selectedBitmap

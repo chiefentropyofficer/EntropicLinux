@@ -44,6 +44,7 @@ object EntropicContracts {
     const val EXTRA_CAMERA_LENS = "com.entropic.linux.CAMERA_LENS"
 
     const val EXTRA_DISTRO_ID = "com.entropic.linux.DISTRO_ID"
+    const val EXTRA_LAUNCH_TOKEN = "com.entropic.linux.LAUNCH_TOKEN"
     const val EXTRA_SAFE_GRAPHICS = "com.entropic.linux.SAFE_GRAPHICS"
     const val EXTRA_FORCE_PROOT = "com.entropic.linux.FORCE_PROOT"
     const val EXTRA_OPEN_RECOVERY = "com.entropic.linux.OPEN_RECOVERY"
@@ -86,6 +87,7 @@ object EntropicContracts {
     const val FILE_ELIMINATION_CHAMBER = "elimination-chamber.json"
     const val FILE_GLOVEBOX_SHM = "cube_glovebox.shm"
     const val FILE_WEB_AUTH_TOKEN = "web_auth.token"
+    const val FILE_LAUNCH_TOKEN = "launch.token"
     const val WEB_AUTH_USER = "entropic"
     const val DISPLAY_NUMBER = ":0"
 
@@ -96,6 +98,24 @@ object EntropicContracts {
     const val EXTRA_WIFI_SSID = "com.entropic.linux.WIFI_SSID"
     const val EXTRA_WIFI_PASS = "com.entropic.linux.WIFI_PASS"
     const val EXTRA_RESTART_NOW = "com.entropic.linux.RESTART_NOW"
+
+    private val launchTokenLock = Any()
+
+    /**
+     * Per-install random secret minted into config/launch.token and embedded in pinned-shortcut
+     * intents at pin time (DistroIconCustomizer). The exported trampoline accepts untrusted
+     * ACTION_VIEW + EXTRA_DISTRO_ID launches only when the intent carries this token, so a
+     * foreign app cannot blind-start a distro session; only shortcuts minted by this install can.
+     */
+    fun pinnedLaunchToken(context: Context): String = synchronized(launchTokenLock) {
+        val tokenFile = File(configDir(context), FILE_LAUNCH_TOKEN)
+        val existing = runCatching { tokenFile.readText().trim() }.getOrNull()
+        if (!existing.isNullOrBlank() && existing.length == 64) return@synchronized existing
+        val bytes = ByteArray(32).also { java.security.SecureRandom().nextBytes(it) }
+        val token = buildString { for (b in bytes) append(Integer.toHexString(b.toInt() and 0xff).padStart(2, '0')) }
+        runCatching { writeTextAtomic(tokenFile, token) }
+        token
+    }
 
     fun configDir(context: Context): File = File(context.filesDir, DIR_CONFIG).apply { mkdirs() }
     fun cacheDirRoot(context: Context): File = File(context.filesDir, DIR_CACHE).apply { mkdirs() }

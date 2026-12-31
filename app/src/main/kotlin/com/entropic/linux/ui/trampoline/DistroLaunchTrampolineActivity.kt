@@ -161,6 +161,29 @@ open class DistroLaunchTrampolineActivity : Activity() {
         packageManager.checkSignatures(packageName, otherPackage) == PackageManager.SIGNATURE_MATCH
     }.getOrDefault(false)
 
+    private fun isLauncherReferrer(): Boolean {
+        // Best-effort launcher caller check for the exported entry points that cannot be
+        // token-gated (drawer aliases / metaData resolution). The referrer is set by the system
+        // for genuine icon taps and names the launching app; a HOME-category match means it came
+        // from a launcher, not from an arbitrary third-party app firing an explicit intent.
+        // It is spoofable via crafted REFERRER extras on behalf of a determined caller, so this
+        // is a filter for naive blind-starts, not a security boundary — the token-gated
+        // ACTION_VIEW path above is the hardened one.
+        val ref = referrer ?: return true
+        val pkg = runCatching { android.net.Uri.parse(ref).host }.getOrNull() ?: return true
+        if (pkg == packageName) return true
+        return runCatching {
+            val home = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME)
+            val resolvers = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                packageManager.queryIntentActivities(home, PackageManager.ResolveInfoFlags.of(0))
+            } else {
+                @Suppress("DEPRECATION")
+                packageManager.queryIntentActivities(home, 0)
+            }
+            resolvers.any { it.activityInfo?.packageName == pkg }
+        }.getOrDefault(true)
+    }
+
     private fun uidBelongsToPackage(uid: Int, expectedPackage: String): Boolean = runCatching {
         packageManager.getPackagesForUid(uid)?.contains(expectedPackage) == true
     }.getOrDefault(false)
@@ -177,10 +200,25 @@ open class DistroLaunchTrampolineActivity : Activity() {
         if (isTrustedCaller && extraId != null && catalog.findById(extraId) != null) {
             return extraId
         }
-        // Accept pinned Home launcher shortcuts (ShortcutManagerCompat) ONLY for validated catalog distro IDs
-        if (extraId != null && intent.action == Intent.ACTION_VIEW && catalog.findById(extraId) != null) {
+        // Accept pinned Home launcher shortcuts (ShortcutManagerCompat) only when the launch
+        // intent carries this install's private pin token. Shortcuts are minted by our own
+        // DistroIconCustomizer with the token embedded, while a foreign app firing
+        // ACTION_VIEW + EXTRA_DISTRO_ID at the exported activity cannot guess it — such deep
+        // links fall through to benign Console routing instead of blind-starting a heavy
+        // distro session (no permission, no user interaction required previously).
+        if (extraId != null && intent.action == Intent.ACTION_VIEW &&
+            catalog.findById(extraId) != null &&
+            intent.getStringExtra(EntropicContracts.EXTRA_LAUNCH_TOKEN) == EntropicContracts.pinnedLaunchToken(this)
+        ) {
             return extraId
         }
+
+        // Drawer-alias and metaData resolution cannot carry a token (the launcher synthesizes a
+        // bare explicit intent for a tapped icon), so fall back to a best-effort caller check:
+        // the system-set referrer of a genuine Home-screen icon tap is the launcher itself.
+        // Other referrers only get Console routing; no referrer at all is allowed for older
+        // launcher edge cases (fail-open matches the pre-fix behavior for that niche).
+        if (!isInternalCaller && !isTrustedCaller && !isLauncherReferrer()) return null
 
         // Primary alias match: immune to OEM getActivityInfo resolving target instead of alias
         val launchedClass = intent.component?.className ?: componentName.className
