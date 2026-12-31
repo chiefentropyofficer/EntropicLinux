@@ -440,8 +440,8 @@ data class SiliconVector(
         return copy(
             kmdBus = j.optString("kmd_bus", kmdBus).ifBlank { kmdBus },
             kmdAllocOk = j.optInt("kmd_alloc_ok", if (kmdAllocOk) 1 else 0) != 0,
-            kmdAllocErrno = j.optInt("kmd_alloc_errno", 0),
-            kmdLegacyOnly = j.optInt("kmd_legacy_only", 0) != 0,
+            kmdAllocErrno = j.optInt("kmd_alloc_errno", kmdAllocErrno),
+            kmdLegacyOnly = j.optInt("kmd_legacy_only", if (kmdLegacyOnly) 1 else 0) != 0,
             chipIdHex = j.optString("chip_id", chipIdHex),
             gpuId = j.optInt("gpu_id", gpuId),
             mmuEnabled = j.optInt("mmu_enabled", 0) != 0,
@@ -462,7 +462,7 @@ data class SiliconVector(
             vkMaxDim2d = j.optInt("vk_max_dim2d", vkMaxDim2d),
             vkMaxSharedMem = j.optInt("vk_max_shared", vkMaxSharedMem),
             vkSubgroupSize = j.optInt("vk_subgroup", vkSubgroupSize),
-            vkUmaCoherent = j.optInt("vk_uma_coherent", 0) != 0,
+            vkUmaCoherent = j.optInt("vk_uma_coherent", if (vkUmaCoherent) 1 else 0) != 0,
             vkExtMask = extHex.toLongOrNull(16) ?: vkExtMask,
             vkName = j.optString("vk_name", vkName),
             vkDriverInfo = j.optString("vk_driver_info", vkDriverInfo)
