@@ -1445,6 +1445,24 @@ class DesktopActivity : AppCompatActivity() {
         }.getOrDefault(emptyMap())
     }
 
+    // Boot logs grow to megabytes during a 30-60s desktop boot while refreshStatus() ticks at 1Hz;
+    // only the LAST non-blank line is displayed, so read a bounded 64KB tail instead of
+    // readLines()-ing the whole file on the UI thread every second.
+    private fun readLastNonBlankLine(file: File): String? = runCatching {
+        if (!file.isFile) return@runCatching null
+        val len = file.length()
+        if (len <= 0L) return@runCatching null
+        val window = minOf(len, 64L * 1024L).toInt()
+        java.io.RandomAccessFile(file, "r").use { raf ->
+            raf.seek(len - window)
+            val buf = ByteArray(window)
+            raf.readFully(buf)
+            String(buf, Charsets.UTF_8)
+                .split('\n')
+                .lastOrNull { it.isNotBlank() }
+        }
+    }.getOrNull()
+
     private fun refreshStatus() {
         val def = catalog.findById(distroId)
         val cfg = prefs.getDistroConfig(distroId, def?.defaultDe ?: DesktopFlavor.XFCE)
@@ -1499,15 +1517,13 @@ class DesktopActivity : AppCompatActivity() {
         if (!liveFramesReceived && currentPhase != EntropicSessionService.PHASE_PAUSED && currentPhase != EntropicSessionService.PHASE_STOPPING) {
             val hydrantRt = EntropicContracts.nodeRuntimeDir(this, distroId)
             val rtDir = if (hydrantRt.listFiles()?.isNotEmpty() == true) hydrantRt else EntropicContracts.entropicRuntimeDir(this)
-            val hwcLast = runCatching {
-                File(rtDir, "hwc-trace.log").takeIf { it.isFile }?.readLines()?.lastOrNull { it.isNotBlank() }
-            }.getOrNull()
+            val hwcLast = readLastNonBlankLine(File(rtDir, "hwc-trace.log"))
             val isWl = displayBridge.isWaylandActive()
             val presLast = runCatching {
                 val primaryLog = if (isWl) File(rtDir, "wl-presentd.log") else File(rtDir, "presentd.log")
                 val fallbackLog = File(rtDir, "presentd.log")
                 val chosen = if (primaryLog.isFile) primaryLog else fallbackLog
-                chosen.takeIf { it.isFile }?.readLines()?.lastOrNull { it.isNotBlank() }
+                readLastNonBlankLine(chosen)
             }.getOrNull()
             tvFallbackTitle.text = "$name Direct HWC Display Starting..."
             tvFallbackDetail.text = buildString {
