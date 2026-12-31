@@ -76,16 +76,6 @@ class AliasManager(
         return outcome
     }
 
-    private fun resolveDistroIconRes(distroId: String): Int = when (distroId) {
-        "devuan_excalibur" -> R.drawable.ic_distro_devuan
-        "debian_trixie" -> R.drawable.ic_distro_debian
-        "debian_testing" -> R.drawable.ic_distro_debian_testing
-        "ubuntu_lts" -> R.drawable.ic_distro_ubuntu_lts
-        "ubuntu_rolling" -> R.drawable.ic_distro_ubuntu_rolling
-        "kali_arm64" -> R.drawable.ic_distro_kali
-        else -> R.drawable.ic_distro_devuan
-    }
-
     companion object {
         fun customIconFile(context: Context, distroId: String): File =
             File(File(EntropicContracts.configDir(context), "icons").apply { mkdirs() }, "$distroId.png")

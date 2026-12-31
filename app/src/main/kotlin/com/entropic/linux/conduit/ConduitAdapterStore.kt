@@ -30,15 +30,25 @@ data class SubsystemScoreEntry(
     }
 
     companion object {
-        fun fromJson(o: JSONObject): SubsystemScoreEntry = SubsystemScoreEntry(
-            slot = CtorSlot.fromName(o.optString("slot")) ?: CtorSlot.KMD_BUS,
-            recipeId = o.optString("recipe_id", ""),
-            recipeTitle = o.optString("title", ""),
-            potentialPoints = o.optInt("potential", 0),
-            actualPoints = o.optInt("actual", 0),
-            status = o.optString("status", "OK"),
-            detail = o.optString("detail", "")
-        )
+        fun fromJson(o: JSONObject): SubsystemScoreEntry {
+            val rawSlot = o.optString("slot")
+            val parsedSlot = CtorSlot.fromName(rawSlot)
+            val baseDetail = o.optString("detail", "")
+            val detail = if (parsedSlot == null && rawSlot.isNotBlank()) {
+                "[unknown_slot=$rawSlot] $baseDetail".trim()
+            } else {
+                baseDetail
+            }
+            return SubsystemScoreEntry(
+                slot = parsedSlot ?: CtorSlot.KMD_BUS,
+                recipeId = o.optString("recipe_id", ""),
+                recipeTitle = o.optString("title", ""),
+                potentialPoints = o.optInt("potential", 0),
+                actualPoints = o.optInt("actual", 0),
+                status = o.optString("status", "OK"),
+                detail = detail
+            )
+        }
     }
 }
 
