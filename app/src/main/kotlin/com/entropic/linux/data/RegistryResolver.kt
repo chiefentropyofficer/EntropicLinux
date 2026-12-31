@@ -54,6 +54,12 @@ class RegistryResolver(
                     }
                     in 200..299 -> {
                         val body = resp.body?.string().orEmpty()
+                        // Reject registry payloads written for a newer schema than this build understands,
+                        // instead of silently accepting them (unknown tier names would hide distros).
+                        val remoteSchema = runCatching { JSONObject(body).optInt("schema_version", 0) }.getOrDefault(0)
+                        if (remoteSchema > SUPPORTED_REGISTRY_SCHEMA) {
+                            error("Remote registry schema_version $remoteSchema > supported $SUPPORTED_REGISTRY_SCHEMA — update EntropicLinux to use this registry; local registry kept")
+                        }
                         val parsed = DistroCatalog.parseRegistryJson(body, "remote-override")
                         require(parsed.distros.isNotEmpty()) { "Remote registry contains 0 distros" }
 
@@ -486,7 +492,7 @@ class RegistryResolver(
         val req = Request.Builder().url(url).header("User-Agent", USER_AGENT).build()
         http.newCall(req).execute().use { resp ->
             if (!resp.isSuccessful) return@use null
-            val firstToken = resp.body?.string()?.trim()?.split(Regex("\\s+"))?.firstOrNull()
+            val firstToken = resp.body?.string()?.trim()?.split(Regex("\\s+"))?.FirstOrNull()
             normalizeSha256(firstToken)
         }
     }.getOrNull()
@@ -537,7 +543,8 @@ class RegistryResolver(
         const val CHANNEL_TURNIP = "turnip"
         const val CHANNEL_PANVK = "panvk"
 
-        private const val USER_AGENT = "EntropicLinux/1.1 (Android; arm64-v8a)"
+        private const val USER_AGENT = "EntropicLinux/1.0.0 (Android; arm64-v8a)"
+        private const val SUPPORTED_REGISTRY_SCHEMA = 3
         private const val DEFAULT_REGISTRY_URL =
             "https://raw.githubusercontent.com/chiefentropyofficer/EntropicLinux/main/app/src/main/assets/registry-fallback.json"
         private const val MESA_RELEASES_API =
