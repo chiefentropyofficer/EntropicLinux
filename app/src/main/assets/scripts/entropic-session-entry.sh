@@ -1136,7 +1136,7 @@ write_session_pids() {
         [ -n "${XVFB_PID:-}" ] && printf '%s\n' "$XVFB_PID"
         [ -n "${PRESENTD_PID:-}" ] && printf '%s\n' "$PRESENTD_PID"
         [ -n "${DBUS_PID:-}" ] && printf '%s\n' "$DBUS_PID"
-        [ -n "${WATCHDOG_PID:-}" ] && printf '%s\n' "$WATCHDOG_PID"
+        [ -n "${WATCHDOG_PID:-}" ] && printf '%s\n' "$WATCHDOD_PID"
         [ -n "${DESKTOP_PID:-}" ] && printf '%s\n' "$DESKTOP_PID"
     } > /tmp/entropic/session.pids 2>/dev/null || true
 }
@@ -1230,7 +1230,7 @@ if [ "${ENTROPIC_SAFE_GRAPHICS:-0}" != "1" ]; then
     _GLX_X11_REND=""
     if command -v glxinfo >/dev/null 2>&1; then
         _GLX_OUT="$(glxinfo -B 2>&1 || true)"
-        _GLX_X11_REND="$(printf '%s\n' "_GLX_OUT" | grep -i 'OpenGL renderer string' | head -n 1 || true)"
+        _GLX_X11_REND="$(printf '%s\n' "$_GLX_OUT" | grep -i 'OpenGL renderer string' | head -n 1 || true)"
         if printf '%s' "$_GLX_X11_REND" | grep -qiE 'zink|adreno|turnip|freedreno|mali|panvk|virgl' && \
            ! printf '%s' "$_GLX_X11_REND" | grep -qiE 'llvmpipe|softpipe|swrast'; then
             _GLX_X11_OK=1
