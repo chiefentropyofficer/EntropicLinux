@@ -542,6 +542,63 @@ class RootfsManager(
             true
         }
 
+    /**
+     * Resets a deployed distro back to its fresh post-deploy ("not yet run") state.
+     *
+     * Keeps the deployed `base/` rootfs, shared GPU vaults, and mounted Android folders intact,
+     * while clearing runtime overlay changes (`upper/`), conduit/adapter/chamber cache,
+     * scratch/node runtime directories, ephemeral DATUM driver state, crash/heal counters,
+     * and latched/demoted runtime config fields.
+     */
+    suspend fun resetDistroToDeployState(distro: DistroDefinition, onLog: (String) -> Unit): Boolean =
+        withContext(Dispatchers.IO) {
+            if (EntropicContracts.isDistroLive(context, distro.id)) {
+                onLog("[RESET:WARN] Stop ${distro.displayName}'s active/suspended session before resetting it.")
+                return@withContext false
+            }
+            if (!EntropicContracts.isDistroFilesystemReady(context, distro.id)) {
+                onLog("[RESET:ERR] ${distro.displayName} is not installed.")
+                return@withContext false
+            }
+            onLog("[RESET] Resetting ${distro.displayName} to deploy state (preserving base rootfs, shared GPU vaults, and mounted Android folders)...")
+            val upperDir = EntropicContracts.distroUpperDir(context, distro.id)
+            val upperOk = EntropicContracts.deleteTreeSafely(upperDir, context.filesDir)
+            upperDir.mkdirs()
+            val conduitOk = EntropicContracts.deleteTreeSafely(EntropicContracts.distroConduitDir(context, distro.id), context.filesDir)
+            val scratchOk = EntropicContracts.deleteTreeSafely(EntropicContracts.scratchDir(context, distro.id), context.filesDir)
+            val nodeOk = EntropicContracts.deleteTreeSafely(EntropicContracts.nodeBaseDir(context, distro.id), context.filesDir)
+            if (!upperOk || !conduitOk || !scratchOk || !nodeOk) {
+                onLog("[RESET:WARN] Some runtime entries could not be deleted (upper=$upperOk conduit=$conduitOk scratch=$scratchOk node=$nodeOk); external mounts were preserved untouched.")
+            }
+
+            com.entropic.linux.runtime.EntropicSessionService.activeDatumDrivers.remove(distro.id)
+            prefs.clearAttemptedHealRules(distro.id)
+            prefs.clearRecentSigkills(distro.id)
+            prefs.updateDistroConfig(distro.id, distro.defaultDe) {
+                it.copy(
+                    isDeployed = true,
+                    gpuAutoSelect = true,
+                    latchedPipe = null,
+                    demotedPipes = emptySet(),
+                    probeFingerprint = "",
+                    lastProbeRenderer = "",
+                    displayDriver = com.entropic.linux.data.DisplayDriver.AUTO,
+                    latchedDisplayDriver = null,
+                    displayDriverSummary = "",
+                    guiWmSafe = true,
+                    vramBudgetMb = 0,
+                    forceNativeResOnSoftware = false,
+                    dri3DisablePresentWaitFence = false,
+                    vkWsiSoftwarePresent = false,
+                    prootNoSeccomp = false,
+                    lastError = ""
+                )
+            }
+            onLog("[RESET] ${distro.displayName} reset cleanly to fresh deploy state.")
+            com.entropic.linux.runtime.DistroStateHub.refreshNow(context)
+            true
+        }
+
     fun snapshotFileFor(distroId: String): File {
         val publicDir = File(
             android.os.Environment.getExternalStoragePublicDirectory(android.os.Environment.DIRECTORY_DOWNLOADS),

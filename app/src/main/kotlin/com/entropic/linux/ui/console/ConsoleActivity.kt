@@ -1363,6 +1363,7 @@ class ConsoleActivity : AppCompatActivity() {
                     if (hasSnap) {
                         actions += "Restore Snapshot" to { if (!deployInProgress) confirmRestoreSnapshot(def) }
                     }
+                    actions += "Reset to Deploy State" to { confirmResetToDeployState(def) }
                     actions += "Uninstall ${def.displayName}" to { confirmWipe(def) }
                     AlertDialog.Builder(this)
                         .setTitle(cfg.customLabel.ifBlank { def.displayName })
@@ -1897,6 +1898,41 @@ class ConsoleActivity : AppCompatActivity() {
                         }
                         refreshAllUi()
                     }
+                }
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun confirmResetToDeployState(def: DistroDefinition) {
+        if (deployInProgress || DistroStateHub.isUninstalling(def.id)) return
+        if (EntropicContracts.isDistroLive(this, def.id)) {
+            Toast.makeText(this, "Stop ${def.displayName} before resetting it.", Toast.LENGTH_LONG).show()
+            return
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Reset ${def.displayName} to Deploy State?")
+            .setMessage(
+                "This clears all runtime state created since install so ${def.displayName} behaves as if it has not been run yet:\n\n" +
+                    "• Overlay changes (upper/)\n" +
+                    "• Runtime scratch & session sockets\n" +
+                    "• Conduit / adapter / chamber cache\n" +
+                    "• Latched drivers, demotions & crash history\n\n" +
+                    "The deployed base system, shared GPU vaults, and your Android folders are not touched."
+            )
+            .setPositiveButton("Reset") { _, _ ->
+                lifecycleScope.launch {
+                    val ok = rootfsManager.resetDistroToDeployState(def) { line ->
+                        runOnUiThread { appendShellLine(line) }
+                    }
+                    if (ok) {
+                        Toast.makeText(
+                            this@ConsoleActivity,
+                            "${def.displayName} reset to deploy state.",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    }
+                    refreshAllUi()
                 }
             }
             .setNegativeButton("Cancel", null)
