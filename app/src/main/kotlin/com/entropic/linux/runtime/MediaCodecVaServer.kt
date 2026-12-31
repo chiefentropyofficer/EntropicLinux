@@ -133,9 +133,9 @@ class MediaCodecVaServer(private val context: Context) {
             onLog("[VAAPI] Session #$sessionNum active: ${if (mode == MODE_ENCODE) "ENC" else "DEC"} $mime ${width}x${height} (v$version inline)")
 
             if (mode == MODE_ENCODE) {
-                runEncodeLoop(codec, input, output, width, height)
+                runEncodeLoop(codec, input, output, width, height, onLog)
             } else {
-                runDecodeLoop(codec, input, output, width, height)
+                runDecodeLoop(codec, input, output, width, height, onLog)
             }
         } catch (_: EOFException) {
             // Normal client disconnect
@@ -210,7 +210,8 @@ class MediaCodecVaServer(private val context: Context) {
         input: DataInputStream,
         output: DataOutputStream,
         reqWidth: Int,
-        reqHeight: Int
+        reqHeight: Int,
+        onLog: (String) -> Unit
     ) {
         val bufferInfo = MediaCodec.BufferInfo()
         var outWidth = reqWidth
@@ -218,24 +219,11 @@ class MediaCodecVaServer(private val context: Context) {
         var outStride = reqWidth
         var outSliceHeight = reqHeight
 
-        while (running.get()) {
-            val packetLen = input.readInt()
-            if (packetLen < 0) break
-            val ptsUs = input.readLong()
-            val payload = ByteArray(packetLen)
-            if (packetLen > 0) input.readFully(payload)
-
-            val inIndex = codec.dequeueInputBuffer(TIMEOUT_US)
-            if (inIndex >= 0) {
-                val inBuf = codec.getInputBuffer(inIndex)
-                inBuf?.clear()
-                if (packetLen > 0) inBuf?.put(payload)
-                val flags = if (packetLen == 0) MediaCodec.BUFFER_FLAG_END_OF_STREAM else 0
-                codec.queueInputBuffer(inIndex, 0, packetLen, ptsUs, flags)
-            }
-
-            val outIndex = codec.dequeueOutputBuffer(bufferInfo, TIMEOUT_US)
-            when {
+        // Emits one output event (format change or decoded frame) without a keepalive;
+        // returns true when something was written to the client.
+        fun emitOutputOnce(pollUs: Long, fallbackPts: Long): Boolean {
+            val outIndex = codec.dequeueOutputBuffer(bufferInfo, pollUs)
+            return when {
                 outIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
                     val fmt = codec.outputFormat
                     outWidth = fmt.getInteger(MediaFormat.KEY_WIDTH)
@@ -243,8 +231,9 @@ class MediaCodecVaServer(private val context: Context) {
                     outStride = if (fmt.containsKey(MediaFormat.KEY_STRIDE)) fmt.getInteger(MediaFormat.KEY_STRIDE) else outWidth
                     outSliceHeight = if (fmt.containsKey(MediaFormat.KEY_SLICE_HEIGHT)) fmt.getInteger(MediaFormat.KEY_SLICE_HEIGHT) else outHeight
                     output.writeInt(0)
-                    output.writeLong(ptsUs)
+                    output.writeLong(fallbackPts)
                     output.flush()
+                    true
                 }
                 outIndex >= 0 -> {
                     val outBuf = codec.getOutputBuffer(outIndex)
@@ -258,12 +247,45 @@ class MediaCodecVaServer(private val context: Context) {
                     output.writeLong(bufferInfo.presentationTimeUs)
                     if (nv12.isNotEmpty()) output.write(nv12)
                     output.flush()
+                    true
                 }
-                else -> {
-                    output.writeInt(0)
-                    output.writeLong(ptsUs)
-                    output.flush()
+                else -> false
+            }
+        }
+
+        while (running.get()) {
+            val packetLen = input.readInt()
+            if (packetLen < 0) break
+            val ptsUs = input.readLong()
+            val payload = ByteArray(packetLen)
+            if (packetLen > 0) input.readFully(payload)
+
+            var inIndex = codec.dequeueInputBuffer(TIMEOUT_US)
+            if (inIndex < 0 && packetLen > 0) {
+                // Backpressure guard: never silently drop reference frames. Draining ready output
+                // frees input buffers; retry within a bounded stall window before giving up.
+                val stallDeadline = android.os.SystemClock.elapsedRealtime() + INPUT_STALL_LIMIT_MS
+                while (inIndex < 0 && running.get() &&
+                    android.os.SystemClock.elapsedRealtime() < stallDeadline
+                ) {
+                    emitOutputOnce(TIMEOUT_US, ptsUs)
+                    inIndex = codec.dequeueInputBuffer(TIMEOUT_US)
                 }
+            }
+            if (inIndex >= 0) {
+                val inBuf = codec.getInputBuffer(inIndex)
+                inBuf?.clear()
+                if (packetLen > 0) inBuf?.put(payload)
+                val flags = if (packetLen == 0) MediaCodec.BUFFER_FLAG_END_OF_STREAM else 0
+                codec.queueInputBuffer(inIndex, 0, packetLen, ptsUs, flags)
+            } else if (packetLen > 0) {
+                onLog("[VAAPI:WARN] Decoder input stalled ${INPUT_STALL_LIMIT_MS}ms — dropping one packet (${packetLen}B)")
+            }
+
+            if (!emitOutputOnce(TIMEOUT_US, ptsUs)) {
+                output.writeInt(0)
+                output.writeLong(ptsUs)
+                output.flush()
             }
         }
     }
@@ -273,29 +295,15 @@ class MediaCodecVaServer(private val context: Context) {
         input: DataInputStream,
         output: DataOutputStream,
         width: Int,
-        height: Int
+        height: Int,
+        onLog: (String) -> Unit
     ) {
         val bufferInfo = MediaCodec.BufferInfo()
         val expectedNv12Size = (width * height * 3) / 2
 
-        while (running.get()) {
-            val frameLen = input.readInt()
-            if (frameLen < 0) break
-            val ptsUs = input.readLong()
-            val payload = ByteArray(frameLen)
-            if (frameLen > 0) input.readFully(payload)
-
-            val inIndex = codec.dequeueInputBuffer(TIMEOUT_US)
-            if (inIndex >= 0) {
-                val inBuf = codec.getInputBuffer(inIndex)
-                inBuf?.clear()
-                val copyLen = minOf(frameLen, expectedNv12Size, inBuf?.capacity() ?: 0)
-                if (copyLen > 0) inBuf?.put(payload, 0, copyLen)
-                val flags = if (frameLen == 0) MediaCodec.BUFFER_FLAG_END_OF_STREAM else 0
-                codec.queueInputBuffer(inIndex, 0, copyLen, ptsUs, flags)
-            }
-
-            val outIndex = codec.dequeueOutputBuffer(bufferInfo, TIMEOUT_US)
+        // Emits one encoded packet if ready; returns true when something was written.
+        fun emitEncodedOnce(pollUs: Long): Boolean {
+            val outIndex = codec.dequeueOutputBuffer(bufferInfo, pollUs)
             if (outIndex >= 0) {
                 val outBuf = codec.getOutputBuffer(outIndex)
                 val encoded = ByteArray(bufferInfo.size)
@@ -309,7 +317,42 @@ class MediaCodecVaServer(private val context: Context) {
                 output.writeLong(bufferInfo.presentationTimeUs)
                 if (encoded.isNotEmpty()) output.write(encoded)
                 output.flush()
-            } else {
+                return true
+            }
+            return false
+        }
+
+        while (running.get()) {
+            val frameLen = input.readInt()
+            if (frameLen < 0) break
+            val ptsUs = input.readLong()
+            val payload = ByteArray(frameLen)
+            if (frameLen > 0) input.readFully(payload)
+
+            var inIndex = codec.dequeueInputBuffer(TIMEOUT_US)
+            if (inIndex < 0 && frameLen > 0) {
+                // Backpressure guard: drain ready output (frees input buffers) and retry within a
+                // bounded stall window instead of silently discarding whole frames.
+                val stallDeadline = android.os.SystemClock.elapsedRealtime() + INPUT_STALL_LIMIT_MS
+                while (inIndex < 0 && running.get() &&
+                    android.os.SystemClock.elapsedRealtime() < stallDeadline
+                ) {
+                    emitEncodedOnce(TIMEOUT_US)
+                    inIndex = codec.dequeueInputBuffer(TIMEOUT_US)
+                }
+            }
+            if (inIndex >= 0) {
+                val inBuf = codec.getInputBuffer(inIndex)
+                inBuf?.clear()
+                val copyLen = minOf(frameLen, expectedNv12Size, inBuf?.capacity() ?: 0)
+                if (copyLen > 0) inBuf?.put(payload, 0, copyLen)
+                val flags = if (frameLen == 0) MediaCodec.BUFFER_FLAG_END_OF_STREAM else 0
+                codec.queueInputBuffer(inIndex, 0, copyLen, ptsUs, flags)
+            } else if (frameLen > 0) {
+                onLog("[VAAPI:WARN] Encoder input stalled ${INPUT_STALL_LIMIT_MS}ms — dropping one frame (${frameLen}B)")
+            }
+
+            if (!emitEncodedOnce(TIMEOUT_US)) {
                 output.writeInt(0)
                 output.writeLong(ptsUs)
                 output.flush()
@@ -376,5 +419,8 @@ class MediaCodecVaServer(private val context: Context) {
         private const val CODEC_AV1 = 3
 
         private const val TIMEOUT_US = 15_000L
+
+        /** Bounded window a codec input stall is retried (while draining output) before a packet is dropped. */
+        private const val INPUT_STALL_LIMIT_MS = 1_500L
     }
 }
