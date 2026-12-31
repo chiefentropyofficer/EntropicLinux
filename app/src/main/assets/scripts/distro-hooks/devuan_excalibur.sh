@@ -3,6 +3,7 @@
 # Proven baseline: uncomposited xfwm4 + DPMS off + hydrant-scoped watchdog.
 
 entropic_distro_prepare() {
+    entropic_datum_deps
     if [ "${ENTROPIC_DISPLAY_DRIVER:-}" = "wayland_dmabuf" ] || [ "${ENTROPIC_DISPLAY_DRIVER:-}" = "wayland_shm" ]; then
         export XDG_SESSION_TYPE="wayland"
         export XDG_CURRENT_DESKTOP="DATUM"

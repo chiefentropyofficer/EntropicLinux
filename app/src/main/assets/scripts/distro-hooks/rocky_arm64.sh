@@ -2,6 +2,7 @@
 # Bespoke runtime hook: Rocky Linux 9 ARM64 (Experimental: RHEL 9 + EPEL XFCE4 + systemd shadow)
 
 entropic_distro_prepare() {
+    entropic_datum_deps
     export XDG_SESSION_TYPE="x11"
     export XDG_CURRENT_DESKTOP="XFCE"
     export DESKTOP_SESSION="xfce"

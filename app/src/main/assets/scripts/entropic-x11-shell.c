@@ -62,7 +62,6 @@
 #define X_EV_MOTION_NOTIFY     6
 #define X_EV_ENTER_NOTIFY      7
 #define X_EV_FOCUS_IN          9
-#define X_EV_BUTTON_RELEASE    5
 #define X_EV_EXPOSE            12
 #define X_EV_CREATE_NOTIFY     16
 #define X_EV_DESTROY_NOTIFY    17
@@ -2634,7 +2633,6 @@ static void render_overview(ShellState *st) {
     if (!s->pixels || !st->ov_open) return;
     const DatumPalette *p = st->pal;
     int32_t rule = datum_dp_px(DATUM_RULE_STROKE_DP, st->density);
-    int32_t tick = datum_dp_px(DATUM_TICK_STROKE_DP, st->density);
     int32_t pad = datum_dp_px(24, st->density), head = datum_dp_px(34, st->density);
     int32_t card_h = datum_dp_px(40, st->density), gap = datum_dp_px(8, st->density);
     int32_t t0b = st->f_t0->ascent - st->f_t0->descent;
@@ -2664,7 +2662,6 @@ static void render_overview(ShellState *st) {
         }
         if (!count) fb_text(s, st->f_t0, cx + gap * 2, pad + head + gap + t0b + gap, "Empty", p->ink_muted, cw);
     }
-    fb_rect(s, 0, s->h - tick, 0, 0, p->rule);
     fb_text(s, st->f_t0, pad, s->h - datum_dp_px(10, st->density),
             "Super+Down overview  /  Ctrl+Alt+Left/Right workspaces  /  Super+Left/Right/Up snap  /  Super+Shift+Left/Up/Right thirds  /  right-click card: move",
             p->ink_muted, s->w - pad * 2);
@@ -3752,7 +3749,7 @@ static int ms_until_next_minute(void) {
     return ms;
 }
 
-static void load_config(ShellState *st, bool *have_theme, float *scale) {
+static void load_config(ShellState *st, float *scale) {
     const char *home = getenv("HOME");
     if (!home) return;
     char path[440];
@@ -3762,7 +3759,7 @@ static void load_config(ShellState *st, bool *have_theme, float *scale) {
     char line[160];
     while (fgets(line, sizeof(line), f)) {
         trim_crlf(line);
-        if (!strncmp(line, "theme=", 6)) { st->is_paper = strcasecmp(line + 6, "paper") == 0; *have_theme = true; }
+        if (!strncmp(line, "theme=", 6)) { st->is_paper = strcasecmp(line + 6, "paper") == 0; }
         else if (!strncmp(line, "scale=", 6)) { float v = (float)atof(line + 6); if (v >= 1.0f) *scale = v; }
         else if (!strncmp(line, "autohide=", 9)) st->dock_autohide = atoi(line + 9) != 0;
         else if (!strncmp(line, "temp=", 5)) st->show_temp = atoi(line + 5) != 0;
@@ -3818,8 +3815,7 @@ int main(int argc, char **argv) {
     st.hover_zone = -1;
     st.cur_ws = 1;
     st.ws_count = 2;
-    bool have_theme = false;
-    load_config(&st, &have_theme, &raw_density);
+    load_config(&st, &raw_density);
     st.pal = datum_palette(st.is_paper);
 
     const char *disp = getenv("DISPLAY");

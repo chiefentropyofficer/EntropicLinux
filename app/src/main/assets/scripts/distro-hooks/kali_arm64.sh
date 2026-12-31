@@ -10,6 +10,7 @@
 #   6. Hydrant-scoped watchdog (hydrant_pgrep + run_clean_gui_proc) rescuing xfwm4, xfce4-panel, xfdesktop.
 
 entropic_distro_prepare() {
+    entropic_datum_deps
     export XDG_SESSION_TYPE="x11"
     export XDG_CURRENT_DESKTOP="XFCE"
     export DESKTOP_SESSION="xfce"

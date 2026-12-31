@@ -3,6 +3,7 @@
 # Strict musl ABI isolation from glibc GPU vaults; prefers native musl Mesa/Freedreno ICDs.
 
 entropic_distro_prepare() {
+    entropic_datum_deps
     export XDG_SESSION_TYPE="x11"
     export XDG_CURRENT_DESKTOP="XFCE"
     export DESKTOP_SESSION="xfce"

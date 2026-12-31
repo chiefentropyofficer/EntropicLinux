@@ -10,6 +10,7 @@
 #   6. Hydrant-scoped watchdog verifying openbox, visible lxqt-panel, and pcmanfm-qt desktop.
 
 entropic_distro_prepare() {
+    entropic_datum_deps
     export XDG_SESSION_TYPE="x11"
     export XDG_CURRENT_DESKTOP="LXQt"
     export DESKTOP_SESSION="lxqt"
