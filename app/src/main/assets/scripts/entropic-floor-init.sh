@@ -220,7 +220,7 @@ priority = 1
 sync-uri = https://distfiles.gentoo.org/releases/arm64/binpackages/23.0/arm64/
 EOFBIN
         if [ -f /etc/portage/make.conf ] && ! grep -q "getbinpkgonly" /etc/portage/make.conf 2>/dev/null; then
-            printf '\nFEATURES="${FEATURES} getbinpkg -sandbox -usersandbox -pid-sandbox -network-sandbox"\nEMERGE_DEFAULT_OPTS="--getbinpkgonly --quiet-build=y"\n' >> /etc/portage/make.conf
+            printf '\nFEATURES="${FEATURES} getbinpkg binpkg-request-signature -sandbox -usersandbox -pid-sandbox -network-sandbox"\nEMERGE_DEFAULT_OPTS="--getbinpkgonly --quiet-build=y"\n' >> /etc/portage/make.conf
         fi
         emerge --sync --quiet 2>/dev/null || emerge-webrsync 2>/dev/null || true
         emerge --getbinpkgonly --noreplace \
