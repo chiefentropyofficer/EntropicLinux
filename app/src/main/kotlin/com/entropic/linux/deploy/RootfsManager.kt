@@ -788,7 +788,19 @@ class RootfsManager(
             }
         }
         if (result.exitCode == 0) {
-            val updatedCfg = cfg.copy(guiTier = targetTier, guiWmSafe = wmSafe)
+            val resetDriver = if (targetTier == com.entropic.linux.data.GuiTier.ENTROPIC && !cfg.displayDriver.isWayland) {
+                com.entropic.linux.data.DisplayDriver.AUTO
+            } else if (targetTier != com.entropic.linux.data.GuiTier.ENTROPIC && cfg.displayDriver.isWayland) {
+                com.entropic.linux.data.DisplayDriver.AUTO
+            } else {
+                cfg.displayDriver
+            }
+            val updatedCfg = cfg.copy(
+                guiTier = targetTier,
+                guiWmSafe = wmSafe,
+                displayDriver = resetDriver,
+                latchedDisplayDriver = null
+            )
             val driverScorecard = com.entropic.linux.runtime.DisplayDriverSelector.probeAndSelect(
                 context = context,
                 distro = distro,
@@ -801,12 +813,13 @@ class RootfsManager(
                 it.copy(
                     guiTier = targetTier,
                     guiWmSafe = wmSafe,
+                    displayDriver = resetDriver,
                     latchedDisplayDriver = driverScorecard.selected,
                     displayDriverSummary = driverScorecard.summary
                 )
             }
             com.entropic.linux.runtime.DistroStateHub.refreshNow(context)
-            DeployOutcome(true, distro.id, "Switched ${distro.displayName} to ${targetTier.displayLabel} (/home/entropic preserved).")
+            DeployOutcome(true, distro.id, "Switched ${distro.displayName} to ${targetTier.displayLabel} (${driverScorecard.selected.displayLabel}, /home/entropic preserved).")
         } else {
             DeployOutcome(false, distro.id, "In-place GUI switch exited with code ${result.exitCode}.")
         }

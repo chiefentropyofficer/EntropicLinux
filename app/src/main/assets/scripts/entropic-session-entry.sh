@@ -515,6 +515,9 @@ if [ "${ENTROPIC_DISPLAY_DRIVER:-}" = "wayland_dmabuf" ] || [ "${ENTROPIC_DISPLA
                 WL_FAST_FAILS=$((WL_FAST_FAILS + 1))
                 if [ "$WL_FAST_FAILS" -ge 2 ]; then
                     printf '[ENTROPIC:WAYLAND:ERR] entropic-wl-presentd exited repeatedly (rc=%s)\n' "$WL_RC"
+                    if [ -f /tmp/entropic/wl-presentd.log ]; then
+                        tail -n 25 /tmp/entropic/wl-presentd.log 2>/dev/null || true
+                    fi
                     [ -n "$WL_DBUS_PID" ] && kill -TERM "$WL_DBUS_PID" 2>/dev/null || true
                     exit "$WL_RC"
                 fi
