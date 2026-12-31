@@ -705,7 +705,7 @@ if [ "${'$'}XVFB_OK" = "1" ] && [ -x "${'$'}PROBE_BIN" ] && ( [ "${if (testTurni
     GP=${'$'}!
     sleep 0.35
     if [ "${if (testTurnip) "1" else "0"}" = "1" ]; then
-        OUT="${'$'}(timeout 5 env DISPLAY=:86 ${'$'}{EGL_VDIR:+__EGL_VENDOR_LIBRARY_DIRS="${'$'}EGL_VDIR"} ENTROPIC_EGL_PRESENT=1 LD_LIBRARY_PATH="$kgslLib" LIBGL_DRIVERS_PATH="$kgslDri" VK_ICD_FILENAMES="$kgslIcd" VK_DRIVER_FILES="$kgslIcd" MESA_LOADER_DRIVER_OVERRIDE=zink GALLIUM_DRIVER=zink TU_DEBUG=noconform LIBGL_DRI3_DISABLE=1 "${'$'}PROBE_BIN" --egl 2>&1 || true)"
+        OUT="${'$'}(timeout 5 env DISPLAY=:86 ${'$'}{EGL_VDIR:+__EGL_VENDOR_LIBRARY_DIRS="${'$'}EGL_VDIR"} ENTROPIC_EGL_PRESENT=1 LD_LIBRARY_PATH='${kgslLib.replace("'", "'\"'\"'")}' LIBGL_DRIVERS_PATH='${kgslDri.replace("'", "'\"'\"'")}' VK_ICD_FILENAMES='${kgslIcd.replace("'", "'\"'\"'")}' VK_DRIVER_FILES='${kgslIcd.replace("'", "'\"'\"'")}' MESA_LOADER_DRIVER_OVERRIDE=zink GALLIUM_DRIVER=zink TU_DEBUG=noconform LIBGL_DRI3_DISABLE=1 "${'$'}PROBE_BIN" --egl 2>&1 || true)"
         REND="${'$'}(printf '%s\n' "${'$'}OUT" | sed -n 's/.*GL_RENDERER=\[\([^]]*\)\].*/\1/p' | head -n 1)"
         PX_OK=0; printf '%s\n' "${'$'}OUT" | grep -q 'PASS_PIXEL_VISIBLE' && PX_OK=1
         if [ "${'$'}PX_OK" = "1" ] && printf '%s' "${'$'}REND" | grep -qiE 'turnip|zink|adreno' && ! printf '%s' "${'$'}REND" | grep -qiE 'llvmpipe|softpipe|swrast'; then
@@ -715,7 +715,7 @@ if [ "${'$'}XVFB_OK" = "1" ] && [ -x "${'$'}PROBE_BIN" ] && ( [ "${if (testTurni
         fi
     fi
     if [ "${if (testFreedreno) "1" else "0"}" = "1" ]; then
-        OUT="${'$'}(timeout 5 env DISPLAY=:86 ${'$'}{EGL_VDIR:+__EGL_VENDOR_LIBRARY_DIRS="${'$'}EGL_VDIR"} ENTROPIC_EGL_PRESENT=1 LD_LIBRARY_PATH="$kgslLib" LIBGL_DRIVERS_PATH="$kgslDri" MESA_LOADER_DRIVER_OVERRIDE=kgsl GALLIUM_DRIVER=freedreno LIBGL_DRI3_DISABLE=1 "${'$'}PROBE_BIN" --egl 2>&1 || true)"
+        OUT="${'$'}(timeout 5 env DISPLAY=:86 ${'$'}{EGL_VDIR:+__EGL_VENDOR_LIBRARY_DIRS="${'$'}EGL_VDIR"} ENTROPIC_EGL_PRESENT=1 LD_LIBRARY_PATH='${kgslLib.replace("'", "'\"'\"'")}' LIBGL_DRIVERS_PATH='${kgslDri.replace("'", "'\"'\"'")}' MESA_LOADER_DRIVER_OVERRIDE=kgsl GALLIUM_DRIVER=freedreno LIBGL_DRI3_DISABLE=1 "${'$'}PROBE_BIN" --egl 2>&1 || true)"
         REND="${'$'}(printf '%s\n' "${'$'}OUT" | sed -n 's/.*GL_RENDERER=\[\([^]]*\)\].*/\1/p' | head -n 1)"
         PX_OK=0; printf '%s\n' "${'$'}OUT" | grep -q 'PASS_PIXEL_VISIBLE' && PX_OK=1
         if [ "${'$'}PX_OK" = "1" ] && printf '%s' "${'$'}REND" | grep -qiE 'freedreno|adreno|fd[5678]' && ! printf '%s' "${'$'}REND" | grep -qiE 'llvmpipe|softpipe|swrast|zink'; then

@@ -739,8 +739,15 @@ static bool wl_composite_into_target_locked(
                     if (need > pool->size) continue;
                     src_ptr = (const uint8_t *)pool->base + buf->offset;
                 } else {
-                    if (buf->dmabuf_fd < 0) continue;
-                    dmabuf_map_len = (size_t)buf->offset + (size_t)src_stride * (size_t)buf->height;
+                    if (buf->dmabuf_fd < 0 || buf->offset < 0) continue;
+                    size_t row_bytes = 0;
+                    if (src_stride > 0 && (size_t)buf->height > SIZE_MAX / (size_t)src_stride) continue;
+                    row_bytes = (size_t)src_stride * (size_t)buf->height;
+                    if ((size_t)buf->offset > SIZE_MAX - row_bytes) continue;
+                    dmabuf_map_len = (size_t)buf->offset + row_bytes;
+                    if (dmabuf_map_len == 0) continue;
+                    struct stat st;
+                    if (fstat(buf->dmabuf_fd, &st) != 0 || st.st_size < 0 || (size_t)st.st_size < dmabuf_map_len) continue;
                     dmabuf_map = mmap(NULL, dmabuf_map_len, PROT_READ, MAP_SHARED, buf->dmabuf_fd, 0);
                     if (dmabuf_map == MAP_FAILED) continue;
                     src_ptr = (const uint8_t *)dmabuf_map + buf->offset;
