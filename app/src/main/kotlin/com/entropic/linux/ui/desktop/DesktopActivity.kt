@@ -226,7 +226,12 @@ class DesktopActivity : AppCompatActivity() {
         // R7-11: the boot-overlay tail lines, read on the status I/O executor instead of
         // two 64 KB blocking tail reads on the UI thread at every 1 Hz tick.
         val hwcTraceLast: String? = null,
-        val presLast: String? = null
+        val presLast: String? = null,
+        // R8-7: the live node's launch-mode wire value for `forDistro`, computed on the
+        // same I/O executor (from allLiveNodes + the active-session fallback) so the
+        // resume-frequency START re-issue (ensureDesktopSessionRunning) reads the SNAPSHOT
+        // instead of a synchronous state-file parse on the UI thread at every resume.
+        val liveLaunchModeWire: String? = null
     )
 
     private val statusIoExecutor = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
@@ -275,6 +280,23 @@ class DesktopActivity : AppCompatActivity() {
                         intent.getStringExtra(EntropicContracts.EXTRA_WIFI_SSID).orEmpty(),
                         intent.getStringExtra(EntropicContracts.EXTRA_WIFI_PASS).orEmpty()
                     )
+                    // R8-3: the guest's "open this app in Android" request (android-open.req
+                    // from entropic-x11-shell.c / entropic-wl-presentd.c), proxied here by
+                    // the :session service because its own background startActivity is
+                    // BAL-blocked on Android 10+. :display is the foreground process — the
+                    // launch is legal here.
+                    "open_app" -> {
+                        val pkg = intent.getStringExtra(EntropicContracts.EXTRA_HOST_OPEN_PACKAGE).orEmpty()
+                        if (pkg.isNotBlank()) {
+                            runCatching {
+                                val launchIntent = packageManager.getLaunchIntentForPackage(pkg)
+                                if (launchIntent != null) {
+                                    launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                    startActivity(launchIntent)
+                                }
+                            }
+                        }
+                    }
                 }
                 return
             }
@@ -655,8 +677,18 @@ class DesktopActivity : AppCompatActivity() {
             // cold-boots a live node running in a different mode (the service only
             // hot-attaches on a mode match). Stamp the LIVE node's actual mode instead;
             // with no live node the cfg-derived mode stands.
-            val modeToStamp = EntropicContracts.liveNodeLaunchModeWire(this@DesktopActivity, distroId)
-                ?.let { LaunchMode.fromWire(it) } ?: activeLaunchMode
+            // R8-7: this fires on EVERY resume — take the live mode from the 1 Hz
+            // statusIoExecutor snapshot when it already covers this distro (the ordinary
+            // resume case, no synchronous state-file parse on the UI thread); a freshly
+            // (re)created activity has no snapshot yet and takes ONE fresh synchronous
+            // read, preserving R7-7's recreation semantics exactly.
+            val snapshot = sessionFiles
+            val modeWire = if (snapshot.forDistro == distroId) {
+                snapshot.liveLaunchModeWire
+            } else {
+                EntropicContracts.liveNodeLaunchModeWire(this@DesktopActivity, distroId)
+            }
+            val modeToStamp = modeWire?.let { LaunchMode.fromWire(it) } ?: activeLaunchMode
             putExtra(EntropicSessionService.EXTRA_LAUNCH_MODE, modeToStamp.wireValue)
             if (pendingSafeGraphics) putExtra(EntropicContracts.EXTRA_SAFE_GRAPHICS, true)
         })
@@ -1661,14 +1693,30 @@ class DesktopActivity : AppCompatActivity() {
                 val chosen = if (primaryLog.isFile) primaryLog else fallbackLog
                 readLastNonBlankLine(chosen)
             }.getOrNull()
+            val nodeJsonNow = readNodeJson(nowId)
+            val activeJsonNow = readActiveSessionJson()
+            val allLiveNow = readAllLiveNodes()
+            // R8-7: the live node's launch mode for THIS distro, resolved on the executor
+            // (nodes_state first, active_session fallback — the same lookup order as
+            // EntropicContracts.liveNodeLaunchModeWire) so the resume-frequency START
+            // re-issue reads it from the snapshot instead of the file on the UI thread.
+            val liveModeWire = allLiveNow[nowId]
+                ?.takeIf { o -> o.optString("phase", EntropicSessionService.PHASE_STOPPED).uppercase() != EntropicSessionService.PHASE_STOPPED }
+                ?.optString("launch_mode")
+                ?.takeIf { it.isNotBlank() }
+                ?: activeJsonNow?.takeIf { o ->
+                    o.optString("distro_id") == nowId &&
+                        o.optString("session_phase", EntropicSessionService.PHASE_STOPPED).uppercase() != EntropicSessionService.PHASE_STOPPED
+                }?.optString("launch_mode")?.takeIf { it.isNotBlank() }
             sessionFiles = SessionFilesSnapshot(
-                node = readNodeJson(nowId),
-                activeSession = readActiveSessionJson(),
+                node = nodeJsonNow,
+                activeSession = activeJsonNow,
                 phase = EntropicContracts.readSessionPhase(this@DesktopActivity),
-                allLiveNodes = readAllLiveNodes(),
+                allLiveNodes = allLiveNow,
                 forDistro = nowId,
                 hwcTraceLast = hwcTraceLast,
-                presLast = presLast
+                presLast = presLast,
+                liveLaunchModeWire = liveModeWire
             )
         }
         val def = catalog.findById(distroId)

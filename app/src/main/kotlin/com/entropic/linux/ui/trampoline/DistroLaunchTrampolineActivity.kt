@@ -105,7 +105,16 @@ open class DistroLaunchTrampolineActivity : Activity() {
             false
         }
         val forceProot = if (isInternalCaller) intent.getBooleanExtra(EntropicContracts.EXTRA_FORCE_PROOT, false) else false
-        val targetMode = cfg.launchMode
+        // R8-1: when this distro already has a LIVE node, stamp ITS actual mode instead of
+        // the cfg-derived one — this lane is the home-screen-icon return path, and the
+        // service only hot-attaches on a mode match; a cfg override on a live node running
+        // in another mode (e.g. a Safe-2D DESKTOP node on a browser-mode distro) tears the
+        // node down and cold-boots it into the cfg mode, losing unsaved guest work merely
+        // for returning to the app. Same fix as R7-7's other lanes; no live node -> the
+        // cfg mode stands. (One-shot click path — a single small state-file read is fine
+        // here; the resume-frequency site is handled by R8-7's snapshot.)
+        val targetMode = EntropicContracts.liveNodeLaunchModeWire(this, distroId)
+            ?.let { LaunchMode.fromWire(it) } ?: cfg.launchMode
 
         prefs.updateGlobalSettings { it.copy(activeDistroId = distroId) }
 

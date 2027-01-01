@@ -75,6 +75,11 @@ class DistroCatalog(private val context: Context) {
          *  catalog whose pruned ids have no hooks in this build. */
         const val MIN_REGISTRY_SCHEMA = 4
 
+        /** R8-4: distro ids become filesystem path segments (distros/<id>, nodes/<id>/tmp,
+         *  icons/<id>.png) — only this charset is accepted so a hostile custom-registry id
+         *  can never traverse. */
+        private val SAFE_ID_PATTERN = Regex("^[a-z0-9_]{1,40}$")
+
         /**
          * R6: ids that have installed hydrant data (rootfs/nodes) but no catalog entry —
          * e.g. distros pruned by the capability-tier overhaul on app upgrade. The UI no
@@ -109,6 +114,12 @@ class DistroCatalog(private val context: Context) {
                     val obj = array.optJSONObject(i) ?: continue
                     val id = obj.optString("id").trim()
                     if (id.isEmpty()) continue
+                    // R8-4: the id flows straight into File() path sinks (distroRootDir,
+                    // nodeRuntimeDir, AliasManager.customIconFile) — a hostile custom
+                    // registry id ("../evil") is traversal-capable, and the bundled
+                    // registry's ids all match this charset. Every existing id is
+                    // lowercase letters, digits, underscores; anything else is dropped.
+                    if (!id.matches(SAFE_ID_PATTERN)) continue
                     list += DistroDefinition(
                         id = id,
                         displayName = obj.optString("display_name", id),
