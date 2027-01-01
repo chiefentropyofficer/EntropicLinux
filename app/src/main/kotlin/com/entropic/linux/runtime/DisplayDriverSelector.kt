@@ -27,6 +27,11 @@ data class DisplayDriverScorecard(
  * WEBVIEW_FLOOR) by:
  *   Score(d) = 0.50 * R_stability(d) + 0.35 * S_speed(d) + 0.15 * E_zero_copy(d)
  *
+ * S_speed is a per-driver static estimate (NEON vs zink vs software copy cost). R7-P6b
+ * removed the old probeMs/speedFactor term: it measured only the probe's own
+ * File.exists() nanoseconds (16.6/(probeMs+6) always clamped to 1.0), so it contributed
+ * nothing variable to any candidate's speed weight.
+ *
  * Hard Reliability Gate:
  *   - Pure Wayland is NEVER auto-selected for X11-only desktop sessions (MATE, XFCE 4.18,
  *     Openbox) unless guest Xwayland is verified present OR the user explicitly chose Wayland.
@@ -87,7 +92,6 @@ object DisplayDriverSelector {
         effectivePipe: GpuPipe,
         onLog: (String) -> Unit = {}
     ): DisplayDriverScorecard {
-        val t0 = System.nanoTime()
         val hwcLoaded = EntropicHwcNative.ensureLoaded()
         val sealedAd = com.entropic.linux.conduit.ConduitAdapterStore.loadPrimary(context, distro.id)
         val hasHostDmabuf = caps.hasVulkan11 && (sealedAd?.silicon?.dmabufExportOk == true)
@@ -105,9 +109,9 @@ object DisplayDriverSelector {
             hasGuestBin(rootfs, "sway") ||
             hasGuestBin(rootfs, "foot")
 
-        val probeMs = ((System.nanoTime() - t0) / 1_000_000.0).coerceAtLeast(0.1)
-        val speedFactor = (16.6 / (probeMs + 6.0)).coerceIn(0.4, 1.0)
-
+        // R7-P6b: probeMs/speedFactor removed — it timed only the File.exists() checks
+        // above (sub-millisecond), so the speed term never varied; S_speed is the
+        // per-driver constant below.
         val chamber = com.entropic.linux.conduit.EliminationChamberStore.load(context, distro.id)
 
         // If user explicitly locked a non-AUTO driver, respect it unless eliminated by the on-device chamber
@@ -187,7 +191,7 @@ object DisplayDriverSelector {
         // 2. Native Wayland + wl_shm NEON HWC (guest entropic-wl-presentd -> libentropic_hwc.so)
         if (chamberAllows(DisplayDriver.WAYLAND_SHM) && hwcLoaded && hasAsurface && hasGuestWayland && hasNativeWaylandDe) {
             val rStab = 0.96
-            val sSpd = 0.88 * speedFactor + 0.12
+            val sSpd = 1.0 // R7-P6b: the old 0.88*speedFactor+0.12 always evaluated to exactly this
             val eZero = 0.50
             candidates += DisplayDriver.WAYLAND_SHM to (0.50 * rStab + 0.35 * sSpd + 0.15 * eZero)
         }

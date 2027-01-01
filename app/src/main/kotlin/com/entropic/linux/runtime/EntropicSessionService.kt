@@ -134,7 +134,12 @@ class EntropicSessionService : Service() {
         xlorieBridge = XlorieBridge(this)
     }
 
-    override fun onBind(intent: Intent?): IBinder = xlorieBridge.binder
+    // R7-P6a: the old XlorieBridge binder protocol had no transacting client — it was the
+    // legacy pre-per-node-host handoff surface. Binding remains supported (clients use the
+    // connection for lifecycle visibility only), served by a plain no-protocol Binder.
+    private val localBinder = android.os.Binder()
+
+    override fun onBind(intent: Intent?): IBinder = localBinder
 
     override fun onTaskRemoved(rootIntent: Intent?) {
         // Intentionally keep :session running in Notification Shade when a task card is swiped.

@@ -40,19 +40,43 @@ class EntropicNotificationReceiver : BroadcastReceiver() {
             append(androidPkg).append('\n')
         }
 
-        val nodesRoot = File(context.filesDir, "nodes")
-        val nodeDirs = nodesRoot.listFiles()?.filter { it.isDirectory } ?: return
+        // R7-P6c: this used to forward into EVERY directory under files/nodes/<id> —
+        // including uninstalled/stopped distros with no reader — and via nodeRuntimeDir's
+        // mkdirs() it re-created deleted node trees back into being, growing a spool
+        // nobody ever drains. Filter to LIVE nodes, never resurrect a runtime dir that
+        // does not exist, and cap the per-node spool.
+        val liveIds = runCatching {
+            DistroStateHub.refreshNow(context).liveHydrants.map { it.distroId }
+        }.getOrDefault(emptyList())
+        if (liveIds.isEmpty()) return
+
         val fileName = "${System.currentTimeMillis()}-${seq.incrementAndGet()}.n"
 
-        for (nodeDir in nodeDirs) {
+        for (distroId in liveIds) {
             runCatching {
-                val notifyDir = File(EntropicContracts.nodeRuntimeDir(context, nodeDir.name), "notify")
-                notifyDir.mkdirs()
+                // Built WITHOUT the nodeRuntimeDir() helper on purpose: that helper
+                // mkdirs()s and would resurrect a deleted tree. A dead node simply
+                // gets no spool write.
+                val runtimeDir = File(
+                    File(File(File(context.filesDir, "nodes"), distroId), EntropicContracts.DIR_TMP),
+                    EntropicContracts.REL_ENTROPIC_TMP
+                )
+                if (!runtimeDir.isDirectory) return@runCatching
+                val notifyDir = File(runtimeDir, "notify")
+                if (!notifyDir.isDirectory && !notifyDir.mkdirs()) return@runCatching
                 val tmpFile = File(notifyDir, ".$fileName.tmp")
                 val targetFile = File(notifyDir, fileName)
                 tmpFile.writeText(payload, Charsets.UTF_8)
                 if (!tmpFile.renameTo(targetFile)) {
                     tmpFile.delete()
+                    return@runCatching
+                }
+                // Cap the spool: names are timestamp-prefixed, so lexicographic order is
+                // chronological — keep the newest SPOOL_CAP entries, drop the oldest.
+                val spooled = notifyDir.listFiles { f -> f.isFile && f.name.endsWith(".n") }
+                    ?.sortedBy { it.name }
+                if (spooled != null && spooled.size > SPOOL_CAP) {
+                    spooled.take(spooled.size - SPOOL_CAP).forEach { it.delete() }
                 }
             }
         }
@@ -68,6 +92,8 @@ class EntropicNotificationReceiver : BroadcastReceiver() {
         const val EXTRA_BODY = "body"
         const val EXTRA_URGENCY = "urgency"
         const val EXTRA_ANDROID_PKG = "android_pkg"
+        /** R7-P6c: spool cap per node — notifications for a distro nobody opens are bounded. */
+        private const val SPOOL_CAP = 64
         private val seq = AtomicLong(0L)
     }
 }
