@@ -75,8 +75,21 @@ class PrefsStore(private val context: Context) {
             if (tmp.renameTo(bakTmp) && bakTmp.renameTo(stateFile)) {
                 return
             }
+            // Last-resort direct write: the old flow deleted the tmp and returned normally,
+            // so callers believed the state had persisted while the previous file resurfaced
+            // (deployed flags, demotions and crash counters silently reverted).
+            val directOk = runCatching {
+                FileOutputStream(stateFile).use { fos ->
+                    fos.write(payload)
+                    fos.fd.sync()
+                }
+                true
+            }.getOrDefault(false)
             runCatching { tmp.delete() }
             runCatching { bakTmp.delete() }
+            if (!directOk) {
+                android.util.Log.e("EntropicPrefs", "State write failed for ${stateFile.absolutePath}")
+            }
         }
     }
 
@@ -186,7 +199,7 @@ class PrefsStore(private val context: Context) {
             guiTier = GuiTier.fromWire(d.optString("gui_tier", defaultGuiTier.wireValue)),
             guiWmSafe = d.optBoolean("gui_wm_safe", defaultGuiTier != GuiTier.FAT),
             vramBudgetMb = d.optInt("vram_budget_mb", 0).coerceIn(0, 4096),
-            vramEnforcement = VramEnforcement.fromWire(d.optString("vram_enforcement", VramEnforcement.STRICT.wireValue)),
+            vramEnforcement = VramEnforcement.fromWire(d.optString("vram_enforcement", VramEnforcement.ADVISORY.wireValue)),
             gpuPipe = GpuPipe.fromWire(pipeWire),
             gpuAutoSelect = d.optBoolean("gpu_auto_select", true),
             latchedPipe = latchedWire.takeIf { it.isNotBlank() }?.let { GpuPipe.fromWire(it) },

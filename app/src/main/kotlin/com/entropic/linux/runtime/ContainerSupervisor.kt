@@ -219,7 +219,7 @@ class ContainerSupervisor(private val context: Context) {
         val attachToHydrant = EntropicContracts.isDistroLive(context, distroId) &&
             (liveX11Sock.exists() || liveWlSock.exists())
         val effectiveEnv = if (attachToHydrant) {
-            val dispNum = EntropicContracts.nodeDisplayNum(distroId)
+            val dispNum = EntropicContracts.displaySlotFor(context, distroId)
             val merged = LinkedHashMap<String, String>(extraEnv)
             merged.putIfAbsent("XDG_RUNTIME_DIR", "/tmp/entropic")
             if (liveWlSock.exists()) {
@@ -401,7 +401,7 @@ class ContainerSupervisor(private val context: Context) {
             runCatching { webAuthFile.delete() }
         }
 
-        val dispNum = EntropicContracts.nodeDisplayNum(distroId)
+        val dispNum = EntropicContracts.displaySlotFor(context, distroId)
         val effectivePipe = if (safeGraphics) GpuPipe.SOFTWARE else activePipe
         val env = mapOf(
             "ENTROPIC_DISTRO_ID" to distroId,

@@ -378,7 +378,7 @@ class EntropicSessionService : Service() {
                 displayLabel = resolveDisplayLabel(distroId),
                 runtimeDir = EntropicContracts.nodeRuntimeDir(this, distroId),
                 shmDir = EntropicContracts.nodeShmDir(this, distroId),
-                displayNum = EntropicContracts.nodeDisplayNum(distroId),
+                displayNum = EntropicContracts.displaySlotFor(this, distroId),
                 phase = PHASE_BOOTING,
                 launchMode = requestedMode,
                 lastActiveMs = nowMs,
@@ -1767,7 +1767,7 @@ class EntropicSessionService : Service() {
         val tmp = EntropicContracts.nodeTmpDir(this, distroId)
         val rt = EntropicContracts.nodeRuntimeDir(this, distroId)
         val shm = EntropicContracts.nodeShmDir(this, distroId)
-        val dispNum = EntropicContracts.nodeDisplayNum(distroId)
+        val dispNum = EntropicContracts.displaySlotFor(this, distroId)
         runCatching { File(tmp, ".X$dispNum-lock").delete() }
         runCatching { File(File(tmp, ".X11-unix"), "X$dispNum").delete() }
         runCatching { File(rt, EntropicContracts.FILE_SESSION_PIDS).delete() }

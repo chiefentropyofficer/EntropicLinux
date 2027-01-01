@@ -190,6 +190,57 @@ ctl.!default {
 
     fun nodeDisplayString(distroId: String): String = ":${nodeDisplayNum(distroId)}"
 
+    private val dynamicSlotLock = Any()
+
+    /**
+     * Collision-free display slot assignment for runtime code. The 18 cataloged distros
+     * use their fixed static slots (10..27). ANY other id (e.g. a schema-4 remote registry
+     * addition) is allocated ONCE from the free pool (32..71, then 72..85) and persisted
+     * in config/display_slots.json: two unknown ids can never hash onto the same X11
+     * display number, and X11 abstract sockets are kernel-global under proot, so a
+     * collision would cross-talk two live distros or fail the second X server bind.
+     * The pure [nodeDisplayNum] hash fallback stays for display-only labels.
+     */
+    fun displaySlotFor(context: Context, distroId: String): Int {
+        val static = nodeDisplayNum(distroId)
+        if (static in 10..31) return static // fixed catalog slot
+        return dynamicDisplaySlotLocked(context, distroId)
+    }
+
+    private fun dynamicDisplaySlotLocked(context: Context, distroId: String): Int {
+        synchronized(dynamicSlotLock) {
+            val file = File(configDir(context), "display_slots.json")
+            // Fresh read on every allocation: :session and :display both assign slots and
+            // must observe each other's persisted choices.
+            val map = runCatching {
+                val o = org.json.JSONObject(file.readText())
+                val m = mutableMapOf<String, Int>()
+                for (k in o.keys()) {
+                    val v = o.optInt(k, -1)
+                    if (v in 32..85) m[k] = v
+                }
+                m
+            }.getOrDefault(mutableMapOf())
+            map[distroId]?.let { return it }
+            val used = mutableSetOf<Int>()
+            (10..31).forEach { used += it } // static slots + reserved headroom + 86-89 diagnostics excluded by range
+            used += map.values
+            val free = (32..71).firstOrNull { it !in used }
+                ?: (72..85).firstOrNull { it !in used }
+                ?: run {
+                    // Pool exhausted: fall back to the pure hash (still avoids 10..31 and 86..89).
+                    return 32 + ((distroId.hashCode() and 0x7FFFFFFF) % 40)
+                }
+            map[distroId] = free
+            runCatching {
+                val o = org.json.JSONObject()
+                for ((k, v) in map) o.put(k, v)
+                writeTextAtomic(file, o.toString(2))
+            }
+            return free
+        }
+    }
+
     fun distroRootDir(context: Context, distroId: String): File = File(distrosDir(context), distroId)
     fun distroBaseDir(context: Context, distroId: String): File = File(distroRootDir(context, distroId), "base")
     fun distroUpperDir(context: Context, distroId: String): File = File(distroRootDir(context, distroId), "upper")

@@ -116,7 +116,7 @@ class RenderForensicsRunner(
         }
 
         val isLive = EntropicContracts.isDistroLive(context, distro.id)
-        val dispNum = EntropicContracts.nodeDisplayNum(distro.id)
+        val dispNum = EntropicContracts.displaySlotFor(context, distro.id)
         val resolvedDriver = if (cfg.displayDriver != DisplayDriver.AUTO) {
             cfg.displayDriver
         } else {

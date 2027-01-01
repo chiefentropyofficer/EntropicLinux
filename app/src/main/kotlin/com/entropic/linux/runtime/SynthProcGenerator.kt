@@ -242,7 +242,7 @@ class SynthProcGenerator(private val context: Context) {
             else -> config.launchMode
         }
         val (w, h, dpi) = resolveEffectiveDisplayGeometry(config, effectivePipe)
-        val dispNum = if (!distroId.isNullOrBlank()) EntropicContracts.nodeDisplayNum(distroId) else 0
+        val dispNum = if (!distroId.isNullOrBlank()) EntropicContracts.displaySlotFor(context, distroId) else 0
         val dispStr = ":$dispNum"
 
         val qtScale = when {

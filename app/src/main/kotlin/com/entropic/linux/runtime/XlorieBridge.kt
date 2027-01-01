@@ -57,7 +57,7 @@ class XlorieBridge(private val context: Context) {
         runCatching { Os.chmod(runtimeDir.absolutePath, 0x3FF) }
         runCatching { Os.chmod(devShmDir.absolutePath, 0x3FF) }
 
-        val dispNum = EntropicContracts.nodeDisplayNum(distroId)
+        val dispNum = EntropicContracts.displaySlotFor(context, distroId)
         File(nodeTmp, ".X$dispNum-lock").delete()
         File(x11Unix, "X$dispNum").delete()
         File(runtimeDir, SOCKET_FILE_NAME).delete()
@@ -82,7 +82,7 @@ class XlorieBridge(private val context: Context) {
     fun cleanupHydrant(distroId: String, onLog: (String) -> Unit = {}) {
         val nodeTmp = EntropicContracts.nodeTmpDir(context, distroId)
         val runtimeDir = EntropicContracts.nodeRuntimeDir(context, distroId)
-        val dispNum = EntropicContracts.nodeDisplayNum(distroId)
+        val dispNum = EntropicContracts.displaySlotFor(context, distroId)
         runCatching { File(nodeTmp, ".X$dispNum-lock").delete() }
         runCatching { File(File(nodeTmp, ".X11-unix"), "X$dispNum").delete() }
         runCatching { File(runtimeDir, SOCKET_FILE_NAME).delete() }

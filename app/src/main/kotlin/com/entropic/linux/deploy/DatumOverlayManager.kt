@@ -205,7 +205,11 @@ class DatumOverlayManager(
         }
 
         entries.forEach { entry ->
-            if (entry.name !in keepNames) {
+            // Never delete a sibling install's live in-flight staging directory: a
+            // concurrent ensureInstalled (GUI tier switch racing session start) prunes
+            // everything not in {active, previous} — including the other thread's
+            // .staging.<pid>.<tid> extraction dir, making it fail spuriously.
+            if (entry.name !in keepNames && !entry.name.contains(".staging")) {
                 EntropicContracts.deleteTreeSafely(entry, context.filesDir)
             }
         }
