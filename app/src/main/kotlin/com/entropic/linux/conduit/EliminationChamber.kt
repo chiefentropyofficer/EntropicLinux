@@ -140,7 +140,9 @@ data class EliminationChamberReport(
                 testedAtMs = o.optLong("tested_at_ms", 0L),
                 pipes = pMap,
                 drivers = dMap,
-                nativeResVerified = o.optBoolean("native_res_verified", true),
+                // Missing data must fail closed: a chamber JSON lacking the field (older
+                // schema / hand-edited) is NOT treated as native-resolution-verified.
+                nativeResVerified = o.optBoolean("native_res_verified", false),
                 verifiedNativeWidth = o.optInt("verified_native_w", 1920),
                 verifiedNativeHeight = o.optInt("verified_native_h", 1080),
                 nativeResReason = o.optString("native_res_reason", "")

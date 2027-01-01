@@ -1,4 +1,4 @@
-02504168b944da764221488334cc794cca4a3cc738f1db02b73a70ea8e74decc  app/src/main/cpp/entropic_hwc.c
+933d0da11c87ba1b0fc03bbab2f0e94958f44d5d457053833a836580a1978c63  app/src/main/cpp/entropic_hwc.c
 3c7973f83a4fa50812aa299f2b5e0882e80e61428f664a0e603c56008a205917  app/src/main/jniLibs/arm64-v8a/libentropic_hwc.so
 5d970cda91871c361fe1bb0b4602d9d7ab8571f7fa7c6231d8c67db4cf84d40a  app/src/main/jniLibs/arm64-v8a/libbsdtar.so
 f3154aad70b2928e3a57be3e4e966d2574904425fd63e717b9aa55933cfaf08c  app/src/main/jniLibs/arm64-v8a/libbusybox.so

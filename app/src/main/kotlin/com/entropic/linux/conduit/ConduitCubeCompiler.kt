@@ -471,9 +471,18 @@ class ConduitCubeCompiler(
                     log("  [PASS] $det")
                     callbacks.onSlot(SlotBuildUpdate(slot, st, cand.id, det))
 
+                    // Failures are path-scoped: snapshot the set so everything recorded
+                    // inside the subtree we are about to abandon can be rolled back — a
+                    // recipe that failed under THIS prefix may pass under a rotated one,
+                    // and a global prune would make the solver miss valid solutions.
+                    val failedAtEntry = failedIds.toList()
+
                     if (solve(depth + 1, activeCaps + cand.provides)) {
                         return true
                     }
+                    // Backtrack: discard failures measured only under the abandoned prefix.
+                    val extras = failedIds.toList().drop(failedAtEntry.size)
+                    if (extras.isNotEmpty()) failedIds.removeAll(extras.toSet())
                     log("  [BACKTRACK] ${cand.id} invalidated downstream; rotating ${slot.shortTag}...")
                     callbacks.onSlot(SlotBuildUpdate(slot, "backtrack", cand.id, "Downstream backtrack"))
                     chosen[depth] = null
@@ -628,6 +637,10 @@ class ConduitCubeCompiler(
             (blueprint.resolvedGpuPipe == GpuPipe.PANVK_ZINK && !adaptedVec.hasPanvkVault)
 
         val resolvedRecipes = mutableListOf<CtorRecipe>()
+        // Accumulated capability tokens from the recipes chosen so far — used to validate
+        // each clone pick's requires() contract exactly like the live solver does, so the
+        // clone can never carry an unsatisfiable cross-slot combination.
+        var accumulatedCaps = emptySet<CapToken>()
         for (slot in CtorSlot.ordered) {
             val picked = when {
                 needSoftwareFloor && slot == CtorSlot.SHADER_FRONTEND ->
@@ -647,12 +660,29 @@ class ConduitCubeCompiler(
                         DisplayDriver.X11_SW_HWC -> "WSI_X11_SAFE_2D"
                         DisplayDriver.WEBVIEW_FLOOR -> "WSI_WEBVIEW_TOKEN_PTY"
                         DisplayDriver.X11_ZINK_HWC, DisplayDriver.AUTO -> {
-                            if (needSoftwareFloor) "WSI_X11_SAFE_2D"
-                            else blueprint.chosenRecipeIds[slot] ?: "WSI_X11_EGL_PROXY_PBO"
+                            if (needSoftwareFloor) {
+                                "WSI_X11_SAFE_2D"
+                            } else {
+                                // Inherit the blueprint's WSI ONLY when it is an X11-lane
+                                // recipe. A blueprint solved on a Wayland lane must never be
+                                // cloned onto an X11/AUTO target: the guest never set up a
+                                // Wayland compositor socket, yet the sealed adapter would
+                                // carry WAYLAND_DISPLAY/XDG_SESSION_TYPE=wayland env and a
+                                // Wayland resolvedDisplayDriver — then get latched into prefs.
+                                val bpWsi = blueprint.chosenRecipeIds[slot]
+                                    ?.let { ConduitRecipeRegistry.findById(it, adaptedVec) }
+                                if (bpWsi != null && bpWsi.mapsToDisplayDriver == DisplayDriver.X11_ZINK_HWC) {
+                                    bpWsi.id
+                                } else {
+                                    "WSI_X11_EGL_PROXY_PBO"
+                                }
+                            }
                         }
                     }
                     ConduitRecipeRegistry.findById(wantId, adaptedVec)
-                        ?: ConduitRecipeRegistry.candidatesForSlot(slot, adaptedVec).firstOrNull()
+                        ?: ConduitRecipeRegistry.candidatesForSlot(slot, adaptedVec)
+                            .filter { it.mapsToDisplayDriver == DisplayDriver.X11_ZINK_HWC || it.mapsToDisplayDriver == DisplayDriver.X11_SW_HWC }
+                            .firstOrNull { it.requires(adaptedVec, accumulatedCaps) }
                 }
                 else -> {
                     val bpId = blueprint.chosenRecipeIds[slot]
@@ -660,7 +690,20 @@ class ConduitCubeCompiler(
                         ?: ConduitRecipeRegistry.candidatesForSlot(slot, adaptedVec).firstOrNull()
                 }
             }
-            if (picked != null) resolvedRecipes += picked
+            // Cross-slot contract enforcement for every pick (inherited or fallback): if
+            // the recipe's requires() is not satisfied by the silicon vector plus the
+            // tokens the earlier slots actually provide, substitute the first candidate
+            // that IS satisfiable instead of sealing a broken combination.
+            val validated = if (picked != null && !picked.requires(adaptedVec, accumulatedCaps)) {
+                ConduitRecipeRegistry.candidatesForSlot(slot, adaptedVec)
+                    .firstOrNull { it.requires(adaptedVec, accumulatedCaps) }
+            } else {
+                picked
+            }
+            if (validated != null) {
+                resolvedRecipes += validated
+                accumulatedCaps += validated.provides
+            }
         }
 
         val (compiledSet, compiledUnset, compiledDri) = mergeRecipesToIr(

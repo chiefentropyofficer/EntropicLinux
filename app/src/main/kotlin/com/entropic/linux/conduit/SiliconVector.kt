@@ -369,10 +369,14 @@ data class SiliconVector(
                 }
             }
 
+            // Capability probing must reflect what the guest can actually load: the termuxva
+            // VA-API driver is a separate DRI driver binary, NOT part of the KGSL GL vault.
+            // Treating a mere vault presence as hasTermuxVa fabricated hardware VA-API and
+            // sealed adapters advertising ENTROPIC_VAAPI_ENABLE=1 with no guest driver.
             val hasTermuxVa = listOf(
                 File(rootfsDir, "usr/lib/aarch64-linux-gnu/dri/termuxva_drv_video.so"),
                 File(rootfsDir, "usr/lib/dri/termuxva_drv_video.so")
-            ).any { it.exists() } || kgslVaultReady
+            ).any { it.exists() }
 
             val hasXvfb = File(rootfsDir, "usr/bin/Xvfb").exists()
             val hasEglProxy = File(rootfsDir, "usr/local/lib/libEGL_entropic.so").exists()

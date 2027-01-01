@@ -33,6 +33,13 @@ class XlorieBridge(private val context: Context) {
                 return super.onTransact(code, data, reply, flags)
             }
             data.enforceInterface(INTERFACE_DESC)
+            // CODE_SET_SURFACE is deliberately unimplemented (surface ownership lives in
+            // :display's native engine): answer it with an explicit failure instead of a
+            // success no-op so a caller can never mistake a silent drop for a real set.
+            if (code == CODE_SET_SURFACE) {
+                reply?.writeException(IllegalStateException("CODE_SET_SURFACE is not implemented by this host"))
+                return true
+            }
             reply?.writeNoException()
             if (code == CODE_PING) reply?.writeInt(if (hostPrepared) 1 else 0)
             if (code == CODE_GET_X_CONN) reply?.writeInt(0)

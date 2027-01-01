@@ -131,9 +131,39 @@ class GpuVaultManager(
         }
         com.entropic.linux.EntropicContracts.deleteTreeSafely(backup, context.filesDir)
 
+        // PRoot binds are always read-write, so the "read-only vault" guarantee is enforced
+        // on the HOST filesystem instead: strip every write bit from the sealed tree. A
+        // guest process (which runs as this app's uid, i.e. the file owner) then cannot
+        // corrupt the driver pack shared with every other distro on the same ABI key.
+        // deleteTreeSafely()/re-install both re-grant owner-write, so updates still work.
+        runCatching { setTreeReadOnly(target) }
+            .onFailure { onLog("[VAULT:WARN] Could not fully seal $vaultId read-only: ${it.message}") }
+
         val summary = "Vault '$vaultId' ($abiKey, tag=$tag) ready — $sanitizedIcds ICD manifest(s) sanitized."
         onLog("[VAULT:OK] $summary")
         return VaultInstallResult(true, vaultId, abiKey, tag, sanitizedIcds, summary)
+    }
+
+    /**
+     * Strips ALL write bits (mode & ~0o222) from every file and directory under [root],
+     * no-following symlinks (they are left as-is — unlinking them needs only the parent
+     * dir's write bit, which deleteTreeSafely restores before deleting).
+     */
+    private fun setTreeReadOnly(root: File) {
+        val stack = ArrayDeque<File>()
+        stack.addLast(root)
+        while (stack.isNotEmpty()) {
+            val cur = stack.removeLast()
+            val st = runCatching { Os.lstat(cur.absolutePath) }.getOrNull() ?: continue
+            if (android.system.OsConstants.S_ISLNK(st.st_mode)) continue
+            if ((st.st_mode and 0o222) != 0) {
+                // Strip exactly the write bits (mode & ~0o222 == mode & 0o555 inside 0o777).
+                runCatching { Os.chmod(cur.absolutePath, (st.st_mode and 0o777) and 0o555) }
+            }
+            if (android.system.OsConstants.S_ISDIR(st.st_mode)) {
+                cur.listFiles()?.forEach { stack.addLast(it) }
+            }
+        }
     }
 
     fun findIcdJsonPath(abiKey: String, vaultId: String, preferredTokens: List<String>): String? {

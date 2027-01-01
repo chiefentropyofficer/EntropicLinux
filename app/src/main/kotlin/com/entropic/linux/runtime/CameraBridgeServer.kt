@@ -66,6 +66,8 @@ class CameraBridgeServer(private val context: Context) {
     private var camThread: HandlerThread? = null
     private var camHandler: Handler? = null
     private var cameraDevice: CameraDevice? = null
+    /** Monotonic id of the latest issued openCamera request; stale async onOpened callbacks close themselves. */
+    private var openReqSeq = 0
     private var captureSession: CameraCaptureSession? = null
     private var imageReader: ImageReader? = null
     private var scratchFrame: ByteArray = ByteArray(640 * 480 * 2)
@@ -296,11 +298,22 @@ class CameraBridgeServer(private val context: Context) {
         val bestFps = fpsRanges.firstOrNull { it.upper == 30 && it.lower <= 30 }
             ?: fpsRanges.minByOrNull { kotlin.math.abs(it.upper - 30) }
 
+        val myOpenSeq = ++openReqSeq
         try {
             cm.openCamera(camId, object : CameraDevice.StateCallback() {
                 override fun onOpened(camera: CameraDevice) {
                     synchronized(camLock) {
                         if (!running.get() || activeClients.get() <= 0) {
+                            camera.close()
+                            return
+                        }
+                        // A re-open can race the async open: setPreferredLens/second START
+                        // may have issued close+open again before this callback fires. A
+                        // stale open's device must never be installed — overwriting the
+                        // live one leaked a CameraDevice (and on single-open HALs killed
+                        // the camera until process restart).
+                        if (myOpenSeq != openReqSeq || cameraDevice != null) {
+                            logger?.invoke("[CAM:WARN] Stale async open delivered after re-open; closing stale device.")
                             camera.close()
                             return
                         }
@@ -401,6 +414,9 @@ class CameraBridgeServer(private val context: Context) {
     }
 
     private fun closeCameraHardwareLocked() {
+        // Invalidate any in-flight async open: its onOpened must self-close instead of
+        // installing a device we just tore down.
+        openReqSeq++
         runCatching { captureSession?.stopRepeating() }
         runCatching { captureSession?.close() }
         captureSession = null
