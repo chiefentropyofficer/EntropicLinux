@@ -84,16 +84,34 @@ class EntropicImeSinkView(
             }
 
             override fun deleteSurroundingText(beforeLength: Int, afterLength: Int): Boolean {
-                // IMEs call this to end a composition; consume the composing region first
-                // (its glyphs were never really emitted as a whole), then honor the explicit
-                // deletion counts. afterLength deletes forward — only beforeLength maps to
-                // backspaces in this terminal-style sink.
-                if (composing.isNotEmpty()) composing = ""
+                // In a real editor this deletes text OUTSIDE the composing region; the
+                // region itself stays alive across the call (the next setComposingText
+                // still REPLACES the old region). Clearing our tracking here corrupted
+                // interleaved flows ("abc" + deleteSurrounding(0,0) + "abd" emitted
+                // "abcabd"): keep the region, emit only the real deletion.
                 if (beforeLength > 0) onBackspaceCount(beforeLength)
                 return true
             }
 
+            override fun finishComposingText(): Boolean {
+                // The composition was already streamed to the guest delta-by-delta;
+                // finalizing it means ACCEPT it as committed — no deletion, no re-emit.
+                // Without this override the stale region made the NEXT composition
+                // full-replace the finalized word ("hello"+"w" -> "w").
+                composing = ""
+                return true
+            }
+
             override fun sendKeyEvent(event: KeyEvent): Boolean {
+                // Backspace keycodes while a composition is active delete from the
+                // composition tail in the guest — keep our region tracking in sync so
+                // the next composing update diffs against the true guest state.
+                if (event.action == KeyEvent.ACTION_DOWN &&
+                    event.keyCode == KeyEvent.KEYCODE_DEL &&
+                    composing.isNotEmpty()
+                ) {
+                    composing = composing.dropLast(1)
+                }
                 if (onImeKeyEvent(event)) return true
                 return super.sendKeyEvent(event)
             }

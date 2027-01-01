@@ -29,17 +29,28 @@ EOFP
         cat << 'EOFPP' > /etc/apt/preferences.d/parrot
 Package: *
 Pin: release o=Parrot
-Pin-Priority: 1001
+Pin-Priority: 900
 EOFPP
+        # Pin 900 (NOT >1000): Parrot wins over the Debian base's default-500, but
+        # downgrade authorization (>1000) would let the Parrot repo replace core trixie
+        # packages with OLDER versions mid-conversion.
         if apt-get update -y 2>/dev/null; then
+            # Package names verified against the live arm64 index (dists/parrot/main/binary-arm64):
+            # parrot-desktop-mate (metapackage: mate-core + parrot-interface-common + ara-icon-theme),
+            # parrot-themes (Parrot MATE/GTK theme), parrot-wallpapers. The previously used
+            # 'parrot-mate-meta'/'parrot-icons-theme' do not exist in any suite section.
             if apt-get -o Dpkg::Options::=--force-unsafe-io install -y --no-install-recommends \
-                parrot-archive-keyring parrot-mate-meta parrot-icons-theme parrot-wallpapers 2>/dev/null; then
+                parrot-archive-keyring parrot-desktop-mate parrot-themes parrot-wallpapers 2>/dev/null; then
                 _parrot_converted=1
-                _gtk_theme="Adwaita-dark"
-                _icon_theme="Parrot"
-                printf '[HOOK:parrot_arm64] Converted Debian base to Parrot 7 (Echo) — parrot-mate-meta installed.\n'
+                for _t in Parrot parrot; do
+                    [ -d "/usr/share/themes/$_t" ] && _gtk_theme="$_t" && break
+                done
+                for _i in Ara ara; do
+                    [ -d "/usr/share/icons/$_i" ] && _icon_theme="$_i" && break
+                done
+                printf '[HOOK:parrot_arm64] Converted Debian base to Parrot 7 (Echo) — parrot-desktop-mate installed (theme=%s, icons=%s).\n' "$_gtk_theme" "$_icon_theme"
             else
-                printf '[HOOK:parrot_arm64:ERR] Parrot repo added but parrot-mate-meta install failed; keeping Debian MATE with Parrot theme.\n'
+                printf '[HOOK:parrot_arm64:ERR] Parrot repo added but parrot-desktop-mate install failed; keeping Debian MATE with Parrot theme.\n'
             fi
         else
             printf '[HOOK:parrot_arm64:ERR] Parrot repo added but apt update failed (offline?); keeping Debian MATE with Parrot theme.\n'

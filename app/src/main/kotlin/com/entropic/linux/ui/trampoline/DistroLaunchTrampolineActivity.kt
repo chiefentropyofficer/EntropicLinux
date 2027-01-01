@@ -187,21 +187,27 @@ open class DistroLaunchTrampolineActivity : Activity() {
         return isHomeRoleHolder(pkg)
     }
 
-    /** True when [pkg] is the device's Home-role holder (default launcher). */
+    /**
+     * True when [pkg] is the device's default Home (launching Activity for ACTION_MAIN/HOME).
+     *
+     * Uses only PUBLIC SDK surface: `RoleManager.getRoleHolders()` is a @SystemApi gated by
+     * MANAGE_ROLE_HOLDERS — an ordinary app's call throws SecurityException (and the
+     * constant is not on the public android.jar at all), which fail-opened the gate and
+     * could break compilation. resolveActivity() returns the system-resolved default home
+     * activity (the user's chosen launcher) — the strongest public-API signal available.
+     * Null (no default resolved, e.g. fresh device with several launchers and no choice
+     * made) fails open to match the legacy edge-case behavior.
+     */
     private fun isHomeRoleHolder(pkg: String): Boolean = runCatching {
-        val rm = getSystemService(android.app.role.RoleManager::class.java)
-            ?: // RoleManager unavailable: keep the old best-effort HOME-resolver match.
-            return@runCatching runCatching {
-                val home = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME)
-                val resolvers = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                    packageManager.queryIntentActivities(home, PackageManager.ResolveInfoFlags.of(0))
-                } else {
-                    @Suppress("DEPRECATION")
-                    packageManager.queryIntentActivities(home, 0)
-                }
-                resolvers.any { it.activityInfo?.packageName == pkg }
-            }.getOrDefault(true)
-        rm.getRoleHolders(android.app.role.RoleManager.ROLE_HOME).contains(pkg)
+        val home = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME)
+        val resolved = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            packageManager.resolveActivity(home, PackageManager.ResolveInfoFlags.of(PackageManager.MATCH_DEFAULT_ONLY.toLong()))
+        } else {
+            @Suppress("DEPRECATION")
+            packageManager.resolveActivity(home, PackageManager.MATCH_DEFAULT_ONLY)
+        }
+        val defaultHome = resolved?.activityInfo?.packageName
+        defaultHome == null || defaultHome == pkg
     }.getOrDefault(true)
 
     private fun uidBelongsToPackage(uid: Int, expectedPackage: String): Boolean = runCatching {

@@ -48,6 +48,9 @@ class OnboardingActivity : AppCompatActivity() {
         const val STATE_DEEP_MODE = "entropic.onboarding.deep_mode"
     }
 
+    /** Bumped on every renderStep(): async step renderers must render only the current step. */
+    private var stepRenderSeq = 0
+
     private var step: Int = 0 // 0=Mode, 1=DeepConfig, 2=Permissions, 3=Logs, 4=Hardware
     private var deepMode: Boolean = false
 
@@ -189,6 +192,7 @@ class OnboardingActivity : AppCompatActivity() {
     }
 
     private fun renderStep() {
+        stepRenderSeq++
         stepHost.removeAllViews()
         val activeDot = when (step) { 0, 1 -> 0; 2 -> 1; 3 -> 2; else -> 3 }
         stepDotsRow.removeAllViews()
@@ -406,6 +410,7 @@ class OnboardingActivity : AppCompatActivity() {
     }
 
     private fun renderHardwareStep() {
+        val myRender = ++stepRenderSeq
         // Probe + prefs write on IO (sysfs reads + fsync/cross-process-lock write), then
         // render on Main — the final onboarding step previously blocked the UI thread.
         lifecycleScope.launch(Dispatchers.IO) {
@@ -418,7 +423,12 @@ class OnboardingActivity : AppCompatActivity() {
             val summary = "${caps.manufacturer} ${caps.model} • ${String.format(Locale.US, "%.1f", caps.totalRamGb)}GB RAM • $gpuText"
             prefs.updateGlobalSettings { it.copy(hardwareBaselineSummary = summary) }
             kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
-                renderHardwareStepUi(caps, gpuText)
+                // The probe is async: the user may have navigated to another step (or
+                // re-entered step 4) while it ran — a stale completion previously
+                // appended the Ready panel onto the WRONG step's content.
+                if (stepRenderSeq == myRender && step == 4 && !isFinishing) {
+                    renderHardwareStepUi(caps, gpuText)
+                }
             }
         }
     }
@@ -441,6 +451,9 @@ class OnboardingActivity : AppCompatActivity() {
         addRow("Perf Cores", caps.perfCoreMask.ifBlank { "Auto" })
         val g = prefs.getGlobalSettings()
         addRow("Log Saving", if (g.saveLogsEnabled) "On (${g.logFolderPath.ifBlank { "Selected Folder" }})" else "Off (Internal only)", "#7DA678")
+        // (The async split of this renderer previously dropped this attach: the hardware
+        // summary card was built but never shown on the final onboarding screen.)
+        stepHost.addView(card)
 
         val finishBtn = actionPill("Enter Launchpad", true) {
             prefs.updateGlobalSettings { it.copy(onboardingComplete = true) }

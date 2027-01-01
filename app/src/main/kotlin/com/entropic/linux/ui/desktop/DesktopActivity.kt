@@ -1584,12 +1584,15 @@ class DesktopActivity : AppCompatActivity() {
             applyPhaseUi(phase)
         } else if (phase == EntropicSessionService.PHASE_STOPPED &&
             currentPhase == EntropicSessionService.PHASE_BOOTING &&
-            !EntropicContracts.isSessionProcessRunning(this)
+            !EntropicContracts.isSessionProcessRunning(this) &&
+            android.os.SystemClock.elapsedRealtime() - launchRequestedAtMs > 12_000L
         ) {
             // The tick deliberately never applies STOPPED (transient phases during restarts),
             // but a :session process that died WITHOUT a final broadcast (LMKD kill, native
             // crash) would otherwise leave the BOOTING overlay spinning forever at 1 Hz.
-            // Only the definitively-dead-session case falls through to the STOPPED UI here.
+            // The 12s age gate absorbs process-list lag while a STICKY-restarted :session
+            // boots (runningAppProcesses lags reality under exactly the LMKD pressure that
+            // killed the session) — premature close tore the desktop down mid-restart.
             applyPhaseUi(EntropicSessionService.PHASE_STOPPED)
         }
         val name = displayDistroName()

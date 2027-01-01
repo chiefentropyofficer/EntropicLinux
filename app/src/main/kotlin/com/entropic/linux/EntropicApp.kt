@@ -9,6 +9,7 @@ import android.os.Process
 import android.system.ErrnoException
 import android.system.Os
 import android.system.OsConstants
+import java.io.RandomAccessFile
 import java.io.File
 import java.io.IOException
 import java.nio.file.FileVisitOption
@@ -210,35 +211,51 @@ ctl.!default {
     private fun dynamicDisplaySlotLocked(context: Context, distroId: String): Int {
         synchronized(dynamicSlotLock) {
             val file = File(configDir(context), "display_slots.json")
-            // Fresh read on every allocation: :session and :display both assign slots and
-            // must observe each other's persisted choices.
-            val map = runCatching {
-                val o = org.json.JSONObject(file.readText())
-                val m = mutableMapOf<String, Int>()
-                for (k in o.keys()) {
-                    val v = o.optInt(k, -1)
-                    if (v in 32..85) m[k] = v
+            // Cross-process serialization of the whole read-modify-write: :session,
+            // :display and the provider (main process) can all allocate concurrently —
+            // the process-local lock alone let two of them read the same base map and
+            // hand out the SAME slot (a kernel-global X11 abstract-socket collision).
+            val lockFile = File(configDir(context), "display_slots.lock")
+            return runCatching {
+                RandomAccessFile(lockFile, "rw").use { raf ->
+                    raf.channel.lock().use { allocateDynamicSlot(file, distroId) }
                 }
-                m
-            }.getOrDefault(mutableMapOf())
-            map[distroId]?.let { return it }
-            val used = mutableSetOf<Int>()
-            (10..31).forEach { used += it } // static slots + reserved headroom + 86-89 diagnostics excluded by range
-            used += map.values
-            val free = (32..71).firstOrNull { it !in used }
-                ?: (72..85).firstOrNull { it !in used }
-                ?: run {
-                    // Pool exhausted: fall back to the pure hash (still avoids 10..31 and 86..89).
-                    return 32 + ((distroId.hashCode() and 0x7FFFFFFF) % 40)
-                }
-            map[distroId] = free
-            runCatching {
-                val o = org.json.JSONObject()
-                for ((k, v) in map) o.put(k, v)
-                writeTextAtomic(file, o.toString(2))
+            }.getOrElse {
+                // Lock acquisition failed (unexpected): best-effort unlocked allocation.
+                allocateDynamicSlot(file, distroId)
             }
-            return free
         }
+    }
+
+    private fun allocateDynamicSlot(file: File, distroId: String): Int {
+        // Fresh read on every allocation: :session and :display both assign slots and
+        // must observe each other's persisted choices.
+        val map = runCatching {
+            val o = org.json.JSONObject(file.readText())
+            val m = mutableMapOf<String, Int>()
+            for (k in o.keys()) {
+                val v = o.optInt(k, -1)
+                if (v in 32..85) m[k] = v
+            }
+            m
+        }.getOrDefault(mutableMapOf())
+        map[distroId]?.let { return it }
+        val used = mutableSetOf<Int>()
+        (10..31).forEach { used += it } // static slots + reserved headroom + 86-89 diagnostics excluded by range
+        used += map.values
+        val free = (32..71).firstOrNull { it !in used }
+            ?: (72..85).firstOrNull { it !in used }
+            ?: run {
+                // Pool exhausted: fall back to the pure hash (still avoids 10..31 and 86..89).
+                return 32 + ((distroId.hashCode() and 0x7FFFFFFF) % 40)
+            }
+        map[distroId] = free
+        runCatching {
+            val o = org.json.JSONObject()
+            for ((k, v) in map) o.put(k, v)
+            writeTextAtomic(file, o.toString(2))
+        }
+        return free
     }
 
     fun distroRootDir(context: Context, distroId: String): File = File(distrosDir(context), distroId)

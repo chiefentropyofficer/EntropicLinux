@@ -133,7 +133,10 @@ class RenderForensicsRunner(
             abiKey = distro.mesaAbiKey,
             caps = caps,
             ladderResolver = supervisor.ladderResolver,
-            distroId = distro.id
+            distroId = distro.id,
+            // The forensics/heal pass runs against possibly-LIVE hydrants: never re-zero
+            // the live VRAM ledger or wipe glovebox fault quarantines while probing.
+            preserveLiveState = isLive
         )
 
         val verdicts = LinkedHashMap<String, Pair<Boolean, String>>()
@@ -318,7 +321,8 @@ class RenderForensicsRunner(
             abiKey = distro.mesaAbiKey,
             caps = caps,
             ladderResolver = supervisor.ladderResolver,
-            distroId = distro.id
+            distroId = distro.id,
+            preserveLiveState = isLive
         )
         actions += "Refreshed runtime display.env, VRAM ledger & Glovebox state"
         DistroStateHub.refreshNow(context)
