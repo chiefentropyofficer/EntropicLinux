@@ -123,6 +123,10 @@ ctl.!default {
     const val EXTRA_HOST_SETTINGS_ACTION = "com.entropic.linux.HOST_SETTINGS_ACTION"
     const val EXTRA_WIFI_SSID = "com.entropic.linux.WIFI_SSID"
     const val EXTRA_WIFI_PASS = "com.entropic.linux.WIFI_PASS"
+    // R8-3: the guest "open this app in Android" request (android-open.req, written by
+    // entropic-x11-shell.c / entropic-wl-presentd.c) is proxied to the foreground
+    // :display process over the same channel as the Wi-Fi/BT sheets.
+    const val EXTRA_HOST_OPEN_PACKAGE = "com.entropic.linux.HOST_OPEN_PACKAGE"
     const val EXTRA_RESTART_NOW = "com.entropic.linux.RESTART_NOW"
 
     private val launchTokenLock = Any()

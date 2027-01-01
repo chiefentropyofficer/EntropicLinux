@@ -323,6 +323,24 @@ class EntropicPointerEngine(
             lastX = ev.getX(remIdx)
             lastY = ev.getY(remIdx)
         }
+        if (ev.pointerCount == 3) {
+            // R8-2: 3→2 transition — one finger of a three-finger gesture lifted (the
+            // lifting pointer is still counted in THIS event). The two-finger scroll
+            // midpoint was captured when the SECOND finger went down, so the next
+            // 2-finger MOVE would diff against that stale pre-gesture midpoint and fire
+            // a phantom scroll burst (roughly half the finger spacing, direction
+            // depending on which fingers remained). Re-baseline from the two REMAINING
+            // pointers, reset the accumulators, and end three-finger tracking — the same
+            // reset the ==2 arm of onSecondaryDown performs for a fresh two-finger gesture.
+            val lift = ev.actionIndex
+            val r1 = if (lift == 0) 1 else 0
+            val r2 = if (lift == 2) 1 else 2
+            twoFingerLastX = (ev.getX(r1) + ev.getX(r2)) * 0.5f
+            twoFingerLastY = (ev.getY(r1) + ev.getY(r2)) * 0.5f
+            scrollAccumX = 0f
+            scrollAccumY = 0f
+            threeFingerTracked = false
+        }
     }
 
     private fun onPrimaryUp(ev: MotionEvent) {

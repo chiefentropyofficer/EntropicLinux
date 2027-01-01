@@ -251,6 +251,28 @@ class HostRadioBridge(private val context: Context) {
     companion object {
         const val SOCK_NAME = "radio.sock"
 
+        /**
+         * R8-3: the guest "open this app in Android" request (android-open.req, written by
+         * entropic-x11-shell.c / entropic-wl-presentd.c) must be executed by the FOREGROUND
+         * :display process — a bare startActivity from the background :session service is a
+         * background-activity launch that Android 10+ silently drops. Same proxy contract as
+         * proxyOpenSettings above, for arbitrary package launches; the DesktopActivity
+         * receiver performs the actual launch under its "open_app" action kind.
+         */
+        fun proxyOpenAndroidApp(context: Context, targetPackage: String): Boolean {
+            if (targetPackage.isBlank()) return false
+            if (EntropicContracts.isDisplayProcessRunning(context)) {
+                context.sendBroadcast(
+                    Intent(EntropicContracts.ACTION_OPEN_HOST_SETTINGS)
+                        .setPackage(context.packageName)
+                        .putExtra(EntropicContracts.EXTRA_HOST_SETTINGS_ACTION, "open_app")
+                        .putExtra(EntropicContracts.EXTRA_HOST_OPEN_PACKAGE, targetPackage)
+                )
+                return true
+            }
+            return false
+        }
+
         fun openWifiPanel(context: Context) {
             val intent = Intent(Settings.Panel.ACTION_INTERNET_CONNECTIVITY).apply {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
