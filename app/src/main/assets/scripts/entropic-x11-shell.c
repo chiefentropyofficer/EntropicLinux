@@ -3951,6 +3951,7 @@ static void handle_event(ShellState *st, const uint8_t *ev) {
                 x_unmap_window(&st->x, cw->frame_wid);
                 cw->mapped = false;
                 cw->title_dirty = true;
+                if (st->focused_wid == wid) st->focused_wid = 0; /* no stale focus tint */
                 layout_dock_window(st);
                 break;
             }

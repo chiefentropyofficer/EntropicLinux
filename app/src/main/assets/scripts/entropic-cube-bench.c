@@ -133,6 +133,7 @@ typedef void   (*PFN_vkVoidFunction)(void);
 
 #define VK_SUCCESS 0
 #define VK_INCOMPLETE 5 /* B3: spec value — a cap-clamped enumeration legally returns this */
+#define VK_ERROR_INITIALIZATION_FAILED -3 /* R6-2: spec value — used by the K5 enum fallback */
 #define VK_MAKE_VERSION(maj, min, pat) (((uint32_t)(maj) << 22) | ((uint32_t)(min) << 12) | (uint32_t)(pat))
 #define VK_STRUCTURE_TYPE_APPLICATION_INFO 0
 #define VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO 1

@@ -280,6 +280,11 @@ class GpuLadderResolver(
         stopVirglDaemonLocked()
     }
 
+    /** True when a virgl daemon is currently up (probe uses this to decide daemon ownership). */
+    fun isVirglDaemonAlive(): Boolean = synchronized(DAEMON_LOCK) {
+        daemonProc?.isAlive == true && vtestSocketFile.exists()
+    }
+
     private fun stopVirglDaemonLocked() {
         runCatching { daemonProc?.destroyForcibly() }
         daemonProc = null

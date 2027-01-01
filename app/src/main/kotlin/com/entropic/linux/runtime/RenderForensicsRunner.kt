@@ -158,24 +158,33 @@ class RenderForensicsRunner(
 
         if (res != null) {
             runCatching {
-                res.inputStream.bufferedReader().useLines { lines ->
-                    lines.forEach { raw ->
-                        val line = raw.trim()
-                        if (line.isEmpty()) return@forEach
-                        emit(line)
-                        if (line.startsWith("F_VERDICT|")) {
-                            val p = line.split('|', limit = 4)
-                            if (p.size >= 4) {
-                                verdicts[p[1]] = (p[2] == "1") to p[3]
+                // R6-12: a hung guest worker would block useLines on an open pipe forever
+                // (destroyForcibly below is unreachable while the drain is stuck). Bound the
+                // whole drain with a kill-tree watchdog; the script legitimately needs up to
+                // ~60s (6 probe cases x 7s plus compiles), so the budget sits above waitFor.
+                val wd = com.entropic.linux.conduit.benchWatchdog(res, 120_000L)
+                try {
+                    res.inputStream.bufferedReader().useLines { lines ->
+                        lines.forEach { raw ->
+                            val line = raw.trim()
+                            if (line.isEmpty()) return@forEach
+                            emit(line)
+                            if (line.startsWith("F_VERDICT|")) {
+                                val p = line.split('|', limit = 4)
+                                if (p.size >= 4) {
+                                    verdicts[p[1]] = (p[2] == "1") to p[3]
+                                }
+                            } else if (line.startsWith("F_REPAIR|")) {
+                                actions += line.removePrefix("F_REPAIR|").trim()
                             }
-                        } else if (line.startsWith("F_REPAIR|")) {
-                            actions += line.removePrefix("F_REPAIR|").trim()
                         }
                     }
+                    // The guest script can legitimately need 6 probe cases x 7s plus compiles —
+                    // bounding it at 25s killed it mid-run and truncated the verdicts it produced.
+                    res.waitFor(60_000L, java.util.concurrent.TimeUnit.MILLISECONDS)
+                } finally {
+                    wd.interrupt()
                 }
-                // The guest script can legitimately need 6 probe cases x 7s plus compiles —
-                // bounding it at 25s killed it mid-run and truncated the verdicts it produced.
-                res.waitFor(60_000L, java.util.concurrent.TimeUnit.MILLISECONDS)
             }
             runCatching { res.destroyForcibly() }
         } else {
@@ -456,7 +465,7 @@ if [ "${'$'}HAS_QT_EGL" = "1" ] && [ "${'$'}{ENTROPIC_SAFE_GRAPHICS:-0}" != "1" 
     echo "F_VERDICT|QT_GL_PLUGIN|1|Qt xcb_egl plugin active (hardware EGL surface path ready)"
 else
     printf 'unset QT_XCB_GL_INTEGRATION\n' > /tmp/entropic/qt-gl.env
-    echo "F_VERDICT|QT_GL_PLUGIN|1|Qt default GLX/software backend synced (qt-gl.env updated)"
+    echo "F_VERDICT|QT_GL_PLUGIN|0|Qt xcb_egl plugin not active — default GLX/software backend synced (qt-gl.env updated)"
 fi
 
 # 6. Synthetic Windowed Desktop-GL / GLES / GLX Pixel-Readback Matrix (replaces Kdenlive trace)

@@ -576,6 +576,7 @@ typedef struct {
     char      wl_sock_path[256];
     int       hwc_listen_fd;
     int       hwc_fd;
+    unsigned  hwc_gen; /* R6-15: bumped on every accepted connection — fd numbers get reused */
     int       wl_listen_fd;
     uint8_t   hwc_rx[1024];
     size_t    hwc_rx_len;
@@ -6894,6 +6895,7 @@ int main(int argc, char **argv) {
         pfds[nfds].fd = g->wl_listen_fd;  pfds[nfds].events = POLLIN; pfds[nfds].revents = 0; nfds++;
 
         int hwc_cli_idx = -1;
+        const unsigned hwc_cli_gen = g->hwc_gen; /* R6-15: token beats fd-number comparison (reuse) */
         if (g->hwc_fd >= 0) {
             hwc_cli_idx = nfds;
             pfds[nfds].fd = g->hwc_fd; pfds[nfds].events = POLLIN; pfds[nfds].revents = 0; nfds++;
@@ -6931,6 +6933,7 @@ int main(int argc, char **argv) {
             if (nfd >= 0) {
                 if (g->hwc_fd >= 0) close(g->hwc_fd);
                 g->hwc_fd = nfd;
+                g->hwc_gen++; /* R6-15: invalidate revents snapshotted for the OLD connection */
                 g->hwc_rx_len = 0;
                 g->ack_seq = g->frame_seq;
 
@@ -6970,10 +6973,11 @@ int main(int argc, char **argv) {
         }
 
         /* Read 24-byte InputMsg stream from Android libentropic_hwc.so (stream-safe ring) */
-        /* A3: only act on revents that belong to the CURRENT connection — the accept block
-         * above may have just replaced g->hwc_fd, and stale HUP/POLLIN from the old fd must
-         * never close or recv on the freshly accepted one. */
-        if (hwc_cli_idx >= 0 && pfds[hwc_cli_idx].revents && pfds[hwc_cli_idx].fd == g->hwc_fd) {
+        /* A3/R6-15: only act on revents that belong to the CURRENT connection. The fd
+         * NUMBER is not enough (accept4 typically reuses the just-closed number), so the
+         * generation token captured at poll-build must also match — stale HUP/POLLIN from
+         * the old connection must never close or recv on the freshly accepted one. */
+        if (hwc_cli_idx >= 0 && pfds[hwc_cli_idx].revents && pfds[hwc_cli_idx].fd == g->hwc_fd && hwc_cli_gen == g->hwc_gen) {
             if ((pfds[hwc_cli_idx].revents & (POLLHUP | POLLERR)) && !(pfds[hwc_cli_idx].revents & POLLIN)) {
                 close(g->hwc_fd);
                 g->hwc_fd = -1;

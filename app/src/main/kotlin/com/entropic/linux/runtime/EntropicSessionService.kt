@@ -204,18 +204,31 @@ class EntropicSessionService : Service() {
                     val cfg = prefs.getDistroConfig(id, def?.defaultDe ?: DesktopFlavor.XFCE)
                     val caps = supervisor.hardwareProbe.probe()
                     val pipe = node?.pipe ?: GpuPipe.SOFTWARE
-                    synthGenerator.writeDisplayEnvOnly(
-                        config = cfg,
-                        safeGraphicsOverride = (pipe == GpuPipe.SOFTWARE),
-                        activePipe = pipe,
-                        abiKey = def?.mesaAbiKey.orEmpty(),
-                        caps = caps,
-                        ladderResolver = supervisor.ladderResolver,
-                        distroId = id,
-                        // The node is live during an in-place display update — do not
-                        // re-zero its VRAM ledger or glovebox fault quarantines.
-                        preserveLiveState = (node != null)
-                    )
+                    // R6-7: writeDisplayEnvOnly throws loudly by contract (ENOSPC/EACCES) —
+                    // an uncaught throw here killed the WHOLE :session process and every
+                    // running distro with it. Contain it, record the failure, skip restart.
+                    val envWrite = runCatching {
+                        synthGenerator.writeDisplayEnvOnly(
+                            config = cfg,
+                            safeGraphicsOverride = (pipe == GpuPipe.SOFTWARE),
+                            activePipe = pipe,
+                            abiKey = def?.mesaAbiKey.orEmpty(),
+                            caps = caps,
+                            ladderResolver = supervisor.ladderResolver,
+                            distroId = id,
+                            // The node is live during an in-place display update — do not
+                            // re-zero its VRAM ledger or glovebox fault quarantines.
+                            preserveLiveState = (node != null)
+                        )
+                    }
+                    if (envWrite.isFailure) {
+                        val err = envWrite.exceptionOrNull()?.message ?: "unknown error"
+                        logLine("[SESSION:ERR] Could not apply display settings for $id: $err")
+                        prefs.updateDistroConfig(id, def?.defaultDe ?: DesktopFlavor.XFCE) {
+                            it.copy(lastError = "Could not apply display settings: $err")
+                        }
+                        return START_STICKY
+                    }
                     logLine("[SESSION] Updated display settings for $id (${cfg.displayWidth}x${cfg.displayHeight} @ ${cfg.displayDpi}dpi, restart=$restartNow)")
                     if (restartNow && node != null) {
                         val mode = node.launchMode
@@ -226,11 +239,16 @@ class EntropicSessionService : Service() {
                         // in-place display-restart path). Orchestrate off the main thread.
                         serviceScope.launch {
                             synchronized(valveLock) {
+                                // R6-8: only act on the SAME node observed at intent time,
+                                // and never while a shutdown is in flight — a STOP/START
+                                // interleaving in the dispatch window must not let this
+                                // block tear down a graceful shutdown mid-flush (editors
+                                // lose unsaved data) or resurrect a distro the user just
+                                // stopped, nor kill a newer node with the stale mode/safeGfx.
                                 val liveNode = nodes[id]
-                                if (liveNode != null) {
-                                    teardownNodeProcessOnly(liveNode)
-                                    nodes.remove(id, liveNode)
-                                }
+                                if (liveNode !== node || node.shutdownRequested.get()) return@launch
+                                teardownNodeProcessOnly(liveNode)
+                                nodes.remove(id, liveNode)
                                 scrubHydrantLocks(id)
                                 if (attachedDistroId == id) {
                                     unplugHosesLocked()

@@ -78,17 +78,24 @@ def posix_cksum(data: bytes) -> Tuple[int, int]:
     return (~crc) & 0xFFFFFFFF, len(data)
 
 
-def prebuilt_srcsum(c_src: Path) -> bytes:
-    """A1/A3 prebuilt auto-rebuild contract: `<crc> <size>\\n` of the concatenated
-    (C source + datum_tokens.h + datum_fonts.h) — exactly what the guest computes with
-    `cat <src> <tokens> <fonts> | cksum` before trusting an overlay prebuilt."""
-    payload = (
-        c_src.read_bytes()
-        + (GEN_INCLUDE_DIR / "datum_tokens.h").read_bytes()
-        + (GEN_INCLUDE_DIR / "datum_fonts.h").read_bytes()
-    )
+def prebuilt_srcsum_bytes(c_src: Path, tokens_h: bytes, fonts_h: bytes) -> bytes:
+    """A1/A3 srcsum core: `<crc> <size>\\n` of (C source + datum_tokens.h + datum_fonts.h)
+    — exactly what the guest computes with `cat <src> <tokens> <fonts> | cksum` before
+    trusting an overlay prebuilt. Header bytes are passed explicitly so callers can
+    compute the contract over the exact headers they are embedding (R6-10)."""
+    payload = c_src.read_bytes() + tokens_h + fonts_h
     crc, size = posix_cksum(payload)
     return f"{crc} {size}\n".encode("ascii")
+
+
+def prebuilt_srcsum(c_src: Path) -> bytes:
+    """On-disk variant — verify/`--check` paths, where the on-disk headers are the
+    committed contract of a previous generate run."""
+    return prebuilt_srcsum_bytes(
+        c_src,
+        (GEN_INCLUDE_DIR / "datum_tokens.h").read_bytes(),
+        (GEN_INCLUDE_DIR / "datum_fonts.h").read_bytes(),
+    )
 
 # Printable ASCII 0x20..0x7E plus essential DATUM shell punctuation
 EXTRA_CODEPOINTS = [
@@ -1322,6 +1329,9 @@ def check_kotlin_and_xml_parity(data: dict) -> List[str]:
         "HEX_HUD_GROUND": hex_argb(hud["ground"]),
         "HEX_HUD_RULE": hex_argb(hud["rule"]),
         "HEX_HUD_INK": hex_argb(hud["ink"]),
+        # R6-24: the HUD secondary ink was the one color token absent from this map —
+        # a drifted HEX_HUD_INK_SECONDARY would have passed parity silently.
+        "HEX_HUD_INK_SECONDARY": hex_argb(hud["ink_secondary"]),
     }
 
     kt_targets = [
@@ -1354,6 +1364,52 @@ def check_kotlin_and_xml_parity(data: dict) -> List[str]:
                 errors.append(f"{colors_xml}: missing {cname} (expected {want})")
             elif got.upper() != want.upper():
                 errors.append(f"{colors_xml}: {cname} = {got}, expected {want}")
+        # R6-24: the HUD palette (datum_hud_*) was unverified — the old loop only walked
+        # the graphite palette, so a drifted HUD color in colors.xml passed parity.
+        for tok_key, tok in hud.items():
+            cname = f"datum_hud_{tok_key}"
+            want = hex_argb(tok)
+            got = xml_map.get(cname)
+            if got is None:
+                errors.append(f"{colors_xml}: missing {cname} (expected {want})")
+            elif got.upper() != want.upper():
+                errors.append(f"{colors_xml}: {cname} = {got}, expected {want}")
+
+    # R6-24: spatial-token parity. Most JSON `*_dp` spatial values are mirrored as
+    # <UPPER_NAME>_DP constants in DatumTokens.kt and must carry the same numbers.
+    # The exceptions below are deliberate:
+    #   - sheet_min/sheet_max_width_dp live as dp() literals in DatumAnchors.kt (checked next);
+    #   - dock_tile_*_dp have no Kotlin consumer at all — they are consumed guest-side via the
+    #     generated datum_tokens.h, which is produced from this same JSON in the same run.
+    kt_tokens = REPO_ROOT / "app/src/main/kotlin/com/entropic/linux/ui/datum/DatumTokens.kt"
+    spatial = data.get("spatial", {})
+    SPATIAL_NOT_IN_KOTLIN = {"sheet_min_width_dp", "sheet_max_width_dp", "dock_tile_phone_dp", "dock_tile_tv_dp"}
+    if kt_tokens.is_file():
+        kt_text = kt_tokens.read_text(encoding="utf-8")
+        for key, val in sorted(spatial.items()):
+            if not key.endswith("_dp") or key in SPATIAL_NOT_IN_KOTLIN:
+                continue
+            const_name = key.upper()
+            m = re.search(rf'const\s+val\s+{const_name}\s*=\s*([0-9]+(?:\.[0-9]+)?)f?', kt_text)
+            if m is None:
+                errors.append(f"{kt_tokens}: missing spatial constant {const_name} (JSON spatial.{key} = {val})")
+            elif float(m.group(1)) != float(val):
+                errors.append(f"{kt_tokens}: {const_name} = {m.group(1)}, expected {val} (JSON spatial.{key})")
+
+    # R6-24: the sheet width band and the compact breakpoint are hardcoded dp() literals in
+    # DatumAnchors.kt — if their JSON tokens move, these literals must move with them.
+    anchors_kt = REPO_ROOT / "app/src/main/kotlin/com/entropic/linux/ui/datum/DatumAnchors.kt"
+    if anchors_kt.is_file():
+        lit_set = set(re.findall(r'DatumTokens\.dp\(context,\s*([0-9]+)\)', anchors_kt.read_text(encoding="utf-8")))
+        for key in ("sheet_min_width_dp", "sheet_max_width_dp", "compact_width_breakpoint_dp"):
+            val = spatial.get(key)
+            if val is None:
+                continue
+            if str(int(val)) not in lit_set:
+                errors.append(
+                    f"{anchors_kt}: no DatumTokens.dp(context, {int(val)}) literal found — "
+                    f"spatial.{key} is not reflected in the anchor math"
+                )
 
     # Verify zero raw hex literals in SystemsQuickSwitcher.kt
     sqs = REPO_ROOT / "app/src/main/kotlin/com/entropic/linux/ui/SystemsQuickSwitcher.kt"
@@ -1631,7 +1687,14 @@ def build_overlay_tarball(outputs: Dict[Path, str]) -> Tuple[bytes, str, int]:
     # 2b. Include prebuilt static aarch64-linux-musl entropic-wl-presentd (Part C §7)
     #     and entropic-x11-shell (A3), each with its source-checksum contract file (A1):
     #     a prebuilt may only skip guest recompilation when its .srcsum matches the
-    #     guest's `cat src tokens fonts | cksum` — see prebuilt_srcsum().
+    #     guest's `cat src tokens fonts | cksum` — see prebuilt_srcsum_bytes().
+    #     R6-10: the srcsums are computed over the IN-MEMORY header contents this tarball
+    #     itself embeds (from `outputs`). Reading the headers from disk instead computed
+    #     them over the previous run's headers, so after a token edit the tarball's
+    #     .srcsum did not match its own headers and a second run changed tarball bytes —
+    #     a nondeterminism the tool's own contract forbids.
+    tokens_h = outputs[GEN_DIR / "include/datum_tokens.h"].encode("utf-8")
+    fonts_h = outputs[GEN_DIR / "include/datum_fonts.h"].encode("utf-8")
     for src, bin_path in ((WL_PRESENTD_SRC, WL_PRESENTD_BIN), (X11_SHELL_SRC, X11_SHELL_BIN)):
         if not bin_path.is_file():
             raise FileNotFoundError(
@@ -1639,7 +1702,7 @@ def build_overlay_tarball(outputs: Dict[Path, str]) -> Tuple[bytes, str, int]:
                 + (" and ./native/build-x11-shell.sh)" if bin_path == X11_SHELL_BIN else ")")
             )
         entries[f"bin/{bin_path.name}"] = (bin_path.read_bytes(), 0o755)
-        entries[f"bin/{bin_path.name}.srcsum"] = (prebuilt_srcsum(src), 0o644)
+        entries[f"bin/{bin_path.name}.srcsum"] = (prebuilt_srcsum_bytes(src, tokens_h, fonts_h), 0o644)
 
     # 3. Include bundled SIL-OFL fonts + license under share/fonts/
     if FONTS_DIR.is_dir():
@@ -1765,11 +1828,15 @@ def main() -> int:
             OVERLAY_TAR_GZ.parent.mkdir(parents=True, exist_ok=True)
             OVERLAY_TAR_GZ.write_bytes(overlay_bytes)
             OVERLAY_SHA256.write_text(expected_sha_txt, encoding="utf-8")
-            # A1: persist the srcsum contract files next to the prebuilts (verified in --check mode)
+            # A1: persist the srcsum contract files next to the prebuilts (verified in --check mode).
+            # R6-10: use the same in-memory header bytes the tarball's srcsums were computed
+            # from, so the standalone contract file and the in-tarball copy are always identical.
+            tokens_h = outputs[GEN_DIR / "include/datum_tokens.h"].encode("utf-8")
+            fonts_h = outputs[GEN_DIR / "include/datum_fonts.h"].encode("utf-8")
             for src_path, bin_path in ((WL_PRESENTD_SRC, WL_PRESENTD_BIN), (X11_SHELL_SRC, X11_SHELL_BIN)):
                 srcsum_path = bin_path.with_name(bin_path.name + ".srcsum")
                 srcsum_path.parent.mkdir(parents=True, exist_ok=True)
-                srcsum_path.write_bytes(prebuilt_srcsum(src_path))
+                srcsum_path.write_bytes(prebuilt_srcsum_bytes(src_path, tokens_h, fonts_h))
             print(
                 f"Generated {len(outputs)} DATUM artifacts under {GEN_DIR.relative_to(REPO_ROOT)}/ "
                 f"+ overlay tarball ({overlay_count} files, {len(overlay_bytes) // 1024} KiB, sha256={overlay_sha[:16]})"

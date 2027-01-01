@@ -161,6 +161,10 @@ open class DistroLaunchTrampolineActivity : Activity() {
         packageManager.checkSignatures(packageName, otherPackage) == PackageManager.SIGNATURE_MATCH
     }.getOrDefault(false)
 
+    /** R6-9: bare intent extras cannot be forged by a foreign app — the pinned launch token. */
+    private fun carriesLaunchToken(): Boolean =
+        intent.getStringExtra(EntropicContracts.EXTRA_LAUNCH_TOKEN) == EntropicContracts.pinnedLaunchToken(this)
+
     private fun isLauncherReferrer(): Boolean {
         // Best-effort launcher caller check for the exported entry points that cannot be
         // token-gated (drawer aliases / metaData resolution). The referrer is set by the system
@@ -173,12 +177,14 @@ open class DistroLaunchTrampolineActivity : Activity() {
         //     tap — only a foreign app spoofing a launcher's referrer sets it.
         //  2. A surviving referrer package must actually HOLD the system Home role
         //     (the user's default launcher), not just resolve a HOME intent.
-        // The null-referrer legacy edge case still passes. This remains a filter for naive
-        // blind-starts, not a security boundary — the token-gated ACTION_VIEW path is the
-        // hardened one.
-        val ref = referrer ?: return true
+        // R6-9: a null referrer (or a referrer Uri with no host) no longer passes by default.
+        // Genuine launcher icon taps get a system-filled referrer; null referrers come from
+        // non-activity contexts (a foreign Service/Receiver blind-starting the exported
+        // alias), so they must carry this install's private launch token or they fall
+        // through to benign Console routing instead of blind-starting a desktop session.
+        val ref = referrer ?: return carriesLaunchToken()
         // Activity.getReferrer() already returns a Uri whose host is the calling package.
-        val pkg = ref.host ?: return true
+        val pkg = ref.host ?: return carriesLaunchToken()
         if (pkg == packageName) return true
         val caller = callingPackage
         if (caller != null && caller != pkg) return false
@@ -218,7 +224,7 @@ open class DistroLaunchTrampolineActivity : Activity() {
             null, "android" -> pkgDeclaresHomeActivity(pkg)
             else -> false
         }
-    }.getOrDefault(true)
+    }.getOrDefault(false) // R6-9: an exception in the role probe must fail CLOSED, not open
 
     /** Legacy best-effort: the referrer package resolves a HOME-category activity. */
     private fun pkgDeclaresHomeActivity(pkg: String): Boolean = runCatching {
@@ -230,7 +236,7 @@ open class DistroLaunchTrampolineActivity : Activity() {
             packageManager.queryIntentActivities(home, 0)
         }
         resolvers.any { it.activityInfo?.packageName == pkg }
-    }.getOrDefault(true)
+    }.getOrDefault(false) // R6-9: fail closed — a resolver crash must not open the alias lane
 
     private fun uidBelongsToPackage(uid: Int, expectedPackage: String): Boolean = runCatching {
         packageManager.getPackagesForUid(uid)?.contains(expectedPackage) == true
@@ -264,8 +270,8 @@ open class DistroLaunchTrampolineActivity : Activity() {
         // Drawer-alias and metaData resolution cannot carry a token (the launcher synthesizes a
         // bare explicit intent for a tapped icon), so fall back to a best-effort caller check:
         // the system-set referrer of a genuine Home-screen icon tap is the launcher itself.
-        // Other referrers only get Console routing; no referrer at all is allowed for older
-        // launcher edge cases (fail-open matches the pre-fix behavior for that niche).
+        // Other referrers only get Console routing; a missing referrer (R6-9: typical of a
+        // foreign background component) must carry the launch token or is likewise refused.
         if (!isInternalCaller && !isTrustedCaller && !isLauncherReferrer()) return null
 
         // Primary alias match: immune to OEM getActivityInfo resolving target instead of alias

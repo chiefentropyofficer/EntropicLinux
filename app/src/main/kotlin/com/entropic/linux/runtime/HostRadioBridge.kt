@@ -178,7 +178,13 @@ class HostRadioBridge(private val context: Context) {
         appendLine("Wi-Fi Radio: ${if (enabled) "ON" else "OFF"} | Active Transport: ${if (onWifi) "Wi-Fi" else "Other/Offline"}")
         val info = nc?.transportInfo as? WifiInfo
         if (info != null) {
-            appendLine("SSID: ${info.ssid ?: "<hidden>"} | RSSI: ${info.rssi} dBm | Link: ${info.linkSpeed} Mbps")
+            // WifiInfo's SSID/RSSI/linkSpeed getters throw SecurityException when location
+            // permission is revoked — reply with an honest status line instead of letting
+            // the exception close the radio connection (R6 minor).
+            appendLine(
+                runCatching { "SSID: ${info.ssid ?: "<hidden>"} | RSSI: ${info.rssi} dBm | Link: ${info.linkSpeed} Mbps" }
+                    .getOrElse { "SSID/RSSI unavailable (location permission revoked)" }
+            )
         }
         val ips = lp?.linkAddresses?.joinToString { it.address.hostAddress.orEmpty() }.orEmpty()
         if (ips.isNotBlank()) appendLine("IPs: $ips")

@@ -47,8 +47,10 @@ typedef uint64_t VkDeviceMemory;
 typedef void (*PFN_vkVoidFunction)(void);
 
 #define VK_SUCCESS                              0
+#define VK_ERROR_OUT_OF_HOST_MEMORY            -1
 #define VK_ERROR_OUT_OF_DEVICE_MEMORY          -2
 #define VK_ERROR_DEVICE_LOST                   -4
+#define VK_NULL_HANDLE                         0
 #define VK_MAX_MEMORY_TYPES                    32
 #define VK_MAX_MEMORY_HEAPS                    16
 #define VK_STRUCTURE_TYPE_LOADER_INSTANCE_CREATE_INFO 47

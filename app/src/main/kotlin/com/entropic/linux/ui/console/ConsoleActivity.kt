@@ -1818,7 +1818,11 @@ class ConsoleActivity : AppCompatActivity() {
             tvShellStage.text = "${scope.label} finished — ${result.passCount} passed, ${result.failCount} issue(s)"
             refreshAllUi()
 
-            val assessment = autoHealEngine.analyze(def, result)
+            // R6-19: analyze() reads JSON/config state after each probe — keep the Main
+            // thread free; the popup shows once the coroutine resumes on Main.
+            val assessment = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                autoHealEngine.analyze(def, result)
+            }
             showHealPopup(def, result, assessment)
         }
     }
@@ -1831,13 +1835,17 @@ class ConsoleActivity : AppCompatActivity() {
         tvShellStage.text = "Fixing issues automatically..."
 
         lifecycleScope.launch {
+            // R6-19: the recursive heal is probe + file I/O all the way down; run it on IO
+            // (its onProgress/onLog callbacks already marshal through runOnUiThread).
             val outcome = runCatching {
-                autoHealEngine.runRecursiveAutoHeal(
-                    distro = def,
-                    initialDiag = initialDiag,
-                    onProgress = { msg -> runOnUiThread { tvShellStage.text = msg } },
-                    onLog = { line -> runOnUiThread { appendShellLine(line) } }
-                )
+                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                    autoHealEngine.runRecursiveAutoHeal(
+                        distro = def,
+                        initialDiag = initialDiag,
+                        onProgress = { msg -> runOnUiThread { tvShellStage.text = msg } },
+                        onLog = { line -> runOnUiThread { appendShellLine(line) } }
+                    )
+                }
             }.getOrElse { err ->
                 diagInProgress = false
                 pbDeployStage.isIndeterminate = false
@@ -1882,15 +1890,24 @@ class ConsoleActivity : AppCompatActivity() {
                 val setup = assessment.proposedSetup
                 if (setup != null) {
                     builder.setPositiveButton("Apply Setup") { _, _ ->
-                        autoHealEngine.applyProposedSetup(def, setup)
-                        Toast.makeText(this, "Applied: ${setup.tierHeadline}", Toast.LENGTH_LONG).show()
-                        refreshAllUi()
+                        // R6-19: applyProposedSetup is probe + atomic writes — keep it off Main.
+                        lifecycleScope.launch {
+                            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                                autoHealEngine.applyProposedSetup(def, setup)
+                            }
+                            Toast.makeText(this@ConsoleActivity, "Applied: ${setup.tierHeadline}", Toast.LENGTH_LONG).show()
+                            refreshAllUi()
+                        }
                     }
                     if (EntropicContracts.isDistroFilesystemReady(this, def.id) && permissionGate.evaluate().allRequiredGranted) {
                         builder.setNeutralButton("Apply & Open") { _, _ ->
-                            autoHealEngine.applyProposedSetup(def, setup)
-                            refreshAllUi()
-                            launchDistro(def, safeGraphics = (setup.gpuPipe == GpuPipe.SOFTWARE), forceProot = false, mode = setup.launchMode)
+                            lifecycleScope.launch {
+                                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                                    autoHealEngine.applyProposedSetup(def, setup)
+                                }
+                                refreshAllUi()
+                                launchDistro(def, safeGraphics = (setup.gpuPipe == GpuPipe.SOFTWARE), forceProot = false, mode = setup.launchMode)
+                            }
                         }
                     }
                 } else {
@@ -1919,9 +1936,14 @@ class ConsoleActivity : AppCompatActivity() {
                 val setup = assessment.proposedSetup
                 if (setup != null) {
                     builder.setNeutralButton("Apply Working Setup") { _, _ ->
-                        autoHealEngine.applyProposedSetup(def, setup)
-                        Toast.makeText(this, "Applied: ${setup.tierHeadline}", Toast.LENGTH_LONG).show()
-                        refreshAllUi()
+                        // R6-19: probe + atomic writes stay off the Main thread.
+                        lifecycleScope.launch {
+                            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                                autoHealEngine.applyProposedSetup(def, setup)
+                            }
+                            Toast.makeText(this@ConsoleActivity, "Applied: ${setup.tierHeadline}", Toast.LENGTH_LONG).show()
+                            refreshAllUi()
+                        }
                     }
                 }
                 builder.setNegativeButton("Close", null)

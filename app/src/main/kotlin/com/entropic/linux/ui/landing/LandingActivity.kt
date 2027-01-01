@@ -1106,12 +1106,15 @@ class LandingActivity : AppCompatActivity() {
                 putExtra(EntropicContracts.EXTRA_SAFE_GRAPHICS, safe2d)
                 putExtra(EntropicSessionService.EXTRA_LAUNCH_MODE, targetMode.wireValue)
         })
-        openDesktopWindow(def.id)
+        openDesktopWindow(def.id, safe2d)
     }
 
-    private fun openDesktopWindow(distroId: String) {
+    private fun openDesktopWindow(distroId: String, safe2d: Boolean = false) {
         startActivity(Intent(this, DesktopActivity::class.java).apply {
                 putExtra(EntropicContracts.EXTRA_DISTRO_ID, distroId)
+                // R6-5: forward the 2D-only lane so DesktopActivity's first frame agrees with
+                // the service's graphics decision instead of silently re-defaulting to 3D.
+                putExtra(EntropicContracts.EXTRA_SAFE_GRAPHICS, safe2d)
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
         })
     }

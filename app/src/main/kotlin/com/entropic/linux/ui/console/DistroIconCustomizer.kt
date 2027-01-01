@@ -335,7 +335,7 @@ object DistroIconCustomizer {
         }
 
         val positiveTitle = if (hasManifestAlias) "Save & Enable Drawer Icon" else "Save & Pin Shortcut"
-        AlertDialog.Builder(activity)
+        val dialog = AlertDialog.Builder(activity)
             .setTitle("Customize ${def.displayName}")
             .setView(scroll)
             .setPositiveButton(positiveTitle) { _, _ ->
@@ -360,6 +360,21 @@ object DistroIconCustomizer {
             }
             .setNegativeButton("Cancel", null)
             .show()
+
+        // R6-23: a destroyed activity must release this non-cancelable modal (the identical
+        // pattern AdapterBuilderDialog uses) — otherwise it leaks its window (WindowLeaked)
+        // and stays trapped on a dead activity.
+        runCatching {
+            val destroyObserver = androidx.lifecycle.LifecycleEventObserver { _, event ->
+                if (event == androidx.lifecycle.Lifecycle.Event.ON_DESTROY) {
+                    runCatching { dialog.dismiss() }
+                }
+            }
+            activity.lifecycle.addObserver(destroyObserver)
+            dialog.setOnDismissListener {
+                runCatching { activity.lifecycle.removeObserver(destroyObserver) }
+            }
+        }
 
         runOnlineSearch("")
     }

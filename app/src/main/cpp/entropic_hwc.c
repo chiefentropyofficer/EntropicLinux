@@ -2114,7 +2114,8 @@ static void handle_dmabuf_frame_commit(EntropicHwcCtx *ctx, const PresentPacket 
                 (const uint8_t *)dma_map,
                 stride,
                 full_dmg.tiles[0],
-                FMT_BGRX8888);
+                pkt->format); /* R6 minor: honor the packet's real fourcc — RGBX frames
+                                 got R/B-swapped through the hardcoded FMT_BGRX8888 */
             int32_t uf = -1;
             AHardwareBuffer_unlock(ahb, &uf);
             atomic_store_explicit(&ctx->transport_mode, (int)MODE_DMABUF_GPU, memory_order_relaxed);

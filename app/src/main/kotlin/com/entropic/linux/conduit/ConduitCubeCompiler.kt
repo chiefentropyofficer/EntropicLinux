@@ -42,6 +42,22 @@ data class SlotBuildUpdate(
     val detail: String
 )
 
+/**
+ * R6-11: a deadline checked *between* lines can never fire while readLine() blocks on a
+ * silent-but-alive child (SIGSTOPped by Android's phantom killer, wedged before its own
+ * alarm(3) fired). Schedule a REAL watchdog thread that kills the whole tree at the
+ * budget, so the blocking read unblocks and the timeout verdict actually executes.
+ * Interrupt the returned thread when the read completes normally.
+ */
+internal fun benchWatchdog(proc: Process, budgetMs: Long): Thread =
+    Thread({
+        runCatching { Thread.sleep(budgetMs) }
+        runCatching { com.entropic.linux.runtime.HostProcessTree.killTreeForcibly(proc) }
+    }, "entropic-bench-watchdog").apply {
+        isDaemon = true
+        start()
+    }
+
 data class BuilderCallbacks(
     val onShell: (String) -> Unit = {},
     val onSlot: (SlotBuildUpdate) -> Unit = {},
@@ -174,6 +190,8 @@ class ConduitCubeCompiler(
         }.getOrNull()
 
         if (probeProc != null) {
+            // R6-11: real watchdog (generous: includes on-device gcc of the bench source).
+            val wd = benchWatchdog(probeProc, 120_000L)
             runCatching {
                 BufferedReader(InputStreamReader(probeProc.inputStream)).use { br ->
                     var line: String?
@@ -194,6 +212,7 @@ class ConduitCubeCompiler(
                 }
                 probeProc.waitFor(4_000L, java.util.concurrent.TimeUnit.MILLISECONDS)
             }
+            wd.interrupt()
             runCatching { probeProc.destroyForcibly() }
         }
         merged
@@ -302,6 +321,9 @@ class ConduitCubeCompiler(
         var ready = false
         var noCompilerOffline = false
         val readyDeadline = SystemClock.elapsedRealtime() + 25_000L
+        // R6-11: real watchdog — the deadline above cannot fire while readLine() blocks on
+        // a silent (SIGSTOPped / wedged pre-alarm) worker.
+        val readyWd = benchWatchdog(proc, 30_000L)
         log("[PHASE 2] Starting persistent fork()+execv() micro-kernel worker & Xvfb :89...")
         while (SystemClock.elapsedRealtime() < readyDeadline) {
             val line = runCatching { reader.readLine() }.getOrNull() ?: break
@@ -318,6 +340,7 @@ class ConduitCubeCompiler(
                 log("[BUILD] $t")
             }
         }
+        readyWd.interrupt()
         if (!ready && !noCompilerOffline) {
             runCatching { proc.destroyForcibly() }
             noCompilerOffline = true
@@ -372,6 +395,9 @@ class ConduitCubeCompiler(
             }
 
             var resultJson: JSONObject? = null
+            // R6-11: real watchdog (deadline + grace) — a silent hung kernel gets the tree
+            // killed so the timeout verdict executes instead of hanging the solver forever.
+            val kernelWd = benchWatchdog(proc, 10_000L)
             val stepDeadline = SystemClock.elapsedRealtime() + 5_000L
             while (SystemClock.elapsedRealtime() < stepDeadline) {
                 val ln = runCatching { reader.readLine() }.getOrNull() ?: break
@@ -381,6 +407,7 @@ class ConduitCubeCompiler(
                     break
                 }
             }
+            kernelWd.interrupt()
             val j = resultJson ?: return KernelVerdict(passed = false, reason = "probe timeout")
             val rawPass = j.optInt("pass", 0) != 0
             val renderer = j.optString("renderer", "")

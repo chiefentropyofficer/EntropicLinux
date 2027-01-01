@@ -284,6 +284,18 @@ int shmget(key_t key, size_t size, int shmflg) {
     flock(g_reg_fd, LOCK_EX);
 
     ShmSlot *existing = find_by_key(reg, key);
+    if (existing == NULL && (shmflg & IPC_CREAT) && (shmflg & IPC_EXCL) && key != IPC_PRIVATE) {
+        /* R6 minor: kernel parity — an attached-but-IPC_RMID'd segment still occupies
+         * its key until the last detacher releases it; CREAT|EXCL must fail EEXIST. */
+        for (int i = 0; i < MAX_SEGS; i++) {
+            if (reg->slots[i].in_use && reg->slots[i].marked_rmid && reg->slots[i].key == (int32_t)key) {
+                flock(g_reg_fd, LOCK_UN);
+                pthread_mutex_unlock(&g_local_mtx);
+                errno = EEXIST;
+                return -1;
+            }
+        }
+    }
     if (existing != NULL) {
         if ((shmflg & IPC_CREAT) && (shmflg & IPC_EXCL)) {
             flock(g_reg_fd, LOCK_UN);
@@ -1072,9 +1084,11 @@ static void shim_dmabuf_record_close(int fd) {
     int removed = 0;
     /* B8: close() may legitimately be called from a signal handler (SIGALRM/SIGIO
      * timeout/flush idioms). If the interrupted thread holds g_gpu_mtx mid-ioctl, a
-     * blocking lock here deadlocks the whole process — trylock instead and skip
-     * the tracking on contention; the real close below still proceeds and the
-     * accounting reaps the entry on the next sweep. */
+     * blocking lock here deadlocks the whole process — trylock instead and skip the
+     * tracking on contention; the real close below still proceeds. There is no sweep:
+     * a skipped entry is reaped only when the same fd number closes again or at
+     * process exit — until then the ledger over-reports, which is the conservative
+     * direction for the strict VRAM wall. */
     if (pthread_mutex_trylock(&g_gpu_mtx) != 0) return;
     for (int i = 0; i < MAX_RAW_GPU_TRACK; i++) {
         if (g_dmabuf_fds[i].size > 0 && g_dmabuf_fds[i].fd == fd) {

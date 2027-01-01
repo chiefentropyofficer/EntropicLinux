@@ -228,13 +228,33 @@ object EliminationChamberStore {
                     isMusl -> ChamberEntry(false, "ELIMINATED", reason = "musl libc cannot load glibc KGSL GPU vault")
                     !caps.kgslRw -> ChamberEntry(false, "ELIMINATED", reason = "Adreno /dev/kgsl-3d0 unavailable on device")
                     !hasKgslVault -> ChamberEntry(false, "ELIMINATED", reason = "Adreno KGSL driver vault not installed for ${targetDistro.mesaAbiKey}")
-                    else -> muslSafeBase(base) ?: ChamberEntry(false, "ELIMINATED", reason = "Not yet verified on device")
+                    else -> {
+                        // R6-3: a DROPPED musl elimination must not fall into a fresh
+                        // ELIMINATED — that greyed out the pipe the re-solved adapter just
+                        // sealed (the two halves of the E1 fix cancelled each other). Project
+                        // support from the blueprint instead; only a genuinely absent entry
+                        // stays "not yet verified".
+                        val projected = muslSafeBase(base)
+                        when {
+                            projected != null -> projected
+                            base != null -> ChamberEntry(true, "VERIFIED", reason = "Projected from re-solved Silicon Blueprint (musl libc elimination dropped)")
+                            else -> ChamberEntry(false, "ELIMINATED", reason = "Not yet verified on device")
+                        }
+                    }
                 }
                 GpuPipe.PANVK_ZINK -> when {
                     isMusl -> ChamberEntry(false, "ELIMINATED", reason = "musl libc cannot load glibc PanVK GPU vault")
                     !caps.maliRw -> ChamberEntry(false, "ELIMINATED", reason = "ARM Mali /dev/mali0 unavailable on device")
                     !hasPanvkVault -> ChamberEntry(false, "ELIMINATED", reason = "Mali PanVK vault not installed for ${targetDistro.mesaAbiKey}")
-                    else -> muslSafeBase(base) ?: ChamberEntry(false, "ELIMINATED", reason = "Not yet verified on device")
+                    else -> {
+                        // R6-3: see the TURNIP/FREEDRENO branch above.
+                        val projected = muslSafeBase(base)
+                        when {
+                            projected != null -> projected
+                            base != null -> ChamberEntry(true, "VERIFIED", reason = "Projected from re-solved Silicon Blueprint (musl libc elimination dropped)")
+                            else -> ChamberEntry(false, "ELIMINATED", reason = "Not yet verified on device")
+                        }
+                    }
                 }
                 GpuPipe.VENUS_ZINK, GpuPipe.VIRGL -> base ?: ChamberEntry(
                     false, "ELIMINATED",
@@ -408,6 +428,9 @@ class EliminationChamberRunner(
             }.getOrNull()
 
             if (proc != null) {
+                // R6-11: real watchdog — the useLines drain below blocks until EOF, so a
+                // silent-but-alive (SIGSTOPped / wedged) child hung the chamber forever.
+                val wd = benchWatchdog(proc, 20_000L)
                 runCatching {
                     proc.inputStream.bufferedReader().useLines { lines ->
                         lines.forEach { raw ->
@@ -426,6 +449,7 @@ class EliminationChamberRunner(
                     }
                     proc.waitFor(12_000L, java.util.concurrent.TimeUnit.MILLISECONDS)
                 }
+                wd.interrupt()
                 runCatching { proc.destroyForcibly() }
             }
         }

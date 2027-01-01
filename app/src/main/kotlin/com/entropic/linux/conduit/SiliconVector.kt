@@ -546,15 +546,18 @@ object GloveboxIo {
     fun writeShm(file: File, globalMask: Int, entries: List<GloveboxEntryRecord>) {
         runCatching {
             file.parentFile?.mkdirs()
+            // R6-21: the header must count exactly the entries written — a blank-comm
+            // entry (hand-edited/older-schema blueprint JSON) was skipped but counted,
+            // making C consumers trusting the count walk a zero-hash hole.
+            val writable = entries.filter { it.commName.isNotBlank() }.take(GloveboxBits.MAX_ENTRIES)
             val bb = ByteBuffer.allocate(GloveboxBits.TOTAL_BYTES).order(ByteOrder.LITTLE_ENDIAN)
             bb.putInt(0, GloveboxBits.MAGIC)
             bb.putInt(4, GloveboxBits.VERSION)
             bb.putInt(8, globalMask)
-            bb.putInt(12, entries.size.coerceAtMost(GloveboxBits.MAX_ENTRIES))
+            bb.putInt(12, writable.size)
             bb.putLong(16, 0L)
 
-            entries.take(GloveboxBits.MAX_ENTRIES).forEachIndexed { idx, e ->
-                if (e.commName.isBlank()) return@forEachIndexed
+            writable.forEachIndexed { idx, e ->
                 val base = GloveboxBits.HEADER_BYTES + idx * GloveboxBits.ENTRY_BYTES
                 bb.putInt(base + 0, GloveboxBits.fnv1a32(e.commName))
                 bb.putInt(base + 4, e.policyMask)

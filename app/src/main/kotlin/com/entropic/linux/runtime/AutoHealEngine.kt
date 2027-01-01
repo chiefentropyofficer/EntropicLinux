@@ -199,12 +199,12 @@ class AutoHealEngine(
                 FaultCode.GPU_PANVK_VAULT_MISSING -> {
                     propose(HealActionId.PULL_PANVK_DRIVER)
                 }
-                FaultCode.GPU_R2_FAILED -> {
+                FaultCode.GPU_TURNIP_FAILED -> {
                     if (!cfg.vkWsiSoftwarePresent && cfg.gpuPipe == GpuPipe.TURNIP_ZINK) {
                         propose(HealActionId.ENABLE_VK_WSI_SAFE)
                     }
                 }
-                FaultCode.GPU_R1_FAILED, FaultCode.GPU_R3_FAILED -> {
+                FaultCode.GPU_FREEDRENO_FAILED, FaultCode.GPU_R3_FAILED -> {
                     if (diag.bestVerifiedPipe != null && diag.bestVerifiedPipe != cfg.latchedPipe) {
                         propose(HealActionId.STEP_DOWN_UNSTABLE_GPU)
                     }
@@ -233,14 +233,12 @@ class AutoHealEngine(
                         )
                     }
                 }
-                FaultCode.X11_LIB_MISSING -> Unit
                 // Info / non-blocking notices
                 FaultCode.GPU_R2_ZINK_HIJACKED,
                 FaultCode.GPU_VIRGL_NOT_BUNDLED,
                 FaultCode.GPU_SOFTWARE_ONLY,
                 FaultCode.VAAPI_DRIVER_MISSING,
                 FaultCode.VAAPI_NO_HW_CODECS,
-                FaultCode.X11_JNI_MISSING,
                 FaultCode.LINUX_NOT_DEPLOYED -> Unit
             }
         }
@@ -553,9 +551,11 @@ class AutoHealEngine(
             }
             HealActionId.SYNC_DNS_SERVERS -> {
                 val safeOverride = (cfg.gpuPipe == GpuPipe.SOFTWARE)
+                // R6-17: only regenerate the distro-scoped synth. The previous second call
+                // (generateAll without distroId) rewrote the SHARED runtime dir, clobbering
+                // env/state of whichever distro is currently live mid-session.
                 val targets = listOf(
-                    synthGenerator.generateAll(cfg, safeGraphicsOverride = safeOverride, distroId = distro.id, preserveLiveState = EntropicContracts.isDistroLive(context, distro.id)),
-                    synthGenerator.generateAll(cfg, safeGraphicsOverride = safeOverride)
+                    synthGenerator.generateAll(cfg, safeGraphicsOverride = safeOverride, distroId = distro.id, preserveLiveState = EntropicContracts.isDistroLive(context, distro.id))
                 )
                 for (synth in targets) {
                     val text = runCatching { synth.resolvConf.readText() }.getOrDefault("")

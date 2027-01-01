@@ -468,31 +468,30 @@ int munmap(void *addr, size_t length) {
     return real_munmap(addr, length);
 }
 
-static int copy_latest_frame(VirtualVideoFd *v, void *dst, size_t dst_cap, uint32_t *out_bytes, uint64_t *out_seq) {
-    int waits = v->nonblock ? 1 : 400;
-    for (int w = 0; w < waits; w++) {
-        remap_ring_if_needed(v);
-        if (v->ring_map) {
-            CamRingHeader *h = (CamRingHeader *)v->ring_map;
-            if (h->magic == CAM_RING_MAGIC) {
-                uint64_t seq = __atomic_load_n(&h->frame_seq, __ATOMIC_ACQUIRE);
-                if (seq > v->last_seq && h->slot_count > 0u && h->slot_bytes > 0u) {
-                    uint32_t slot = h->active_slot % h->slot_count;
-                    size_t src_off = (size_t)CAM_DATA_OFF + (size_t)slot * (size_t)h->slot_bytes;
-                    uint32_t bytes = h->width * h->height * 2u;
-                    if (bytes > dst_cap) bytes = (uint32_t)dst_cap;
-                    if (src_off + bytes <= v->ring_size) {
-                        memcpy(dst, v->ring_map + src_off, bytes);
-                        v->last_seq = seq;
-                        *out_bytes = bytes;
-                        *out_seq = seq;
-                        return 0;
-                    }
+/* R6-16: one bounded attempt per call — the frame WAIT now sleeps with g_lock
+ * RELEASED. The old 400x4ms in-copy wait loop held the lock for up to 1.6s per
+ * blocking read, stalling every concurrent camera op (poll/close/dup2) — the
+ * exact opposite of what a shim in a streaming app's event loop may do. */
+static int copy_latest_frame_locked(VirtualVideoFd *v, void *dst, size_t dst_cap, uint32_t *out_bytes, uint64_t *out_seq) {
+    remap_ring_if_needed(v);
+    if (v->ring_map) {
+        CamRingHeader *h = (CamRingHeader *)v->ring_map;
+        if (h->magic == CAM_RING_MAGIC) {
+            uint64_t seq = __atomic_load_n(&h->frame_seq, __ATOMIC_ACQUIRE);
+            if (seq > v->last_seq && h->slot_count > 0u && h->slot_bytes > 0u) {
+                uint32_t slot = h->active_slot % h->slot_count;
+                size_t src_off = (size_t)CAM_DATA_OFF + (size_t)slot * (size_t)h->slot_bytes;
+                uint32_t bytes = h->width * h->height * 2u;
+                if (bytes > dst_cap) bytes = (uint32_t)dst_cap;
+                if (src_off + bytes <= v->ring_size) {
+                    memcpy(dst, v->ring_map + src_off, bytes);
+                    v->last_seq = seq;
+                    *out_bytes = bytes;
+                    *out_seq = seq;
+                    return 0;
                 }
             }
         }
-        if (v->nonblock) { errno = EAGAIN; return -1; }
-        usleep(4000);
     }
     errno = EAGAIN;
     return -1;
@@ -501,16 +500,25 @@ static int copy_latest_frame(VirtualVideoFd *v, void *dst, size_t dst_cap, uint3
 ssize_t read(int fd, void *buf, size_t count) {
     resolve_syms();
     if (!is_vfd(fd)) return real_read(fd, buf, count);
-    /* B1: hold g_lock across the whole vfd read — copy_latest_frame mutates the ring
-     * mapping (munmap/remap) and memcpys out of it, racing the locked close()/dup2(). */
-    pthread_mutex_lock(&g_lock);
-    VirtualVideoFd *v = &g_vfds[fd];
-    if (!v->streaming) { v->streaming = 1; send_ctrl(v, CMD_START); }
+    /* B1 + R6-16: each copy attempt runs under g_lock (the ring mapping mutates and
+     * is memcpy'd out of, racing the locked close()/dup2()), but the blocking frame
+     * WAIT sleeps with the lock released — same 400x4ms budget as before, without
+     * stalling every other camera op for the whole budget. */
     uint32_t got = 0; uint64_t seq = 0;
-    int rc = copy_latest_frame(v, buf, count, &got, &seq);
-    pthread_mutex_unlock(&g_lock);
-    if (rc != 0) return -1;
-    return (ssize_t)got;
+    for (int attempt = 0; attempt < 400; attempt++) {
+        pthread_mutex_lock(&g_lock);
+        VirtualVideoFd *v = &g_vfds[fd];
+        if (!v->in_use) { pthread_mutex_unlock(&g_lock); errno = EBADF; return -1; }
+        if (!v->streaming) { v->streaming = 1; send_ctrl(v, CMD_START); }
+        const int nonblock = v->nonblock;
+        const int rc = copy_latest_frame_locked(v, buf, count, &got, &seq);
+        pthread_mutex_unlock(&g_lock);
+        if (rc == 0) return (ssize_t)got;
+        if (nonblock) break;
+        usleep(4000);
+    }
+    errno = EAGAIN;
+    return -1;
 }
 
 /* Watcher: keep one private mapping of the ring and raise the eventfd on
@@ -1001,7 +1009,16 @@ static int vfd_ioctl_locked(VirtualVideoFd *v, unsigned long req, void *arg) {
                 return 0;
             }
             uint32_t got = 0; uint64_t seq = 0;
-            if (copy_latest_frame(v, ptr, v->buf_lens[idx], &got, &seq) != 0) return -1;
+            /* R6-16: bounded in-lock wait (~32ms) instead of the old 1.6s budget —
+             * poll()-driven DQBUF callers retry on EAGAIN. */
+            int dq_attempts = v->nonblock ? 1 : 8;
+            int dq_rc = -1;
+            while (dq_attempts-- > 0) {
+                dq_rc = copy_latest_frame_locked(v, ptr, v->buf_lens[idx], &got, &seq);
+                if (dq_rc == 0) break;
+                if (dq_attempts > 0) usleep(4000);
+            }
+            if (dq_rc != 0) return -1;
             v->q_head = (v->q_head + 1) % MAX_BUFS;
             v->q_len--;
             struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);

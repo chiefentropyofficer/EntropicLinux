@@ -65,14 +65,16 @@ datum_write_managed_hash_block() {
     _hb_dir="$(dirname "$_hb_target")"
     mkdir -p "$_hb_dir" 2>/dev/null || return 0
 
-    _hb_tmp="${_hb_target}.entropic.tmp.$$"
-    : > "$_hb_tmp" || return 0
-
-    # C9: resolve a symlinked target so the user's symlink is never replaced by a file.
+    # C9/R6-20: resolve a symlinked target BEFORE creating the tmp file — creating
+    # the tmp at the unresolved path first leaked an empty .entropic.tmp.<pid> file
+    # next to the user's symlink on every write.
     if [ -L "$_hb_target" ]; then
         _hb_resolved="$(readlink -f "$_hb_target" 2>/dev/null || true)"
-        [ -n "$_hb_resolved" ] && [ -f "$_hb_resolved" ] && _hb_target="$_hb_resolved" && _hb_tmp="${_hb_target}.entropic.tmp.$$"
+        [ -n "$_hb_resolved" ] && [ -f "$_hb_resolved" ] && _hb_target="$_hb_resolved"
     fi
+
+    _hb_tmp="${_hb_target}.entropic.tmp.$$"
+    : > "$_hb_tmp" || return 0
 
     if [ -n "$_hb_body" ]; then
         printf '%s\n%s\n%s\n' "$DATUM_HASH_BEGIN" "$_hb_body" "$DATUM_HASH_END" >> "$_hb_tmp"
@@ -101,7 +103,17 @@ datum_set_ini_key() {
     mkdir -p "$_ini_dir" 2>/dev/null || return 0
 
     _ini_tmp="${_ini_file}.entropic.tmp.$$"
-    if [ ! -f "$_ini_file" ] || [ -L "$_ini_file" ]; then
+
+    # R6-4: an existing INI file may be a symlink into the user's dotfiles repo
+    # (stow etc.). Resolve it — the same contract as datum_write_managed_css —
+    # instead of taking the missing-file branch and clobbering the link with a
+    # two-line stub that destroys every pre-existing key in the linked file.
+    if [ -L "$_ini_file" ]; then
+        _ini_resolved="$(readlink -f "$_ini_file" 2>/dev/null || true)"
+        [ -n "$_ini_resolved" ] && [ -f "$_ini_resolved" ] && _ini_file="$_ini_resolved" && _ini_tmp="${_ini_file}.entropic.tmp.$$"
+    fi
+
+    if [ ! -f "$_ini_file" ]; then
         printf '[%s]\n%s=%s\n' "$_ini_sec" "$_ini_key" "$_ini_val" > "$_ini_tmp" 2>/dev/null || return 0
         mv -f "$_ini_tmp" "$_ini_file" 2>/dev/null || rm -f "$_ini_tmp"
         return 0
@@ -183,6 +195,12 @@ datum_sync_xfce_xsettings() {
 EXSETEOF
         mv -f "$_xtmp" "$_xfile" 2>/dev/null || rm -f "$_xtmp"
         return 0
+    fi
+
+    # R6-4: resolve a symlinked xsettings.xml instead of replacing the link itself
+    if [ -L "$_xfile" ]; then
+        _xr="$(readlink -f "$_xfile" 2>/dev/null || true)"
+        [ -n "$_xr" ] && [ -f "$_xr" ] && _xfile="$_xr"
     fi
 
     _xtmp="${_xfile}.entropic.tmp.$$"

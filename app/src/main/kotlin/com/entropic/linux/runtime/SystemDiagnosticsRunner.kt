@@ -77,9 +77,12 @@ enum class FaultCode {
     LINUX_TTYD_MISSING,
     GPU_KGSL_VAULT_MISSING,
     GPU_PANVK_VAULT_MISSING,
-    GPU_R1_FAILED,
+    // R6 minor: rung-numbered names (GPU_R1/R2_FAILED) were swapped vs the rungs that emit
+    // them — renamed after the pipe each fault actually describes so the names cannot trap
+    // future edits (FaultCodes are in-memory only; no persisted names exist).
+    GPU_TURNIP_FAILED,
+    GPU_FREEDRENO_FAILED,
     GPU_R2_ZINK_HIJACKED,
-    GPU_R2_FAILED,
     GPU_R3_FAILED,
     GPU_VIRGL_NOT_BUNDLED,
     GPU_SOFTWARE_ONLY,
@@ -87,8 +90,6 @@ enum class FaultCode {
     AUDIO_ASOUND_MISSING,
     VAAPI_DRIVER_MISSING,
     VAAPI_NO_HW_CODECS,
-    X11_JNI_MISSING,
-    X11_LIB_MISSING,
     NET_OFFLINE,
     NET_DNS_FAILED,
     OS_PHANTOM_KILL_REPEAT
@@ -488,6 +489,14 @@ class SystemDiagnosticsRunner(
             sink.warn("No Linux system installed yet.")
             return
         }
+        if (rootfsDir.absolutePath == EntropicContracts.distroStagingDir(context, distro.id).absolutePath) {
+            // R6-18: this rootfs is a half-extracted staging tree of an in-progress deploy.
+            // dpkg --audit on a partial database always reports breakage, and the proposed
+            // REPAIR_BROKEN_PACKAGES (dpkg --configure -a) could wedge the very install that
+            // is still running. Report benignly and audit after the deployment completes.
+            sink.warn("Distro is still installing (staging rootfs) — package and desktop health checks are deferred until the deployment finishes.")
+            return
+        }
         val pkgAuditSnippet = when (distro.pkgManager.lowercase()) {
             "apt" -> "if command -v dpkg >/dev/null 2>&1; then dpkg --audit 2>&1 || true; fi"
             "apk" -> "if command -v apk >/dev/null 2>&1; then apk fix --simulate >/dev/null 2>&1 || echo 'apk package database needs repair'; fi"
@@ -583,7 +592,6 @@ class SystemDiagnosticsRunner(
         }
 
         val gates = supervisor.hardwareProbe.evaluateGpuGates(caps, distro.mesaAbiKey, supervisor.vaultManager).associateBy { it.pipe }
-        val sessionRunning = EntropicContracts.isDistroLive(context, distro.id)
 
         for (pipe in GpuPipe.orderedByPriority) {
             val gate = gates[pipe]
@@ -601,13 +609,17 @@ class SystemDiagnosticsRunner(
 
             var startedVirgl = false
             if (pipe.requiresVirglDaemon) {
+                // Probe owns the daemon only when IT spawned it. The old !sessionRunning
+                // heuristic leaked: a live session that doesn't use virgl left our probe
+                // daemon running until the next stop. Ownership follows who started it.
+                val alreadyRunning = supervisor.ladderResolver.isVirglDaemonAlive()
                 val ok = supervisor.ladderResolver.ensureVirglDaemonReady(pipe == GpuPipe.VENUS_ZINK, 1500L) { sink.verbose(it) }
                 if (!ok) {
                     sink.lockedPipeReasons[pipe] = "Host 3D bridge failed to start"
                     sink.warn("R${pipe.priorityRung} ${pipe.displayLabel}: host bridge failed")
                     continue
                 }
-                startedVirgl = !sessionRunning
+                startedVirgl = !alreadyRunning
             }
 
             try {
@@ -647,7 +659,7 @@ class SystemDiagnosticsRunner(
                                 "Vulkan OpenGL bridge bypassed", "Updating the Zink loader override fixes this.")
                         } else {
                             sink.warn("R1 ${pipe.displayLabel}: Failed check")
-                            sink.addFault(FaultCode.GPU_R2_FAILED, DiagScope.GPU, FaultSeverity.DEGRADED,
+                            sink.addFault(FaultCode.GPU_TURNIP_FAILED, DiagScope.GPU, FaultSeverity.DEGRADED,
                                 "Adreno Vulkan Graphics did not start", "Will try Adreno Direct GL next.")
                         }
                     }
@@ -659,7 +671,7 @@ class SystemDiagnosticsRunner(
                             sink.pass("R2 ${pipe.displayLabel}: Ready ($label)")
                         } else {
                             sink.warn("R2 ${pipe.displayLabel}: Failed check")
-                            sink.addFault(FaultCode.GPU_R1_FAILED, DiagScope.GPU, FaultSeverity.DEGRADED,
+                            sink.addFault(FaultCode.GPU_FREEDRENO_FAILED, DiagScope.GPU, FaultSeverity.DEGRADED,
                                 "Adreno Direct GL did not start", "Other graphics modes can still be used.")
                         }
                     }

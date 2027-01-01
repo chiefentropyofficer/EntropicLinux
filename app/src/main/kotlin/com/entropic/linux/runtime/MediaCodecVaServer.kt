@@ -261,9 +261,11 @@ class MediaCodecVaServer(private val context: Context) {
             if (packetLen > 0) input.readFully(payload)
 
             var inIndex = codec.dequeueInputBuffer(TIMEOUT_US)
-            if (inIndex < 0 && packetLen > 0) {
+            if (inIndex < 0) {
                 // Backpressure guard: never silently drop reference frames. Draining ready output
                 // frees input buffers; retry within a bounded stall window before giving up.
+                // R6-13: this must cover zero-length EOS packets too — dropping EOS would
+                // strand the guest waiting for end-of-stream output that never arrives.
                 val stallDeadline = android.os.SystemClock.elapsedRealtime() + INPUT_STALL_LIMIT_MS
                 while (inIndex < 0 && running.get() &&
                     android.os.SystemClock.elapsedRealtime() < stallDeadline
@@ -280,6 +282,8 @@ class MediaCodecVaServer(private val context: Context) {
                 codec.queueInputBuffer(inIndex, 0, packetLen, ptsUs, flags)
             } else if (packetLen > 0) {
                 onLog("[VAAPI:WARN] Decoder input stalled ${INPUT_STALL_LIMIT_MS}ms — dropping one packet (${packetLen}B)")
+            } else {
+                onLog("[VAAPI:WARN] Decoder input stalled ${INPUT_STALL_LIMIT_MS}ms — EOS packet dropped (stream will not signal end-of-stream)")
             }
 
             if (!emitOutputOnce(TIMEOUT_US, ptsUs)) {
@@ -304,6 +308,12 @@ class MediaCodecVaServer(private val context: Context) {
         // Emits one encoded packet if ready; returns true when something was written.
         fun emitEncodedOnce(pollUs: Long): Boolean {
             val outIndex = codec.dequeueOutputBuffer(bufferInfo, pollUs)
+            if (outIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                // R6 minor: the codec advertises its real output format after the first
+                // frame — a normal event, but no longer silently swallowed. The caller's
+                // keepalive reply keeps the request/reply framing intact.
+                onLog("[VAAPI] Encoder output format changed mid-stream (normal on first frame)")
+            }
             if (outIndex >= 0) {
                 val outBuf = codec.getOutputBuffer(outIndex)
                 val encoded = ByteArray(bufferInfo.size)
@@ -330,9 +340,11 @@ class MediaCodecVaServer(private val context: Context) {
             if (frameLen > 0) input.readFully(payload)
 
             var inIndex = codec.dequeueInputBuffer(TIMEOUT_US)
-            if (inIndex < 0 && frameLen > 0) {
+            if (inIndex < 0) {
                 // Backpressure guard: drain ready output (frees input buffers) and retry within a
-                // bounded stall window instead of silently discarding whole frames.
+                // bounded stall window instead of silently discarding whole frames. R6-13: the
+                // retry must also cover zero-length EOS packets — a dropped EOS leaves the
+                // guest waiting forever for the encoder's final output.
                 val stallDeadline = android.os.SystemClock.elapsedRealtime() + INPUT_STALL_LIMIT_MS
                 while (inIndex < 0 && running.get() &&
                     android.os.SystemClock.elapsedRealtime() < stallDeadline
@@ -350,6 +362,8 @@ class MediaCodecVaServer(private val context: Context) {
                 codec.queueInputBuffer(inIndex, 0, copyLen, ptsUs, flags)
             } else if (frameLen > 0) {
                 onLog("[VAAPI:WARN] Encoder input stalled ${INPUT_STALL_LIMIT_MS}ms — dropping one frame (${frameLen}B)")
+            } else {
+                onLog("[VAAPI:WARN] Encoder input stalled ${INPUT_STALL_LIMIT_MS}ms — EOS packet dropped (stream will not signal end-of-stream)")
             }
 
             if (!emitEncodedOnce(TIMEOUT_US)) {

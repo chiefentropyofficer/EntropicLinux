@@ -77,6 +77,15 @@ class RootfsManager(
             onLog("[DEPLOY:ERR] $msg")
             return@withContext DeployOutcome(false, distro.id, msg)
         }
+        // R6-22: every other destructive op refuses while the hydrant is live — the
+        // promotion below renames base/ aside and deletes it under a running PRoot
+        // (per-syscall path resolution), ENOENTing the live session mid-run.
+        if (EntropicContracts.isDistroLive(context, distro.id)) {
+            val msg = "${distro.displayName} is currently running — stop it before deploying over it."
+            onLog("[DEPLOY:ERR] $msg")
+            recordFailure(distro, msg)
+            return@withContext DeployOutcome(false, distro.id, msg)
+        }
 
         val config = prefs.getDistroConfig(distro.id, distro.defaultDe)
         val effectiveDe = if (caps.ramTier == RamTier.CONSTRAINED_LXQT || caps.ramTier == RamTier.HARD_BLOCK_LOW) {
@@ -349,6 +358,11 @@ class RootfsManager(
                 error("Atomic rename of .staging -> base/ failed")
             }
             EntropicContracts.deleteTreeSafely(oldBackup, context.filesDir)
+            // R6-6: same stale-shadowing rule on redeploy — a pre-existing upper/ from the
+            // previous install would shadow the freshly promoted base.
+            if (upperDir.exists()) {
+                EntropicContracts.deleteTreeSafely(upperDir, context.filesDir)
+            }
             upperDir.mkdirs()
             EntropicContracts.scratchDir(context, distro.id).mkdirs()
 
@@ -434,18 +448,25 @@ class RootfsManager(
      */
     suspend fun reclaimOrphanStagingDirs(onLog: (String) -> Unit = {}): Unit =
         withContext(Dispatchers.IO) {
-            catalog.allDistros().forEach { distro ->
-                if (distro.id in activeDeployDistroIds) return@forEach
-                val stagingDir = EntropicContracts.distroStagingDir(context, distro.id)
-                if (stagingDir.isDirectory) {
-                    val ok = runCatching {
-                        EntropicContracts.deleteTreeSafely(stagingDir, context.filesDir)
-                    }.getOrDefault(false)
-                    onLog(
-                        if (ok) "[RECLAIM] Cleared orphaned staging for ${distro.displayName}."
-                        else "[RECLAIM:WARN] Could not fully clear staging for ${distro.displayName}."
-                    )
-                }
+            // R6-14: sweep the FILESYSTEM, not the catalog — staging trees belonging to ids
+            // that a registry migration later pruned (the documented schema-3→4 retire
+            // class) were unreachable by the catalog-driven sweep and lingered as invisible
+            // multi-GB orphans no uninstall path could touch.
+            val stagingRoot = EntropicContracts.distrosDir(context)
+            val names = runCatching { stagingRoot.list() }.getOrNull() ?: return@withContext
+            for (name in names) {
+                if (!name.endsWith(".staging")) continue
+                val distroId = name.removeSuffix(".staging")
+                if (distroId in activeDeployDistroIds) continue
+                val stagingDir = File(stagingRoot, name)
+                if (!stagingDir.isDirectory) continue
+                val ok = runCatching {
+                    EntropicContracts.deleteTreeSafely(stagingDir, context.filesDir)
+                }.getOrDefault(false)
+                onLog(
+                    if (ok) "[RECLAIM] Cleared orphaned staging for $distroId."
+                    else "[RECLAIM:WARN] Could not fully clear staging for $distroId."
+                )
             }
         }
 
@@ -736,6 +757,11 @@ class RootfsManager(
                 }
                 EntropicContracts.deleteTreeSafely(oldBackup, context.filesDir)
                 EntropicContracts.deleteTreeSafely(EntropicContracts.nodeBaseDir(context, distro.id), context.filesDir)
+                // R6-6: the PRoot overlay upper/ holds every guest write since the snapshot
+                // was taken and would shadow the restored base — leaving it in place made the
+                // restore a silent no-op (resetDistroToDeployState already clears it; import
+                // was the only base-swap that didn't).
+                EntropicContracts.deleteTreeSafely(EntropicContracts.distroUpperDir(context, distro.id), context.filesDir)
                 prefs.updateDistroConfig(distro.id, distro.defaultDe) {
                     // Match the deploy flow's opt-in default: the snapshot archive is a plain
                     // rootfs tarball and carries no drawer-alias preference, so restoring one
