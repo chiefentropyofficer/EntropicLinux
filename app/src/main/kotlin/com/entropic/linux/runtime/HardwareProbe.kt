@@ -363,9 +363,9 @@ class HardwareProbe(private val context: Context) {
     // gpud child on every tick stalled the UI thread up to 800ms per poll (ANR risk). A failed
     // probe is retried only after SOC_PROBE_RETRY_MS so a transient stall can't poison the cache
     // for the whole process lifetime.
-    @Volatile private var cachedSocJson: JSONObject? = null
-    @Volatile private var lastSocProbeFailureMs: Long = 0L
-
+    // R4: the cache lives in the COMPANION — callers construct fresh HardwareProbe instances
+    // (e.g. SystemsQuickSwitcher per dropdown open), and an instance field made each of them
+    // re-pay the blocking probe instead of sharing the per-process result.
     private fun probeSocViaGpud(uprootBin: File): JSONObject? {
         cachedSocJson?.let { return it }
         val now = SystemClock.elapsedRealtime()
@@ -468,5 +468,9 @@ class HardwareProbe(private val context: Context) {
         const val PRO_RAM_FLOOR_BYTES = 7_700_000_000L
         private const val VULKAN_1_1_VERSION = 0x401000
         private const val SOC_PROBE_RETRY_MS = 30_000L
+
+        /* R4: per-PROCESS SoC-probe cache + failure backoff (see probeSocViaGpud). */
+        @Volatile private var cachedSocJson: JSONObject? = null
+        @Volatile private var lastSocProbeFailureMs: Long = 0L
     }
 }

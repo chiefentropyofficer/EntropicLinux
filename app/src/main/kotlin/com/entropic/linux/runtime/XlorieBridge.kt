@@ -4,9 +4,7 @@ import android.content.Context
 import android.os.Binder
 import android.os.IBinder
 import android.os.Parcel
-import android.os.ParcelFileDescriptor
 import android.system.Os
-import android.view.Surface
 import com.entropic.linux.EntropicContracts
 import java.io.File
 
@@ -28,8 +26,6 @@ class XlorieBridge(private val context: Context) {
 
     fun isNativeLibraryPresent(): Boolean =
         File(context.applicationInfo.nativeLibraryDir, "libentropic_hwc.so").isFile
-
-    fun isJniWrapperPresent(): Boolean = true
 
     val binder: IBinder = object : Binder() {
         override fun onTransact(code: Int, data: Parcel, reply: Parcel?, flags: Int): Boolean {
@@ -119,8 +115,6 @@ class XlorieBridge(private val context: Context) {
         return true
     }
 
-    fun attachSurfaceIfSupported(surface: Surface?, width: Int, height: Int, dpi: Int) {}
-
     fun stopServer(onLog: (String) -> Unit = {}) {
         hostPrepared = false
         runCatching { socketFile.delete() }
@@ -160,8 +154,5 @@ class XlorieBridge(private val context: Context) {
                 reply.recycle()
             }
         }
-
-        fun sendSurfaceOverBinder(remote: IBinder, surface: Surface?, name: String = "screen"): Boolean = false
-        fun requestXConnectionOverBinder(remote: IBinder): ParcelFileDescriptor? = null
     }
 }

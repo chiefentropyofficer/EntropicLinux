@@ -536,19 +536,7 @@ class AutoHealEngine(
                 if (!rootfsDir.isDirectory) return false
                 val asound = File(rootfsDir, "etc/asound.conf")
                 asound.parentFile?.mkdirs()
-                asound.writeText(
-                    listOf(
-                        "pcm.!default {",
-                        "    type file",
-                        "    slave.pcm " + '"' + "null" + '"',
-                        "    file " + '"' + "/tmp/entropic/audio.pcm" + '"',
-                        "    format " + '"' + "raw" + '"',
-                        "}",
-                        "ctl.!default {",
-                        "    type null",
-                        "}"
-                    ).joinToString("\n") + "\n"
-                )
+                asound.writeText(EntropicContracts.CANONICAL_ASOUND_CONF)
                 onLog("[AUTO-FIX] Restored /etc/asound.conf.")
                 true
             }

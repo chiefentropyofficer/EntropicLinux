@@ -36,7 +36,12 @@ class DistroCatalog(private val context: Context) {
         if (overrideUsable) {
             runCatching {
                 val parsed = parseRegistryJson(remoteOverride.readText(), "remote-override")
-                if (parsed.distros.isNotEmpty()) {
+                // R3: schema floor — a persisted override written by an OLDER app build
+                // (schema 3, the retired 22-distro catalog) must never shadow the
+                // bundled schema-4 catalog: it references distro ids whose hooks and
+                // floor-init branches this build no longer ships, producing hollow
+                // "successful" deploys. Ignore anything older than MIN_REGISTRY_SCHEMA.
+                if (parsed.distros.isNotEmpty() && parsed.schemaVersion >= MIN_REGISTRY_SCHEMA) {
                     cachedRegistry = parsed
                     cachedRegistryStamp = stamp
                     return parsed
@@ -65,6 +70,25 @@ class DistroCatalog(private val context: Context) {
         allDistros().firstOrNull { it.id == distroId }
 
     companion object {
+        /** Oldest registry schema this build will honor (for remote overrides AND
+         *  the persisted remote_registry.json). Schema 3 = the retired 22-distro
+         *  catalog whose pruned ids have no hooks in this build. */
+        const val MIN_REGISTRY_SCHEMA = 4
+
+        /**
+         * R6: ids that have installed hydrant data (rootfs/nodes) but no catalog entry —
+         * e.g. distros pruned by the capability-tier overhaul on app upgrade. The UI no
+         * longer lists them, so without this they are invisible GBs with no uninstall path.
+         */
+        fun installedUncatalogedIds(context: Context, knownIds: Set<String>): List<String> {
+            val dirs = runCatching { EntropicContracts.distrosDir(context).listFiles { f -> f.isDirectory } }.getOrNull()
+            return dirs
+                ?.mapNotNull { d ->
+                    d.name.takeIf { it !in knownIds && !it.endsWith(".staging") }
+                }
+                .orEmpty()
+        }
+
         fun parseRegistryJson(rawJson: String, sourceLabel: String): RegistryPayload {
             val root = JSONObject(rawJson)
             val schemaVersion = root.optInt("schema_version", 1)

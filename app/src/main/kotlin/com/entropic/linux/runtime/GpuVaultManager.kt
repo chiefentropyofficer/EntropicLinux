@@ -177,18 +177,26 @@ class GpuVaultManager(
 
     private fun sanitizeJsonManifests(staging: File, onLog: (String) -> Unit): Int {
         var validCount = 0
+        // Khronos EGL vendor manifests use "ICD" (every manifest this app generates does; see
+        // RenderForensicsRunner/EliminationChamber) — only some external packs ship lowercase
+        // "icd". Accept either so EGL vendor JSONs get the vault-local library_path rewrite too.
         val relativeDirs = listOf(
-            "usr/share/vulkan/icd.d" to "ICD",
-            "usr/share/glvnd/egl_vendor.d" to "icd"
+            "usr/share/vulkan/icd.d" to listOf("ICD"),
+            "usr/share/glvnd/egl_vendor.d" to listOf("ICD", "icd")
         )
 
-        for ((relDir, jsonSection) in relativeDirs) {
+        for ((relDir, sectionKeys) in relativeDirs) {
             val dir = File(staging, relDir)
             val files = dir.listFiles { f -> f.isFile && f.name.endsWith(".json", true) } ?: continue
+            val countsAsVulkanIcd = (relDir == "usr/share/vulkan/icd.d")
             for (jsonFile in files) {
                 runCatching {
                     val root = JSONObject(jsonFile.readText())
-                    val section = root.optJSONObject(jsonSection) ?: return@runCatching
+                    val matched = sectionKeys.firstNotNullOfOrNull { key ->
+                        root.optJSONObject(key)?.let { key to it }
+                    } ?: return@runCatching
+                    val jsonSection = matched.first
+                    val section = matched.second
                     val rawPath = section.optString("library_path").trim()
                     if (rawPath.isBlank()) return@runCatching
 
@@ -197,7 +205,7 @@ class GpuVaultManager(
                         section.put("library_path", rewritten)
                         root.put(jsonSection, section)
                         jsonFile.writeText(root.toString(2))
-                        if (jsonSection == "ICD") validCount++
+                        if (countsAsVulkanIcd) validCount++
                         onLog("[VAULT] Sanitized ${jsonFile.name} -> $rewritten")
                     } else {
                         onLog("[VAULT:WARN] Unresolved library_path '$rawPath' in ${jsonFile.name}")

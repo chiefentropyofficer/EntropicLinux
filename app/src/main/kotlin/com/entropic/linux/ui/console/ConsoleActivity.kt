@@ -232,6 +232,21 @@ class ConsoleActivity : AppCompatActivity() {
         prefs = PrefsStore(this)
         catalog = DistroCatalog(this)
         resolver = RegistryResolver(this, catalog, prefs)
+        // R6: surface installed-but-uncataloged distro data (e.g. pruned by the
+        // capability-tier overhaul on upgrade). The catalog no longer lists these,
+        // so without this they are invisible multi-GB installs with no uninstall
+        // path — log the exact location so the user can reclaim the space manually.
+        runCatching {
+            DistroCatalog.installedUncatalogedIds(this, catalog.allDistros().map { it.id }.toSet()).forEach { orphanId ->
+                android.util.Log.w(
+                    "EntropicCatalog",
+                    "Installed distro '$orphanId' is no longer in the catalog (its data occupies " +
+                        "${EntropicContracts.distrosDir(this).resolve(orphanId)} and " +
+                        "${EntropicContracts.nodeBaseDir(this, orphanId)}). " +
+                        "Delete those folders (or use Settings > Storage) to reclaim the space."
+                )
+            }
+        }
         permissionGate = PermissionGate(this, prefs)
         aliasManager = AliasManager(this, catalog, prefs)
         supervisor = ContainerSupervisor(this)

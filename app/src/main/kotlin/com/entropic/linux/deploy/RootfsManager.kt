@@ -737,7 +737,10 @@ class RootfsManager(
                 EntropicContracts.deleteTreeSafely(oldBackup, context.filesDir)
                 EntropicContracts.deleteTreeSafely(EntropicContracts.nodeBaseDir(context, distro.id), context.filesDir)
                 prefs.updateDistroConfig(distro.id, distro.defaultDe) {
-                    it.copy(isDeployed = true, aliasEnabled = true, lastError = "")
+                    // Match the deploy flow's opt-in default: the snapshot archive is a plain
+                    // rootfs tarball and carries no drawer-alias preference, so restoring one
+                    // never re-enables an alias on its own — "Pin to Drawer" opts in again.
+                    it.copy(isDeployed = true, aliasEnabled = false, lastError = "")
                 }
                 aliasManager.syncAllAliases()
                 onLog("[SNAPSHOT] Restored ${distro.displayName} cleanly.")

@@ -358,25 +358,7 @@ CC_BIN="${'$'}(command -v gcc || command -v clang || command -v cc || true)"
 # 1. Self-heal /etc/asound.conf if missing or broken
 if [ ! -s /etc/asound.conf ] || ! grep -q 'entropic_fifo' /etc/asound.conf 2>/dev/null; then
     cat << 'EASOUNDEOF' > /etc/asound.conf 2>/dev/null || true
-pcm.entropic_fifo {
-    type file
-    slave.pcm "null"
-    file "/tmp/entropic/audio.pcm"
-    format "raw"
-}
-pcm.!default {
-    type plug
-    slave {
-        pcm "entropic_fifo"
-        format S16_LE
-        rate 48000
-        channels 2
-    }
-}
-ctl.!default {
-    type null
-}
-EASOUNDEOF
+${EntropicContracts.CANONICAL_ASOUND_CONF}EASOUNDEOF
     echo "F_REPAIR|Regenerated /etc/asound.conf (48kHz S16_LE stereo ALSA bridge)"
 fi
 if [ -s /etc/asound.conf ] && grep -q 'entropic_fifo' /etc/asound.conf 2>/dev/null; then

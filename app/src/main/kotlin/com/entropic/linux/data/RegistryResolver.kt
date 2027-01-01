@@ -54,11 +54,17 @@ class RegistryResolver(
                     }
                     in 200..299 -> {
                         val body = resp.body?.string().orEmpty()
-                        // Reject registry payloads written for a newer schema than this build understands,
-                        // instead of silently accepting them (unknown tier names would hide distros).
+                        // Reject registry payloads written for a different schema generation than
+                        // this build understands. Newer (schema > supported) would hide distros;
+                        // OLDER (schema < supported, e.g. the retired schema-3 22-distro catalog)
+                        // would resurrect pruned distro ids whose hooks this build no longer ships —
+                        // both keep the local registry instead.
                         val remoteSchema = runCatching { JSONObject(body).optInt("schema_version", 0) }.getOrDefault(0)
                         if (remoteSchema > SUPPORTED_REGISTRY_SCHEMA) {
                             error("Remote registry schema_version $remoteSchema > supported $SUPPORTED_REGISTRY_SCHEMA — update EntropicLinux to use this registry; local registry kept")
+                        }
+                        if (remoteSchema < DistroCatalog.MIN_REGISTRY_SCHEMA) {
+                            error("Remote registry schema_version $remoteSchema < supported $SUPPORTED_REGISTRY_SCHEMA — remote catalog predates this build's distro set; local registry kept")
                         }
                         val parsed = DistroCatalog.parseRegistryJson(body, "remote-override")
                         require(parsed.distros.isNotEmpty()) { "Remote registry contains 0 distros" }

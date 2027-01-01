@@ -76,6 +76,32 @@ object EntropicContracts {
     const val REL_ENTROPIC_TMP = "entropic"
     const val SOCKET_VAAPI = "termux-va.sock"
     const val PIPE_AUDIO_PCM = "audio.pcm"
+
+    /**
+     * Canonical /etc/asound.conf — the byte-exact contract shared by every Kotlin-side writer
+     * (AutoHealEngine's RESTORE_AUDIO_CONFIG heal, RenderForensicsRunner's guest self-heal
+     * script). The plug slave constrains the guest to S16_LE / 48000 Hz / stereo so
+     * foreign-format guest audio never reaches the host AudioTrack FIFO raw.
+     */
+    const val CANONICAL_ASOUND_CONF = """pcm.entropic_fifo {
+    type file
+    slave.pcm "null"
+    file "/tmp/entropic/audio.pcm"
+    format "raw"
+}
+pcm.!default {
+    type plug
+    slave {
+        pcm "entropic_fifo"
+        format S16_LE
+        rate 48000
+        channels 2
+    }
+}
+ctl.!default {
+    type null
+}
+"""
     const val FILE_DISPLAY_ENV = "display.env"
     const val FILE_SESSION_PHASE = "session_phase.state"
     const val FILE_SESSION_PIDS = "session.pids"
@@ -89,7 +115,6 @@ object EntropicContracts {
     const val FILE_WEB_AUTH_TOKEN = "web_auth.token"
     const val FILE_LAUNCH_TOKEN = "launch.token"
     const val WEB_AUTH_USER = "entropic"
-    const val DISPLAY_NUMBER = ":0"
 
     const val ACTION_SUSPEND_NODE = "com.entropic.linux.action.SUSPEND_NODE"
     const val ACTION_SHUTDOWN_ALL = "com.entropic.linux.action.SHUTDOWN_ALL"

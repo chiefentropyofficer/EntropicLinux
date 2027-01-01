@@ -75,27 +75,47 @@ public class Main {
         }
 
         // If a layout XML uses app:srcCompat or android:src on btnRailToggle, patch it safely too.
+        // Match the whole ImageButton tag first, then look for an existing src-style attribute
+        // ANYWHERE inside it (it may precede android:id) and rewrite that occurrence in place;
+        // only insert a brand-new attribute when none exists, so the patch can never emit a
+        // duplicate android:src (which would make the XML invalid).
         File layoutFile = new File(root, "app/src/main/res/layout/activity_console.xml");
         if (layoutFile.isFile()) {
             String layoutSrc = readUtf8(layoutFile);
-            Matcher m = Pattern.compile(
-                "(?s)(<ImageButton\\b[^>]*android:id=\"@\\+id/btnRailToggle\"[^>]*?)(?:android:src|app:srcCompat)=\"[^\"]+\""
+            Matcher tagM = Pattern.compile(
+                "(?s)(<ImageButton\\b[^>]*android:id=\"@\\+id/btnRailToggle\"[^>]*?)(/?>)"
             ).matcher(layoutSrc);
             String layoutUpdated = layoutSrc;
-            if (m.find()) {
-                layoutUpdated = m.replaceFirst(
-                    Matcher.quoteReplacement(m.group(1) + "android:src=\"@android:drawable/ic_menu_revert\"")
-                );
-            } else {
-                Matcher tagM = Pattern.compile(
-                    "(?s)(<ImageButton\\b[^>]*android:id=\"@\\+id/btnRailToggle\"[^>/]*)(/?>)"
-                ).matcher(layoutSrc);
-                if (tagM.find() && !tagM.group(0).contains("ic_menu_revert")) {
-                    String close = tagM.group(2);
+            if (tagM.find() && !tagM.group(0).contains("ic_menu_revert")) {
+                String tagBody = tagM.group(1);
+                String close = tagM.group(2);
+                Matcher srcAttr = Pattern.compile("(?:android:src|app:srcCompat)=\"[^\"]+\"").matcher(tagBody);
+                String patchedTag;
+                if (srcAttr.find()) {
+                    // Existing src-style attribute anywhere in the tag: update the FIRST one
+                    // in place, then delete any remaining src-style attributes (a tag may
+                    // legally carry BOTH android:src and app:srcCompat — emitting two
+                    // android:src attributes would produce invalid XML).
+                    String newAttr = "android:src=\"@android:drawable/ic_menu_revert\"";
+                    StringBuilder sb = new StringBuilder(tagBody)
+                        .replace(srcAttr.start(), srcAttr.end(), newAttr);
+                    int keepEnd = srcAttr.start() + newAttr.length();
+                    Matcher dup = Pattern.compile("\\s*(?:android:src|app:srcCompat)=\"[^\"]+\"").matcher(sb);
+                    dup.region(keepEnd, sb.length());
+                    StringBuilder cleaned = new StringBuilder();
+                    int copyFrom = 0;
+                    while (dup.find()) {
+                        cleaned.append(sb, copyFrom, dup.start());
+                        copyFrom = dup.end();
+                    }
+                    cleaned.append(sb, copyFrom, sb.length());
+                    patchedTag = cleaned.append(close).toString();
+                } else {
                     String attr = "\n        android:src=\"@android:drawable/ic_menu_revert\""
                         + "\n        android:contentDescription=\"Back to Landing\"";
-                    layoutUpdated = tagM.replaceFirst(Matcher.quoteReplacement(tagM.group(1) + attr + close));
+                    patchedTag = tagBody + attr + close;
                 }
+                layoutUpdated = tagM.replaceFirst(Matcher.quoteReplacement(patchedTag));
             }
             if (!layoutUpdated.equals(layoutSrc)) {
                 savePatched(root, bak, touched, "app/src/main/res/layout/activity_console.xml", layoutSrc, layoutUpdated);

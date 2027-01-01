@@ -1875,6 +1875,10 @@ class EntropicSessionService : Service() {
     }
 
     private fun extractProcessPid(proc: Process): Int? = runCatching {
+        // Android's java.lang.Process never gained the OpenJDK 9+ pid() getter — it is NOT
+        // public API even at SDK 36 (nor is java.lang.ProcessHandle shipped), so reflecting
+        // into ART-internal ProcessImpl.pid is the only way to learn a child's pid. Hidden-API
+        // policy may block it — fail soft to null (callers already handle a null pid).
         val f = proc.javaClass.getDeclaredField("pid")
         f.isAccessible = true
         val p = f.getInt(proc)
