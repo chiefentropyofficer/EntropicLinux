@@ -249,16 +249,28 @@ entropic_sync_theme() {
 
     while [ $# -gt 0 ]; do
         case "$1" in
-            --home)           _st_home="$2"; shift 2 ;;
-            --tier)           _st_tier="$2"; shift 2 ;;
-            --variant)        _st_variant="$2"; shift 2 ;;
-            --fat-datum)      _st_fat_datum="$2"; shift 2 ;;
-            --de)             _st_de="$2"; shift 2 ;;
-            --gtk-theme)      _st_gtk_override="$2"; shift 2 ;;
-            --icon-theme)     _st_ico_override="$2"; shift 2 ;;
-            --font)           _st_font_override="$2"; shift 2 ;;
-            --prefer-dark)    _st_dark_override="$2"; shift 2 ;;
-            --extra-gtk3-css) _st_extra_gtk3_css="$2"; shift 2 ;;
+            # S11: value-taking options must verify a value is present BEFORE `shift 2` —
+            # a truncated flag previously spun forever re-processing the same argument.
+            --home|--tier|--variant|--fat-datum|--de|--gtk-theme|--icon-theme|--font|--prefer-dark|--extra-gtk3-css)
+                if [ $# -lt 2 ]; then
+                    printf 'entropic-theme-sync: option %s requires a value (truncated command line)\n' "$1" >&2
+                    printf 'usage: entropic-theme-sync.sh --home DIR --tier thin|entropic|fat --de xfce|lxqt|mate [--variant graphite|paper] [--gtk-theme NAME] [--icon-theme NAME] [--font NAME] [--prefer-dark 0|1] [--extra-gtk3-css CSS] [--fat-datum 0|1]\n' >&2
+                    exit 2
+                fi
+                case "$1" in
+                    --home)           _st_home="$2" ;;
+                    --tier)           _st_tier="$2" ;;
+                    --variant)        _st_variant="$2" ;;
+                    --fat-datum)      _st_fat_datum="$2" ;;
+                    --de)             _st_de="$2" ;;
+                    --gtk-theme)      _st_gtk_override="$2" ;;
+                    --icon-theme)     _st_ico_override="$2" ;;
+                    --font)           _st_font_override="$2" ;;
+                    --prefer-dark)    _st_dark_override="$2" ;;
+                    --extra-gtk3-css) _st_extra_gtk3_css="$2" ;;
+                esac
+                shift 2
+                ;;
             *)                shift ;;
         esac
     done

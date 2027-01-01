@@ -28,6 +28,17 @@ entropic_distro_prepare() {
 
 entropic_datum_deps() {
     export DEBIAN_FRONTEND=noninteractive
+    # S6: installed-check FIRST — when all four DATUM deps are present, skip the apt-get update
+    # AND the install entirely (floor-init's cleanup empties /var/lib/apt/lists, which otherwise
+    # forced a full update round-trip on every single session start).
+    _deps_missing=0
+    for _pkg in alsa-utils dbus libwayland-client0 xwayland; do
+        if ! dpkg-query -W -f='${Status}' "$_pkg" 2>/dev/null | grep -q "install ok installed"; then
+            _deps_missing=1
+            break
+        fi
+    done
+    [ "$_deps_missing" = "1" ] || return 0
     [ -z "$(ls -A /var/lib/apt/lists 2>/dev/null || true)" ] && apt-get update -y 2>/dev/null || true
     apt-get -o Dpkg::Options::=--force-unsafe-io install -y --no-install-recommends \
         alsa-utils dbus libwayland-client0 xwayland 2>/dev/null || true

@@ -8,6 +8,7 @@ export SHELL="/bin/bash"
 
 _ENV_GUI_TIER="${ENTROPIC_GUI_TIER:-}"
 _ENV_GUI_WM_SAFE="${ENTROPIC_GUI_WM_SAFE:-}"
+_ENV_DE="${ENTROPIC_DE:-}"
 
 if [ -f /etc/entropic/profile.conf ]; then
     . /etc/entropic/profile.conf
@@ -21,8 +22,11 @@ if [ -f /etc/profile.d/entropic-browser.sh ]; then
     . /etc/profile.d/entropic-browser.sh
 fi
 
+# S2: the per-launch values passed by the Kotlin layer always win over the deploy-time
+# defaults recorded in /etc/entropic/profile.conf (only ever rewritten for GUI_TIER).
 [ -n "$_ENV_GUI_TIER" ] && export ENTROPIC_GUI_TIER="$_ENV_GUI_TIER"
 [ -n "$_ENV_GUI_WM_SAFE" ] && export ENTROPIC_GUI_WM_SAFE="$_ENV_GUI_WM_SAFE"
+[ -n "$_ENV_DE" ] && export ENTROPIC_DE="$_ENV_DE"
 
 DE_FLAVOR="${ENTROPIC_DE:-xfce}"
 LAUNCH_MODE="${ENTROPIC_LAUNCH_MODE:-desktop}"
@@ -132,100 +136,27 @@ ctl.!default {
 EASOUNDEOF
 
 mkdir -p /etc/profile.d 2>/dev/null || true
-cat << 'EHWEOF' > /etc/profile.d/entropic-hw.sh 2>/dev/null || true
-export DISPLAY="${DISPLAY:-:0}"
-export XDG_CACHE_HOME="/var/tmp/entropic-cache"
-mkdir -p "$XDG_CACHE_HOME" 2>/dev/null || true
-
-if [ -f /tmp/entropic/display.env ]; then
-    . /tmp/entropic/display.env
-fi
-
-if [ "${ENTROPIC_DISPLAY_DRIVER:-}" = "wayland_dmabuf" ] || [ "${ENTROPIC_DISPLAY_DRIVER:-}" = "wayland_shm" ]; then
-    if [ -S /tmp/entropic/wayland-0 ]; then
-        export XDG_RUNTIME_DIR="/tmp/entropic"
-        export WAYLAND_DISPLAY="wayland-0"
-        export XDG_SESSION_TYPE="wayland"
-        export GDK_BACKEND="wayland,x11"
-        export QT_QPA_PLATFORM="wayland;xcb"
-        export SDL_VIDEODRIVER="wayland,x11"
-        unset LIBGL_DRI3_DISABLE QT_XCB_GL_INTEGRATION
-        if [ "${ENTROPIC_DISPLAY_DRIVER:-}" = "wayland_dmabuf" ]; then
-            unset MESA_VK_WSI_DEBUG
-        else
-            export MESA_VK_WSI_DEBUG="sw"
-        fi
+# S5: /etc/profile.d/entropic-hw.sh is refreshed from the ONE canonical generator that
+# entropic-floor-init.sh installs at /usr/local/lib/entropic/hw-profile.sh (superset variant:
+# Wayland QT_XCB_GL_INTEGRATION unset, wayland_shm MESA_VK_WSI_DEBUG=sw, SAFE_GRAPHICS software
+# exports, qt-gl.env sourcing). Legacy installs without the generator keep their existing
+# profile untouched — redeploying upgrades the generator.
+if [ -f /usr/local/lib/entropic/hw-profile.sh ]; then
+    # sh -n pre-check: sourcing a corrupt/truncated file would abort this script outright
+    if sh -n /usr/local/lib/entropic/hw-profile.sh 2>/dev/null; then
+        . /usr/local/lib/entropic/hw-profile.sh
+        entropic_write_hw_profile
     else
-        export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/tmp/entropic/runtime}"
-        export GDK_BACKEND="x11"
+        printf '[ENTROPIC:HW] /usr/local/lib/entropic/hw-profile.sh failed validation; keeping existing /etc/profile.d/entropic-hw.sh\n'
     fi
 else
-    export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/tmp/entropic/runtime}"
-    export GDK_BACKEND="x11"
-    export QT_X11_NO_MITSHM=0
-    if [ "${ENTROPIC_SAFE_GRAPHICS:-0}" != "1" ]; then
-        unset LIBGL_ALWAYS_SOFTWARE QT_QUICK_BACKEND GDK_GL GSK_RENDERER
-        export LIBGL_DRI3_DISABLE=1
-        if [ -f /tmp/entropic/egl_vendor.d/50_mesa.json ] && [ -f /usr/local/lib/libEGL_entropic.so ]; then
-            export __EGL_VENDOR_LIBRARY_DIRS="/tmp/entropic/egl_vendor.d"
-        fi
-        if [ -f /tmp/entropic/qt-gl.env ]; then
-            . /tmp/entropic/qt-gl.env
-        elif [ -f /usr/lib/aarch64-linux-gnu/qt6/plugins/xcbglintegrations/libqxcb-egl-integration.so ] || \
-             [ -f /usr/lib/aarch64-linux-gnu/qt5/plugins/xcbglintegrations/libqxcb-egl-integration.so ] || \
-             [ -f /usr/lib/qt6/plugins/xcbglintegrations/libqxcb-egl-integration.so ]; then
-            export QT_XCB_GL_INTEGRATION=xcb_egl
-        else
-            unset QT_XCB_GL_INTEGRATION
-        fi
-    else
-        unset LD_LIBRARY_PATH LIBGL_DRIVERS_PATH __EGL_VENDOR_LIBRARY_DIRS VK_ICD_FILENAMES VK_DRIVER_FILES VK_ADD_LAYER_PATH
-        unset ENABLE_ENTROPIC_VRAM MESA_LOADER_DRIVER_OVERRIDE TU_DEBUG FD_DEV_FEATURES ZINK_DESCRIPTORS QT_XCB_GL_INTEGRATION
-        export LIBGL_ALWAYS_SOFTWARE=1
-        export GALLIUM_DRIVER=llvmpipe
-        export GSK_RENDERER=cairo
-        export QT_QUICK_BACKEND=software
-    fi
+    printf '[ENTROPIC:HW] /usr/local/lib/entropic/hw-profile.sh not present (legacy install); keeping existing /etc/profile.d/entropic-hw.sh — redeploy to upgrade the hardware profile generator\n'
 fi
-
-mkdir -p "$XDG_RUNTIME_DIR" 2>/dev/null || true
-chmod 0700 "$XDG_RUNTIME_DIR" 2>/dev/null || true
-
-_ent_has_va=0
-if [ "${ENTROPIC_VAAPI_ENABLE:-1}" = "1" ]; then
-    for _vd in /opt/entropic/gpu/usr/lib/aarch64-linux-gnu/dri /opt/entropic/gpu/usr/lib/dri /usr/lib/aarch64-linux-gnu/dri /usr/lib/dri; do
-        if [ -f "${_vd}/termuxva_drv_video.so" ]; then
-            _ent_has_va=1
-            break
-        fi
-    done
-fi
-if [ "$_ent_has_va" = "1" ]; then
-    export LIBVA_DRIVER_NAME=termuxva
-    export TERMUX_VA_BRIDGE=1
-    export TERMUX_VA_SOCKET=/tmp/entropic/termux-va.sock
-else
-    unset LIBVA_DRIVER_NAME TERMUX_VA_BRIDGE
-fi
-
-export SDL_AUDIODRIVER=alsa
-export AUDIODEV=default
-export PULSE_AUTOSPAWN=0
-export PIPEWIRE_RUNTIME_DIR="/nonexistent"
-export MESA_VK_WSI_PRESENT_MODE="${MESA_VK_WSI_PRESENT_MODE:-fifo}"
-
-if [ -f /usr/local/lib/libentropic_shm.so ]; then
-    case ":${LD_PRELOAD:-}:" in
-        *:/usr/local/lib/libentropic_shm.so:*) ;;
-        *) export LD_PRELOAD="/usr/local/lib/libentropic_shm.so${LD_PRELOAD:+:${LD_PRELOAD}}" ;;
-    esac
-fi
-EHWEOF
-chmod 0644 /etc/profile.d/entropic-hw.sh 2>/dev/null || true
 if [ -f /etc/profile.d/entropic-hw.sh ]; then
     . /etc/profile.d/entropic-hw.sh
     [ -n "$_ENV_GUI_TIER" ] && export ENTROPIC_GUI_TIER="$_ENV_GUI_TIER"
     [ -n "$_ENV_GUI_WM_SAFE" ] && export ENTROPIC_GUI_WM_SAFE="$_ENV_GUI_WM_SAFE"
+    [ -n "$_ENV_DE" ] && export ENTROPIC_DE="$_ENV_DE"
 fi
 
 # Re-bind display geometry AFTER fresh display.env is sourced; enforce even 8px alignment & HWC-safe ceiling
@@ -249,6 +180,33 @@ DISP_W=$(( (DISP_W / 8) * 8 ))
 DISP_H=$(( (DISP_H / 8) * 8 ))
 export ENTROPIC_DISPLAY_WIDTH="$DISP_W"
 export ENTROPIC_DISPLAY_HEIGHT="$DISP_H"
+
+# Helper: true alive check (rejects Linux zombie 'Z'/'X' states that fool kill -0)
+proc_is_alive() {
+    _pid="$1"
+    [ -n "$_pid" ] || return 1
+    kill -0 "$_pid" 2>/dev/null || return 1
+    if [ -r "/proc/${_pid}/stat" ]; then
+        _st="$(awk '{for(i=1;i<=NF;i++) if($i ~ /\)$/) {print $(i+1); exit}}' "/proc/${_pid}/stat" 2>/dev/null || true)"
+        [ "$_st" = "Z" ] && return 1
+        [ "$_st" = "X" ] && return 1
+    fi
+    return 0
+}
+
+# Emit live adapter-service PIDs from the dedicated /tmp/entropic/service.pids bus (written by
+# entropic-svc-ctl) on stdout, so every session.pids rewrite MERGES them instead of dropping
+# service entries started after the last session bootstrap (S10).
+entropic_emit_service_pids() {
+    [ -f /tmp/entropic/service.pids ] || return 0
+    while IFS= read -r _spid; do
+        case "$_spid" in ''|*[!0-9]*) continue ;; esac
+        if proc_is_alive "$_spid"; then
+            printf '%s\n' "$_spid"
+        fi
+    done < /tmp/entropic/service.pids
+    return 0
+}
 
 # 0a. Per-hydrant native-libc build of libVkLayer_entropic_vram.so (exact glibc/musl ABI parity)
 VK_LAYER_SO="/usr/local/lib/libVkLayer_entropic_vram.so"
@@ -352,10 +310,30 @@ if [ "${ENTROPIC_DISPLAY_DRIVER:-}" = "wayland_dmabuf" ] || [ "${ENTROPIC_DISPLA
     [ -z "$_WL_CC" ] && command -v cc >/dev/null 2>&1 && _WL_CC="cc"
     WL_COMP_BIN="/usr/local/bin/entropic-wl-presentd"
     WL_PREBUILT_BIN="${ENTROPIC_DATUM_ROOT:-/opt/entropic/datum}/bin/entropic-wl-presentd"
+    WL_PREBUILT_SUM="${ENTROPIC_DATUM_ROOT:-/opt/entropic/datum}/bin/entropic-wl-presentd.srcsum"
     WL_COMP_SRC="/tmp/entropic/entropic-wl-presentd.c"
     WL_COMP_VER="/usr/local/share/entropic-wl-presentd.ver"
-    if [ -x "$WL_PREBUILT_BIN" ]; then
+    WL_INC_DIR="${ENTROPIC_DATUM_ROOT:-/opt/entropic/datum}/include"
+    # A1: use the overlay prebuilt ONLY when it exists, is executable, AND its .srcsum matches
+    # cksum(source + datum_tokens.h + datum_fonts.h); a stale/mismatched prebuilt falls through
+    # to the guarded in-guest recompile so the auto-rebuild contract is never bypassed.
+    _wl_prebuilt_ok=0
+    _wl_prebuilt_why="absent or unverifiable"
+    if [ -x "$WL_PREBUILT_BIN" ] && [ -f "$WL_PREBUILT_SUM" ] && [ -f "$WL_COMP_SRC" ] \
+       && [ -f "${WL_INC_DIR}/datum_tokens.h" ] && [ -f "${WL_INC_DIR}/datum_fonts.h" ]; then
+        _wl_sum_now="$(cat "$WL_COMP_SRC" "${WL_INC_DIR}/datum_tokens.h" "${WL_INC_DIR}/datum_fonts.h" | cksum)"
+        _wl_sum_want="$(cat "$WL_PREBUILT_SUM" 2>/dev/null || true)"
+        if [ -n "$_wl_sum_now" ] && [ "$_wl_sum_now" = "$_wl_sum_want" ]; then
+            _wl_prebuilt_ok=1
+        elif [ -n "$_wl_sum_want" ]; then
+            _wl_prebuilt_why="srcsum mismatch"
+        fi
+    fi
+    if [ "$_wl_prebuilt_ok" = "1" ]; then
         WL_COMP_BIN="$WL_PREBUILT_BIN"
+        printf '[ENTROPIC:WAYLAND] Using overlay prebuilt entropic-wl-presentd (srcsum verified)\n'
+    elif [ -x "$WL_PREBUILT_BIN" ]; then
+        printf '[ENTROPIC:WAYLAND] overlay prebuilt entropic-wl-presentd unusable (%s); rebuilding in guest\n' "$_wl_prebuilt_why"
     fi
     if [ -z "$_WL_CC" ] && [ ! -x "$WL_COMP_BIN" ]; then
         if command -v apt-get >/dev/null 2>&1; then
@@ -363,13 +341,31 @@ if [ "${ENTROPIC_DISPLAY_DRIVER:-}" = "wayland_dmabuf" ] || [ "${ENTROPIC_DISPLA
             apt-get update -y >/dev/null 2>&1 || true
             apt-get -o Dpkg::Options::=--force-unsafe-io install -y --no-install-recommends gcc libc6-dev >/dev/null 2>&1 || true
         elif command -v apk >/dev/null 2>&1; then
-            apk add --no-cache gcc musl-dev >/dev/null 2>&1 || true
+            # S4: Chimera has no gcc/musl-dev packages — its LLVM toolchain is clang/musl-devel
+            # (llvm-clang kept as a fallback name), while Alpine keeps gcc/musl-dev.
+            if [ "${ENTROPIC_DISTRO_ID:-}" = "chimera_arm64" ] || grep -qi 'chimera' /etc/os-release 2>/dev/null; then
+                apk add --no-cache clang musl-devel >/dev/null 2>&1 \
+                    || apk add --no-cache llvm-clang musl-devel >/dev/null 2>&1 || true
+            else
+                apk add --no-cache gcc musl-dev >/dev/null 2>&1 || true
+            fi
         elif command -v pacman >/dev/null 2>&1; then
             pacman -Sy --noconfirm --needed gcc >/dev/null 2>&1 || true
         fi
         command -v gcc >/dev/null 2>&1 && _WL_CC="gcc"
         [ -z "$_WL_CC" ] && command -v clang >/dev/null 2>&1 && _WL_CC="clang"
         [ -z "$_WL_CC" ] && command -v cc >/dev/null 2>&1 && _WL_CC="cc"
+    fi
+    if [ "$_wl_prebuilt_ok" != "1" ] && [ -z "$_WL_CC" ] && [ -x "$WL_COMP_BIN" ]; then
+        # V14: say what is actually known. The in-guest binary was built from
+        # these exact sources when its .ver marker matches the source cksum —
+        # then there is nothing to warn about. Otherwise name the real reason
+        # the prebuilt was not used instead of always claiming a mismatch.
+        if [ "$(cat "$WL_COMP_VER" 2>/dev/null || true)" = "$(cksum "$WL_COMP_SRC" | awk '{print $1"-"$2}')" ]; then
+            printf '[ENTROPIC:WAYLAND] existing in-guest entropic-wl-presentd matches the shipped sources (.ver verified); keeping it\n'
+        else
+            printf '[ENTROPIC:WAYLAND:WARN] overlay prebuilt unusable (%s) and no guest compiler; running the existing binary at %s which may not match the shipped sources\n' "$_wl_prebuilt_why" "$WL_COMP_BIN"
+        fi
     fi
 
     if [ -n "$_WL_CC" ]; then
@@ -378,7 +374,7 @@ if [ "${ENTROPIC_DISPLAY_DRIVER:-}" = "wayland_dmabuf" ] || [ "${ENTROPIC_DISPLA
             _WL_CH="$(cksum "$WL_COMP_SRC" | awk '{print $1"-"$2}')"
             if [ ! -x "$WL_COMP_BIN" ] || [ "$(cat "$WL_COMP_VER" 2>/dev/null || true)" != "$_WL_CH" ]; then
                 printf '[ENTROPIC:WAYLAND] Compiling entropic-wl-presentd (pure C11, zero external -dev deps)...\n'
-                _WL_INC="${ENTROPIC_DATUM_ROOT:-/opt/entropic/datum}/include"
+                _WL_INC="$WL_INC_DIR"
                 if env -u LD_LIBRARY_PATH -u LD_PRELOAD "$_WL_CC" -std=c11 -O2 -Wall -Wextra -I"$_WL_INC" "$WL_COMP_SRC" \
                     -o "${WL_COMP_BIN}.tmp.$$" -lm -lpthread >/tmp/entropic/wl-build.log 2>&1; then
                     mv -f "${WL_COMP_BIN}.tmp.$$" "$WL_COMP_BIN"
@@ -422,7 +418,8 @@ if [ "${ENTROPIC_DISPLAY_DRIVER:-}" = "wayland_dmabuf" ] || [ "${ENTROPIC_DISPLA
     else
         # Start session D-Bus
         WL_DBUS_PID=""
-        rm -f /tmp/entropic/dbus-session.sock /tmp/entropic/wayland-0 /tmp/entropic/entropic-display.sock 2>/dev/null || true
+        rm -f /tmp/entropic/dbus-session.sock /tmp/entropic/wayland-0 /tmp/entropic/entropic-display.sock \
+              /tmp/entropic/service.pids 2>/dev/null || true
         if command -v dbus-daemon >/dev/null 2>&1; then
             env -u LD_PRELOAD -u LD_LIBRARY_PATH dbus-daemon --session \
                 --address="unix:path=/tmp/entropic/dbus-session.sock" --nofork --nopidfile \
@@ -509,7 +506,12 @@ if [ "${ENTROPIC_DISPLAY_DRIVER:-}" = "wayland_dmabuf" ] || [ "${ENTROPIC_DISPLA
                 --wl-sock /tmp/entropic/wayland-0 \
                 "$WL_MODE_FLAG" >/tmp/entropic/wl-presentd.log 2>&1 &
             WL_COMP_PID=$!
-            printf '%s\n%s\n%s\n' "$$" "${WL_DBUS_PID:-}" "$WL_COMP_PID" | awk 'NF>0' > /tmp/entropic/session.pids 2>/dev/null || true
+            {
+                printf '%s\n' "$$"
+                [ -n "${WL_DBUS_PID:-}" ] && printf '%s\n' "$WL_DBUS_PID"
+                printf '%s\n' "$WL_COMP_PID"
+                entropic_emit_service_pids
+            } > /tmp/entropic/session.pids 2>/dev/null || true
             printf '[ENTROPIC:WAYLAND] Started %s (%sx%s@%sHz %s tier=%s pid=%s)\n' "$WL_COMP_BIN" "$WL_W" "$WL_H" "$WL_HZ" "$WL_MODE_FLAG" "${ENTROPIC_GUI_TIER:-entropic}" "$WL_COMP_PID"
             set +e
             wait "$WL_COMP_PID"
@@ -575,7 +577,7 @@ if [ "$NEED_BUILD" = "1" ]; then
     if command -v apt-get >/dev/null 2>&1; then
         NEED_APT=0
         for pkg in xvfb gcc libx11-dev libxext-dev libxdamage-dev libxfixes-dev libxtst-dev libxrandr-dev; do
-            if ! dpkg -s "$pkg" >/dev/null 2>&1; then
+            if ! dpkg-query -W -f='${Status}' "$pkg" 2>/dev/null | grep -q "install ok installed"; then
                 NEED_APT=1
                 break
             fi
@@ -611,7 +613,7 @@ if [ "$NEED_BUILD" = "1" ]; then
         fi
     elif command -v zypper >/dev/null 2>&1; then
         if ! command -v Xvfb >/dev/null 2>&1 || [ -z "$GUEST_CC" ] || [ "$X11_DEV_OK" != "1" ]; then
-            ZYPP_SINGLE_RPMTRANS=0 zypper --non-interactive install --no-recommends xorg-x11-server-extra gcc glibc-devel libX11-devel libXext-devel libXdamage-devel libXfixes-devel libXtst-devel libXrandr-devel || true
+            ZYPP_SINGLE_RPMTRANS=0 zypper --non-interactive install --no-recommends xorg-x11-server-Xvfb gcc glibc-devel libX11-devel libXext-devel libXdamage-devel libXfixes-devel libXtst-devel libXrandr-devel || true
         fi
     elif command -v emerge >/dev/null 2>&1; then
         if ! command -v Xvfb >/dev/null 2>&1 || [ -z "$GUEST_CC" ] || [ "$X11_DEV_OK" != "1" ]; then
@@ -630,6 +632,7 @@ if [ "$NEED_BUILD" = "1" ]; then
     fi
     if [ -f "$PRESENTD_SRC" ] && [ -n "$GUEST_CC" ]; then
         BUILD_LOCK="/tmp/entropic/.presentd-build.lock"
+        presentd_release_build_lock() { rmdir "$BUILD_LOCK" 2>/dev/null || true; }
         LOCK_WAIT=0
         while ! mkdir "$BUILD_LOCK" 2>/dev/null; do
             sleep 0.2
@@ -639,17 +642,26 @@ if [ "$NEED_BUILD" = "1" ]; then
                 break
             fi
         done
+        # S3: guarantee the build lock is released on EVERY exit/error path (a leaked lock makes
+        # the next boot pay the full 30s lock-wait timeout); disarm once released explicitly.
+        trap presentd_release_build_lock EXIT INT TERM
         if [ ! -x "$PRESENTD_BIN" ] || [ "$(cat "$PRESENTD_VER" 2>/dev/null || true)" != "$SRC_HASH" ] || [ "$("$PRESENTD_BIN" --version 2>/dev/null || true)" != "entropic-presentd-v2" ]; then
             TMP_OUT="${PRESENTD_BIN}.tmp.$$"
-            env -u LD_LIBRARY_PATH -u LD_PRELOAD "$GUEST_CC" -O2 -Wall -Wextra "$PRESENTD_SRC" -o "$TMP_OUT" \
-                -lX11 -lXext -lXdamage -lXfixes -lXtst -lXrandr
-            mv -f "$TMP_OUT" "$PRESENTD_BIN"
-            chmod 0755 "$PRESENTD_BIN"
-            mkdir -p /usr/local/share
-            printf '%s\n' "$SRC_HASH" > "$PRESENTD_VER"
-            printf '[ENTROPIC:DISPLAY] Compiled %s cleanly via %s (hash=%s)\n' "$PRESENTD_BIN" "$GUEST_CC" "$SRC_HASH"
+            if env -u LD_LIBRARY_PATH -u LD_PRELOAD "$GUEST_CC" -O2 -Wall -Wextra "$PRESENTD_SRC" -o "$TMP_OUT" \
+                    -lX11 -lXext -lXdamage -lXfixes -lXtst -lXrandr 2>/tmp/entropic/presentd-build.log; then
+                mv -f "$TMP_OUT" "$PRESENTD_BIN"
+                chmod 0755 "$PRESENTD_BIN"
+                mkdir -p /usr/local/share
+                printf '%s\n' "$SRC_HASH" > "$PRESENTD_VER"
+                printf '[ENTROPIC:DISPLAY] Compiled %s cleanly via %s (hash=%s)\n' "$PRESENTD_BIN" "$GUEST_CC" "$SRC_HASH"
+            else
+                rm -f "$TMP_OUT" 2>/dev/null || true
+                printf '[ENTROPIC:DISPLAY:ERR] entropic-presentd compile failed via %s (see /tmp/entropic/presentd-build.log):\n' "$GUEST_CC"
+                head -n 12 /tmp/entropic/presentd-build.log 2>/dev/null || true
+            fi
         fi
         rmdir "$BUILD_LOCK" 2>/dev/null || true
+        trap - EXIT INT TERM
     else
         printf '[ENTROPIC:DISPLAY:ERR] Missing %s or C compiler\n' "$PRESENTD_SRC"
         exit 1
@@ -886,15 +898,40 @@ _entropic_parse_args() {
                 fi
                 ;;
             --info-fd)
-                [ $# -ge 2 ] && _entropic_bwrap_info_fd="$2"
+                if [ $# -ge 2 ]; then
+                    # S12: never eval/redirect a raw caller value — accept unsigned digits only
+                    case "$2" in
+                        ''|*[!0-9]*)
+                            printf 'bwrap (entropic rootless passthrough): --info-fd requires an unsigned integer file descriptor\n' >&2
+                            exit 2
+                            ;;
+                    esac
+                    _entropic_bwrap_info_fd="$2"
+                fi
                 shift 2 2>/dev/null || shift $#
                 ;;
             --json-status-fd)
-                [ $# -ge 2 ] && _entropic_bwrap_json_fd="$2"
+                if [ $# -ge 2 ]; then
+                    case "$2" in
+                        ''|*[!0-9]*)
+                            printf 'bwrap (entropic rootless passthrough): --json-status-fd requires an unsigned integer file descriptor\n' >&2
+                            exit 2
+                            ;;
+                    esac
+                    _entropic_bwrap_json_fd="$2"
+                fi
                 shift 2 2>/dev/null || shift $#
                 ;;
             --args)
                 # Read NUL-separated bubblewrap arguments from inherited FD if readable
+                if [ $# -ge 2 ]; then
+                    case "$2" in
+                        ''|*[!0-9]*)
+                            printf 'bwrap (entropic rootless passthrough): --args requires an unsigned integer file descriptor\n' >&2
+                            exit 2
+                            ;;
+                    esac
+                fi
                 if [ $# -ge 2 ] && [ -r "/proc/self/fd/$2" ]; then
                     _afd="$2"
                     shift 2
@@ -960,19 +997,6 @@ EBWRAPEOF
     fi
     ln -sf /usr/local/lib/entropic/bwrap-shim /usr/bin/bwrap 2>/dev/null || true
 fi
-
-# Helper: true alive check (rejects Linux zombie 'Z' state that fools kill -0)
-proc_is_alive() {
-    _pid="$1"
-    [ -n "$_pid" ] || return 1
-    kill -0 "$_pid" 2>/dev/null || return 1
-    if [ -r "/proc/${_pid}/stat" ]; then
-        _st="$(awk '{for(i=1;i<=NF;i++) if($i ~ /\)$/) {print $(i+1); exit}}' "/proc/${_pid}/stat" 2>/dev/null || true)"
-        [ "$_st" = "Z" ] && return 1
-        [ "$_st" = "X" ] && return 1
-    fi
-    return 0
-}
 
 # Clean env runner for Xvfb and entropic-presentd so host X server NEVER loads Turnip/Zink GPU vault
 run_clean_display_proc() {
@@ -1063,7 +1087,7 @@ rm -f "/tmp/.X${DISP_NUM}-lock" "/tmp/.X11-unix/X${DISP_NUM}" \
       /tmp/entropic/entropic-fb.ring /tmp/entropic/entropic-display.sock \
       /tmp/entropic/entropic-dmabuf.sock /tmp/entropic/entropic-display.hdr \
       /tmp/entropic/presentd.log /tmp/entropic/xvfb.log \
-      /tmp/entropic/session.pids /tmp/entropic/shutdown.flag \
+      /tmp/entropic/session.pids /tmp/entropic/service.pids /tmp/entropic/shutdown.flag \
       /tmp/entropic/.presentd-build.lock /tmp/entropic/.shm-build.lock /tmp/entropic/.v4l2-build.lock /tmp/entropic/.egl-present-build.lock \
       /dev/shm/.entropic_sysv_v2 /dev/shm/.entropic_sysv_v3 /dev/shm/entropic_seg_* 2>/dev/null || true
 
@@ -1110,7 +1134,7 @@ else
     if [ -f "$SHM_SO" ]; then
         printf '[ENTROPIC:DISPLAY:WARN] Xvfb with MIT-SHM preload failed; retrying clean Xvfb:\n'
         cat /tmp/entropic/xvfb.log 2>/dev/null | tail -n 10 || true
-        kill -KILL "${XVFB_PID:-0}" 2>/dev/null || true
+        [ -n "${XVFB_PID:-}" ] && [ "$XVFB_PID" -gt 1 ] && kill -KILL "$XVFB_PID" 2>/dev/null || true
     fi
     if ! start_xvfb_attempt 0; then
         printf '[ENTROPIC:DISPLAY:ERR] Xvfb failed to start:\n'
@@ -1138,6 +1162,9 @@ write_session_pids() {
         [ -n "${DBUS_PID:-}" ] && printf '%s\n' "$DBUS_PID"
         [ -n "${WATCHDOG_PID:-}" ] && printf '%s\n' "$WATCHDOG_PID"
         [ -n "${DESKTOP_PID:-}" ] && printf '%s\n' "$DESKTOP_PID"
+        # S10: merge live adapter-service entries (entropic-svc-ctl writes service.pids) so a
+        # wholesale session.pids rewrite never drops them on desktop relaunch.
+        entropic_emit_service_pids
     } > /tmp/entropic/session.pids 2>/dev/null || true
 }
 write_session_pids
@@ -1150,9 +1177,9 @@ cleanup_display() {
     [ -n "${PRESENTD_PID:-}" ] && kill -TERM "$PRESENTD_PID" 2>/dev/null || true
     [ -n "${XVFB_PID:-}" ] && kill -TERM "$XVFB_PID" 2>/dev/null || true
     sleep 0.3
-    [ -n "${DBUS_PID:-}" ] && kill -0 "$DBUS_PID" 2>/dev/null && kill -KILL "$DBUS_PID" 2>/dev/null || true
-    [ -n "${PRESENTD_PID:-}" ] && kill -0 "$PRESENTD_PID" 2>/dev/null && kill -KILL "$PRESENTD_PID" 2>/dev/null || true
-    [ -n "${XVFB_PID:-}" ] && kill -0 "$XVFB_PID" 2>/dev/null && kill -KILL "$XVFB_PID" 2>/dev/null || true
+    [ -n "${DBUS_PID:-}" ] && [ "$DBUS_PID" -gt 1 ] && kill -0 "$DBUS_PID" 2>/dev/null && kill -KILL "$DBUS_PID" 2>/dev/null || true
+    [ -n "${PRESENTD_PID:-}" ] && [ "$PRESENTD_PID" -gt 1 ] && kill -0 "$PRESENTD_PID" 2>/dev/null && kill -KILL "$PRESENTD_PID" 2>/dev/null || true
+    [ -n "${XVFB_PID:-}" ] && [ "$XVFB_PID" -gt 1 ] && kill -0 "$XVFB_PID" 2>/dev/null && kill -KILL "$XVFB_PID" 2>/dev/null || true
     sync 2>/dev/null || true
     rm -f "/tmp/.X${DISP_NUM}-lock" "/tmp/.X11-unix/X${DISP_NUM}" \
           /tmp/entropic/Xvfb_screen0 /dev/shm/Xvfb_screen0 \
@@ -1160,6 +1187,7 @@ cleanup_display() {
           /tmp/entropic/entropic-dmabuf.sock /tmp/entropic/entropic-display.hdr \
           /tmp/entropic/dbus-session.sock \
           /tmp/entropic/session.pids \
+          /tmp/entropic/service.pids \
           /dev/shm/.entropic_sysv_v2 /dev/shm/.entropic_sysv_v3 /dev/shm/entropic_seg_* 2>/dev/null || true
     if [ -f /tmp/entropic/shutdown.flag ]; then
         rm -f /tmp/entropic/shutdown.flag 2>/dev/null || true
@@ -1648,12 +1676,34 @@ EPLANKEOF
         fi
         ENTROPIC_X11_SHELL_BIN=""
         _x11_prebuilt="${ENTROPIC_DATUM_ROOT:-/opt/entropic/datum}/bin/entropic-x11-shell"
+        _x11_prebuilt_sum="${ENTROPIC_DATUM_ROOT:-/opt/entropic/datum}/bin/entropic-x11-shell.srcsum"
         _x11_bin="/usr/local/bin/entropic-x11-shell"
         _x11_src="/tmp/entropic/entropic-x11-shell.c"
         _x11_ver="/usr/local/share/entropic-x11-shell.ver"
-        if [ -x "$_x11_prebuilt" ]; then
+        _x11_inc="${ENTROPIC_DATUM_ROOT:-/opt/entropic/datum}/include"
+        # A1/A3: same checksum-gated prebuilt contract as entropic-wl-presentd — the DATUM X11
+        # shell uses the overlay prebuilt ONLY when it exists, is executable, AND its .srcsum
+        # matches cksum(source + datum_tokens.h + datum_fonts.h); otherwise fall through to the
+        # guarded in-guest compile path (which previously had no prebuilt route at all).
+        _x11_prebuilt_ok=0
+        _x11_prebuilt_why="absent or unverifiable"
+        if [ -x "$_x11_prebuilt" ] && [ -f "$_x11_prebuilt_sum" ] && [ -f "$_x11_src" ] \
+           && [ -f "${_x11_inc}/datum_tokens.h" ] && [ -f "${_x11_inc}/datum_fonts.h" ]; then
+            _x11_sum_now="$(cat "$_x11_src" "${_x11_inc}/datum_tokens.h" "${_x11_inc}/datum_fonts.h" | cksum)"
+            _x11_sum_want="$(cat "$_x11_prebuilt_sum" 2>/dev/null || true)"
+            if [ -n "$_x11_sum_now" ] && [ "$_x11_sum_now" = "$_x11_sum_want" ]; then
+                _x11_prebuilt_ok=1
+            elif [ -n "$_x11_sum_want" ]; then
+                _x11_prebuilt_why="srcsum mismatch"
+            fi
+        fi
+        if [ "$_x11_prebuilt_ok" = "1" ]; then
             ENTROPIC_X11_SHELL_BIN="$_x11_prebuilt"
-        elif [ -f "$_x11_src" ]; then
+            printf '[ENTROPIC:DATUM-X11] Using overlay prebuilt entropic-x11-shell (srcsum verified)\n'
+        elif [ -x "$_x11_prebuilt" ]; then
+            printf '[ENTROPIC:DATUM-X11] overlay prebuilt entropic-x11-shell unusable (%s); rebuilding in guest\n' "$_x11_prebuilt_why"
+        fi
+        if [ -z "$ENTROPIC_X11_SHELL_BIN" ] && [ -f "$_x11_src" ]; then
             _x11_cc=""
             command -v gcc >/dev/null 2>&1 && _x11_cc="gcc"
             [ -z "$_x11_cc" ] && command -v clang >/dev/null 2>&1 && _x11_cc="clang"
@@ -1664,7 +1714,13 @@ EPLANKEOF
                     apt-get update -y >/dev/null 2>&1 || true
                     apt-get -o Dpkg::Options::=--force-unsafe-io install -y --no-install-recommends gcc libc6-dev >/dev/null 2>&1 || true
                 elif command -v apk >/dev/null 2>&1; then
-                    apk add --no-cache gcc musl-dev >/dev/null 2>&1 || true
+                    # S4: Chimera toolchain is clang/musl-devel (llvm-clang fallback), not gcc/musl-dev
+                    if [ "${ENTROPIC_DISTRO_ID:-}" = "chimera_arm64" ] || grep -qi 'chimera' /etc/os-release 2>/dev/null; then
+                        apk add --no-cache clang musl-devel >/dev/null 2>&1 \
+                            || apk add --no-cache llvm-clang musl-devel >/dev/null 2>&1 || true
+                    else
+                        apk add --no-cache gcc musl-dev >/dev/null 2>&1 || true
+                    fi
                 elif command -v pacman >/dev/null 2>&1; then
                     pacman -Sy --noconfirm --needed gcc >/dev/null 2>&1 || true
                 fi
@@ -1672,12 +1728,20 @@ EPLANKEOF
                 [ -z "$_x11_cc" ] && command -v clang >/dev/null 2>&1 && _x11_cc="clang"
                 [ -z "$_x11_cc" ] && command -v cc >/dev/null 2>&1 && _x11_cc="cc"
             fi
+            if [ -z "$_x11_cc" ] && [ -x "$_x11_bin" ]; then
+                # V14: same precision as the Wayland lane — the .ver marker
+                # proves the existing binary was built from these sources.
+                if [ "$(cat "$_x11_ver" 2>/dev/null || true)" = "$(cksum "$_x11_src" | awk '{print $1"-"$2}')" ]; then
+                    printf '[ENTROPIC:DATUM-X11] existing in-guest entropic-x11-shell matches the shipped sources (.ver verified); keeping it\n'
+                else
+                    printf '[ENTROPIC:DATUM-X11:WARN] overlay prebuilt unusable (%s) and no guest compiler; running the existing binary at %s which may not match the shipped sources\n' "$_x11_prebuilt_why" "$_x11_bin"
+                fi
+            fi
             if [ -n "$_x11_cc" ]; then
                 mkdir -p /usr/local/bin /usr/local/share 2>/dev/null || true
                 _x11_ch="$(cksum "$_x11_src" | awk '{print $1"-"$2}')"
                 if [ ! -x "$_x11_bin" ] || [ "$(cat "$_x11_ver" 2>/dev/null || true)" != "$_x11_ch" ]; then
                     printf '[ENTROPIC:DATUM-X11] Compiling entropic-x11-shell (pure C11, zero external -dev deps)...\n'
-                    _x11_inc="${ENTROPIC_DATUM_ROOT:-/opt/entropic/datum}/include"
                     if env -u LD_LIBRARY_PATH -u LD_PRELOAD "$_x11_cc" -std=c11 -O2 -Wall -Wextra -I"$_x11_inc" "$_x11_src" \
                         -o "${_x11_bin}.tmp.$$" -lm -lpthread >/tmp/entropic/x11-shell-build.log 2>&1; then
                         mv -f "${_x11_bin}.tmp.$$" "$_x11_bin"
@@ -1931,8 +1995,10 @@ if [ ! -f /tmp/entropic/shutdown.flag ] && [ "$ENTROPIC_CLEAN_SESSION_SHELL" != 
     printf '[ENTROPIC:DESKTOP:RECOVER] %s exited early (rc=%s, %ss) — auto-retrying under clean shell chrome\n' \
         "$SESSION_CMD" "$WAIT_RC" "$SESSION_ELAPSED"
     tail -n 12 /tmp/entropic/desktop.log 2>/dev/null || true
+    # S1: hydrant-scoped kill ONLY — an unscoped process-kill would signal every
+    # concurrent distro's desktop processes across the shared host /proc bind.
     for _stale in xfce4-panel xfsettingsd xfwm4 lxqt-panel mate-panel; do
-        pkill -TERM -x "$_stale" 2>/dev/null || true
+        hydrant_pkill "$_stale" || true
     done
     sleep 0.3
     launch_desktop_session_once 1

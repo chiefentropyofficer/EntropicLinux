@@ -26,7 +26,7 @@ EOF
 
 # Explicit lane package set (skip zypper entirely when everything is already installed,
 # so steady-state boots pay no RPM round-trip).
-_ENTROPIC_LEAP_X11_PKGS="xorg-x11-server-Xvfb Mesa-dri Mesa-libGL1 Mesa-libEGL1"
+_ENTROPIC_LEAP_X11_PKGS="xorg-x11-server-Xvfb Mesa-dri Mesa-libGL1 Mesa-libEGL1 libvulkan1"
 _ENTROPIC_LEAP_XFCE_PKGS="xfwm4 xfce4-session xfce4-panel xfce4-settings xfdesktop thunar xfce4-terminal"
 _ENTROPIC_LEAP_WAYLAND_PKGS="alsa-utils dbus-1 libwayland-client0 xwayland"
 _ENTROPIC_LEAP_BUILD_PKGS="gcc make glibc-devel libX11-devel libXext-devel libXdamage-devel libXfixes-devel libXtst-devel libXrandr-devel"
@@ -101,6 +101,11 @@ entropic_datum_deps() {
     if entropic_leap_deps_present; then
         return 0
     fi
+    # The ZYPP pin must be in effect for THIS transaction: the beautify phase
+    # calls this hook without entropic_distro_prepare's exports, and prepare
+    # itself used to invoke it before its own export ran.
+    ZYPP_SINGLE_RPMTRANS=0
+    export ZYPP_SINGLE_RPMTRANS
     zypper --non-interactive install --no-recommends \
         $_ENTROPIC_LEAP_WAYLAND_PKGS \
         $_ENTROPIC_LEAP_X11_PKGS \

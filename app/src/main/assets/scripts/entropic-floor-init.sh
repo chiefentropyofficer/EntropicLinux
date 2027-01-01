@@ -123,15 +123,20 @@ EOF
     apk)
         apk update
         if [ "$IS_CHIMERA" = "1" ]; then
+            # S13: keep names that are unverified on Chimera (dbus-x11, mesa-*) OUT of the bulk
+            # install so a single wrong package name can never abort the whole deploy at stage 1/5.
             apk add --no-cache \
-                ca-certificates opendoas bash dbus dbus-x11 xrandr xdpyinfo mesa-demos vulkan-tools alsa-utils \
+                ca-certificates opendoas bash dbus xrandr xdpyinfo mesa-demos vulkan-tools alsa-utils \
                 fontconfig font-dejavu-ttf curl procps util-linux openssh \
-                mesa-dri mesa-vulkan-freedreno mesa-egl-libs mesa-gl-libs \
                 xserver-xorg-xvfb clang musl-devel libx11-devel libxext-devel libxdamage-devel libxfixes-devel libxtst-devel libxrandr-devel || \
             apk add --no-cache \
-                ca-certificates bash dbus dbus-x11 fontconfig curl procps \
-                mesa-dri xserver-xorg-xvfb clang musl-devel \
-                libx11-devel libxext-devel libxdamage-devel libxfixes-devel libxtst-devel libxrandr-devel
+                ca-certificates bash dbus fontconfig curl procps \
+                xserver-xorg-xvfb clang musl-devel \
+                libx11-devel libxext-devel libxdamage-devel libxfixes-devel libxtst-devel libxrandr-devel || \
+                log_warn "Chimera core apk install reported failures; continuing deploy"
+            for _cpkg in dbus-x11 mesa-dri mesa-vulkan-freedreno mesa-egl-libs mesa-gl-libs; do
+                apk add --no-cache "$_cpkg" 2>/dev/null || log_warn "Chimera package ${_cpkg} unavailable; continuing"
+            done
         else
             apk add --no-cache \
                 ca-certificates sudo bash dbus dbus-x11 xrandr xdpyinfo mesa-demos vulkan-tools alsa-utils \
@@ -200,14 +205,17 @@ EOF
     zypper)
         export ZYPP_SINGLE_RPMTRANS=0
         zypper --non-interactive refresh || true
+        # openSUSE Mesa/GPU names (verified against the live Leap 16.0 aarch64 oss repo):
+        # Mesa-dri Mesa-libGL1 Mesa-libEGL1 (+ libvulkan1 for the Vulkan loader) — the Fedora
+        # names mesa-dri-drivers/mesa-vulkan-drivers do not exist on openSUSE.
         zypper --non-interactive install --no-recommends \
             ca-certificates sudo bash dbus-1-x11 xdpyinfo xrandr Mesa-demo-x alsa-utils \
             fontconfig dejavu-fonts curl procps util-linux openssh \
-            Mesa-dri xorg-x11-server-extra gcc glibc-devel \
+            Mesa-dri Mesa-libGL1 Mesa-libEGL1 libvulkan1 xorg-x11-server-Xvfb gcc make glibc-devel \
             libX11-devel libXext-devel libXdamage-devel libXfixes-devel libXtst-devel libXrandr-devel || \
         zypper --non-interactive install --no-recommends \
             ca-certificates sudo bash dbus-1-x11 fontconfig dejavu-fonts curl procps \
-            Mesa-dri xorg-x11-server-extra gcc glibc-devel \
+            Mesa-dri Mesa-libGL1 Mesa-libEGL1 libvulkan1 xorg-x11-server-Xvfb gcc make glibc-devel \
             libX11-devel libXext-devel libXdamage-devel libXfixes-devel libXtst-devel libXrandr-devel
         systemd-sysusers 2>/dev/null || true
         systemd-tmpfiles 2>/dev/null || true
@@ -261,6 +269,15 @@ chmod 0440 "/etc/sudoers.d/${USERNAME}" 2>/dev/null || true
 
 log_stage "2/5" "Installing desktop environment (${DE_FLAVOR} via ${PKG_MGR})"
 
+# S13: Chimera's XFCE packaging may be split like its LXQt — never let one wrong apk name
+# abort the deploy; fall back to individually-guarded split XFCE packages instead.
+entropic_chimera_split_xfce() {
+    log_warn "Chimera: DE metapackage unavailable; installing split XFCE packages individually"
+    for _cpkg in xfce4-session xfwm4 xfce4-panel xfce4-settings xfdesktop thunar xfce4-terminal; do
+        apk add --no-cache "$_cpkg" 2>/dev/null || log_warn "Chimera package ${_cpkg} unavailable; continuing"
+    done
+}
+
 case "$PKG_MGR" in
     apt)
         case "$DE_FLAVOR" in
@@ -282,9 +299,17 @@ case "$PKG_MGR" in
     apk)
         if [ "$IS_CHIMERA" = "1" ]; then
             case "$DE_FLAVOR" in
-                lxqt) apk add --no-cache lxqt-session openbox qterminal pcmanfm-qt adwaita-icon-theme xdg-user-dirs xdg-utils || apk add --no-cache xfce4 xfce4-terminal thunar ;;
-                mate) apk add --no-cache mate-session-manager marco mate-panel mate-terminal caja adwaita-icon-theme xdg-user-dirs xdg-utils || apk add --no-cache xfce4 xfce4-terminal thunar ;;
-                *)    apk add --no-cache xfce4 xfce4-terminal thunar mousepad adwaita-icon-theme xdg-user-dirs xdg-utils ;;
+                lxqt) apk add --no-cache lxqt-session openbox qterminal pcmanfm-qt adwaita-icon-theme xdg-user-dirs xdg-utils || entropic_chimera_split_xfce ;;
+                mate) apk add --no-cache mate-session-manager marco mate-panel mate-terminal caja adwaita-icon-theme xdg-user-dirs xdg-utils || entropic_chimera_split_xfce ;;
+                *)
+                    if apk add --no-cache xfce4 xfce4-terminal thunar; then
+                        for _cpkg in mousepad adwaita-icon-theme xdg-user-dirs xdg-utils; do
+                            apk add --no-cache "$_cpkg" 2>/dev/null || log_warn "Chimera package ${_cpkg} unavailable; continuing"
+                        done
+                    else
+                        entropic_chimera_split_xfce
+                    fi
+                    ;;
             esac
         else
             case "$DE_FLAVOR" in
@@ -352,7 +377,21 @@ log_stage "3/5" "Configuring isolated /opt/entropic/gpu hook (stock /usr/lib unt
 
 mkdir -p /opt/entropic/gpu
 
-cat << 'EOF' > /etc/profile.d/entropic-hw.sh
+# S5: ONE canonical hardware-profile generator (the session-entry SUPERSET variant, including
+# the Wayland-branch `unset QT_XCB_GL_INTEGRATION`, wayland_shm `MESA_VK_WSI_DEBUG=sw`, the
+# SAFE_GRAPHICS software exports, and qt-gl.env sourcing) is installed at
+# /usr/local/lib/entropic/hw-profile.sh. entropic-session-entry.sh sources+invokes it at every
+# session start to refresh /etc/profile.d/entropic-hw.sh, so the two writers can never drift.
+mkdir -p /usr/local/lib/entropic 2>/dev/null || true
+cat << 'EHWGEN' > /usr/local/lib/entropic/hw-profile.sh
+#!/bin/sh
+# EntropicLinux canonical /etc/profile.d/entropic-hw.sh generator (single source of truth).
+# Installed at deploy time by entropic-floor-init.sh; sourced+invoked at session start by
+# entropic-session-entry.sh to refresh the guest hardware profile in place.
+
+entropic_write_hw_profile() {
+    mkdir -p /etc/profile.d 2>/dev/null || true
+    cat << 'EHWEOF' > /etc/profile.d/entropic-hw.sh 2>/dev/null || true
 export DISPLAY="${DISPLAY:-:0}"
 export XDG_CACHE_HOME="/var/tmp/entropic-cache"
 mkdir -p "$XDG_CACHE_HOME" 2>/dev/null || true
@@ -369,9 +408,11 @@ if [ "${ENTROPIC_DISPLAY_DRIVER:-}" = "wayland_dmabuf" ] || [ "${ENTROPIC_DISPLA
         export GDK_BACKEND="wayland,x11"
         export QT_QPA_PLATFORM="wayland;xcb"
         export SDL_VIDEODRIVER="wayland,x11"
-        unset LIBGL_DRI3_DISABLE
+        unset LIBGL_DRI3_DISABLE QT_XCB_GL_INTEGRATION
         if [ "${ENTROPIC_DISPLAY_DRIVER:-}" = "wayland_dmabuf" ]; then
             unset MESA_VK_WSI_DEBUG
+        else
+            export MESA_VK_WSI_DEBUG="sw"
         fi
     else
         export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/tmp/entropic/runtime}"
@@ -396,6 +437,13 @@ else
         else
             unset QT_XCB_GL_INTEGRATION
         fi
+    else
+        unset LD_LIBRARY_PATH LIBGL_DRIVERS_PATH __EGL_VENDOR_LIBRARY_DIRS VK_ICD_FILENAMES VK_DRIVER_FILES VK_ADD_LAYER_PATH
+        unset ENABLE_ENTROPIC_VRAM MESA_LOADER_DRIVER_OVERRIDE TU_DEBUG FD_DEV_FEATURES ZINK_DESCRIPTORS QT_XCB_GL_INTEGRATION
+        export LIBGL_ALWAYS_SOFTWARE=1
+        export GALLIUM_DRIVER=llvmpipe
+        export GSK_RENDERER=cairo
+        export QT_QUICK_BACKEND=software
     fi
 fi
 
@@ -431,8 +479,19 @@ if [ -f /usr/local/lib/libentropic_shm.so ]; then
         *) export LD_PRELOAD="/usr/local/lib/libentropic_shm.so${LD_PRELOAD:+:${LD_PRELOAD}}" ;;
     esac
 fi
-EOF
-chmod 0644 /etc/profile.d/entropic-hw.sh
+EHWEOF
+    chmod 0644 /etc/profile.d/entropic-hw.sh 2>/dev/null || true
+    return 0
+}
+
+# Execute when invoked directly (not when sourced)
+case "${0##*/}" in
+    hw-profile.sh) entropic_write_hw_profile ;;
+esac
+EHWGEN
+chmod 0755 /usr/local/lib/entropic/hw-profile.sh 2>/dev/null || true
+. /usr/local/lib/entropic/hw-profile.sh
+entropic_write_hw_profile
 
 if [ -f /etc/bash.bashrc ] && ! grep -q "entropic-hw.sh" /etc/bash.bashrc 2>/dev/null; then
     printf '\n[ -f /etc/profile.d/entropic-hw.sh ] && . /etc/profile.d/entropic-hw.sh\n' >> /etc/bash.bashrc

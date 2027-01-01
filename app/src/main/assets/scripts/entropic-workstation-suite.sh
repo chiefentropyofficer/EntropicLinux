@@ -344,16 +344,18 @@ elif [ "$PKG_MGR" = "portage" ]; then
     log_stage "2/5" "Installing Terminal & Dev CLI via Gentoo binhost (tmux, htop, neovim, git)"
     emerge --getbinpkgonly --noreplace app-misc/tmux sys-process/htop app-editors/neovim dev-vcs/git app-arch/unzip || true
 
-    log_stage "3/5" "Installing Web Browser via Gentoo binhost (firefox-bin / falkon)"
-    if emerge --getbinpkgonly --noreplace www-client/firefox-bin; then
-        printf '[WORKSUITE] Installed Gentoo binary Firefox\n'
-    elif emerge --getbinpkgonly --noreplace www-client/falkon; then
+    log_stage "3/5" "Installing Web Browser via Gentoo binhost (falkon)"
+    # S7: www-client/firefox-bin and app-office/libreoffice-bin are x86/amd64-only atoms with no
+    # ARM64 builds on the pinned binhost — never report success when nothing binary exists.
+    if emerge --getbinpkgonly --noreplace www-client/falkon; then
         install_falkon_proot_wrapper
+    else
+        printf '[WORKSUITE] No ARM64 binary browser/office available on the Gentoo binhost; skipping (install from source via emerge if needed)\n'
     fi
     write_browser_profile_env
 
     log_stage "4/5" "Installing LibreOffice binary suite"
-    emerge --getbinpkgonly --noreplace app-office/libreoffice-bin || true
+    printf '[WORKSUITE] No ARM64 binary browser/office available on the Gentoo binhost; skipping (install from source via emerge if needed)\n'
 
     log_stage "5/5" "Installing PDF & Graphics tools (Evince, GIMP)"
     emerge --getbinpkgonly --noreplace app-text/evince media-gfx/gimp || true

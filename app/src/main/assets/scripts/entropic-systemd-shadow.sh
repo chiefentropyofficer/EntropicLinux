@@ -28,6 +28,20 @@ done
 CMD="${1:-status}"
 shift 2>/dev/null || true
 
+# Zombie-aware alive check (S8): kill -0 alone reports defunct 'Z'/'X' processes as running,
+# so consult the /proc/<pid>/stat state field exactly like session-entry's proc_is_alive.
+entropic_proc_alive() {
+    _p="$1"
+    [ -n "$_p" ] || return 1
+    kill -0 "$_p" 2>/dev/null || return 1
+    if [ -r "/proc/${_p}/stat" ]; then
+        _st="$(awk '{for(i=1;i<=NF;i++) if($i ~ /\)$/) {print $(i+1); exit}}' "/proc/${_p}/stat" 2>/dev/null || true)"
+        [ "$_st" = "Z" ] && return 1
+        [ "$_st" = "X" ] && return 1
+    fi
+    return 0
+}
+
 find_unit_file() {
     u="$1"
     case "$u" in *.service) ;; *) u="${u}.service" ;; esac
@@ -59,7 +73,7 @@ is_unit_running() {
     pf="${UNIT_DIR}/${k}.pid"
     if [ -f "$pf" ]; then
         p="$(cat "$pf" 2>/dev/null || true)"
-        if [ -n "$p" ] && kill -0 "$p" 2>/dev/null; then
+        if [ -n "$p" ] && entropic_proc_alive "$p"; then
             return 0
         fi
     fi
@@ -91,7 +105,7 @@ stop_unit() {
     pf="${UNIT_DIR}/${k}.pid"
     if [ -f "$pf" ]; then
         p="$(cat "$pf" 2>/dev/null || true)"
-        if [ -n "$p" ] && kill -0 "$p" 2>/dev/null; then
+        if [ -n "$p" ] && entropic_proc_alive "$p"; then
             kill -TERM "$p" 2>/dev/null || true
         fi
         rm -f "$pf" 2>/dev/null || true
@@ -171,7 +185,7 @@ case "$CMD" in
         for pf in "${UNIT_DIR}"/*.pid; do
             [ -f "$pf" ] || continue
             p="$(cat "$pf" 2>/dev/null || true)"
-            if [ -n "$p" ] && kill -0 "$p" 2>/dev/null; then
+            if [ -n "$p" ] && entropic_proc_alive "$p"; then
                 printf '%s.service loaded active running (pid %s)\n' "$(basename "$pf" .pid)" "$p"
             fi
         done

@@ -37,8 +37,25 @@ done
 cat << 'EOF' > /usr/local/sbin/entropic-svc-ctl
 #!/bin/sh
 UNIT_DIR="/run/entropic-init/units"
-PID_BUS="/tmp/entropic/session.pids"
+# S10: dedicated service PID bus — session-entry's write_session_pids MERGES live entries from
+# this file into /tmp/entropic/session.pids instead of svc-ctl appending to it directly
+# (appends were dropped whenever session.pids was rewritten wholesale on desktop relaunch).
+PID_BUS="/tmp/entropic/service.pids"
 mkdir -p "$UNIT_DIR" /tmp/entropic 2>/dev/null || true
+
+# Zombie-aware alive check (S8): kill -0 alone reports defunct 'Z'/'X' processes as running,
+# so consult the /proc/<pid>/stat state field exactly like session-entry's proc_is_alive.
+entropic_proc_alive() {
+    _p="$1"
+    [ -n "$_p" ] || return 1
+    kill -0 "$_p" 2>/dev/null || return 1
+    if [ -r "/proc/${_p}/stat" ]; then
+        _st="$(awk '{for(i=1;i<=NF;i++) if($i ~ /\)$/) {print $(i+1); exit}}' "/proc/${_p}/stat" 2>/dev/null || true)"
+        [ "$_st" = "Z" ] && return 1
+        [ "$_st" = "X" ] && return 1
+    fi
+    return 0
+}
 
 ACTION="${1:-status}"
 NAME="${2:-}"
@@ -49,7 +66,7 @@ if [ "$ACTION" = "list" ]; then
         [ -f "$_f" ] || continue
         _k="$(basename "$_f" .pid)"
         _p="$(cat "$_f" 2>/dev/null || true)"
-        if [ -n "$_p" ] && kill -0 "$_p" 2>/dev/null; then
+        if [ -n "$_p" ] && entropic_proc_alive "$_p"; then
             printf '%s active pid=%s\n' "$_k" "$_p"
         fi
     done
@@ -75,7 +92,7 @@ esac
 is_running() {
     if [ -f "$PF" ]; then
         _p="$(cat "$PF" 2>/dev/null || true)"
-        if [ -n "$_p" ] && kill -0 "$_p" 2>/dev/null; then
+        if [ -n "$_p" ] && entropic_proc_alive "$_p"; then
             return 0
         fi
     fi
@@ -90,13 +107,25 @@ case "$ACTION" in
         /bin/sh -c "$CMD" >>"$LF" 2>&1 &
         _pid="$!"
         printf '%s\n' "$_pid" > "$PF"
-        printf '%s\n' "$_pid" >> "$PID_BUS" 2>/dev/null || true
+        # Record on the service PID bus: prune dead/stale entries, then append the new PID
+        # (atomically via tmp+mv so concurrent starts never corrupt the bus).
+        {
+            if [ -s "$PID_BUS" ]; then
+                while IFS= read -r _old; do
+                    case "$_old" in ''|*[!0-9]*) continue ;; esac
+                    entropic_proc_alive "$_old" && printf '%s\n' "$_old"
+                done < "$PID_BUS"
+            fi
+            printf '%s\n' "$_pid"
+        } > "${PID_BUS}.tmp.$$" 2>/dev/null \
+            && mv -f "${PID_BUS}.tmp.$$" "$PID_BUS" 2>/dev/null \
+            || rm -f "${PID_BUS}.tmp.$$" 2>/dev/null || true
         exit 0
         ;;
     stop)
         if [ -f "$PF" ]; then
             _p="$(cat "$PF" 2>/dev/null || true)"
-            if [ -n "$_p" ] && kill -0 "$_p" 2>/dev/null; then
+            if [ -n "$_p" ] && entropic_proc_alive "$_p"; then
                 kill -TERM "$_p" 2>/dev/null || true
             fi
             rm -f "$PF" 2>/dev/null || true

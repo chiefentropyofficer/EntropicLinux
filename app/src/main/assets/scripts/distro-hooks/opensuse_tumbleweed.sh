@@ -79,6 +79,29 @@ entropic_distro_watchdog() {
     fi
 }
 
+_ENTROPIC_TW_WAYLAND_PKGS="alsa-utils dbus-1 libwayland-client0 xwayland"
+_ENTROPIC_TW_X11_PKGS="xorg-x11-server-Xvfb Mesa-dri Mesa-libGL1 Mesa-libEGL1 libvulkan1"
+
+entropic_tw_deps_present() {
+    for _pkg in $_ENTROPIC_TW_WAYLAND_PKGS $_ENTROPIC_TW_X11_PKGS; do
+        rpm -q "$_pkg" >/dev/null 2>&1 || return 1
+    done
+    return 0
+}
+
 entropic_datum_deps() {
-    zypper --non-interactive install --no-recommends alsa-utils dbus-1 libwayland-client0 xwayland 2>/dev/null || true
+    # V9: presence gate, mirroring the Leap hook. TW is rolling: an ungated
+    # zypper round-trip here re-resolved the whole X11 set (often tens of MB
+    # of RPMDB refresh) on every session start AND at deploy time.
+    if entropic_tw_deps_present; then
+        return 0
+    fi
+    # The ZYPP pin must be in effect for THIS transaction: the beautify phase
+    # calls this hook without entropic_distro_prepare's exports, and prepare
+    # itself used to invoke it before the export below ran.
+    ZYPP_SINGLE_RPMTRANS=0
+    export ZYPP_SINGLE_RPMTRANS
+    zypper --non-interactive install --no-recommends \
+        $_ENTROPIC_TW_WAYLAND_PKGS \
+        $_ENTROPIC_TW_X11_PKGS 2>/dev/null || true
 }
