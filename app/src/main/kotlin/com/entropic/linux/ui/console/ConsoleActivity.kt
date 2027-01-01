@@ -2007,17 +2007,25 @@ class ConsoleActivity : AppCompatActivity() {
                 shellAdapter.clear()
                 appendShellLine("[WORKSUITE] Installing Workstation Apps for ${def.displayName}...")
                 lifecycleScope.launch {
-                    val outcome = rootfsManager.installWorkstationSuite(
-                        distro = def,
-                        onLog = { line -> runOnUiThread { appendShellLine(line) } },
-                        onStageProgress = { cur, total, label ->
-                            runOnUiThread {
-                                pbDeployStage.max = total
-                                pbDeployStage.progress = cur
-                                tvShellStage.text = "Work Apps $cur/$total — $label"
+                    // A mid-suite disk-full escape previously crashed the UI process from
+                    // this launch block; degrade to an explicit failure toast instead.
+                    val outcome = runCatching {
+                        rootfsManager.installWorkstationSuite(
+                            distro = def,
+                            onLog = { line -> runOnUiThread { appendShellLine(line) } },
+                            onStageProgress = { cur, total, label ->
+                                runOnUiThread {
+                                    pbDeployStage.max = total
+                                    pbDeployStage.progress = cur
+                                    tvShellStage.text = "Work Apps $cur/$total — $label"
+                                }
                             }
-                        }
-                    )
+                        )
+                    }.getOrElse { err ->
+                        com.entropic.linux.deploy.DeployOutcome(
+                            success = false, distroId = def.id, summary = "Workstation Suite failed: ${err.message}"
+                        )
+                    }
                     deployInProgress = false
                     tvShellStage.text = outcome.summary
                     Toast.makeText(this@ConsoleActivity, outcome.summary, Toast.LENGTH_LONG).show()
@@ -2196,17 +2204,20 @@ class ConsoleActivity : AppCompatActivity() {
 
         appendShellLine("$ $commandLine")
         lifecycleScope.launch {
-            val caps = hardwareProbe.probe()
-            val pipe = cfg.latchedPipe ?: cfg.gpuPipe
-            val synth = synthGenerator.generateAll(
-                config = cfg,
-                safeGraphicsOverride = (pipe == GpuPipe.SOFTWARE),
-                activePipe = pipe,
-                abiKey = def.mesaAbiKey,
-                caps = caps,
-                ladderResolver = supervisor.ladderResolver
-            )
+            // The whole command flow runs under one runCatching: generateAll's runtime-file
+            // writes throw loudly on ENOSPC/EACCES, and an unguarded throw here previously
+            // crashed the UI process from a shell-command box tap on a full disk.
             val result = runCatching {
+                val caps = hardwareProbe.probe()
+                val pipe = cfg.latchedPipe ?: cfg.gpuPipe
+                val synth = synthGenerator.generateAll(
+                    config = cfg,
+                    safeGraphicsOverride = (pipe == GpuPipe.SOFTWARE),
+                    activePipe = pipe,
+                    abiKey = def.mesaAbiKey,
+                    caps = caps,
+                    ladderResolver = supervisor.ladderResolver
+                )
                 supervisor.runHeadlessCommand(
                     distroId = def.id,
                     rootfsDir = rootfs,
@@ -3726,18 +3737,24 @@ class ConsoleActivity : AppCompatActivity() {
             shellAdapter.clear()
             appendShellLine("[GUI] Applying ${targetTier.displayLabel} to ${def.displayName} in-place...")
             lifecycleScope.launch {
-                val outcome = rootfsManager.applyGuiTierInPlace(
-                    distro = def,
-                    targetTier = targetTier,
-                    onLog = { line -> runOnUiThread { appendShellLine(line) } },
-                    onStageProgress = { cur, total, label ->
-                        runOnUiThread {
-                            pbDeployStage.max = total
-                            pbDeployStage.progress = cur
-                            tvShellStage.text = "GUI Skin $cur/$total — $label"
+                val outcome = runCatching {
+                    rootfsManager.applyGuiTierInPlace(
+                        distro = def,
+                        targetTier = targetTier,
+                        onLog = { line -> runOnUiThread { appendShellLine(line) } },
+                        onStageProgress = { cur, total, label ->
+                            runOnUiThread {
+                                pbDeployStage.max = total
+                                pbDeployStage.progress = cur
+                                tvShellStage.text = "GUI Skin $cur/$total — $label"
+                            }
                         }
-                    }
-                )
+                    )
+                }.getOrElse { err ->
+                    com.entropic.linux.deploy.DeployOutcome(
+                        success = false, distroId = def.id, summary = "GUI tier switch failed: ${err.message}"
+                    )
+                }
                 deployInProgress = false
                 tvShellStage.text = outcome.summary
                 Toast.makeText(this@ConsoleActivity, outcome.summary, Toast.LENGTH_LONG).show()

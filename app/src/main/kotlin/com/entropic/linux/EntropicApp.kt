@@ -298,19 +298,34 @@ ctl.!default {
         return phase != "STOPPED"
     }
 
-    /** Atomic cross-process text writer (temp file + rename) to prevent truncated reads across :session/:display/UI. */
-    fun writeTextAtomic(target: File, content: String) {
+    /**
+     * Atomic cross-process text writer (temp file + rename) to prevent truncated reads
+     * across :session/:display/UI. Returns whether the write LANDED: failures (ENOSPC,
+     * EACCES, rename fallback failing) return false instead of throwing, the abandoned
+     * tmp file is always deleted, and callers that must not proceed on a missing file
+     * can react.
+     */
+    fun writeTextAtomic(target: File, content: String): Boolean =
         runCatching {
             val parent = target.parentFile
             if (parent != null && !parent.exists()) parent.mkdirs()
             val tmp = File(parent, "${target.name}.tmp.${Process.myPid()}.${Thread.currentThread().id}")
-            tmp.writeText(content, Charsets.UTF_8)
-            if (!tmp.renameTo(target)) {
+            try {
+                tmp.writeText(content, Charsets.UTF_8)
+                if (tmp.renameTo(target)) {
+                    return@runCatching true
+                }
+                // Rename failed (target held open by a scanner on some OEMs): direct
+                // write fallback — non-atomic, but a landed write beats a silent loss;
+                // writeText throws on failure and lands in the outer runCatching -> false.
                 target.writeText(content, Charsets.UTF_8)
-                tmp.delete()
+                true
+            } finally {
+                // Delete the abandoned tmp on every path (a leaked tmp previously
+                // accumulated in synth_proc/ and runtime dirs on write failures).
+                if (tmp.exists()) tmp.delete()
             }
-        }
-    }
+        }.getOrDefault(false)
 
     /** Returns true only if the specific [distroId] hydrant is currently booting, running, or suspended. */
     fun isDistroLive(context: Context, distroId: String): Boolean {

@@ -52,8 +52,12 @@ class SynthProcGenerator(private val context: Context) {
         // guest booting with the REAL host /proc/meminfo and no DNS while the deploy was
         // reported successful.
         fun atomicOrFail(target: File, content: String) {
-            EntropicContracts.writeTextAtomic(target, content)
-            if (!target.isFile || target.length() == 0L) {
+            // Trust the write's own result: a silent failure previously left the OLD
+            // non-empty file in place and the existence check passed it off as fresh
+            // (stale display.env / meminfo on a LIVE hydrant). Empty content is never
+            // legitimate for these files, so length is a belt-and-braces check.
+            val landed = EntropicContracts.writeTextAtomic(target, content)
+            if (!landed || !target.isFile || target.length() == 0L) {
                 throw IllegalStateException("Failed to write runtime file ${target.absolutePath} (disk full or permission?)")
             }
         }
@@ -117,13 +121,18 @@ class SynthProcGenerator(private val context: Context) {
             EntropicContracts.entropicRuntimeDir(context)
         }
         val displayEnvFile = File(runtimeDir, EntropicContracts.FILE_DISPLAY_ENV)
-        EntropicContracts.writeTextAtomic(
+        // Same loud-failure contract as generateAll: a stale display.env previously
+        // survived silently while the caller logged "Updated display settings".
+        val landed = EntropicContracts.writeTextAtomic(
             displayEnvFile,
             buildDisplayEnv(
                 config, safeGraphicsOverride, activePipe, abiKey, effectiveCaps,
                 ladderResolver, launchModeOverride, distroId, preserveLiveState
             )
         )
+        if (!landed || !displayEnvFile.isFile) {
+            throw IllegalStateException("Failed to write display.env for ${if (distroId.isNullOrBlank()) "shared" else distroId} runtime (disk full or permission?)")
+        }
         return displayEnvFile
     }
 

@@ -89,7 +89,17 @@ class EntropicSessionService : Service() {
         val shutdownRequested: AtomicBoolean = AtomicBoolean(false)
     )
 
-    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    // CoroutineExceptionHandler installed: an uncaught throw inside any sessionJob (e.g. a
+    // disk-full ENOSPC escaping an atomic runtime-file write during distro B's boot) was
+    // delivered to Android's default KillApplicationHandler — FATAL crash of the whole
+    // :session process, taking every RUNNING sibling distro, all bridges and the
+    // foreground service down with it. Failures now land here: logged, node torn down.
+    private val serviceScope = CoroutineScope(
+        SupervisorJob() + Dispatchers.IO +
+            kotlinx.coroutines.CoroutineExceptionHandler { _, t ->
+                logLine("[SESSION:ERR] Uncaught coroutine failure: ${t.stackTraceToString().take(400)}")
+            }
+    )
 
     private lateinit var prefs: PrefsStore
     private lateinit var catalog: DistroCatalog
@@ -1877,11 +1887,14 @@ class EntropicSessionService : Service() {
     }
 
     private fun renewWakeLockIfActive() {
-        // Same "genuinely live" predicate as the termination branches: RUNNING always
-        // counts; BOOTING counts only while its sessionJob is alive (or has not been
-        // assigned yet). A zombie BOOTING node — sessionJob completed after an exception
-        // escaped the coroutine — previously kept this renew path re-acquiring the partial
-        // wake lock (and the telemetry loop) forever: silent battery drain.
+        // Genuinely-live predicate (close to, but deliberately NOT identical to, the
+        // termination branches): RUNNING always counts; BOOTING counts only while its
+        // sessionJob is alive — PLUS while the job is not yet assigned, which covers the
+        // short pre-launch window between node insertion and launchHydrantNode's job
+        // assignment (the termination branches see no such window: they run after the
+        // node is fully torn down). A zombie BOOTING node — sessionJob completed after an
+        // exception escaped the coroutine — previously kept this renew path re-acquiring
+        // the partial wake lock (and the telemetry loop) forever: silent battery drain.
         val hasActiveSession = nodes.values.any {
             !it.shutdownRequested.get() && (
                 it.phase == PHASE_RUNNING ||

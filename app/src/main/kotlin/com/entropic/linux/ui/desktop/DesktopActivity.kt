@@ -1555,6 +1555,12 @@ class DesktopActivity : AppCompatActivity() {
         }
     }.getOrNull()
 
+    /** True when the session phase file was written within [ms] (a live/starting :session). */
+    private fun phaseFileLastWrittenWithinMs(ms: Long): Boolean = runCatching {
+        val f = File(EntropicContracts.entropicRuntimeDir(this), EntropicContracts.FILE_SESSION_PHASE)
+        f.isFile && (System.currentTimeMillis() - f.lastModified()) < ms
+    }.getOrDefault(false)
+
     private fun refreshStatus() {
         // F8c: the 1 Hz tick no longer reads the session JSON files on the main thread — the
         // status I/O executor publishes an immutable snapshot that the UI renders from.
@@ -1585,17 +1591,20 @@ class DesktopActivity : AppCompatActivity() {
         } else if ((phase == EntropicSessionService.PHASE_STOPPED || phase == EntropicSessionService.PHASE_BOOTING) &&
             currentPhase == EntropicSessionService.PHASE_BOOTING &&
             !EntropicContracts.isSessionProcessRunning(this) &&
-            android.os.SystemClock.elapsedRealtime() - launchRequestedAtMs > 12_000L
+            android.os.SystemClock.elapsedRealtime() - launchRequestedAtMs > 12_000L &&
+            phaseFileLastWrittenWithinMs(12_000L).not()
         ) {
             // The tick deliberately never applies STOPPED (transient phases during restarts),
             // but a :session process that died WITHOUT a final broadcast (LMKD kill, native
             // crash) would otherwise leave the BOOTING overlay spinning forever at 1 Hz.
             // The phase file itself can be left at either STOPPED (post-stop write landed)
             // or stuck at BOOTING (killed mid-boot, before any transition) — both dead
-            // states now recover. The 12s age gate absorbs process-list lag while a
-            // STICKY-restarted :session boots (runningAppProcesses lags reality under
-            // exactly the LMKD pressure that killed the session) — premature close tore
-            // the desktop down mid-restart.
+            // states now recover. Two gates absorb restart races: the 12s age since the
+            // activity-tracked launch (process-list lag while a STICKY-restarted :session
+            // boots), and the phase FILE's own write recency — an externally-dispatched
+            // START_SESSION (companion CONTROL path, service-direct intent) resets nothing
+            // in this activity, but its freshly-written phase file suppresses recovery
+            // until the new :session has had time to appear in the process list.
             applyPhaseUi(EntropicSessionService.PHASE_STOPPED)
         }
         val name = displayDistroName()

@@ -384,6 +384,11 @@ class AutoHealEngine(
     }
 
     fun applyProposedSetup(distro: DistroDefinition, setup: ProposedSetup) {
+        // Heal flows are user-facing one-click actions: a loud runtime-file failure
+        // (ENOSPC/EACCES) inside generateAll previously escaped to the UI process's
+        // default handler and crashed it from a heal-popup button. Contain it here:
+        // the prefs setup still applies, only the runtime-file regeneration is skipped,
+        // and the failure is surfaced as the distro's lastError for the next popup.
         val caps = supervisor.hardwareProbe.probe()
         val fp = supervisor.hardwareProbe.computeFingerprint(distro.mesaAbiKey, supervisor.vaultManager)
         val updated = prefs.updateDistroConfig(distro.id, distro.defaultDe) {
@@ -404,15 +409,21 @@ class AutoHealEngine(
                 lastError = ""
             )
         }
-        synthGenerator.generateAll(
-            config = updated,
-            safeGraphicsOverride = (setup.gpuPipe == GpuPipe.SOFTWARE),
-            activePipe = setup.gpuPipe,
-            abiKey = distro.mesaAbiKey,
-            caps = caps,
-            ladderResolver = supervisor.ladderResolver,
-            launchModeOverride = setup.launchMode
-        )
+        runCatching {
+            synthGenerator.generateAll(
+                config = updated,
+                safeGraphicsOverride = (setup.gpuPipe == GpuPipe.SOFTWARE),
+                activePipe = setup.gpuPipe,
+                abiKey = distro.mesaAbiKey,
+                caps = caps,
+                ladderResolver = supervisor.ladderResolver,
+                launchModeOverride = setup.launchMode
+            )
+        }.onFailure { err ->
+            prefs.updateDistroConfig(distro.id, distro.defaultDe) {
+                it.copy(lastError = "Heal setup applied, but runtime file regeneration failed: ${err.message}")
+            }
+        }
     }
 
     private suspend fun executeAction(
