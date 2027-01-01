@@ -4,6 +4,11 @@
  * Compiled per-hydrant against the guest's native libc (glibc OR musl) so it runs
  * across Adreno (Turnip), Mali (PanVK), Xclipse/PowerVR (Venus), and CPU lavapipe.
  *
+ * NOTE (future surface): the Venus/VirGL (vtest) pipes are FUTURE bundle
+ * surfaces — HardwareProbe gates them on libvirglserver.so being present in
+ * jniLibs, which no current release ships. This layer neither activates nor
+ * advertises them; it works unmodified should that daemon ever be bundled.
+ *
  * Enforces:
  *   1. Discrete PCIe-BAR VRAM heap sizing (memoryHeaps[].size = ENTROPIC_VRAM_MB)
  *   2. Real-time VK_EXT_memory_budget reporting backed by /tmp/entropic/vram_ledger.shm
@@ -251,6 +256,14 @@ static void vk_layer_register_atfork(void) {
     pthread_atfork(NULL, NULL, vk_layer_on_child_fork);
 }
 
+/* ==== N8: dispatch-key resolution ========================================
+ * Every dispatchable Vulkan handle (VkInstance, VkPhysicalDevice, VkDevice,
+ * VkQueue, VkCommandBuffer) carries the loader-installed dispatch pointer
+ * in its first 8 bytes — the standard Khronos getDispatchKey pattern. The
+ * loader installs the SAME device-level dispatch table for a VkDevice, its
+ * VkQueues, and its VkCommandBuffers, so keying by *(void**)handle makes
+ * all three resolve to the same logical device across multi-device
+ * workloads. */
 static void *vk_dispatch_key(void *obj) {
     return obj ? *(void **)obj : NULL;
 }
@@ -262,28 +275,63 @@ static InstDispatch *find_inst_dispatch_locked(void *obj) {
             if (g_inst_tbl[i].key == k) return &g_inst_tbl[i];
         }
     }
-    for (int i = 0; i < MAX_DISPATCH_SLOTS; i++) {
-        if (g_inst_tbl[i].key != NULL) return &g_inst_tbl[i];
+    /* N8: a key miss with more than one live instance must NOT silently
+     * fall back to the first instance's pointers (cross-instance UB).
+     * Only a single-entry table may safely serve a miss. */
+    InstDispatch *only = NULL;
+    int live = 0;
+    for (int i = 0; i < MAX_DISPATCH_SLOTS && live <= 1; i++) {
+        if (g_inst_tbl[i].key != NULL) {
+            only = &g_inst_tbl[i];
+            live++;
+        }
     }
-    return NULL;
+    return (live == 1) ? only : NULL;
 }
 
-static DevDispatch *find_dev_dispatch_locked(VkDevice dev) {
-    void *k = vk_dispatch_key(dev);
+/* Accepts any dispatchable device-level handle: VkDevice, VkQueue, or
+ * VkCommandBuffer (N8). */
+static DevDispatch *find_dev_dispatch_locked(void *handle) {
+    void *k = vk_dispatch_key(handle);
     if (k) {
         for (int i = 0; i < MAX_DISPATCH_SLOTS; i++) {
             if (g_dev_tbl[i].key == k) return &g_dev_tbl[i];
         }
     }
-    for (int i = 0; i < MAX_DISPATCH_SLOTS; i++) {
-        if (g_dev_tbl[i].key != NULL) return &g_dev_tbl[i];
+    /* N8: a key miss with >1 live VkDevice used to return the first
+     * device's pointers — dispatching another device's entry points (UB).
+     * Only a single-device table may safely serve a miss; otherwise the
+     * hooks fail closed (they already handle a NULL dispatch). */
+    DevDispatch *only = NULL;
+    int live = 0;
+    for (int i = 0; i < MAX_DISPATCH_SLOTS && live <= 1; i++) {
+        if (g_dev_tbl[i].key != NULL) {
+            only = &g_dev_tbl[i];
+            live++;
+        }
     }
-    return NULL;
+    return (live == 1) ? only : NULL;
 }
 
 static int vk_pid_alive(int32_t pid) {
     if (pid <= 1) return 0;
     if (kill((pid_t)pid, 0) != 0) return errno != ESRCH;
+    /* N14: zombies still answer kill(pid, 0) — read the state field from
+     * /proc/<pid>/stat and reject 'Z'/'X' so defunct processes stop being
+     * counted as live VRAM consumers by the budget estimator. */
+    char sp[64];
+    snprintf(sp, sizeof(sp), "/proc/%d/stat", (int)pid);
+    int fd = open(sp, O_RDONLY | O_CLOEXEC);
+    if (fd >= 0) {
+        char buf[256];
+        ssize_t n = read(fd, buf, sizeof(buf) - 1);
+        close(fd);
+        if (n > 0) {
+            buf[n] = '\0';
+            char *rp = strrchr(buf, ')');
+            if (rp && rp[1] == ' ' && (rp[2] == 'Z' || rp[2] == 'X')) return 0;
+        }
+    }
     return 1;
 }
 
@@ -400,7 +448,11 @@ static void clamp_mem_props(VkPhysicalDeviceMemoryProperties *props) {
     EntropicVramLedger *l = get_ledger();
     uint64_t cap = l && l->hard_cap_bytes ? l->hard_cap_bytes : g_fallback_cap_bytes;
     for (uint32_t i = 0; i < props->memoryHeapCount && i < VK_MAX_MEMORY_HEAPS; i++) {
-        if (props->memoryHeaps[i].size > cap || props->memoryHeaps[i].size == 0) {
+        /* N14: a 0-size heap is a non-usable placeholder — do NOT inflate it
+         * to the cap (that advertised nonexistent memory to the app); leave
+         * it at 0 and only clamp oversized real heaps. */
+        if (props->memoryHeaps[i].size == 0) continue;
+        if (props->memoryHeaps[i].size > cap) {
             props->memoryHeaps[i].size = cap;
         }
     }
@@ -427,8 +479,14 @@ static void patch_mem_props2(VkPhysicalDeviceMemoryProperties2 *pProps2) {
         if (n->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT) {
             VkPhysicalDeviceMemoryBudgetPropertiesEXT *b = (VkPhysicalDeviceMemoryBudgetPropertiesEXT *)n;
             for (uint32_t i = 0; i < pProps2->memoryProperties.memoryHeapCount && i < VK_MAX_MEMORY_HEAPS; i++) {
-                b->heapBudget[i] = bud;
-                b->heapUsage[i] = (use < bud) ? use : bud;
+                /* N14: per-heap budget bounded by that heap's (already
+                 * clamped) size — the ledger budget is an aggregate cap
+                 * across heaps, not a per-heap entitlement handed to every
+                 * heap index. */
+                VkDeviceSize heap_sz = pProps2->memoryProperties.memoryHeaps[i].size;
+                VkDeviceSize hb = (heap_sz < bud) ? heap_sz : bud;
+                b->heapBudget[i] = hb;
+                b->heapUsage[i] = (use < hb) ? use : hb;
             }
         }
     }
@@ -743,7 +801,7 @@ static void vk_glovebox_report_fault(uint32_t fault_bit, uint32_t escalate_polic
 
 static VkResult hook_vkQueueSubmit(VkQueue queue, uint32_t submitCount, const void *pSubmits, uint64_t fence) {
     pthread_mutex_lock(&g_mtx);
-    DevDispatch *dd = find_dev_dispatch_locked((VkDevice)queue);
+    DevDispatch *dd = find_dev_dispatch_locked((void *)queue); /* N8: queue's dispatch key == its device's */
     PFN_vkQueueSubmit fn = dd ? dd->queue_submit : NULL;
     pthread_mutex_unlock(&g_mtx);
     if (!fn) return VK_ERROR_DEVICE_LOST;
@@ -756,7 +814,7 @@ static VkResult hook_vkQueueSubmit(VkQueue queue, uint32_t submitCount, const vo
 
 static VkResult hook_vkQueueWaitIdle(VkQueue queue) {
     pthread_mutex_lock(&g_mtx);
-    DevDispatch *dd = find_dev_dispatch_locked((VkDevice)queue);
+    DevDispatch *dd = find_dev_dispatch_locked((void *)queue); /* N8 */
     PFN_vkQueueWaitIdle fn = dd ? dd->queue_wait_idle : NULL;
     pthread_mutex_unlock(&g_mtx);
     if (!fn) return VK_ERROR_DEVICE_LOST;

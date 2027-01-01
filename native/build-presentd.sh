@@ -9,7 +9,11 @@ INC="$REPO_ROOT/datum/generated/include"
 OUT_BIN="$REPO_ROOT/datum/generated/bin/entropic-wl-presentd"
 OUT_SHA="$REPO_ROOT/datum/generated/bin/entropic-wl-presentd.sha256"
 MUSL_VER="${MUSL_VER:-1.2.5}"
-MUSL_PREFIX="${MUSL_AARCH64_PREFIX:-/tmp/musl-aarch64}"
+# N16: isolated default sysroot — this script rm -rf's its prefix when
+# bootstrapping, so it must NOT share /tmp/musl-aarch64 with build-x11-shell.sh
+# (concurrent runs used to clobber each other's sysroot). An explicit
+# MUSL_AARCH64_PREFIX override still wins.
+MUSL_PREFIX="${MUSL_AARCH64_PREFIX:-/tmp/musl-aarch64-presentd}"
 
 if [ "${1:-}" = "--check" ]; then
     test -x "$OUT_BIN"

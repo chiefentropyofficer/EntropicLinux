@@ -21,6 +21,12 @@
  * Unlocks zero-socket-copy X11 MIT-SHM presentation across Xvfb, Mesa Turnip/Zink,
  * Freedreno, PanVK, VirGL, llvmpipe, Qt6, GTK, Firefox, and Chromium without
  * invoking Android-blocked SYS_shmget / SYS_shmat / SYS_shmctl syscalls.
+ *
+ * NOTE (future surface): the VirGL/Venus (vtest) pipes named above are FUTURE
+ * bundle surfaces — they require libvirglserver.so to be shipped in jniLibs
+ * (HardwareProbe gates them on its presence), which no current release does.
+ * Nothing in this shim activates or advertises them; it merely works
+ * unmodified should that daemon ever be bundled.
  */
 
 #define REG_PATH       "/dev/shm/.entropic_sysv_v3"
@@ -60,6 +66,9 @@ typedef struct {
     void    *addr;
     size_t   map_len;
     int      shmid;
+    int      inherited; /* N7: mapping inherited via fork(), not counted in
+                        * this process's registry nattch — shmdt() must not
+                        * decrement it either. */
 } LocalAttach;
 
 #include <dlfcn.h>
@@ -97,8 +106,19 @@ static void shim_ensure_balloon_worker(void);
 
 static void on_child_fork(void) {
     pthread_mutex_init(&g_local_mtx, NULL);
-    /* Child does NOT own parent SHM attach counts or parent flock() open file description */
-    memset(g_maps, 0, sizeof(g_maps));
+    /* N7: the child INHERITS the parent's mmap'd segments (fork preserves
+     * MAP_SHARED mappings), so the local addr -> mapping records must stay
+     * valid — zeroing them made every shmdt() in forked children (X
+     * clients, Chromium-style sandboxers, Xvfb) return EINVAL and leak the
+     * mappings. Records are re-flagged as inherited: this process never
+     * incremented the shared registry's nattch for them, so its shmdt()
+     * must not decrement it either (prevents premature IPC_RMID cleanup
+     * while the parent still holds the segment). The child does NOT own
+     * the parent's registry mapping / flock() open file description, so
+     * those are dropped and re-opened lazily. */
+    for (int i = 0; i < MAX_LOCAL_MAPS; i++) {
+        if (g_maps[i].in_use) g_maps[i].inherited = 1;
+    }
     if (g_reg != NULL && g_reg != MAP_FAILED) {
         munmap(g_reg, sizeof(ShmRegistry));
     }
@@ -370,6 +390,27 @@ int shmget(key_t key, size_t size, int shmflg) {
     return shmid;
 }
 
+/* Intentional divergences from kernel SysV shmat() semantics (N10), kept as
+ * deliberate simplifications with the guarantees they preserve:
+ *
+ *  - No SHM_RND: a non-NULL shmaddr is only an mmap() ALIGNMENT HINT (the
+ *    kernel picks a nearby address); it is never rounded down to a page.
+ *    Guarantee: shmat() still succeeds for unaligned shmaddr, and the
+ *    returned address is always page-aligned. Every real consumer here
+ *    (X11 MIT-SHM, Chromium, Xvfb) passes NULL anyway.
+ *
+ *  - MAP_FIXED is used ONLY for the Linux SHM_REMAP extension (replace an
+ *    existing mapping at shmaddr), mirroring kernel behavior. Guarantee:
+ *    a plain shmat(addr) request can never clobber an existing mapping.
+ *
+ *  - 8-pid attach tracking cap (MAX_ATTACH_PIDS): attach_pids[] feeds only
+ *    the dead-attacher liveness prune (slot_prune_dead_attaches); nattch
+ *    itself is incremented exactly once per shmat() regardless. Beyond 8
+ *    concurrent distinct attachers the extra pids are simply not recorded.
+ *    Guarantee: worst case a dead 9th attacher's count lingers until the
+ *    gc_dead_slots() cpid/lpid liveness fallback reclaims the slot after
+ *    IPC_RMID — segments are reclaimed later, never leaked permanently.
+ */
 void *shmat(int shmid, const void *shmaddr, int shmflg) {
     pthread_mutex_lock(&g_local_mtx);
     ShmRegistry *reg = open_registry();
@@ -436,10 +477,11 @@ void *shmat(int shmid, const void *shmaddr, int shmflg) {
     slot->lpid = cur_pid;
     slot->atime_sec = (int64_t)time(NULL);
 
-    g_maps[local_idx].in_use  = 1;
-    g_maps[local_idx].addr    = addr;
-    g_maps[local_idx].map_len = map_len;
-    g_maps[local_idx].shmid   = shmid;
+    g_maps[local_idx].in_use     = 1;
+    g_maps[local_idx].addr       = addr;
+    g_maps[local_idx].map_len    = map_len;
+    g_maps[local_idx].shmid      = shmid;
+    g_maps[local_idx].inherited  = 0; /* counted in this process's nattch */
 
     flock(g_reg_fd, LOCK_UN);
     pthread_mutex_unlock(&g_local_mtx);
@@ -465,12 +507,22 @@ int shmdt(const void *shmaddr) {
         return -1;
     }
 
-    void  *addr    = g_maps[found].addr;
-    size_t map_len = g_maps[found].map_len;
-    int    shmid   = g_maps[found].shmid;
+    void  *addr      = g_maps[found].addr;
+    size_t map_len   = g_maps[found].map_len;
+    int    shmid     = g_maps[found].shmid;
+    int    inherited = g_maps[found].inherited;
     memset(&g_maps[found], 0, sizeof(g_maps[found]));
 
     munmap(addr, map_len);
+
+    if (inherited) {
+        /* N7: this mapping came with fork() — the shared registry's nattch
+         * was never incremented on this process's behalf, so do not
+         * decrement it here. The local record is cleared above, so the
+         * child's address space is fully released. */
+        pthread_mutex_unlock(&g_local_mtx);
+        return 0;
+    }
 
     ShmRegistry *reg = open_registry();
     if (reg) {
@@ -618,8 +670,20 @@ static void entropic_balloon_self_vmas(void) {
 static void *entropic_balloon_thread(void *arg) {
     (void)arg;
     char b;
-    while (g_balloon_pipe[0] >= 0 && read(g_balloon_pipe[0], &b, 1) > 0) {
-        entropic_balloon_self_vmas();
+    for (;;) {
+        int rfd = g_balloon_pipe[0];
+        if (rfd < 0) break;
+        /* N1: BLOCKING read with EINTR retry — the worker parks until the
+         * SIGURG handler writes a wake byte instead of exiting on the
+         * first EAGAIN (the old non-blocking read killed the thread
+         * instantly, making the zRAM self-balloon a silent no-op). */
+        ssize_t n = read(rfd, &b, 1);
+        if (n == 1) {
+            entropic_balloon_self_vmas();
+            continue;
+        }
+        if (n < 0 && errno == EINTR) continue;
+        break; /* pipe closed or hard error: worker exits */
     }
     return NULL;
 }
@@ -635,7 +699,14 @@ static void entropic_sigrt_handler(int sig) {
 
 static void entropic_init_balloon_worker(void) {
     if (!getenv("ENTROPIC_DISPLAY_NUM")) return;
-    if (pipe2(g_balloon_pipe, O_CLOEXEC | O_NONBLOCK) != 0) return;
+    /* N1: O_NONBLOCK lives ONLY on the WRITE end — the SIGURG handler must
+     * never block (a full pipe drops its wake byte, which is fine: the
+     * balloon pass is idempotent). The read end stays BLOCKING with EINTR
+     * retry in entropic_balloon_thread() so the worker stays alive waiting
+     * for the next SIGURG. Both ends keep FD_CLOEXEC. */
+    if (pipe2(g_balloon_pipe, O_CLOEXEC) != 0) return;
+    int wfl = fcntl(g_balloon_pipe[1], F_GETFL, 0);
+    if (wfl >= 0) (void)fcntl(g_balloon_pipe[1], F_SETFL, wfl | O_NONBLOCK);
     pthread_t th;
     pthread_attr_t attr;
     pthread_attr_init(&attr);

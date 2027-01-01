@@ -3,7 +3,7 @@ project(entropic_jni C)
 
 # Reproducible Android NDK CMake build configuration for EntropicLinux JNI libraries.
 # Sources live in ../app/src/main/cpp/ (kept unmodified during UI/Kotlin changes).
-# Output targets match ../app/src/main/jniLibs/arm64-v8a/libentropic_{hwc,wl}.so.
+# Output target matches ../app/src/main/jniLibs/arm64-v8a/libentropic_hwc.so.
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -25,22 +25,4 @@ target_link_libraries(entropic_hwc
     log
     dl
     m
-)
-
-add_library(entropic_wl SHARED
-    "${ENTROPIC_CPP_DIR}/entropic_wl.c"
-)
-target_compile_options(entropic_wl PRIVATE
-    -O3
-    -Wall
-    -Wextra
-    -Wno-unused-parameter
-    -fvisibility=hidden
-)
-target_link_libraries(entropic_wl
-    log
-    android
-    nativewindow
-    vulkan
-    dl
 )

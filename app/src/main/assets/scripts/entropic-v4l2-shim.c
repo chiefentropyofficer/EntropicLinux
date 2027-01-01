@@ -11,6 +11,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/eventfd.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
@@ -101,10 +102,40 @@ static int (*real_dup2)(int, int) = NULL;
 
 static pthread_once_t g_syms_once = PTHREAD_ONCE_INIT;
 
+/* ==== N2: camera-readiness watcher ======================================
+ * poll() must multiplex the caller's non-camera fds with virtual camera
+ * readiness in ONE real_poll() call (the old loop never consulted real_poll
+ * for the other fds, so X11/Wayland/ALSA starved while the camera was idle,
+ * and timeout == -1 was silently capped at 2000 ms). There is no kernel
+ * object that signals "a new frame landed in cam.ring", so a small detached
+ * watcher thread re-checks the ring header and raises a CLOEXEC eventfd when
+ * frame_seq advances. poll() adds that eventfd to the real_poll() set and
+ * merges the camera fds' readiness from per-fd ring state afterwards.
+ * State below is process-wide; fork() resets it (threads do not survive
+ * fork, and an inherited eventfd would never be signalled in the child). */
+static int g_cam_efd = -1;
+static int g_cam_ring_fd = -1;
+static uint8_t *g_cam_ring_map = NULL;
+static size_t g_cam_ring_size = 0;
+static pthread_once_t g_cam_watch_once = PTHREAD_ONCE_INIT;
+
 static void v4l2_on_child_fork(void) {
     pthread_mutex_init(&g_lock, NULL);
     memset(g_vfds, 0, sizeof(g_vfds));
     atomic_store_explicit(&g_vfd_active, 0, memory_order_relaxed);
+    /* N2: the watcher thread did not survive fork; drop its eventfd and
+     * ring mapping and force lazy re-init on the child's first poll(). */
+    if (g_cam_efd >= 0) real_close(g_cam_efd);
+    g_cam_efd = -1;
+    if (g_cam_ring_map != NULL && g_cam_ring_map != MAP_FAILED) {
+        real_munmap(g_cam_ring_map, g_cam_ring_size);
+    }
+    g_cam_ring_map = NULL;
+    g_cam_ring_size = 0;
+    if (g_cam_ring_fd >= 0) real_close(g_cam_ring_fd);
+    g_cam_ring_fd = -1;
+    pthread_once_t fresh_once = PTHREAD_ONCE_INIT;
+    g_cam_watch_once = fresh_once;
 }
 
 static void resolve_syms_once(void) {
@@ -351,6 +382,26 @@ int dup(int oldfd) {
 
 int dup2(int oldfd, int newfd) {
     resolve_syms();
+    if (oldfd == newfd) return real_dup2(oldfd, newfd); /* no-op per POSIX */
+    /* N13: real_dup2() silently closes whatever owned newfd — if that was a
+     * virtual camera fd, its ring mapping / ctrl socket / active count must
+     * be released here or they leak and g_vfd_active drifts. */
+    if (is_vfd(newfd)) {
+        pthread_mutex_lock(&g_lock);
+        VirtualVideoFd *ov = &g_vfds[newfd];
+        if (ov->in_use) {
+            if (ov->streaming) send_ctrl(ov, CMD_STOP);
+            if (ov->ctrl_fd >= 0) real_close(ov->ctrl_fd);
+            if (ov->ring_map) real_munmap(ov->ring_map, ov->ring_size);
+            if (ov->ring_fd >= 0) real_close(ov->ring_fd);
+            memset(ov, 0, sizeof(*ov));
+            int cur = atomic_load_explicit(&g_vfd_active, memory_order_relaxed);
+            while (cur > 0) {
+                if (atomic_compare_exchange_weak_explicit(&g_vfd_active, &cur, cur - 1, memory_order_relaxed, memory_order_relaxed)) break;
+            }
+        }
+        pthread_mutex_unlock(&g_lock);
+    }
     int nfd = real_dup2(oldfd, newfd);
     if (nfd >= 0 && is_vfd(oldfd)) {
         pthread_mutex_lock(&g_lock);
@@ -447,38 +498,309 @@ ssize_t read(int fd, void *buf, size_t count) {
     return (ssize_t)got;
 }
 
-int poll(struct pollfd *fds, nfds_t nfds, int timeout) {
-    resolve_syms();
-    int has_cam = 0;
-    for (nfds_t i = 0; i < nfds; i++) {
-        if (is_vfd(fds[i].fd)) has_cam = 1;
+/* Watcher: keep one private mapping of the ring and raise the eventfd on
+ * every observed frame_seq advance. Runs until process exit/exec. */
+static void cam_watch_remap(void) {
+    struct stat st;
+    if (real_stat(CAM_RING_PATH, &st) != 0 || (size_t)st.st_size < CAM_DATA_OFF + 4096u) return;
+    if (g_cam_ring_map && g_cam_ring_size == (size_t)st.st_size) return;
+    if (g_cam_ring_map) {
+        real_munmap(g_cam_ring_map, g_cam_ring_size);
+        g_cam_ring_map = NULL;
+        g_cam_ring_size = 0;
     }
-    if (!has_cam) return real_poll(fds, nfds, timeout);
-    int elapsed = 0;
-    int limit = (timeout < 0) ? 2000 : timeout;
-    while (1) {
-        int ready = 0;
-        for (nfds_t i = 0; i < nfds; i++) {
-            fds[i].revents = 0;
-            if (is_vfd(fds[i].fd)) {
-                VirtualVideoFd *v = &g_vfds[fds[i].fd];
-                remap_ring_if_needed(v);
-                if (v->ring_map) {
-                    CamRingHeader *h = (CamRingHeader *)v->ring_map;
-                    uint64_t seq = __atomic_load_n(&h->frame_seq, __ATOMIC_ACQUIRE);
-                    if (h->magic == CAM_RING_MAGIC && seq > v->last_seq) {
-                        fds[i].revents = (short)(fds[i].events & POLLIN);
-                        if (fds[i].revents) ready++;
-                    }
+    if (g_cam_ring_fd >= 0) {
+        real_close(g_cam_ring_fd);
+        g_cam_ring_fd = -1;
+    }
+    int rfd = real_open(CAM_RING_PATH, O_RDONLY | O_CLOEXEC, 0);
+    if (rfd < 0) return;
+    void *m = real_mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_SHARED, rfd, 0);
+    if (m == MAP_FAILED) {
+        real_close(rfd);
+        return;
+    }
+    g_cam_ring_fd = rfd;
+    g_cam_ring_map = (uint8_t *)m;
+    g_cam_ring_size = (size_t)st.st_size;
+}
+
+static void *v4l2_cam_watch_thread(void *arg) {
+    (void)arg;
+    uint64_t last_seq = 0;
+    int have_seq = 0;
+    for (;;) {
+        cam_watch_remap();
+        int raise = 0;
+        if (g_cam_ring_map) {
+            CamRingHeader *h = (CamRingHeader *)g_cam_ring_map;
+            if (h->magic == CAM_RING_MAGIC) {
+                uint64_t seq = __atomic_load_n(&h->frame_seq, __ATOMIC_ACQUIRE);
+                if (!have_seq) {
+                    last_seq = seq;
+                    have_seq = 1;
+                } else if (seq != last_seq) {
+                    last_seq = seq;
+                    raise = 1;
                 }
+            } else {
+                have_seq = 0;
+            }
+        } else {
+            have_seq = 0;
+        }
+        if (raise && g_cam_efd >= 0) {
+            uint64_t one = 1ull;
+            ssize_t w = write(g_cam_efd, &one, sizeof(one));
+            (void)w;
+        }
+        usleep(4000);
+    }
+    return NULL;
+}
+
+static void v4l2_cam_watch_init(void) {
+    g_cam_efd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    if (g_cam_efd < 0) {
+        g_cam_efd = -1;
+        return;
+    }
+    pthread_t th;
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    pthread_attr_setstacksize(&attr, 65536u);
+    if (pthread_create(&th, &attr, v4l2_cam_watch_thread, NULL) != 0) {
+        close(g_cam_efd);
+        g_cam_efd = -1;
+    }
+    pthread_attr_destroy(&attr);
+}
+
+static uint64_t poll_now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000ull + (uint64_t)(ts.tv_nsec / 1000000);
+}
+
+/* Camera-readiness snapshot for the fds the caller asked about. Sets
+ * revents for every virtual camera fd and returns how many are ready.
+ * Never blocks; caller must NOT hold g_lock. */
+static int poll_snapshot_cameras(struct pollfd *fds, nfds_t nfds) {
+    int ready = 0;
+    pthread_mutex_lock(&g_lock);
+    for (nfds_t i = 0; i < nfds; i++) {
+        if (!is_vfd(fds[i].fd)) continue;
+        VirtualVideoFd *v = &g_vfds[fds[i].fd];
+        fds[i].revents = 0;
+        remap_ring_if_needed(v);
+        if (v->ring_map) {
+            CamRingHeader *h = (CamRingHeader *)v->ring_map;
+            uint64_t seq = __atomic_load_n(&h->frame_seq, __ATOMIC_ACQUIRE);
+            if (h->magic == CAM_RING_MAGIC && seq > v->last_seq) {
+                fds[i].revents = (short)(fds[i].events & POLLIN);
+                if (fds[i].revents) ready++;
             }
         }
-        if (ready > 0 || elapsed >= limit) return ready;
-        usleep(4000);
-        elapsed += 4;
+    }
+    pthread_mutex_unlock(&g_lock);
+    return ready;
+}
+
+int poll(struct pollfd *fds, nfds_t nfds, int timeout) {
+    resolve_syms();
+    nfds_t cam_cnt = 0;
+    for (nfds_t i = 0; i < nfds; i++) {
+        if (is_vfd(fds[i].fd)) cam_cnt++;
+    }
+    if (cam_cnt == 0) return real_poll(fds, nfds, timeout);
+
+    /* ---- N2: single real_poll() multiplexing the caller's non-camera fds
+     * (verbatim) with an internal camera-readiness source, honoring the
+     * caller's EXACT timeout semantics (including timeout == -1 infinite
+     * wait and the camera-only-fds case). ---- */
+
+    /* R-native + V6: classify every caller fd ONCE, BEFORE any sizing, and
+     * derive every count downstream (scratch capacity, fill, eventfd slot,
+     * merge) from that single snapshot. The previous shape sized the scratch
+     * array from the pre-count above and took the camflag snapshot only
+     * afterwards — a camera fd flipping cam->non-cam between the two passes
+     * (a concurrent close()/dup2() from another thread clears the vfd slot)
+     * made the fill loop copy more entries than the scratch array held: one
+     * flip silently misattributed revents, two or more wrote past the end of
+     * the heap buffer. Re-evaluating is_vfd() between the fill and merge
+     * loops has the same problem, which is why the snapshot is authoritative
+     * for the whole call. */
+    unsigned char camflag_stack[256];
+    unsigned char *camflag = camflag_stack;
+    unsigned char camflag_heap = 0;
+    if (nfds > (nfds_t)(sizeof(camflag_stack) / sizeof(camflag_stack[0]))) {
+        camflag = (unsigned char *)malloc((size_t)nfds);
+        if (camflag) {
+            camflag_heap = 1;
+        } else {
+            camflag = camflag_stack; /* degraded: re-evaluate per loop below */
+        }
+    }
+    const int camflag_snap = (camflag_heap || nfds <= (nfds_t)(sizeof(camflag_stack) / sizeof(camflag_stack[0])));
+    if (camflag_snap) {
+        cam_cnt = 0;
+        for (nfds_t i = 0; i < nfds; i++) {
+            camflag[i] = (unsigned char)(is_vfd(fds[i].fd) ? 1 : 0);
+            cam_cnt += (nfds_t)camflag[i];
+        }
+        if (cam_cnt == 0) {
+            /* Every fd the caller asked about is a plain kernel fd at
+             * snapshot time — pass through verbatim. (The camflag buffer is
+             * allocated by now and must not leak on this return.) */
+            if (camflag_heap) free(camflag);
+            return real_poll(fds, nfds, timeout);
+        }
+    }
+#define ENTROPIC_FD_IS_CAM(i) (camflag_snap ? camflag[(i)] != 0 : is_vfd(fds[(i)].fd))
+
+    /* Copy the caller's non-camera fds into a scratch set; camera fds are
+     * excluded from real_poll() (they are real /dev/video0 descriptors whose
+     * kernel readiness has nothing to do with our ring state) and get their
+     * revents merged from the ring snapshot instead. */
+    struct pollfd stack_scratch[64];
+    struct pollfd *scratch = stack_scratch;
+    /* V6: capacity from the SAME classification the fill loop uses — exact
+     * fit in snapshot mode; worst case (every fd non-camera) in the degraded
+     * re-evaluating mode, where any earlier count can go stale mid-call and
+     * must never size the array smaller than the fill can write. */
+    nfds_t scratch_cap = (camflag_snap ? (nfds - cam_cnt) : nfds) + 1; /* +1 for the camera eventfd */
+    int heap_alloc = 0;
+    if (scratch_cap > (nfds_t)(sizeof(stack_scratch) / sizeof(stack_scratch[0]))) {
+        scratch = (struct pollfd *)malloc((size_t)scratch_cap * sizeof(struct pollfd));
+        if (!scratch) scratch = stack_scratch; /* degraded: fall back below */
+        else heap_alloc = 1;
+    }
+    if (!heap_alloc && scratch_cap > (nfds_t)(sizeof(stack_scratch) / sizeof(stack_scratch[0]))) {
+        /* Scratch exhausted: degrade to camera-only snapshot semantics.
+         * Zero every revents first so a mid-flip fd cannot leak an
+         * uninitialized value back to the caller. (camflag is allocated
+         * before scratch in the V6 ordering and must not leak here.) */
+        for (nfds_t i = 0; i < nfds; i++) fds[i].revents = 0;
+        if (camflag_heap) free(camflag);
+        return poll_snapshot_cameras(fds, nfds);
+    }
+
+    nfds_t si = 0;
+    for (nfds_t i = 0; i < nfds; i++) {
+        if (ENTROPIC_FD_IS_CAM(i)) continue;
+        scratch[si].fd = fds[i].fd;
+        scratch[si].events = fds[i].events;
+        scratch[si].revents = 0;
+        si++;
+    }
+    /* V6: the eventfd append and the merge below index scratch by what the
+     * fill actually wrote, never by a count that predates it. */
+    const nfds_t filled = si;
+
+    pthread_once(&g_cam_watch_once, v4l2_cam_watch_init);
+    int cam_efd = g_cam_efd;
+    int have_efd = (cam_efd >= 0);
+
+    uint64_t deadline_ms = 0;
+    if (timeout >= 0) deadline_ms = poll_now_ms() + (uint64_t)timeout;
+
+    for (;;) {
+        /* W2: poll() promises every revents is set on return. Zero them all
+         * up front — the snapshot below and the merge rewrite live-camera
+         * and non-camera entries, and a snapshot-camera fd whose vfd slot
+         * was cleared mid-call (concurrent close()/dup2(); skipped by both
+         * writers) keeps a deterministic 0 instead of leaking the caller's
+         * stale/uninitialized revents back out. */
+        for (nfds_t i = 0; i < nfds; i++) fds[i].revents = 0;
+        /* Fresh camera snapshot on every pass. */
+        int cam_ready = poll_snapshot_cameras(fds, nfds);
+
+        int wait_ms;
+        if (cam_ready > 0) {
+            wait_ms = 0; /* report promptly, but still merge the other fds */
+        } else if (timeout == 0) {
+            wait_ms = 0;
+        } else if (have_efd) {
+            wait_ms = -1;
+            if (timeout > 0) {
+                int64_t remain = (int64_t)deadline_ms - (int64_t)poll_now_ms();
+                if (remain <= 0) {
+                    /* Timeout expired with nothing ready: every revents is
+                     * deterministically zero (a mid-flip fd must not leak an
+                     * uninitialized value back to the caller). */
+                    for (nfds_t i = 0; i < nfds; i++) fds[i].revents = 0;
+                    if (heap_alloc) free(scratch);
+                    if (camflag_heap) free(camflag);
+                    return 0;
+                }
+                wait_ms = (int)remain;
+            }
+        } else {
+            /* Degraded (no eventfd): 4 ms real_poll slices on the caller's
+             * real fds while re-checking the ring — the non-camera fds keep
+             * working, unlike the old spin loop. */
+            wait_ms = 4;
+            if (timeout > 0) {
+                int64_t remain = (int64_t)deadline_ms - (int64_t)poll_now_ms();
+                if (remain <= 0) {
+                    for (nfds_t i = 0; i < nfds; i++) fds[i].revents = 0;
+                    if (heap_alloc) free(scratch);
+                    if (camflag_heap) free(camflag);
+                    return 0;
+                }
+                if (remain < 4) wait_ms = (int)remain;
+            }
+        }
+
+        nfds_t pn = filled;
+        int efd_appended = 0;
+        if (have_efd && cam_ready == 0 && timeout != 0) {
+            scratch[filled].fd = cam_efd;
+            scratch[filled].events = POLLIN;
+            scratch[filled].revents = 0;
+            pn = filled + 1;
+            efd_appended = 1;
+        }
+
+        int pr = real_poll(scratch, pn, wait_ms);
+        if (pr < 0) {
+            /* Preserve exact poll() semantics, including EINTR delivery. */
+            if (heap_alloc) free(scratch);
+            if (camflag_heap) free(camflag);
+            return -1;
+        }
+
+        if (efd_appended && (scratch[filled].revents & POLLIN)) {
+            uint64_t v = 0;
+            ssize_t r = read(cam_efd, &v, sizeof(v));
+            (void)r;
+        }
+
+        /* Merge: non-camera revents verbatim, camera revents re-snapshotted
+         * (a frame may have landed while real_poll was blocked). */
+        cam_ready = poll_snapshot_cameras(fds, nfds);
+        int real_ready = 0;
+        si = 0;
+        for (nfds_t i = 0; i < nfds; i++) {
+            if (ENTROPIC_FD_IS_CAM(i)) continue;
+            fds[i].revents = scratch[si].revents;
+            if (fds[i].revents) real_ready++;
+            si++;
+        }
+        if (cam_ready > 0 || real_ready > 0 || (timeout == 0) ||
+            (timeout > 0 && (int64_t)deadline_ms <= (int64_t)poll_now_ms())) {
+            if (heap_alloc) free(scratch);
+            if (camflag_heap) free(camflag);
+            return cam_ready + real_ready;
+        }
+        /* Eventfd fired without any polled camera fd becoming ready (frame
+         * consumed by another thread, or ring replaced): keep waiting with
+         * the recomputed deadline. */
     }
 }
 
+#undef ENTROPIC_FD_IS_CAM
 static void fill_v4l2_fmt(VirtualVideoFd *v, struct v4l2_format *fmt) {
     fmt->type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
     fmt->fmt.pix.width = v->width;
@@ -554,6 +876,12 @@ int ioctl(int fd, int request, ...) {
                 v->width = nw; v->height = nh;
                 v->frame_bytes = nw * nh * 2u;
                 v->slot_stride = align4k(v->frame_bytes);
+                /* N13: a format change shifts every buffer's size — drop the
+                 * queued-buffer order (as STREAMOFF does) so a stale head can
+                 * never serve frames under the old geometry; mapped buffers
+                 * stay mapped, the app re-QBUFs. */
+                v->q_head = v->q_tail = v->q_len = 0;
+                v->last_seq = 0;
             }
             fmt->fmt.pix.width = nw; fmt->fmt.pix.height = nh;
             fmt->fmt.pix.pixelformat = V4L2_PIX_FMT_YUYV;
@@ -587,6 +915,15 @@ int ioctl(int fd, int request, ...) {
             struct v4l2_requestbuffers *rb = (struct v4l2_requestbuffers *)arg;
             if (rb->type != V4L2_BUF_TYPE_VIDEO_CAPTURE || rb->memory != V4L2_MEMORY_MMAP) { errno = EINVAL; return -1; }
             if (rb->count > MAX_BUFS) rb->count = MAX_BUFS;
+            if (rb->count == 0) {
+                /* N13: count == 0 is the documented "free all buffers" call —
+                 * drop stale mmap pointers so a later DQBUF can never copy
+                 * into unmapped memory. */
+                for (int i = 0; i < MAX_BUFS; i++) {
+                    v->buf_ptrs[i] = NULL;
+                    v->buf_lens[i] = 0;
+                }
+            }
             v->buf_count = rb->count;
             v->q_head = v->q_tail = v->q_len = 0;
             return 0;
@@ -628,7 +965,27 @@ int ioctl(int fd, int request, ...) {
             if (v->q_len <= 0) { errno = EAGAIN; return -1; }
             int idx = v->queue[v->q_head];
             void *ptr = (idx >= 0 && idx < MAX_BUFS) ? v->buf_ptrs[idx] : NULL;
-            if (!ptr) { errno = EINVAL; return -1; }
+            if (!ptr) {
+                /* N13: buffer never mmap'd (or already unmapped) — dequeue it
+                 * empty instead of returning EINVAL forever. The old path
+                 * never advanced q_head, so the entire capture queue stuck
+                 * on a buffer that could never be filled. */
+                v->q_head = (v->q_head + 1) % MAX_BUFS;
+                v->q_len--;
+                struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
+                b->index = (uint32_t)idx;
+                b->type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+                b->bytesused = 0;
+                b->flags = V4L2_BUF_FLAG_DONE;
+                b->field = V4L2_FIELD_NONE;
+                b->timestamp.tv_sec = ts.tv_sec;
+                b->timestamp.tv_usec = ts.tv_nsec / 1000L;
+                b->sequence = (uint32_t)v->last_seq;
+                b->memory = V4L2_MEMORY_MMAP;
+                b->m.offset = (uint32_t)idx * v->slot_stride;
+                b->length = v->frame_bytes;
+                return 0;
+            }
             uint32_t got = 0; uint64_t seq = 0;
             if (copy_latest_frame(v, ptr, v->buf_lens[idx], &got, &seq) != 0) return -1;
             v->q_head = (v->q_head + 1) % MAX_BUFS;

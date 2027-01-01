@@ -243,7 +243,7 @@ EntropicLinux/
 
 ### Build Notes
 - Designed to build cleanly directly on-device in **Android CodeAssist** as well as standard Android Gradle environments (`compileSdk = 36`, `targetSdk = 36`, `minSdk = 30`, Java 8 source/target, `nonTransitiveRClass = true`).
-- All host native libraries (`libentropic_hwc.so`, `libentropic_wl.so`, `libproot.so`, `libuproot.so`, `libbsdtar.so`, `libbusybox.so`) are prebuilt in `app/src/main/jniLibs/arm64-v8a/`—**no NDK toolchain is required to build the APK**.
+- All host native libraries (`libentropic_hwc.so`, `libproot.so`, `libuproot.so`, `libbsdtar.so`, `libbusybox.so`) are prebuilt in `app/src/main/jniLibs/arm64-v8a/`—**no NDK toolchain is required to build the APK**.
 - Guest-side C conduits (`entropic-presentd.c`, `entropic-wl-presentd.c`, `entropic-egl-present.c`, `entropic-shm-shim.c`, `entropic-vk-vram-layer.c`, `entropic-v4l2-shim.c`, `entropic-render-probe.c`, `entropic-cube-bench.c`) compile automatically inside each guest rootfs against its exact native `glibc` or `musl` headers on first launch, with checksum-tracked auto-rebuilds whenever updated.
 
 ---

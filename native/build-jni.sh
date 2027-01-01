@@ -4,7 +4,7 @@ set -euo pipefail
 # Reproducible Android NDK build + drift verification script for EntropicLinux JNI libraries.
 # Usage:
 #   ./native/build-jni.sh --check          # Verify cpp/ sources and committed jniLibs/*.so against JNI_MANIFEST.sha256
-#   ANDROID_NDK_HOME=... ./native/build-jni.sh --build   # Rebuild libentropic_hwc.so & libentropic_wl.so (arm64-v8a, API 30)
+#   ANDROID_NDK_HOME=... ./native/build-jni.sh --build   # Rebuild libentropic_hwc.so (arm64-v8a, API 30; libentropic_wl.so removed as dead code)
 #   ./native/build-jni.sh --update-manifest              # Recompute JNI_MANIFEST.sha256 after an intentional native rebuild
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -22,9 +22,7 @@ cmd_update_manifest() {
         cd "${REPO_ROOT}"
         sha256sum \
             app/src/main/cpp/entropic_hwc.c \
-            app/src/main/cpp/entropic_wl.c \
             app/src/main/jniLibs/arm64-v8a/libentropic_hwc.so \
-            app/src/main/jniLibs/arm64-v8a/libentropic_wl.so \
             app/src/main/jniLibs/arm64-v8a/libbsdtar.so \
             app/src/main/jniLibs/arm64-v8a/libbusybox.so \
             app/src/main/jniLibs/arm64-v8a/libproot.so \
@@ -55,8 +53,20 @@ cmd_build() {
     cmake --build "${build_dir}" -j"$(nproc 2>/dev/null || echo 4)"
 
     install -m 0755 "${build_dir}/libentropic_hwc.so" "${REPO_ROOT}/app/src/main/jniLibs/${ABI}/libentropic_hwc.so"
-    install -m 0755 "${build_dir}/libentropic_wl.so" "${REPO_ROOT}/app/src/main/jniLibs/${ABI}/libentropic_wl.so"
-    echo "Built and installed libentropic_hwc.so and libentropic_wl.so into app/src/main/jniLibs/${ABI}/"
+
+    # Strip debug symbols after install: NDK release .so files in the build tree
+    # carry full debug info (multiple hundred KB); the committed jniLibs artifact
+    # must stay at shipping size. --strip-unneeded keeps the dynamic symbol table
+    # (JNI_OnLoad + registered natives) intact.
+    local strip_bin
+    strip_bin="$(ls "${ndk}"/toolchains/llvm/prebuilt/*/bin/llvm-strip 2>/dev/null | head -n 1 || true)"
+    if [ -n "${strip_bin}" ]; then
+        "${strip_bin}" --strip-unneeded "${REPO_ROOT}/app/src/main/jniLibs/${ABI}/libentropic_hwc.so"
+    else
+        echo "WARN: llvm-strip not found under ${ndk}; installed .so is unstripped." >&2
+    fi
+
+    echo "Built and installed libentropic_hwc.so into app/src/main/jniLibs/${ABI}/ ($(stat -c%s "${REPO_ROOT}/app/src/main/jniLibs/${ABI}/libentropic_hwc.so") bytes, stripped)"
     echo "Run './native/build-jni.sh --update-manifest' to record updated SHA-256 digests."
 }
 

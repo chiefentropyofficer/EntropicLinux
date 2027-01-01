@@ -31,7 +31,7 @@ data class DisplayDriverScorecard(
  *   - Pure Wayland is NEVER auto-selected for X11-only desktop sessions (MATE, XFCE 4.18,
  *     Openbox) unless guest Xwayland is verified present OR the user explicitly chose Wayland.
  *   - Hardware DMA-BUF Wayland requires verified Host Vulkan VK_EXT_external_memory_dma_buf
- *     + VK_ANDROID_external_memory_android_hardware_buffer (from libentropic_wl.so probe).
+ *     + VK_ANDROID_external_memory_android_hardware_buffer
  */
 object DisplayDriverSelector {
 

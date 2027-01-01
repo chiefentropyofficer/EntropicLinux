@@ -153,7 +153,27 @@ static void init_optional_ndk_symbols(void) {
 }
 
 /* Ref-counted shared callback block so SurfaceFlinger Binder callbacks can never UAF on teardown */
-typedef struct {
+typedef struct HwcCallbackShared HwcCallbackShared;
+
+typedef struct TxCompleteToken {
+    HwcCallbackShared *shared;
+    ASurfaceControl   *desktop_sc;
+    uint32_t           valve_gen;
+    uint64_t           seq;
+    int                prev_slot;
+    /* N9: in-flight tracking. Tokens are linked into shared->inflight_tx at
+     * apply time. The SF completion callback unlinks and frees its token;
+     * the sweep NEVER frees — an expired orphan is moved to
+     * shared->graveyard_tx, keeping the token (and its cb_shared reference)
+     * alive so a late completion callback can still safely read tok->shared
+     * and observe itself unlinked. Graveyard tokens are reaped only at ctx
+     * teardown (worker joined, surfaces released). orphan_deadline_ns is 0
+     * while the owning surface is alive. */
+    struct TxCompleteToken *next;
+    uint64_t           orphan_deadline_ns;
+} TxCompleteToken;
+
+struct HwcCallbackShared {
     atomic_int      refs;
     atomic_bool     alive;
     int             ack_efd;
@@ -161,15 +181,25 @@ typedef struct {
     uint32_t        valve_gen;
     uint64_t        completed_seq;
     int             release_fences[DESKTOP_SLOTS];
-} HwcCallbackShared;
+    /* N9: in-flight list + pending flag for tx-complete tokens. Every token
+     * on either list holds a cb_shared reference, so the block (and every
+     * token) outlives all plausible SurfaceFlinger callbacks; the graveyard
+     * (expired orphans whose callback was presumed lost) is freed only by
+     * tx_token_reap_graveyard() at ctx teardown. */
+    TxCompleteToken *inflight_tx;
+    TxCompleteToken *graveyard_tx;
+    atomic_bool     orphan_pending;
+};
 
-typedef struct {
-    HwcCallbackShared *shared;
-    ASurfaceControl   *desktop_sc;
-    uint32_t           valve_gen;
-    uint64_t           seq;
-    int                prev_slot;
-} TxCompleteToken;
+/* N9: SurfaceFlinger completion callbacks are normally vsync-scaled; a
+ * surface destroyed with transactions still in flight may never get its
+ * callbacks (NDK-behavior dependent). After this grace window an orphaned
+ * token leaves the in-flight list (so accounting and iteration stay clean)
+ * and moves to the graveyard — it is NOT freed, because the NDK gives no
+ * bound on when (or whether) the callback fires; a late callback must
+ * always find a live token. Only tx_token_reap_graveyard() at ctx teardown
+ * (worker joined, all surface controls released) frees graveyard tokens. */
+#define TX_ORPHAN_GRACE_NS 5000000000ull
 
 /* Dynamically loaded Host Vulkan state for zero-CPU-copy PKT_DMABUF_COMMIT -> AHardwareBuffer */
 typedef struct {
@@ -263,6 +293,12 @@ typedef struct {
     InputMsg           in_ring[INPUT_RING_CAP];
     uint32_t           in_head;
     uint32_t           in_tail;
+    /* N6: partial-send state for the 24-byte InputMsg framing. At most one
+     * message may be mid-flight; its unwritten tail is parked here and MUST
+     * be flushed before any further bytes go onto the stream, so the wire
+     * framing can never shift. */
+    InputMsg           send_part;
+    uint32_t           send_part_off;
 
     /* Guest shared memory arenas mapped via SCM_RIGHTS or node shm fallback */
     uint8_t           *fb_map;
@@ -393,10 +429,24 @@ static void cb_shared_release(HwcCallbackShared *s) {
     }
 }
 
+static bool tx_token_unlink_locked(HwcCallbackShared *s, TxCompleteToken *tok);
+
 static void on_surface_tx_complete(void *userdata, ASurfaceTransactionStats *stats) {
     TxCompleteToken *tok = (TxCompleteToken *)userdata;
     if (!tok) return;
     HwcCallbackShared *s = tok->shared;
+    /* N9: claim the token off the inflight list first — whoever unlinks it
+     * exclusively owns and frees it (the orphan sweep may race with us). */
+    pthread_mutex_lock(&s->mtx);
+    bool claimed = tx_token_unlink_locked(s, tok);
+    pthread_mutex_unlock(&s->mtx);
+    if (!claimed) {
+        /* Token was already moved to the N9 graveyard (its callback was
+         * presumed lost after the grace window). The token itself is still
+         * allocated with its cb_shared reference — this dereference is safe
+         * by design — and teardown owns its final free. Nothing to do. */
+        return;
+    }
     int rf = -1;
     if (stats != NULL && tok->desktop_sc != NULL) {
         rf = ASurfaceTransactionStats_getPreviousReleaseFenceFd(stats, tok->desktop_sc);
@@ -425,6 +475,96 @@ static void on_surface_tx_complete(void *userdata, ASurfaceTransactionStats *sta
     if (rf >= 0) close(rf);
     free(tok);
     cb_shared_release(s);
+}
+
+/* N9: unlink tok from the inflight list; returns true if it was still
+ * linked (caller now exclusively owns the token). cb_shared->mtx held. */
+static bool tx_token_unlink_locked(HwcCallbackShared *s, TxCompleteToken *tok) {
+    TxCompleteToken **pp = &s->inflight_tx;
+    while (*pp != NULL) {
+        if (*pp == tok) {
+            *pp = tok->next;
+            tok->next = NULL;
+            return true;
+        }
+        pp = &(*pp)->next;
+    }
+    return false;
+}
+
+/* N9: retire tokens whose owning surface was destroyed and whose grace
+ * deadline has since passed: move them from the in-flight list to the
+ * graveyard. Never frees — a late SF completion callback must always find
+ * a live token (it reads tok->shared before it can lock the mutex, so no
+ * grace window can make freeing safe). Live tokens are never touched. */
+static void tx_token_sweep(HwcCallbackShared *s, uint64_t now_ns) {
+    if (!s) return;
+    pthread_mutex_lock(&s->mtx);
+    TxCompleteToken **pp = &s->inflight_tx;
+    while (*pp != NULL) {
+        TxCompleteToken *tok = *pp;
+        if (tok->orphan_deadline_ns != 0ull && now_ns >= tok->orphan_deadline_ns) {
+            *pp = tok->next;
+            tok->next = s->graveyard_tx;
+            s->graveyard_tx = tok; /* token + its cb_shared reference stay alive */
+        } else {
+            pp = &tok->next;
+        }
+    }
+    bool pending = false;
+    for (TxCompleteToken *t = s->inflight_tx; t != NULL; t = t->next) {
+        if (t->orphan_deadline_ns != 0ull) {
+            pending = true;
+            break;
+        }
+    }
+    atomic_store_explicit(&s->orphan_pending, pending, memory_order_relaxed);
+    pthread_mutex_unlock(&s->mtx);
+}
+
+/* N9: free all graveyard tokens and drop their cb_shared references.
+ * Called ONLY from ctx teardown, after the worker thread was joined, alive
+ * was cleared, and every surface control was released — the same barrier
+ * the rest of the teardown already relies on. The caller must hold its own
+ * cb_shared reference (the ctx does), so no release below can hit zero
+ * while the graveyard is being freed. */
+static void tx_token_reap_graveyard(HwcCallbackShared *s) {
+    if (!s) return;
+    pthread_mutex_lock(&s->mtx);
+    TxCompleteToken *tok = s->graveyard_tx;
+    s->graveyard_tx = NULL;
+    pthread_mutex_unlock(&s->mtx);
+    uint32_t reaped = 0;
+    while (tok != NULL) {
+        TxCompleteToken *next = tok->next;
+        free(tok);
+        reaped++;
+        tok = next;
+    }
+    for (uint32_t i = 0; i < reaped; i++) {
+        cb_shared_release(s); /* each token's reference, dropped after unlock */
+    }
+}
+
+/* N9: a desktop surface is being destroyed — SurfaceFlinger may never
+ * invoke the completion callbacks for its in-flight transactions, so mark
+ * those tokens orphaned with a grace deadline for the sweep. Returns true
+ * if any token was marked. */
+static bool tx_token_orphan_surface(HwcCallbackShared *s, ASurfaceControl *dying_sc, uint64_t now_ns) {
+    if (!s || !dying_sc) return false;
+    bool any = false;
+    pthread_mutex_lock(&s->mtx);
+    for (TxCompleteToken *t = s->inflight_tx; t != NULL; t = t->next) {
+        if (t->desktop_sc == dying_sc && t->orphan_deadline_ns == 0ull) {
+            t->orphan_deadline_ns = now_ns + TX_ORPHAN_GRACE_NS;
+            any = true;
+        }
+    }
+    if (any) {
+        atomic_store_explicit(&s->orphan_pending, true, memory_order_relaxed);
+    }
+    pthread_mutex_unlock(&s->mtx);
+    return any;
 }
 
 static void wait_and_consume_slot_fence(HwcCallbackShared *s, int slot_idx) {
@@ -602,6 +742,90 @@ static void neon_copy_tile_swizzle(
     }
 }
 
+/* ==== N6: partial-write-safe InputMsg transmit path =====================
+ * send() on the non-blocking presentd socket can legally return short or
+ * EAGAIN mid-message. Dropping the remainder and writing the next packet
+ * would shift the 24-byte framing on the guest side (its recv ring then
+ * decodes garbage until reconnect). Contract of the helpers below:
+ *   - hwc_flush_part_locked() always finishes a parked tail first.
+ *   - hwc_send_msg_locked() writes one message; a short write parks the
+ *     remaining tail in ctx->send_part and the message counts as sent.
+ *   - The worker polls POLLOUT while a tail is parked and the ring is only
+ *     drained through this path, so stream ordering is preserved.
+ * All callers hold ctx->io_mtx. */
+
+/* Returns 1 when the parked tail is fully flushed, 0 when the socket would
+ * block again, -1 on a fatal error (connection closed by this helper). */
+static int hwc_flush_part_locked(EntropicHwcCtx *ctx) {
+    while (ctx->send_part_off > 0) {
+        if (ctx->sock_fd < 0) {
+            ctx->send_part_off = 0;
+            return -1;
+        }
+        const uint8_t *p = (const uint8_t *)&ctx->send_part;
+        ssize_t n = send(ctx->sock_fd, p + ctx->send_part_off,
+                         sizeof(ctx->send_part) - ctx->send_part_off,
+                         MSG_DONTWAIT | MSG_NOSIGNAL);
+        if (n > 0) {
+            ctx->send_part_off += (uint32_t)n;
+            if (ctx->send_part_off >= (uint32_t)sizeof(ctx->send_part)) {
+                /* Tail fully flushed: reset the park slot. Without this the
+                 * loop re-enters send() with length 0, which returns 0
+                 * ("would block") forever on every POLLOUT wake — wedging the
+                 * whole input/IN_FRAME_ACK stream. Caught by
+                 * tools/audit-gates/test_n6_hwc_partial_send.c. */
+                ctx->send_part_off = 0;
+                break;
+            }
+            continue;
+        }
+        if (n == 0) return 0;
+        if (errno == EINTR) continue;
+        if (errno == EAGAIN || errno == EWOULDBLOCK) return 0;
+        /* Fatal: drop the connection so the guest resyncs on a clean stream
+         * instead of continuing on a shifted one. */
+        close(ctx->sock_fd);
+        ctx->sock_fd = -1;
+        ctx->send_part_off = 0;
+        return -1;
+    }
+    return 1;
+}
+
+/* Returns 1 when the message was fully written or its tail parked, 0 when
+ * the socket was busy before this message started (caller should queue it),
+ * -1 on a fatal error (connection closed by this helper). */
+static int hwc_send_msg_locked(EntropicHwcCtx *ctx, const InputMsg *m) {
+    if (hwc_flush_part_locked(ctx) == -1) return -1;
+    if (ctx->send_part_off > 0) return 0; /* previous tail still parked */
+    if (ctx->sock_fd < 0) return 0;
+
+    uint32_t off = 0;
+    while (off < (uint32_t)sizeof(*m)) {
+        const uint8_t *p = (const uint8_t *)m;
+        ssize_t n = send(ctx->sock_fd, p + off, sizeof(*m) - off,
+                         MSG_DONTWAIT | MSG_NOSIGNAL);
+        if (n > 0) {
+            off += (uint32_t)n;
+            continue;
+        }
+        if (n == 0) break;
+        if (errno == EINTR) continue;
+        if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+        close(ctx->sock_fd);
+        ctx->sock_fd = -1;
+        return -1;
+    }
+    if (off == 0) return 0; /* nothing written: caller queues the message */
+    if (off < (uint32_t)sizeof(*m)) {
+        /* Partial write: park the remainder; it must be the next bytes on
+         * the wire, before any other message. */
+        memcpy(&ctx->send_part, m, sizeof(*m));
+        ctx->send_part_off = off;
+    }
+    return 1;
+}
+
 /* Flush any coalesced IN_MOUSE_MOVE while holding ctx->io_mtx */
 static void flush_pending_move_locked(EntropicHwcCtx *ctx) {
     if (!ctx->has_pending_move) return;
@@ -616,12 +840,7 @@ static void flush_pending_move_locked(EntropicHwcCtx *ctx) {
     ctx->last_move_send_ns = hwc_now_ns();
 
     if (ctx->sock_fd >= 0 && ctx->in_head == ctx->in_tail) {
-        ssize_t n = send(ctx->sock_fd, &mv, sizeof(mv), MSG_DONTWAIT | MSG_NOSIGNAL);
-        if (n == (ssize_t)sizeof(mv)) return;
-        if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
-            close(ctx->sock_fd);
-            ctx->sock_fd = -1;
-        }
+        if (hwc_send_msg_locked(ctx, &mv) == 1) return;
     }
     if (ctx->in_head != ctx->in_tail) {
         uint32_t prev = (ctx->in_tail + INPUT_RING_CAP - 1u) % INPUT_RING_CAP;
@@ -674,14 +893,9 @@ static void send_or_queue_input(EntropicHwcCtx *ctx, uint32_t type, int32_t a, i
     }
 
     if (ctx->sock_fd >= 0 && ctx->in_head == ctx->in_tail) {
-        ssize_t n = send(ctx->sock_fd, &msg, sizeof(msg), MSG_DONTWAIT | MSG_NOSIGNAL);
-        if (n == (ssize_t)sizeof(msg)) {
+        if (hwc_send_msg_locked(ctx, &msg) == 1) {
             pthread_mutex_unlock(&ctx->io_mtx);
             return;
-        }
-        if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
-            close(ctx->sock_fd);
-            ctx->sock_fd = -1;
         }
     }
     /* Coalesce consecutive mouse moves if ring has queued items */
@@ -715,14 +929,18 @@ static void flush_queued_inputs(EntropicHwcCtx *ctx) {
     if (ctx->has_pending_move && (hwc_now_ns() - ctx->last_move_send_ns) >= 3500000ull) {
         flush_pending_move_locked(ctx);
     }
-    while (ctx->sock_fd >= 0 && ctx->in_head != ctx->in_tail) {
-        const InputMsg *m = &ctx->in_ring[ctx->in_head];
-        ssize_t n = send(ctx->sock_fd, m, sizeof(*m), MSG_DONTWAIT | MSG_NOSIGNAL);
-        if (n == (ssize_t)sizeof(*m)) {
-            ctx->in_head = (ctx->in_head + 1u) % INPUT_RING_CAP;
-        } else {
-            break;
+    /* N6: a parked partial tail is always drained before the ring, and a
+     * ring entry is only consumed once its message is fully written or
+     * parked — never half-sent and then re-sent from the start. */
+    while (ctx->sock_fd >= 0 && (ctx->send_part_off > 0 || ctx->in_head != ctx->in_tail)) {
+        if (ctx->send_part_off > 0) {
+            int rc = hwc_flush_part_locked(ctx);
+            if (rc != 1) break; /* 0 = socket would block again; -1 = fatal */
+            continue;
         }
+        const InputMsg *m = &ctx->in_ring[ctx->in_head];
+        if (hwc_send_msg_locked(ctx, m) != 1) break;
+        ctx->in_head = (ctx->in_head + 1u) % INPUT_RING_CAP;
     }
     pthread_mutex_unlock(&ctx->io_mtx);
 }
@@ -1438,7 +1656,14 @@ static void upload_cursor_sprite_locked(EntropicHwcCtx *ctx) {
             uint32_t hw = hdr->cursor_w;
             uint32_t hh = hdr->cursor_h;
             vis = (hdr->cursor_visible != 0u);
-            if (vis && hw > 0u && hh > 0u && hw <= CURSOR_MAX_DIM && hh <= CURSOR_MAX_DIM) {
+            /* N11: explicit bounds check. The ctrl arena can be a SHORT
+             * hdr_fallback mapping (exactly sizeof(CtrlHeader), i.e. no
+             * cursor-plane bytes at CURSOR_OFFSET). Reading the sprite from
+             * such a mapping would run past ctrl_map_len (previously it
+             * silently read a zero-filled tail → invisible cursor); fall
+             * back to the built-in pointer instead. */
+            if (vis && hw > 0u && hh > 0u && hw <= CURSOR_MAX_DIM && hh <= CURSOR_MAX_DIM &&
+                (size_t)CURSOR_OFFSET + (size_t)hw * (size_t)hh * 4u <= ctx->ctrl_map_len) {
                 cw = hw;
                 ch = hh;
                 xhot = hdr->cursor_xhot;
@@ -1541,8 +1766,19 @@ static void release_surface_locked(EntropicHwcCtx *ctx) {
         ctx->cursor_sc = NULL;
     }
     if (ctx->desktop_sc) {
+        ASurfaceControl *dying_sc = ctx->desktop_sc;
         ASurfaceControl_release(ctx->desktop_sc);
         ctx->desktop_sc = NULL;
+        /* N9: SurfaceFlinger may never deliver the completion callbacks for
+         * a released surface — mark its in-flight tokens orphaned so the
+         * sweep can reclaim them, and wake the worker so it re-arms its
+         * poll with the bounded sweep timeout. */
+        if (tx_token_orphan_surface(ctx->cb_shared, dying_sc, hwc_now_ns()) &&
+            ctx->wake_efd >= 0) {
+            uint64_t one = 1ull;
+            ssize_t w = write(ctx->wake_efd, &one, sizeof(one));
+            (void)w;
+        }
     }
     if (ctx->root_sc) {
         ASurfaceControl_release(ctx->root_sc);
@@ -1670,11 +1906,17 @@ static void apply_desktop_slot_tx_locked(
         cb_shared_retain(ctx->cb_shared);
         tok->shared = ctx->cb_shared;
         tok->desktop_sc = ctx->desktop_sc;
-        pthread_mutex_lock(&ctx->cb_shared->mtx);
-        tok->valve_gen = ctx->cb_shared->valve_gen;
-        pthread_mutex_unlock(&ctx->cb_shared->mtx);
         tok->seq = seq;
         tok->prev_slot = ctx->active_slot;
+        tok->next = NULL;
+        tok->orphan_deadline_ns = 0ull;
+        /* N9: fully initialize before linking — the sweep can observe the
+         * token the moment it enters the list. */
+        pthread_mutex_lock(&ctx->cb_shared->mtx);
+        tok->valve_gen = ctx->cb_shared->valve_gen;
+        tok->next = ctx->cb_shared->inflight_tx;
+        ctx->cb_shared->inflight_tx = tok;
+        pthread_mutex_unlock(&ctx->cb_shared->mtx);
         ASurfaceTransaction_setOnComplete(tx, tok, on_surface_tx_complete);
     }
 
@@ -1950,7 +2192,13 @@ static uint8_t *mmap_fd_readonly(int fd, size_t max_len, size_t *out_len, int *o
 }
 
 static bool map_hello_fds(EntropicHwcCtx *ctx, const PresentPacket *pkt, int fds[2], int fd_cnt) {
+    /* W3: this head unmap is the remap path (a second HELLO_FDS on a live
+     * connection — only a misbehaving presentd sends one). It must run under
+     * surf_mtx exactly like the publish below and the teardown unmap: a JNI
+     * thread can be reading ctrl_map under surf_mtx right now. */
+    pthread_mutex_lock(&ctx->surf_mtx);
     unmap_guest_arenas(ctx);
+    pthread_mutex_unlock(&ctx->surf_mtx);
     int fb_fd = (fd_cnt >= 1) ? fds[0] : -1;
     int ctrl_fd = (fd_cnt >= 2) ? fds[1] : -1;
     hwc_trace(ctx, "HELLO_FDS fd_cnt=%d fb_fd=%d ctrl_fd=%d %ux%u stride=%u fmt=%u",
@@ -2028,13 +2276,14 @@ static bool map_hello_fds(EntropicHwcCtx *ctx, const PresentPacket *pkt, int fds
         return false;
     }
 
+    /* V7: publish the arena pointers under surf_mtx, mirroring the teardown
+     * unmap — the JNI attach path reads ctrl_map under this lock. */
+    pthread_mutex_lock(&ctx->surf_mtx);
     ctx->ctrl_map = cmap;
     ctx->ctrl_map_len = clen;
     ctx->fb_map = fmap;
     ctx->fb_map_len = flen;
     ctx->fb_pixel_off = hdr->pixel_offset;
-
-    pthread_mutex_lock(&ctx->surf_mtx);
     ctx->fb_w = pkt->width;
     ctx->fb_h = pkt->height;
     ctx->fb_stride = pkt->stride;
@@ -2048,6 +2297,29 @@ static bool map_hello_fds(EntropicHwcCtx *ctx, const PresentPacket *pkt, int fds
     return true;
 }
 
+/* Forward completed tx sequences to the guest as IN_FRAME_ACK credits.
+ * Shared by the ack-eventfd wake path and the N15 degraded no-eventfd
+ * polling path. */
+static void worker_check_tx_completions(EntropicHwcCtx *ctx, uint64_t *last_acked_seq) {
+    uint64_t cseq = 0;
+    pthread_mutex_lock(&ctx->cb_shared->mtx);
+    cseq = ctx->cb_shared->completed_seq;
+    pthread_mutex_unlock(&ctx->cb_shared->mtx);
+    if (cseq > *last_acked_seq) {
+        *last_acked_seq = cseq;
+        if (cseq == 1ull || cseq == 5ull || cseq == 30ull || (cseq % 600ull) == 0ull) {
+            hwc_trace(ctx, "TX_COMPLETE seq=%llu", (unsigned long long)cseq);
+        }
+        send_or_queue_input(
+            ctx,
+            IN_FRAME_ACK,
+            (int32_t)(cseq & 0xFFFFFFFFull),
+            (int32_t)(cseq >> 32),
+            0);
+        flush_queued_inputs(ctx);
+    }
+}
+
 static void *hwc_worker_loop(void *arg) {
     EntropicHwcCtx *ctx = (EntropicHwcCtx *)arg;
     uint64_t last_acked_seq = 0ull;
@@ -2059,6 +2331,7 @@ static void *hwc_worker_loop(void *arg) {
             ctx->sock_path[sizeof(ctx->sock_path) - 1] = '\0';
             ctx->in_head = 0;
             ctx->in_tail = 0;
+            ctx->send_part_off = 0; /* N6: valve switch restarts the stream */
             pthread_mutex_unlock(&ctx->io_mtx);
 
             ctx->last_conn_errno = 0;
@@ -2135,6 +2408,7 @@ static void *hwc_worker_loop(void *arg) {
         ctx->sock_fd = fd;
         ctx->has_pending_move = false;
         ctx->last_move_send_ns = 0ull;
+        ctx->send_part_off = 0; /* N6: no parked tail may survive a reconnect */
         pthread_mutex_unlock(&ctx->io_mtx);
         atomic_store_explicit(&ctx->socket_connected, true, memory_order_release);
         hwc_trace(ctx, "CONNECT_OK fd=%d path=%s", fd, ctx->sock_path);
@@ -2147,6 +2421,18 @@ static void *hwc_worker_loop(void *arg) {
 
         while (atomic_load_explicit(&ctx->running, memory_order_acquire) &&
                !atomic_load_explicit(&ctx->switch_requested, memory_order_acquire)) {
+            /* V8: a fatal send error in the N6 helpers closes ctx->sock_fd
+             * (and sets it to -1) mid-iteration. If the fd number is then
+             * immediately recycled by an unrelated open(), polling the stale
+             * local fd would watch a foreign descriptor until it happens to
+             * close — a stall instead of a reconnect. Re-verify ownership
+             * under io_mtx every iteration and drop to the teardown path,
+             * which already guards its close on ctx->sock_fd == fd. */
+            pthread_mutex_lock(&ctx->io_mtx);
+            bool sock_still_owned = (ctx->sock_fd == fd);
+            pthread_mutex_unlock(&ctx->io_mtx);
+            if (!sock_still_owned) break;
+
             struct pollfd pfds[3];
             pfds[0].fd = fd;
             pfds[0].events = POLLIN;
@@ -2159,9 +2445,27 @@ static void *hwc_worker_loop(void *arg) {
             pfds[2].revents = 0;
 
             int poll_timeout = -1;
+            bool part_parked = false;
             pthread_mutex_lock(&ctx->io_mtx);
-            if (ctx->has_pending_move) poll_timeout = 4;
+            part_parked = (ctx->send_part_off > 0);
+            if (ctx->has_pending_move || part_parked) poll_timeout = 4;
             pthread_mutex_unlock(&ctx->io_mtx);
+            if (part_parked) {
+                /* N6: finish a parked partial InputMsg as soon as the
+                 * presentd socket drains. */
+                pfds[0].events = (short)(POLLIN | POLLOUT);
+            }
+            /* N15: if an eventfd() could not be created, keep the loop live
+             * with a bounded timeout instead of blocking forever on a dead
+             * fd (poll ignores the -1 entries). */
+            if ((ctx->wake_efd < 0 || ctx->cb_shared->ack_efd < 0) && poll_timeout < 0) {
+                poll_timeout = 16;
+            }
+            /* N9: sweep orphaned tx tokens promptly. */
+            if (poll_timeout < 0 &&
+                atomic_load_explicit(&ctx->cb_shared->orphan_pending, memory_order_relaxed)) {
+                poll_timeout = 250;
+            }
 
             int pr = poll(pfds, 3, poll_timeout);
             if (pr < 0) {
@@ -2169,8 +2473,17 @@ static void *hwc_worker_loop(void *arg) {
                 hwc_trace(ctx, "POLL_ERR errno=%d (%s)", errno, strerror(errno));
                 break;
             }
+
+            if (atomic_load_explicit(&ctx->cb_shared->orphan_pending, memory_order_relaxed)) {
+                tx_token_sweep(ctx->cb_shared, hwc_now_ns()); /* N9 */
+            }
+
             if (pr == 0) {
                 flush_queued_inputs(ctx);
+                /* N15: degraded mode — no ack eventfd; poll completed_seq. */
+                if (ctx->cb_shared->ack_efd < 0) {
+                    worker_check_tx_completions(ctx, &last_acked_seq);
+                }
                 continue;
             }
 
@@ -2187,23 +2500,23 @@ static void *hwc_worker_loop(void *arg) {
                 uint64_t v = 0;
                 ssize_t r = read(ctx->cb_shared->ack_efd, &v, sizeof(v));
                 (void)r;
-                uint64_t cseq = 0;
-                pthread_mutex_lock(&ctx->cb_shared->mtx);
-                cseq = ctx->cb_shared->completed_seq;
-                pthread_mutex_unlock(&ctx->cb_shared->mtx);
-                if (cseq > last_acked_seq) {
-                    last_acked_seq = cseq;
-                    if (cseq == 1ull || cseq == 5ull || cseq == 30ull || (cseq % 600ull) == 0ull) {
-                        hwc_trace(ctx, "TX_COMPLETE seq=%llu", (unsigned long long)cseq);
-                    }
-                    send_or_queue_input(
-                        ctx,
-                        IN_FRAME_ACK,
-                        (int32_t)(cseq & 0xFFFFFFFFull),
-                        (int32_t)(cseq >> 32),
-                        0);
-                    flush_queued_inputs(ctx);
-                }
+                worker_check_tx_completions(ctx, &last_acked_seq);
+            }
+
+            if (pfds[0].revents & POLLOUT) {
+                /* N6: the socket drained — finish a parked partial tail. */
+                flush_queued_inputs(ctx);
+            }
+
+            if (pfds[0].revents & POLLNVAL) {
+                /* R-native: a fatal send error in the N6 helpers already closed
+                 * ctx->sock_fd — polling the stale fd returns POLLNVAL
+                 * immediately, which matches no handler below and would
+                 * hot-spin this worker at 100% CPU forever. Break out so the
+                 * teardown/reconnect path below (which guards on
+                 * ctx->sock_fd == fd) runs and the outer loop reconnects. */
+                hwc_trace(ctx, "PEER_FD_INVALID revents=0x%x", pfds[0].revents);
+                break;
             }
 
             if (pfds[0].revents & (POLLIN | POLLHUP | POLLERR)) {
@@ -2248,10 +2561,22 @@ static void *hwc_worker_loop(void *arg) {
 
         atomic_store_explicit(&ctx->socket_connected, false, memory_order_release);
         pthread_mutex_lock(&ctx->io_mtx);
-        ctx->sock_fd = -1;
+        /* The N6 send path may already have closed the socket on a fatal
+         * send error (sock_fd < 0); only close it here if we still own it. */
+        if (ctx->sock_fd == fd) {
+            ctx->sock_fd = -1;
+            close(fd);
+        }
         pthread_mutex_unlock(&ctx->io_mtx);
-        close(fd);
+        /* V7: the guest arenas are read by JNI threads (cursor upload on
+         * surface attach) under surf_mtx — munmap() them under the same
+         * lock or the teardown of a dropped connection can pull the mapping
+         * out from under a concurrent ctrl_map reader (SIGSEGV / torn
+         * cursor). The destroy-path unmap needs no lock: the worker is
+         * joined and alive is false by then. */
+        pthread_mutex_lock(&ctx->surf_mtx);
         unmap_guest_arenas(ctx);
+        pthread_mutex_unlock(&ctx->surf_mtx);
     }
     return NULL;
 }
@@ -2290,9 +2615,26 @@ static jlong jni_nativeCreate(JNIEnv *env, jclass clazz, jstring jSockPath, jint
     atomic_init(&ctx->cb_shared->alive, true);
     pthread_mutex_init(&ctx->cb_shared->mtx, NULL);
     for (uint32_t i = 0; i < DESKTOP_SLOTS; i++) ctx->cb_shared->release_fences[i] = -1;
+    ctx->cb_shared->inflight_tx = NULL;
+    atomic_init(&ctx->cb_shared->orphan_pending, false);
     ctx->cb_shared->ack_efd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    if (ctx->cb_shared->ack_efd < 0) {
+        /* N15: eventfd() can fail (EMFILE/ENFILE). Degrade to timed
+         * completion polling instead of stalling the frame-credit valve. */
+        ALOGE("eventfd(ack) failed errno=%d (%s); frame-ack valve degrades to timed polling",
+              errno, strerror(errno));
+        hwc_trace(ctx, "ACK_EFD_FAIL errno=%d (%s)", errno, strerror(errno));
+    }
 
     ctx->wake_efd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    if (ctx->wake_efd < 0) {
+        /* N15: without a wake eventfd the worker falls back to a bounded
+         * poll timeout so destroy/pause still make progress. */
+        ALOGE("eventfd(wake) failed errno=%d (%s); worker falls back to timed wakeups",
+              errno, strerror(errno));
+        hwc_trace(ctx, "WAKE_EFD_FAIL errno=%d (%s)", errno, strerror(errno));
+        ctx->wake_efd = -1;
+    }
     ctx->sock_fd = -1;
     ctx->active_slot = -1;
     ctx->fb_w = 1280;
@@ -2353,7 +2695,19 @@ static void jni_nativeDestroy(JNIEnv *env, jclass clazz, jlong handle) {
     vk_teardown_locked(ctx);
     pthread_mutex_unlock(&ctx->surf_mtx);
 
+    /* N9: retire every remaining token (UINT64_MAX force-expires all
+     * orphans) and reap the graveyard. Safe here and only here: the worker
+     * thread is joined, alive is false, and every surface control has been
+     * released — no plausible SF callback can still be in flight. */
+    tx_token_sweep(ctx->cb_shared, UINT64_MAX);
+    tx_token_reap_graveyard(ctx->cb_shared);
+
+    /* W7: the join above only orders out the WORKER thread; a concurrent
+     * jni_nativeAttachSurface on another JNI thread can still be reading
+     * ctrl_map under surf_mtx — take the lock for the final unmap too. */
+    pthread_mutex_lock(&ctx->surf_mtx);
     unmap_guest_arenas(ctx);
+    pthread_mutex_unlock(&ctx->surf_mtx);
     if (ctx->wake_efd >= 0) close(ctx->wake_efd);
     cb_shared_release(ctx->cb_shared);
     pthread_mutex_destroy(&ctx->io_mtx);
@@ -2552,6 +2906,7 @@ static void jni_nativeSwitchSocket(JNIEnv *env, jclass clazz, jlong handle, jstr
         ctx->pending_sock_path[sizeof(ctx->pending_sock_path) - 1] = '\0';
         ctx->in_head = 0;
         ctx->in_tail = 0;
+        ctx->send_part_off = 0; /* N6: next connection starts a clean stream */
         ctx->has_pending_move = false;
         ctx->last_move_send_ns = 0ull;
         atomic_store_explicit(&ctx->latest_seq, 0ull, memory_order_release);
