@@ -74,6 +74,7 @@ typedef struct {
     int q_tail;
     int q_len;
     uint64_t last_seq;
+    uint64_t last_rearm_ms; /* R7-28: cooldown for the mid-stream CMD_START re-arm */
 } VirtualVideoFd;
 
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -200,6 +201,9 @@ static int connect_ctrl_sock(void) {
     }
     return s;
 }
+
+/* R7-28: re-arm cooldown clock, defined below read(); forward-declared here. */
+static uint64_t poll_now_ms(void);
 
 static void send_ctrl(VirtualVideoFd *v, uint32_t cmd) {
     if (v->ctrl_fd < 0) v->ctrl_fd = connect_ctrl_sock();
@@ -509,7 +513,28 @@ ssize_t read(int fd, void *buf, size_t count) {
         pthread_mutex_lock(&g_lock);
         VirtualVideoFd *v = &g_vfds[fd];
         if (!v->in_use) { pthread_mutex_unlock(&g_lock); errno = EBADF; return -1; }
-        if (!v->streaming) { v->streaming = 1; send_ctrl(v, CMD_START); }
+        if (!v->streaming) {
+            v->streaming = 1; send_ctrl(v, CMD_START);
+        } else if (v->ring_map) {
+            /* R7-28: mid-stream recovery. The host publishes its camera state into the ring
+             * header (status 1 == STREAMING). If the host hardware was closed under us
+             * (camera-service hiccup -> Kotlin onError/onDisconnected tears the device
+             * down while this fd stays open), the latch below is stale: nothing would ever
+             * re-send CMD_START, so the read loop returned EAGAIN forever — the feed froze
+             * until the guest app fully reopened the device. Re-arm (at most once per
+             * second) whenever the host reports a non-streaming ring, and zero last_seq so
+             * the first post-recovery frame is always considered new (the host's frame_seq
+             * may have restarted at zero with a fresh bridge instance). */
+            CamRingHeader *rh = (CamRingHeader *)v->ring_map;
+            if (rh->magic == CAM_RING_MAGIC && rh->status != 1u /* STATUS_STREAMING */) {
+                uint64_t now = poll_now_ms();
+                if (now >= v->last_rearm_ms + 1000u) {
+                    v->last_rearm_ms = now;
+                    v->streaming = 0;
+                    v->last_seq = 0;
+                }
+            }
+        }
         const int nonblock = v->nonblock;
         const int rc = copy_latest_frame_locked(v, buf, count, &got, &seq);
         pthread_mutex_unlock(&g_lock);
@@ -892,8 +917,24 @@ static int vfd_ioctl_locked(VirtualVideoFd *v, unsigned long req, void *arg) {
         case VIDIOC_S_FMT: {
             struct v4l2_format *fmt = (struct v4l2_format *)arg;
             if (fmt->type != V4L2_BUF_TYPE_VIDEO_CAPTURE) { errno = EINVAL; return -1; }
+            /* R7-24: answer the geometry the ring ACTUALLY delivers. The host picks the
+             * nearest camera-supported YUV_420_888 size to the guest's request (need not be
+             * 640x480/1280x720 — e.g. a sensor that only has 640x360). The old hardcoded
+             * answer lied about both sizeimage and bytesperline: a guest allocating by the
+             * returned sizeimage (614400 for 640x480) then received 460800-byte frames —
+             * short/garbage reads. Adopt the ring header's published geometry (the same
+             * source init_vfd syncs from); fall back to the legacy pair only when no valid
+             * ring header exists yet (camera not opened). */
+            remap_ring_if_needed(v);
             uint32_t nw = (fmt->fmt.pix.width >= 1000u) ? 1280u : 640u;
             uint32_t nh = (nw == 1280u) ? 720u : 480u;
+            if (v->ring_map) {
+                CamRingHeader *h = (CamRingHeader *)v->ring_map;
+                if (h->magic == CAM_RING_MAGIC && h->width >= 320u && h->height >= 240u) {
+                    nw = h->width;
+                    nh = h->height;
+                }
+            }
             if (req == VIDIOC_S_FMT) {
                 v->width = nw; v->height = nh;
                 v->frame_bytes = nw * nh * 2u;

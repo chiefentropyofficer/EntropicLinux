@@ -263,23 +263,43 @@ class CameraBridgeServer(private val context: Context) {
             logger?.invoke("[CAM:WARN] CAMERA permission not granted. Open Desktop toolbar -> tap 'Cam: Front' to grant.")
             return
         }
-        if (cameraDevice != null && curWidth == targetW && curHeight == targetH) return
-        closeCameraHardwareLocked()
 
         val cm = context.getSystemService(Context.CAMERA_SERVICE) as? CameraManager ?: return
         val wantFacing = if (preferredLens == "back") CameraCharacteristics.LENS_FACING_BACK else CameraCharacteristics.LENS_FACING_FRONT
-        val camId = cm.cameraIdList.firstOrNull { id ->
-            runCatching { cm.getCameraCharacteristics(id).get(CameraCharacteristics.LENS_FACING) == wantFacing }.getOrDefault(false)
-        } ?: cm.cameraIdList.firstOrNull() ?: return
-
-        val chars = cm.getCameraCharacteristics(camId)
-        val map = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
-        val sizes = map?.getOutputSizes(ImageFormat.YUV_420_888).orEmpty()
+        // R7-28: the whole characteristics/sizes lookup is guarded — a camera-service hiccup
+        // here (CameraAccessException/IllegalArgumentException while the service restarts)
+        // used to propagate into handleClient's `catch (Throwable)`, which treats ANY
+        // throwable as client death and drops the connection while the shim still believes
+        // it is streaming (frozen EAGAIN feed until a full device reopen). Now: log, report
+        // ERROR into the ring, keep the client connection — the next CMD_START retries.
+        val probe = runCatching {
+            val id = cm.cameraIdList.firstOrNull { cid ->
+                runCatching { cm.getCameraCharacteristics(cid).get(CameraCharacteristics.LENS_FACING) == wantFacing }.getOrDefault(false)
+            } ?: cm.cameraIdList.firstOrNull() ?: return@runCatching null
+            val chars = cm.getCameraCharacteristics(id)
+            val scalerMap = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+            Triple(id, scalerMap?.getOutputSizes(ImageFormat.YUV_420_888).orEmpty(), chars)
+        }.onFailure {
+            writeStatus(STATUS_ERROR)
+            logger?.invoke("[CAM:ERR] Camera characteristics lookup failed (service hiccup?): ${it.message}; keeping client connection")
+        }.getOrNull() ?: return
+        val camId = probe.first
+        val sizes = probe.second
+        val chars = probe.third
         val chosen = sizes.minByOrNull { s ->
             kotlin.math.abs(s.width - targetW) + kotlin.math.abs(s.height - targetH)
         }
         val w = chosen?.width ?: targetW
         val h = chosen?.height ?: targetH
+        // R7-24: guard the reopen against the geometry we actually REQUEST from the camera
+        // (the nearest supported YUV_420_888 size), not the guest's requested target. When
+        // the sensor has no exact 640x480 YUV mode (e.g. it delivers 640x360), the old guard
+        // (curWidth == targetW) never matched, so every CMD_START did a full close+reopen —
+        // a visible ~0.5 s camera flap on each stream restart. With the honest comparison,
+        // repeated starts at the same effective geometry are no-ops.
+        if (cameraDevice != null && curWidth == w && curHeight == h) return
+        closeCameraHardwareLocked()
+
         ensureRingMapped(w, h)
 
         val handler = camHandler ?: return
@@ -498,10 +518,26 @@ class CameraBridgeServer(private val context: Context) {
     }
 
     private fun publishYuvImageAsYuyv(image: Image) {
-        val map = ringMap ?: return
+        // R7-25: snapshot the ring geometry (AND the mapping itself) under camLock, together.
+        // An in-flight ImageReader callback during a 1280x720 -> 640x480 remap could otherwise
+        // read the old curWidth with the new slotBytes (a torn pair): slotOffset + w*h*2 then
+        // exceeded the mapping's capacity and the resulting BufferOverflowException killed
+        // the :session process — which hosts every running distro. All locals below are
+        // mutually consistent (old map + old geometry), so the put is always in-bounds.
+        val map: MappedByteBuffer
+        val ringW: Int
+        val ringH: Int
+        val ringSlotBytes: Int
+        synchronized(camLock) {
+            val m = ringMap ?: return
+            map = m
+            ringW = curWidth
+            ringH = curHeight
+            ringSlotBytes = slotBytes
+        }
         val w = image.width
         val h = image.height
-        if (w != curWidth || h != curHeight) return
+        if (w != ringW || h != ringH) return
         val planes = image.planes
         if (planes.size < 3) return
 
@@ -544,7 +580,7 @@ class CameraBridgeServer(private val context: Context) {
         }
 
         val s = nextSlot
-        val slotOffset = DATA_OFFSET + s * slotBytes
+        val slotOffset = DATA_OFFSET + s * ringSlotBytes
         val dup = map.duplicate()
         dup.position(slotOffset)
         dup.put(out, 0, w * h * 2)
