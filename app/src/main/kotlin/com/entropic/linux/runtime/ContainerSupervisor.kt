@@ -265,6 +265,12 @@ class ContainerSupervisor(private val context: Context) {
         )
 
         val proc = pb.start()
+        // R7-30: close the child's stdin immediately — this path runs non-interactive
+        // /bin/sh -c commands (the Console shell box), never feeds input, and no redirect
+        // was configured: a command that READS stdin (`cat`, `ssh`, `sudo -S`) blocked on
+        // an open-but-never-written pipe until the 45-minute watchdog killed it. An
+        // explicit EOF lets such commands fail/exit immediately instead.
+        runCatching { proc.outputStream.close() }
         // Bounded watchdog: a hung guest command (package-manager lock, stalled network) must
         // never block the caller's coroutine forever — hard-kill the WHOLE TREE after
         // timeoutMs. Killing only the wrapper leaves the guest children (e.g. dpkg holding

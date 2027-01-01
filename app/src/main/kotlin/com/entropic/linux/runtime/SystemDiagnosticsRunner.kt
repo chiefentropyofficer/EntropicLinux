@@ -244,6 +244,31 @@ class SystemDiagnosticsRunner(
             sink.detail("Device : ${caps.manufacturer} ${caps.model} • Android ${Build.VERSION.RELEASE} (API ${caps.apiLevel})")
             sink.verbose("Timestamp=$ts | Rootfs=${rootfsDir?.absolutePath ?: "none"} | SessionActive=${EntropicContracts.isSessionLive(context)}")
 
+            // R7-4: the R6-18 staging guard lived one probe deep (probeRootfsAndDe only) —
+            // PROOT/UPROOT/GPU/AUDIO/VAAPI/X11/NET would still audit a half-extracted tree
+            // (and proposed repairs could wedge the in-progress install). Hoisted here so
+            // EVERY scope defers when the rootfs is still being extracted; the per-probe
+            // guard in probeRootfsAndDe stays as a second line of defense for any future
+            // direct callers.
+            if (rootfsDir != null &&
+                rootfsDir.absolutePath == EntropicContracts.distroStagingDir(context, distro.id).absolutePath
+            ) {
+                sink.warn("Distro is still installing (staging rootfs) — diagnostics are deferred until the deployment finishes.")
+                sink.emit("[DIAG:SUMMARY] Deferred (deployment in progress) | Passed=0  Warnings=1  Issues=0")
+                return@withContext DiagRunResult(
+                    scope = labelScope,
+                    passCount = 0,
+                    warnCount = 1,
+                    failCount = 0,
+                    savedFile = latestFile,
+                    exportedDownloadFile = null,
+                    durationMs = System.currentTimeMillis() - t0,
+                    faults = emptyList(),
+                    verifiedPipes = emptyMap(),
+                    lockedPipeReasons = emptyMap()
+                )
+            }
+
             for (step in scopes) {
                 val st0 = System.currentTimeMillis()
                 runCatching {

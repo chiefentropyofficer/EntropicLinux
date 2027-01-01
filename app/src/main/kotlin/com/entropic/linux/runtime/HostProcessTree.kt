@@ -69,15 +69,28 @@ internal object HostProcessTree {
      * SIGKILL the full tree (guest descendants first, then the wrapper) and close the
      * process streams. Used by bounded watchdogs so a hung guest command never leaves
      * orphaned processes (e.g. dpkg holding /var/lib/dpkg/lock inside the rootfs).
+     *
+     * R7-29: a single snapshot-then-SIGKILL pass raced a guest child that forked between
+     * the /proc walk and the kills — it escaped, was reparented, and could hold the
+     * rootfs lock (dpkg) poisoning later installs. The loop below re-snapshots and
+     * re-kills until the tree stops reproducing (bounded; the wrapper's own death stops
+     * new forks), then the wrapper itself is killed last.
      */
     fun killTreeForcibly(proc: Process) {
         val myPid = android.os.Process.myPid()
         val rootPid = processPid(proc)
-        val targets = LinkedHashSet<Int>()
-        targets.addAll(descendantPids(rootPid))
-        targets.remove(myPid)
-        for (pid in targets) {
-            runCatching { android.system.Os.kill(pid, android.system.OsConstants.SIGKILL) }
+        for (sweep in 0 until 8) {
+            val targets = LinkedHashSet<Int>()
+            targets.addAll(descendantPids(rootPid))
+            targets.remove(myPid)
+            if (targets.isEmpty() && sweep > 0) break
+            for (pid in targets) {
+                runCatching { android.system.Os.kill(pid, android.system.OsConstants.SIGKILL) }
+            }
+            // Give SIGKILL a moment to land and any in-fork() children to materialize
+            // into /proc before the next snapshot; the wrapper is still alive so it can
+            // still spawn — its turn comes after the loop.
+            if (targets.isNotEmpty()) runCatching { Thread.sleep(50) }
         }
         runCatching { proc.destroyForcibly() }
         runCatching { proc.inputStream.close() }

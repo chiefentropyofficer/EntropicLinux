@@ -253,6 +253,26 @@ class MediaCodecVaServer(private val context: Context) {
             }
         }
 
+        // R7-5: consume one ready output WITHOUT writing a reply record — the stall-drain
+        // below frees input buffers, but after the request's single reply was already
+        // written the freed output must not become a second reply for the same request.
+        fun consumeOutputOnce(pollUs: Long): Boolean {
+            val outIndex = codec.dequeueOutputBuffer(bufferInfo, pollUs)
+            if (outIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                val fmt = codec.outputFormat
+                outWidth = fmt.getInteger(MediaFormat.KEY_WIDTH)
+                outHeight = fmt.getInteger(MediaFormat.KEY_HEIGHT)
+                outStride = if (fmt.containsKey(MediaFormat.KEY_STRIDE)) fmt.getInteger(MediaFormat.KEY_STRIDE) else outWidth
+                outSliceHeight = if (fmt.containsKey(MediaFormat.KEY_SLICE_HEIGHT)) fmt.getInteger(MediaFormat.KEY_SLICE_HEIGHT) else outHeight
+                return true
+            }
+            if (outIndex >= 0) {
+                codec.releaseOutputBuffer(outIndex, false)
+                return true
+            }
+            return false
+        }
+
         while (running.get()) {
             val packetLen = input.readInt()
             if (packetLen < 0) break
@@ -261,6 +281,7 @@ class MediaCodecVaServer(private val context: Context) {
             if (packetLen > 0) input.readFully(payload)
 
             var inIndex = codec.dequeueInputBuffer(TIMEOUT_US)
+            var replyEmitted = false
             if (inIndex < 0) {
                 // Backpressure guard: never silently drop reference frames. Draining ready output
                 // frees input buffers; retry within a bounded stall window before giving up.
@@ -270,7 +291,16 @@ class MediaCodecVaServer(private val context: Context) {
                 while (inIndex < 0 && running.get() &&
                     android.os.SystemClock.elapsedRealtime() < stallDeadline
                 ) {
-                    emitOutputOnce(TIMEOUT_US, ptsUs)
+                    // R7-5: strictly ONE reply record per request. The guest client ships in
+                    // the GPU vault pack (out-of-repo, unconfirmable here), and each request's
+                    // reply is exactly one record — the old loop wrote one full reply record
+                    // per stall iteration for the SAME request. After the single reply is
+                    // written, further drain output is consumed and dropped, not written.
+                    if (!replyEmitted) {
+                        replyEmitted = emitOutputOnce(TIMEOUT_US, ptsUs)
+                    } else {
+                        consumeOutputOnce(TIMEOUT_US)
+                    }
                     inIndex = codec.dequeueInputBuffer(TIMEOUT_US)
                 }
             }
@@ -286,10 +316,12 @@ class MediaCodecVaServer(private val context: Context) {
                 onLog("[VAAPI:WARN] Decoder input stalled ${INPUT_STALL_LIMIT_MS}ms — EOS packet dropped (stream will not signal end-of-stream)")
             }
 
-            if (!emitOutputOnce(TIMEOUT_US, ptsUs)) {
-                output.writeInt(0)
-                output.writeLong(ptsUs)
-                output.flush()
+            if (!replyEmitted) {
+                if (!emitOutputOnce(TIMEOUT_US, ptsUs)) {
+                    output.writeInt(0)
+                    output.writeLong(ptsUs)
+                    output.flush()
+                }
             }
         }
     }
@@ -332,6 +364,17 @@ class MediaCodecVaServer(private val context: Context) {
             return false
         }
 
+        // R7-5: consume one ready encoded output WITHOUT writing a reply record (see the
+        // decoder's consumeOutputOnce for the rationale — one reply per request).
+        fun consumeEncodedOnce(pollUs: Long): Boolean {
+            val outIndex = codec.dequeueOutputBuffer(bufferInfo, pollUs)
+            if (outIndex >= 0) {
+                codec.releaseOutputBuffer(outIndex, false)
+                return true
+            }
+            return false
+        }
+
         while (running.get()) {
             val frameLen = input.readInt()
             if (frameLen < 0) break
@@ -340,6 +383,7 @@ class MediaCodecVaServer(private val context: Context) {
             if (frameLen > 0) input.readFully(payload)
 
             var inIndex = codec.dequeueInputBuffer(TIMEOUT_US)
+            var replyEmitted = false
             if (inIndex < 0) {
                 // Backpressure guard: drain ready output (frees input buffers) and retry within a
                 // bounded stall window instead of silently discarding whole frames. R6-13: the
@@ -349,7 +393,12 @@ class MediaCodecVaServer(private val context: Context) {
                 while (inIndex < 0 && running.get() &&
                     android.os.SystemClock.elapsedRealtime() < stallDeadline
                 ) {
-                    emitEncodedOnce(TIMEOUT_US)
+                    // R7-5: strictly ONE reply record per request (same fix as the decoder).
+                    if (!replyEmitted) {
+                        replyEmitted = emitEncodedOnce(TIMEOUT_US)
+                    } else {
+                        consumeEncodedOnce(TIMEOUT_US)
+                    }
                     inIndex = codec.dequeueInputBuffer(TIMEOUT_US)
                 }
             }
@@ -366,10 +415,12 @@ class MediaCodecVaServer(private val context: Context) {
                 onLog("[VAAPI:WARN] Encoder input stalled ${INPUT_STALL_LIMIT_MS}ms — EOS packet dropped (stream will not signal end-of-stream)")
             }
 
-            if (!emitEncodedOnce(TIMEOUT_US)) {
-                output.writeInt(0)
-                output.writeLong(ptsUs)
-                output.flush()
+            if (!replyEmitted) {
+                if (!emitEncodedOnce(TIMEOUT_US)) {
+                    output.writeInt(0)
+                    output.writeLong(ptsUs)
+                    output.flush()
+                }
             }
         }
     }

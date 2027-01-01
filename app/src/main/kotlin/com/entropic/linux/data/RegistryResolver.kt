@@ -70,7 +70,16 @@ class RegistryResolver(
                         require(parsed.distros.isNotEmpty()) { "Remote registry contains 0 distros" }
 
                         val target = File(EntropicContracts.configDir(context), EntropicContracts.FILE_REMOTE_REGISTRY)
-                        EntropicContracts.writeTextAtomic(target, body)
+                        // R7-26: persist the ETag ONLY when the body actually landed on disk.
+                        // Previously the write's boolean result was discarded and the new ETag
+                        // was saved unconditionally — a failed write (ENOSPC/EACCES/rename
+                        // fallback) then made every later refresh send If-None-Match, get a
+                        // 304, and report "already up to date" while the local registry was
+                        // still the stale one. On failure we keep the old ETag (so the next
+                        // refresh re-downloads) and surface the error loudly.
+                        if (!EntropicContracts.writeTextAtomic(target, body)) {
+                            error("Remote registry body could not be written to disk (${target.path}); keeping previous registry and ETag")
+                        }
 
                         val newEtag = resp.header("ETag").orEmpty()
                         prefs.updateGlobalSettings { it.copy(remoteRegistryEtag = newEtag) }
