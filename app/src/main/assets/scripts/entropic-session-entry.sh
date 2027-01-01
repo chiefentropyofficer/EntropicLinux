@@ -164,6 +164,11 @@ DISP_W="${ENTROPIC_DISPLAY_WIDTH:-1280}"
 DISP_H="${ENTROPIC_DISPLAY_HEIGHT:-720}"
 DISP_DPI="${ENTROPIC_DPI:-120}"
 TARGET_FPS="${ENTROPIC_TARGET_FPS:-60}"
+# PERF_CORES must be re-bound here too: it was captured at script start (line ~33), BEFORE
+# /etc/profile.d/entropic-hw.sh sourced the fresh display.env — the only place the
+# perf-core mask arrives on the default launch path — so run_pinned and the desktop pin
+# always tested a stale empty value and taskset never engaged.
+PERF_CORES="${ENTROPIC_PERF_CORES:-}"
 case "$DISP_W" in ''|*[!0-9]*) DISP_W=1280 ;; esac
 case "$DISP_H" in ''|*[!0-9]*) DISP_H=720 ;; esac
 [ "$DISP_W" -lt 640 ] && DISP_W=640
@@ -1171,15 +1176,41 @@ write_session_pids
 
 cleanup_display() {
     trap - EXIT INT TERM
-    [ -n "${WATCHDOG_PID:-}" ] && kill -TERM "$WATCHDOG_PID" 2>/dev/null || true
-    [ -n "${DESKTOP_PID:-}" ] && kill -TERM "$DESKTOP_PID" 2>/dev/null || true
-    [ -n "${DBUS_PID:-}" ] && kill -TERM "$DBUS_PID" 2>/dev/null || true
-    [ -n "${PRESENTD_PID:-}" ] && kill -TERM "$PRESENTD_PID" 2>/dev/null || true
-    [ -n "${XVFB_PID:-}" ] && kill -TERM "$XVFB_PID" 2>/dev/null || true
+    # PID-reuse guard: this session may have run for hours — a recorded PID that died and
+    # was recycled now belongs to an unrelated process (proot shares the host PID namespace
+    # and the whole Android app UID). Accept a pid only when its /proc/<pid>/cmdline names
+    # one of OUR components OR it is a descendant of this entry script ($$); never signal a
+    # pid we cannot identify.
+    pid_is_ours() {
+        _p="${1:-}"
+        [ -n "$_p" ] && [ "$_p" -gt 1 ] || return 1
+        _cl="/proc/$_p/cmdline"
+        if [ -f "$_cl" ]; then
+            _nm="$(tr '\000' ' ' < "$_cl" 2>/dev/null)"
+            case "$_nm" in
+                *entropic-session-entry*|*entropic-presentd*|*entropic-wl-presentd*|*Xvfb*|*dbus-daemon*|*dbus-launch*) return 0 ;;
+            esac
+        fi
+        _cur="$_p"
+        _hops=0
+        while [ "$_hops" -lt 64 ]; do
+            [ "$_cur" = "$$" ] && return 0
+            _pp="$(grep -E '^PPid:' "/proc/$_cur/status" 2>/dev/null | awk '{print $2}')"
+            [ -n "$_pp" ] && [ "$_pp" -gt 1 ] || return 1
+            _cur="$_pp"
+            _hops=$((_hops + 1))
+        done
+        return 1
+    }
+    [ -n "${WATCHDOG_PID:-}" ] && pid_is_ours "$WATCHDOG_PID" && kill -TERM "$WATCHDOG_PID" 2>/dev/null || true
+    [ -n "${DESKTOP_PID:-}" ] && pid_is_ours "$DESKTOP_PID" && kill -TERM "$DESKTOP_PID" 2>/dev/null || true
+    [ -n "${DBUS_PID:-}" ] && pid_is_ours "$DBUS_PID" && kill -TERM "$DBUS_PID" 2>/dev/null || true
+    [ -n "${PRESENTD_PID:-}" ] && pid_is_ours "$PRESENTD_PID" && kill -TERM "$PRESENTD_PID" 2>/dev/null || true
+    [ -n "${XVFB_PID:-}" ] && pid_is_ours "$XVFB_PID" && kill -TERM "$XVFB_PID" 2>/dev/null || true
     sleep 0.3
-    [ -n "${DBUS_PID:-}" ] && [ "$DBUS_PID" -gt 1 ] && kill -0 "$DBUS_PID" 2>/dev/null && kill -KILL "$DBUS_PID" 2>/dev/null || true
-    [ -n "${PRESENTD_PID:-}" ] && [ "$PRESENTD_PID" -gt 1 ] && kill -0 "$PRESENTD_PID" 2>/dev/null && kill -KILL "$PRESENTD_PID" 2>/dev/null || true
-    [ -n "${XVFB_PID:-}" ] && [ "$XVFB_PID" -gt 1 ] && kill -0 "$XVFB_PID" 2>/dev/null && kill -KILL "$XVFB_PID" 2>/dev/null || true
+    [ -n "${DBUS_PID:-}" ] && pid_is_ours "$DBUS_PID" && kill -KILL "$DBUS_PID" 2>/dev/null || true
+    [ -n "${PRESENTD_PID:-}" ] && pid_is_ours "$PRESENTD_PID" && kill -KILL "$PRESENTD_PID" 2>/dev/null || true
+    [ -n "${XVFB_PID:-}" ] && pid_is_ours "$XVFB_PID" && kill -KILL "$XVFB_PID" 2>/dev/null || true
     sync 2>/dev/null || true
     rm -f "/tmp/.X${DISP_NUM}-lock" "/tmp/.X11-unix/X${DISP_NUM}" \
           /tmp/entropic/Xvfb_screen0 /dev/shm/Xvfb_screen0 \
@@ -1327,6 +1358,20 @@ if [ -d /sdcard/Download ]; then
         rmdir "${HOME}/Downloads" 2>/dev/null && ln -s /sdcard/Download "${HOME}/Downloads" 2>/dev/null || true
     fi
 fi
+# The XDG home links to shared Android storage were previously only attempted at deploy
+# time (floor-init), when /sdcard is NOT yet bound into the guest — so only Downloads ever
+# materialized. Create them here instead, where the user mounts exist.
+for _xdg_pair in "Pictures:/sdcard/DCIM" "Videos:/sdcard/Movies" "Documents:/sdcard/Documents" "Music:/sdcard/Music"; do
+    _xdg_name="${_xdg_pair%%:*}"
+    _xdg_src="${_xdg_pair#*:}"
+    if [ -d "$_xdg_src" ]; then
+        if [ ! -e "${HOME}/${_xdg_name}" ]; then
+            ln -s "$_xdg_src" "${HOME}/${_xdg_name}" 2>/dev/null || true
+        elif [ -d "${HOME}/${_xdg_name}" ] && [ ! -L "${HOME}/${_xdg_name}" ] && [ -z "$(ls -A "${HOME}/${_xdg_name}" 2>/dev/null || true)" ]; then
+            rmdir "${HOME}/${_xdg_name}" 2>/dev/null && ln -s "$_xdg_src" "${HOME}/${_xdg_name}" 2>/dev/null || true
+        fi
+    fi
+done
 export XDG_RUNTIME_DIR="/tmp/entropic/runtime"
 export XDG_DATA_DIRS="${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
 # Suppress 8-10 dead Android-unsupported background daemons (GVFS monitors, AT-SPI a11y bus,
@@ -1455,7 +1500,8 @@ EFATPNG
                 [ -d /usr/share/themes/Kali-Dark/xfwm4 ] && _xfwm_t="Kali-Dark"
                 [ -d "/usr/share/themes/${_xfwm_t}/xfwm4" ] || _xfwm_t="Default"
 
-                cat << EXFWMEOF > "${_xfd}/xfwm4.xml" 2>/dev/null || true
+                # Only lay down the stock layout ONCE; re-running every boot reset user panel/WM customizations.
+                if [ ! -f "${_xfd}/xfwm4.xml" ]; then cat << EXFWMEOF > "${_xfd}/xfwm4.xml" 2>/dev/null || true
 <?xml version="1.0" encoding="UTF-8"?>
 <channel name="xfwm4" version="1.0">
   <property name="general" type="empty">
@@ -1467,7 +1513,7 @@ EFATPNG
   </property>
 </channel>
 EXFWMEOF
-
+fi
                 # Sleek single dark 32px desktop top bar (Whisker Menu if installed, else applicationsmenu; removes clunky bottom panel)
                 _xf_menu="applicationsmenu"
                 if [ -f /usr/lib/aarch64-linux-gnu/xfce4/panel/plugins/libwhiskermenu.so ] || \
@@ -1475,7 +1521,7 @@ EXFWMEOF
                    [ -f /usr/lib64/xfce4/panel/plugins/libwhiskermenu.so ]; then
                     _xf_menu="whiskermenu"
                 fi
-                cat << EXPNLEOF > "${_xfd}/xfce4-panel.xml" 2>/dev/null || true
+                if [ ! -f "${_xfd}/xfce4-panel.xml" ]; then cat << EXPNLEOF > "${_xfd}/xfce4-panel.xml" 2>/dev/null || true
 <?xml version="1.0" encoding="UTF-8"?>
 <channel name="xfce4-panel" version="1.0">
   <property name="configver" type="int" value="2"/>
@@ -1520,8 +1566,8 @@ EXFWMEOF
   </property>
 </channel>
 EXPNLEOF
-
-                cat << EXDTEOF > "${_xfd}/xfce4-desktop.xml" 2>/dev/null || true
+fi
+                if [ ! -f "${_xfd}/xfce4-desktop.xml" ]; then cat << EXDTEOF > "${_xfd}/xfce4-desktop.xml" 2>/dev/null || true
 <?xml version="1.0" encoding="UTF-8"?>
 <channel name="xfce4-desktop" version="1.0">
   <property name="backdrop" type="empty">
@@ -1551,7 +1597,7 @@ EXPNLEOF
   </property>
 </channel>
 EXDTEOF
-
+fi
                 if [ -z "$_extra_gtk3_css" ]; then
                     _extra_gtk3_css=".xfce4-panel { background-color: #111214; color: #ECEAE4; border-bottom: 1px solid #2A2D32; }
 .xfce4-panel button { background: transparent; color: #ECEAE4; border: none; border-radius: 2px; padding: 2px 8px; }
@@ -1579,7 +1625,7 @@ EXDTEOF
                 ;;
             lxqt)
                 mkdir -p "${HOME}/.config/lxqt" "${HOME}/.config/openbox" "${HOME}/.config/pcmanfm-qt/lxqt" 2>/dev/null || true
-                cat << ELXQTEOF > "${HOME}/.config/lxqt/lxqt.conf" 2>/dev/null || true
+                if [ ! -f "${HOME}/.config/lxqt/lxqt.conf" ]; then cat << ELXQTEOF > "${HOME}/.config/lxqt/lxqt.conf" 2>/dev/null || true
 [General]
 theme=dark
 icon_theme=${_ico_t}
@@ -1589,7 +1635,8 @@ single_click_activate=false
 style=Fusion
 font="${_font_n}"
 ELXQTEOF
-                cat << EPCMEOF > "${HOME}/.config/pcmanfm-qt/lxqt/settings.conf" 2>/dev/null || true
+fi
+                if [ ! -f "${HOME}/.config/pcmanfm-qt/lxqt/settings.conf" ]; then cat << EPCMEOF > "${HOME}/.config/pcmanfm-qt/lxqt/settings.conf" 2>/dev/null || true
 [Desktop]
 BgColor=#0f1722
 FgColor=#f1f5f9
@@ -1598,6 +1645,7 @@ Wallpaper=${_wall}
 WallpaperMode=zoom
 ShowDesktopIcons=true
 EPCMEOF
+fi
                 if [ -d /usr/share/themes/Entropic-Dark/openbox-3 ]; then
                     if [ ! -f "${HOME}/.config/openbox/rc.xml" ] && [ -f /etc/xdg/openbox/rc.xml ]; then
                         cp -f /etc/xdg/openbox/rc.xml "${HOME}/.config/openbox/rc.xml" 2>/dev/null || true

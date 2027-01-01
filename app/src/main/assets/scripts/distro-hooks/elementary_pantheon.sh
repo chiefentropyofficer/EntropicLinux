@@ -10,11 +10,14 @@ distro_post_deploy_beautify() {
     [ -z "$(ls -A /var/lib/apt/lists 2>/dev/null || true)" ] && apt-get update -y 2>/dev/null || true
     mkdir -p /etc/apt/keyrings /etc/apt/sources.list.d /etc/apt/preferences.d 2>/dev/null || true
 
-    # Fetch Elementary Launchpad PPA signing key over HTTPS (no dirmngr needed in PRoot)
+    # Fetch Elementary Launchpad PPA signing key over HTTPS (no dirmngr needed in PRoot).
+    # The long-id 0x4E1F8A594F647B6A does not exist on the keyserver (verified: HTTP 404),
+    # which silently skipped this whole block and delivered plain XFCE instead of Pantheon.
+    # The elementary-os team's actual PPA signing fingerprint is 364837CF91E070910231C2FE8219B3A0AEF3D498.
     apt-get -o Dpkg::Options::=--force-unsafe-io install -y --no-install-recommends \
         curl ca-certificates fonts-inter plank elementary-icon-theme xfce4-whiskermenu-plugin 2>/dev/null || true
 
-    if curl -fsSL "https://keyserver.ubuntu.com/pks/lookup?op=get&search=0x4E1F8A594F647B6A" \
+    if curl -fsSL "https://keyserver.ubuntu.com/pks/lookup?op=get&search=0x364837CF91E070910231C2FE8219B3A0AEF3D498" \
         -o /etc/apt/keyrings/elementary.asc 2>/dev/null && [ -s /etc/apt/keyrings/elementary.asc ]; then
         cat << 'EOFR' > /etc/apt/sources.list.d/elementary.list
 deb [arch=arm64 signed-by=/etc/apt/keyrings/elementary.asc] https://ppa.launchpadcontent.net/elementary-os/stable/ubuntu noble main
@@ -32,6 +35,10 @@ EOFP
         if [ "${ENTROPIC_FAT_CLASS:-A}" = "B" ] && [ "${ENTROPIC_GUI_WM_SAFE:-1}" = "0" ]; then
             apt-get -o Dpkg::Options::=--force-unsafe-io install -y --no-install-recommends gala 2>/dev/null || true
         fi
+    else
+        # Never degrade silently: a failed key fetch previously skipped the whole Pantheon
+        # block with zero log output and the user got plain XFCE labeled "Pantheon 8.1".
+        printf '[HOOK:elementary_pantheon:ERR] PPA signing key fetch failed — Pantheon packages were NOT installed; XFCE fallback is in effect. Re-run the fat tier when online.\n'
     fi
 
     # Pre-seed Pantheon-styled top bar + bottom Plank dock + Inter typography (works on Class A & B)

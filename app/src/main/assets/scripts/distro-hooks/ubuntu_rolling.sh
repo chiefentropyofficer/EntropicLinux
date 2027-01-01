@@ -627,7 +627,10 @@ entropic_panel_geometry_mapped() {
     if ! command -v xwininfo >/dev/null 2>&1; then
         return 0
     fi
-    xwininfo -root -children 2>/dev/null | grep -iE '(Top Expanded Edge Panel|Bottom Expanded Edge Panel|Top Panel|Bottom Panel|mate-panel).*[0-9]{3,}x[1-9][0-9]' >/dev/null 2>&1
+    # Geometry must accept ANY panel orientation: the old pattern demanded a 3+ digit
+    # width and an exactly-2-digit height, so a healthy user-configured VERTICAL panel
+    # (e.g. 28x1280) never matched and the watchdog pkilled and relaunched it every boot.
+    xwininfo -root -children 2>/dev/null | grep -iE '(Top Expanded Edge Panel|Bottom Expanded Edge Panel|Top Panel|Bottom Panel|mate-panel).*[0-9]+x[1-9][0-9]*' >/dev/null 2>&1
 }
 
 entropic_distro_watchdog() {

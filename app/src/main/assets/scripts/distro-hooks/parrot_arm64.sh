@@ -1,21 +1,59 @@
 #!/bin/sh
-# Bespoke Hook: Parrot OS ARM64 (Debian 13 base + Parrot Dark/Cyan MATE styling)
+# Bespoke Hook: Parrot OS ARM64 (Debian 13 base converted to Parrot 7 'Echo' when
+# deb.parrot.sh is reachable; Parrot Dark/Cyan MATE styling as the offline fallback)
 
 distro_post_deploy_beautify() {
     entropic_datum_deps
     [ "${ENTROPIC_GUI_TIER:-thin}" = "fat" ] || return 0
-    printf '[HOOK:parrot_arm64] Applying Parrot Dark/Cyan MATE Fat GUI...\n'
+    printf '[HOOK:parrot_arm64] Applying Parrot MATE Fat GUI...\n'
     export DEBIAN_FRONTEND=noninteractive
     [ -z "$(ls -A /var/lib/apt/lists 2>/dev/null || true)" ] && apt-get update -y 2>/dev/null || true
     apt-get -o Dpkg::Options::=--force-unsafe-io install -y --no-install-recommends \
-        arc-theme papirus-icon-theme plank mate-themes fonts-jetbrains-mono 2>/dev/null || true
+        curl ca-certificates arc-theme papirus-icon-theme plank mate-themes fonts-jetbrains-mono 2>/dev/null || true
+
     _UHOME="/home/${ENTROPIC_USER:-entropic}"
+    _gtk_theme="Arc-Dark"
+    _icon_theme="Papirus-Dark"
+    _parrot_converted=0
+
+    # The deployed base is debian:trixie — convert it into actual Parrot OS by adding the
+    # Parrot repository + signing key (arm64; suite 'parrot' = Parrot 7 Echo) and pulling the
+    # Parrot MATE desktop and identity. Previously this hook only re-themed Debian while the
+    # catalog card advertised Parrot OS and its security-toolkit capabilities.
+    mkdir -p /etc/apt/keyrings /etc/apt/sources.list.d /etc/apt/preferences.d 2>/dev/null || true
+    if curl -fsSL --max-time 25 "https://keyserver.ubuntu.com/pks/lookup?op=get&search=0xB711822346552E4D92DA02DF7A8286AF0E81EE4A" \
+        -o /etc/apt/keyrings/parrot.asc 2>/dev/null && [ -s /etc/apt/keyrings/parrot.asc ]; then
+        cat << 'EOFP' > /etc/apt/sources.list.d/parrot.list
+deb [arch=arm64 signed-by=/etc/apt/keyrings/parrot.asc] https://deb.parrot.sh/parrot parrot main contrib non-free non-free-firmware
+EOFP
+        cat << 'EOFPP' > /etc/apt/preferences.d/parrot
+Package: *
+Pin: release o=Parrot
+Pin-Priority: 1001
+EOFPP
+        if apt-get update -y 2>/dev/null; then
+            if apt-get -o Dpkg::Options::=--force-unsafe-io install -y --no-install-recommends \
+                parrot-archive-keyring parrot-mate-meta parrot-icons-theme parrot-wallpapers 2>/dev/null; then
+                _parrot_converted=1
+                _gtk_theme="Adwaita-dark"
+                _icon_theme="Parrot"
+                printf '[HOOK:parrot_arm64] Converted Debian base to Parrot 7 (Echo) — parrot-mate-meta installed.\n'
+            else
+                printf '[HOOK:parrot_arm64:ERR] Parrot repo added but parrot-mate-meta install failed; keeping Debian MATE with Parrot theme.\n'
+            fi
+        else
+            printf '[HOOK:parrot_arm64:ERR] Parrot repo added but apt update failed (offline?); keeping Debian MATE with Parrot theme.\n'
+        fi
+    else
+        printf '[HOOK:parrot_arm64:WARN] Parrot signing key unreachable — deploying Debian base with Parrot Dark/Cyan styling only (no Parrot repos, tools, or identity). Retry the fat tier when online.\n'
+    fi
+
     _sync_bin=""
     [ -f /tmp/entropic/entropic-theme-sync.sh ] && _sync_bin="/tmp/entropic/entropic-theme-sync.sh"
     [ -z "$_sync_bin" ] && [ -f /opt/entropic/datum/bin/entropic-theme-sync.sh ] && _sync_bin="/opt/entropic/datum/bin/entropic-theme-sync.sh"
     if [ -n "$_sync_bin" ]; then
         sh "$_sync_bin" --home "$_UHOME" --tier fat --de "${ENTROPIC_DE:-mate}" \
-            --gtk-theme "Arc-Dark" --icon-theme "Papirus-Dark" --font "Sans 10" --prefer-dark 1 || true
+            --gtk-theme "$_gtk_theme" --icon-theme "$_icon_theme" --font "Sans 10" --prefer-dark 1 || true
     fi
     chown -R "${ENTROPIC_USER:-entropic}:${ENTROPIC_USER:-entropic}" "${_UHOME}/.config" 2>/dev/null || true
     apt-get clean 2>/dev/null || true
