@@ -256,10 +256,12 @@ class ContainerSupervisor(private val context: Context) {
 
         val proc = pb.start()
         // Bounded watchdog: a hung guest command (package-manager lock, stalled network) must
-        // never block the caller's coroutine forever — hard-kill the process after timeoutMs.
+        // never block the caller's coroutine forever — hard-kill the WHOLE TREE after
+        // timeoutMs. Killing only the wrapper leaves the guest children (e.g. dpkg holding
+        // /var/lib/dpkg/lock) reparented and running, poisoning every later install.
         val watchdog = Thread({
             runCatching { Thread.sleep(timeoutMs) }
-            runCatching { if (proc.isAlive) proc.destroyForcibly() }
+            runCatching { if (proc.isAlive) HostProcessTree.killTreeForcibly(proc) }
         }, "entropic-cmd-watchdog").apply { isDaemon = true }
         watchdog.start()
         val tail = ArrayDeque<String>(80)

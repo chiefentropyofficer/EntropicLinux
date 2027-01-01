@@ -462,7 +462,7 @@ class AutoHealEngine(
             }
             HealActionId.REPAIR_BROKEN_PACKAGES -> {
                 if (!rootfsDir.isDirectory) return false
-                val synth = synthGenerator.generateAll(cfg, safeGraphicsOverride = true, distroId = distro.id)
+                val synth = synthGenerator.generateAll(cfg, safeGraphicsOverride = true, distroId = distro.id, preserveLiveState = EntropicContracts.isDistroLive(context, distro.id))
                 val repairCmd = when (distro.pkgManager.lowercase()) {
                     "apk" -> "apk fix"
                     "xbps" -> "xbps-reconfigure -fa"
@@ -488,7 +488,7 @@ class AutoHealEngine(
             }
             HealActionId.INSTALL_BROWSER_TERMINAL -> {
                 if (!rootfsDir.isDirectory) return false
-                val synth = synthGenerator.generateAll(cfg, safeGraphicsOverride = true, distroId = distro.id)
+                val synth = synthGenerator.generateAll(cfg, safeGraphicsOverride = true, distroId = distro.id, preserveLiveState = EntropicContracts.isDistroLive(context, distro.id))
                 val installCmd = when (distro.pkgManager.lowercase()) {
                     "apk" -> "apk add --no-cache ttyd"
                     "xbps" -> "xbps-install -Sy ttyd"
@@ -543,7 +543,7 @@ class AutoHealEngine(
             HealActionId.SYNC_DNS_SERVERS -> {
                 val safeOverride = (cfg.gpuPipe == GpuPipe.SOFTWARE)
                 val targets = listOf(
-                    synthGenerator.generateAll(cfg, safeGraphicsOverride = safeOverride, distroId = distro.id),
+                    synthGenerator.generateAll(cfg, safeGraphicsOverride = safeOverride, distroId = distro.id, preserveLiveState = EntropicContracts.isDistroLive(context, distro.id)),
                     synthGenerator.generateAll(cfg, safeGraphicsOverride = safeOverride)
                 )
                 for (synth in targets) {
