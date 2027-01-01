@@ -1,71 +1,133 @@
 <div align="center">
 
-# ENTROPIC LINUX
+<h1><img src="assets/banner.svg" alt="ENTROPIC — .: disordering the order back into disordered order :. — ENTROPIC LINUX" width="880"></h1>
 
-### A Rootless Bare-Metal Hardware Conduit & Multi-Distro Execution Handler for Android ARM64
+**A rootless, bare-metal ARM64 Linux execution handler for stock Android — 22 distros, direct Hardware Composer display, and zero-copy GPU conduits with no VNC, no root, and no emulation.**
 
-[![Version](https://img.shields.io/badge/Release-v1.0.0-22C55E?style=flat-square)](https://github.com/chiefentropyofficer/entropiclinux)
-[![Platform](https://img.shields.io/badge/Platform-Android%2011%2B%20(API%2030--36)-00E5FF?style=flat-square&logo=android&logoColor=080C12)](https://developer.android.com)
-[![Architecture](https://img.shields.io/badge/ABI-ARM64--v8a-10B981?style=flat-square)](https://github.com/chiefentropyofficer/entropiclinux)
-[![Privilege](https://img.shields.io/badge/Privilege-100%25%20Rootless-F59E0B?style=flat-square)](https://github.com/chiefentropyofficer/entropiclinux)
-[![GPU](https://img.shields.io/badge/Primary%20Silicon-Snapdragon%20Adreno%20KGSL%20%E2%80%A2%20Turnip%20%2B%20Zink-E95420?style=flat-square)](https://github.com/chiefentropyofficer/entropiclinux)
-[![Distros](https://img.shields.io/badge/Linux%20Targets-18%20ARM64%20Distros-6366F1?style=flat-square)](#supported-linux-distributions)
-[![Transport](https://img.shields.io/badge/Display-Direct%20HWC%20%2B%20Wayland%20(Zero%20VNC)-00E5FF?style=flat-square)](#2-direct-display-conduit-hardware-composer--zero-vnc-transport)
-
-**EntropicLinux is not a terminal wrapper, not a VNC client, and not an emulator.**  
-It is an unprivileged **userspace execution agent and hardware-conduit handler** that behaves like a lightweight desktop hypervisor—turning a stock, unrooted Android device into a 3D-accelerated, multi-distro Linux workstation engineered to run demanding native desktop workloads (such as Kdenlive, Qt6/OpenGL/Vulkan applications, and full native desktop environments) at hardware speed.
+![Platform](https://img.shields.io/badge/Platform-Android%2011%2B%20(API%2030--36)-191B1E?style=flat-square&labelColor=111214&color=474C54)
+![Privilege](https://img.shields.io/badge/Privilege-100%25%20Rootless-191B1E?style=flat-square&labelColor=111214&color=7DA678)
+![Stack](https://img.shields.io/badge/Stack-Kotlin%20%2B%20C%2FJNI%20%2B%20guest%20C-191B1E?style=flat-square&labelColor=111214&color=474C54)
+![Build](https://img.shields.io/badge/Build-CodeAssist%20%7C%20Gradle-191B1E?style=flat-square&labelColor=111214&color=D4A14A)
+![Release](https://img.shields.io/badge/Release-v1.0.0-191B1E?style=flat-square&labelColor=111214&color=474C54)
+![Suite Role](https://img.shields.io/badge/Suite%20Role-Execution%20%26%20Conduits-191B1E?style=flat-square&labelColor=111214&color=E05A2B)
 
 </div>
 
----
+> Stock Android already runs an ARM64 Linux kernel on desktop-capable silicon. EntropicLinux acts as an unrooted desktop hypervisor handler: every guest distro gets its own isolated node, and every data stream (display, 3D, shared memory, audio, video, camera) gets a dedicated C/JNI hardware conduit. It refuses to rely on VNC tile streams, brittle shell wrappers, redundant CPU emulation, or hardcoded phone-model tables.
 
-## Why EntropicLinux Exists
+<img src="assets/rule.svg" alt="" width="880">
 
-Every conventional Linux-on-Android stack breaks down at the exact same point: **too many translation wrappers sitting between Linux userspace and mobile silicon.**
+<a name="1-the-entropic-suite"></a>
+<h2><img src="assets/sections/01.svg" alt="1. The Entropic Suite" width="880"></h2>
 
-- **VNC / RFB stacks** serialize desktops into compressed image tiles over loopback TCP sockets, burning CPU cycles on software encoding while introducing latency and frame drops.
-- **Generic X11 app wrappers** treat display, audio, GPU drivers, and process lifecycles as loosely coupled shell scripts—leaving applications exposed to Android seccomp crashes (`SIGSYS`), broken `DRI3` / `FBConfig` paths, glibc/Mesa ABI skew, and black hardware-rendered windows.
-- **Full CPU/VM emulators** waste RAM and compute emulating virtual hardware on top of an ARM64 Linux kernel that is *already running natively on the device*.
+Modern smartphones ship with desktop-grade ARM64 silicon and a native Linux kernel, yet mobile software traps them behind stretched phone grids, remote-desktop lag, and vendor-locked casting silos. **Entropic Suite** is a trio of rootless, standalone-capable Android workstation components built to turn stock unrooted hardware into a modular Linux + Android desktop:
 
-**EntropicLinux takes the opposite stance.**  
-Android already runs a real Linux kernel directly on ARM64 silicon with direct userspace access to the GPU device node, high-speed memory arenas, Hardware Composer overlays, hardware video codecs, and low-latency audio pipelines. Instead of wrapping Linux behind remote-desktop protocols, EntropicLinux acts as a **deterministic host handler** that builds a dedicated, single-purpose **hardware conduit ("pillar")** for every independent data stream—display, pointer, 3D GPU, VRAM accounting, shared memory, audio, video decode/encode, camera, and host radio—while keeping every Linux distribution isolated inside its own clean execution plane.
+| Pillar | Role | Architecture Spine |
+| :--- | :--- | :--- |
+| **[EntropicLinux](https://github.com/chiefentropyofficer/EntropicLinux)** *(this repo)* | Bare-metal ARM64 Linux execution & hardware conduit handler | Multi-Hydrant nodes, direct HWC/Wayland & KGSL Turnip+Zink, 9-slot GPU ConduitCube |
+| **[EntropicCast](https://github.com/chiefentropyofficer/EntropicCast)** | High-fidelity, low-latency wireless display sender | 8-slot algebraic ConduitCube v2, brand-blind media pipelines, open protocols only |
+| **[EntropicUI](https://github.com/chiefentropyofficer/EntropicUI)** | Multi-distro + native Android desktop workspace shell | Real-time reactive sensing, pointer+keyboard with touch parity, zero-bloat modular grid |
 
-| Capability | Conventional VNC / Termux:X11 Wrappers | Full Emulation (QEMU / VM) | **EntropicLinux Hypervisor Handler** |
+> **EntropicLinux (this repo)** runs 100% standalone with zero hard dependency on the other two. Peer features appear only when the peer app is installed (see [§7](#7-suite-integration-contracts)).
+
+<img src="assets/rule.svg" alt="" width="880">
+
+<a name="2-background--purpose"></a>
+<h2><img src="assets/sections/02.svg" alt="2. Background &amp; Purpose" width="880"></h2>
+
+- **The Wall in Conventional Stacks:**
+  - **VNC / RFB** serializes the desktop into compressed image tiles over loopback TCP — software encoding burns CPU and adds latency and dropped frames.
+  - **Generic X11 wrappers** treat display, audio, GPU drivers, and process lifecycles as loosely coupled shell scripts, leaving apps exposed to seccomp `SIGSYS`, broken `DRI3` / `FBConfig` paths, glibc/Mesa ABI skew, and black GPU-rendered windows.
+  - **System V shared memory** (`shmget` / `shmat`) is blocked by the Android kernel, so `MIT-SHM`, Qt, GTK, and Electron fall back to sockets or crash.
+  - **Full emulators (QEMU / VM)** emulate virtual hardware on top of a kernel that is *already running natively* on the device.
+- **The Entropic Stance:** Android already exposes a real Linux kernel with direct userspace access to the GPU node, shared-memory arenas, Hardware Composer overlays, hardware codecs, and low-latency audio. Instead of wrapping Linux behind remote-desktop protocols, EntropicLinux is a deterministic host handler that builds one single-purpose conduit per data stream while keeping each distribution isolated in its own execution plane.
+
+| Dimension | Conventional VNC / Termux:X11 | Full Emulation (QEMU / VM) | **EntropicLinux** |
 | :--- | :--- | :--- | :--- |
-| **Execution Overhead** | Single flat chroot / manual scripts | Full virtualized MMU & devices | Native ARM64 execution (`uProot` / `PRoot`) managed per isolated node |
-| **Display Pipeline** | VNC tile encoding or generic X11 bridge | Virtual framebuffer / virtio-gpu | Direct **Android HWC (`ASurfaceControl` + `AHardwareBuffer`)** + dedicated DPU hardware cursor plane |
-| **3D Acceleration** | Fragile manual env overrides or software `llvmpipe` | Software or nested paravirt | Direct **`/dev/kgsl-3d0` Turnip (Vulkan 1.4) + Zink (OpenGL 4.6)** via isolated driver vaults & `libglvnd` EGL present proxy |
-| **Hardware Quirk Handling** | Global downgrades / hardcoded phone lists | N/A | **Reductionist Conduit Adapter ("Rubik's Cube")** with live pixel-CRC verification & per-app **Glovebox quarantine** |
-| **Multi-Distro Concurrency** | Manual start/stop; PID & socket collisions | Heavy RAM duplication | **Multi-Hydrant Stop Valve**: isolated display/SHM arenas + `SIGSTOP`/`SIGCONT` 0% CPU background suspension |
-| **IPC & Modern Toolkits** | `MIT-SHM` fails or triggers Android seccomp | Full virtual kernel | Rootless **SysV SHM → `/dev/shm` arena shim** + rootless `bwrap` passthrough for modern GTK4/Glycin loaders |
-| **Media & Peripherals** | PulseAudio TCP loops; no camera/HW video | Paravirtualized | Direct **AAudio 48 kHz FIFO**, **MediaCodec VA-API**, **CameraX → `/dev/video0` V4L2**, and host Wi-Fi/BT/Clipboard bridges |
+| **Execution** | Single flat chroot / manual scripts | Full virtualized MMU & devices | Native ARM64 via `uProot` / `PRoot`, one isolated node per distro |
+| **Display** | VNC tile encoding or generic X11 bridge | Virtual framebuffer / virtio-gpu | Direct Android HWC (`ASurfaceControl` + `AHardwareBuffer`) + DPU hardware cursor plane |
+| **3D** | Manual env overrides or `llvmpipe` | Software / nested paravirt | `/dev/kgsl-3d0` Turnip (Vulkan 1.4) + Zink (OpenGL 4.6) in isolated vaults, `libglvnd` EGL present proxy |
+| **Hardware quirks** | Global downgrades / phone lists | N/A | ConduitCube adapter with live pixel-CRC verification + per-app Glovebox quarantine |
+| **Multi-distro** | Manual start/stop; PID & socket collisions | Heavy RAM duplication | Multi-Hydrant Stop Valve: isolated display/SHM arenas, `SIGSTOP`/`SIGCONT` 0% CPU suspension |
+| **IPC / toolkits** | `MIT-SHM` fails or trips seccomp | Full virtual kernel | SysV SHM → `/dev/shm` arena shim + rootless `bwrap` stand-in |
+| **Media / peripherals** | PulseAudio TCP loops; no camera/HW video | Paravirtualized | AAudio 48 kHz FIFO, `MediaCodec` VA-API, CameraX → V4L2, host Wi-Fi/BT/clipboard bridges |
 
----
+<img src="assets/rule.svg" alt="" width="880">
 
-## System Architecture
+<a name="3-engineering-methodology"></a>
+<h2><img src="assets/sections/03.svg" alt="3. Engineering Methodology" width="880"></h2>
 
-EntropicLinux cleanly separates responsibilities into three planes—mirroring the architecture of a Type-2 workstation hypervisor without requiring kernel modules or root privileges:
+EntropicLinux is where the Suite's central pattern originated: the **ConduitCube** ("Rubik's Cube"). Mobile GPUs differ sharply even within one vendor (Adreno 710/720/740/830 differ in GMEM tiling, UBWC compression, and DMA-BUF alignment), so hardcoded phone tables always lag new hardware. Instead of classifying a phone by name, the cube **measures** it and **assembles** an adapter from pre-engineered blocks across **9 orthogonal slots** (`CtorSlot`):
+
+| # | Slot | # | Slot | # | Slot |
+| :-: | :--- | :-: | :--- | :-: | :--- |
+| 0 | `KMD` Kernel GPU bus | 3 | `GMEM` Tile binning / Glovebox | 6 | `WSI` Display presentation |
+| 1 | `UMA` Memory & cache | 4 | `UBWC` Texture compression | 7 | `DSP` Hardware video |
+| 2 | `ICD` Shader ICD | 5 | `GL` OpenGL translator | 8 | `AUD` Audio & stream pacer |
+
+**Operational loop:**
+
+1. **Probe** — measure silicon axes independently (kernel GPU interface, UMA headroom, Vulkan ICD, GMEM binning, UBWC behavior, Zink capability, WSI paths, DMA-BUF alignment, codecs, audio timing).
+2. **Compose** — the compiler recursively evaluates constructor combinations per slot.
+3. **Verify** — a **live rendered-pixel CRC probe** confirms real pixels reach the display surface; driver strings are never trusted.
+4. **Quarantine** — quirks go into a bi-directional shared-memory **Glovebox** scoped to the affected process/lane, so acceleration is never globally downgraded.
+5. **Persist** — the sealed Primary Adapter becomes the device's **Master Silicon Blueprint**; every other distro gets a clone with zero redundant probing (per-distro overrides stay available in the Advanced Workbench).
+6. **Eliminate** — the post-adapter **Elimination Chamber** live-tests every GPU pipeline and display transport, hard-eliminating failures with their measured reason.
+
+### How the GPU Cube Is Solved From the Device's Working Feature Set
+
+Nothing is looked up by phone model. The solver (`ConduitCubeCompiler.solveAndBuild`) works on what the device **demonstrably does**:
+
+1. **Measure → `SiliconVector`.** The probe records independent hardware facts: KGSL/Mali node, UMA headroom, Vulkan ICD availability, GMEM binning, UBWC behavior, Zink capability, WSI paths, DMA-BUF export and pitch alignment, codecs, audio timing.
+2. **Every constructor declares a contract.** Each `CtorRecipe` (one per slot option, e.g. `ICD_TURNIP_KGSL`, `ICD_PANVK_MALI`) states what it `requires` from the vector and from upstream slots, what capability tokens it `provides`, what it `conflictsWith`, and which live `probeKernel` proves it.
+3. **Depth-first solve across the 9 slots (`KMD → UMA → ICD → GMEM → UBWC → GL → WSI → DSP → AUD`).** At each slot, candidates are filtered by: not banned or already failed, `requires` satisfied by the vector plus tokens provided by earlier slots, and no conflict with anything already chosen.
+4. **Each candidate is run, not trusted.** The partial assembly is merged into a guest environment and executed on-device by its probe kernel. A pass returns measured latency, the renderer string, and a rendered-pixel CRC. A fail is recorded with its exact reason and the constructor is eliminated.
+5. **Backtrack on downstream failure.** If a later slot cannot be satisfied, the solver rotates the earlier choice (for example, a GMEM split whose later kernels fail falls back to a contained-sysmem variant).
+6. **Quirks are quarantined, not fatal.** Recipes with scoped quirk flags pass as `quarantined` (Glovebox) so the rest of the pipeline stays hardware-accelerated.
+7. **Score and seal.** The winning assignment gets a Potential-vs-Actual scorecard, is sealed as the Primary Adapter (with `.prev` rollback), saved as the Master Silicon Blueprint, and cloned to other distros.
+
+Two devices with different silicon therefore solve to different slot assignments (Turnip+Zink on Adreno, PanVK on Mali, software fallback if nothing else verifies) from the same code.
+
+<img src="assets/rule.svg" alt="" width="880">
+
+<a name="4-architectural-walls"></a>
+<h2><img src="assets/sections/04.svg" alt="4. Architectural Walls" width="880"></h2>
+
+| Wall | Reason |
+| :--- | :--- |
+| **Rootless, public Android SDK (API 30–36, target 36), ARM64-v8a** | Runs on stock, unrooted hardware |
+| **Dependency Floor** | Kotlin host app (AndroidX, Material, Coroutines, OkHttp per `app/module.toml`) + prebuilt C/JNI host engines + guest-side C compiled inside each rootfs |
+| **On-Device Buildability** | CodeAssist (`app/module.toml`) and Gradle; all host native libs ship prebuilt in `jniLibs/arm64-v8a`, so **no NDK is needed to build the APK** |
+| **Never mutate guest `/usr/lib`** | GPU stacks live in ABI-keyed, read-only `/opt/entropic/gpu` vaults; `musl` distros get isolated vaults |
+| **Zero VNC, zero root** | Pixels go straight to Android HWC; no RFB, no `su`, no kernel modules |
+| **No hardcoded device tables** | Capabilities are probed and verified, never assumed from model names |
+
+<img src="assets/rule.svg" alt="" width="880">
+
+<a name="5-system-architecture"></a>
+<h2><img src="assets/sections/05.svg" alt="5. System Architecture" width="880"></h2>
 
 ```mermaid
+%%{init: {'theme':'base','themeVariables':{'background':'#111214','primaryColor':'#191B1E','primaryBorderColor':'#474C54','primaryTextColor':'#ECEAE4','secondaryColor':'#0A0B0C','tertiaryColor':'#0A0B0C','lineColor':'#9E9C94','textColor':'#ECEAE4','clusterBkg':'#0A0B0C','clusterBorder':'#2A2D32','edgeLabelBackground':'#111214','fontFamily':'Liberation Mono, ui-monospace, monospace','noteBkgColor':'#191B1E','noteTextColor':'#ECEAE4'}}}%%
 flowchart TB
     subgraph HOST["CONTROL PLANE — Android Host Execution Handler"]
-        SUP["Session Supervisor & Multi-Hydrant Stop Valve"]
-        PROBE["Reductionist Silicon Probe & Conduit Cube Compiler"]
-        CHAMBER["Post-Adapter Elimination Chamber & Self-Healing Forensics"]
-        UI["Desktop-First Workstation Cockpit & Casting Viewport"]
+        SUP["Session Supervisor and Multi-Hydrant Stop Valve"]
+        PROBE["Silicon Probe and ConduitCube Compiler"]
+        CHAMBER["Elimination Chamber and Self-Healing Forensics"]
+        UI["Launchpad, Workstation Cockpit and Desktop HUD"]
     end
 
-    subgraph PILLARS["HARDWARE CONDUITS — Dedicated Zero-Copy C / JNI Pillars"]
-        DISP["Display Pillar\nX11 Presentd / Native Wayland Compositor\nmemfd + SCM_RIGHTS + VSync Credits -> ASurfaceControl HWC + DPU Cursor"]
-        GPU["3D Silicon Pillar\n/dev/kgsl-3d0 Direct GPUOBJ -> Isolated /opt/entropic/gpu Vault\nTurnip + Zink + libglvnd EGL Present Proxy + UMA VRAM Budget Layer"]
-        SHM["IPC & Sandbox Pillar\nRootless SysV SHM -> /dev/shm Arena Shim + POSIX bwrap Passthrough"]
-        MEDIA["Media & I/O Pillars\nAAudio 48kHz PCM • MediaCodec VA-API • CameraX V4L2 • Radio/Clipboard"]
+    subgraph PILLARS["HARDWARE CONDUITS — Zero-Copy C / JNI Pillars"]
+        DISP["Display: X11 presentd / Wayland compositor<br/>memfd + SCM_RIGHTS + VSync credits to ASurfaceControl HWC + DPU cursor"]
+        GPU["3D Silicon: /dev/kgsl-3d0 to /opt/entropic/gpu vault<br/>Turnip + Zink + libglvnd EGL proxy + UMA VRAM layer"]
+        SHM["IPC and Sandbox: SysV SHM to /dev/shm shim + bwrap stand-in"]
+        MEDIA["Media and I/O: AAudio, MediaCodec VA-API, CameraX V4L2, radio, clipboard"]
     end
 
-    subgraph GUESTS["ISOLATED GUEST PLANES — Multi-Hydrant Linux Nodes"]
-        N1["Hydrant :10/:11/:14 — Devuan / Debian / Kali\n(SysVinit / systemd shadow • glibc)"]
-        N2["Hydrant :12/:15 — Ubuntu 24.04 / Rolling\n(Native FatGUI Desktop • MATE / Yaru)"]
-        N3["Hydrant :19/:20 — Alpine / Arch (apk / pacman)\nHydrant :18/:24 — Void / Fedora (xbps / dnf)"]
+    subgraph GUESTS["GUEST PLANES — Multi-Hydrant Linux Nodes"]
+        N1["Hydrant: Devuan / Debian / Kali"]
+        N2["Hydrant: Ubuntu 24.04 / Rolling (FatGUI)"]
+        N3["Hydrant: Alpine / Arch / Void / Fedora / ..."]
     end
 
     HOST <--> PILLARS
@@ -75,181 +137,164 @@ flowchart TB
     MEDIA <--> GUESTS
 ```
 
----
+### Core Subsystems
 
-## How It Works — Granular Mechanics
+#### 5.1 Multi-Hydrant & Stop Valve
+- **Problem:** one shared chroot means PID, socket, and X11-lock collisions between distros.
+- **Mechanism:** each distro is a **Hydrant** with its own display slot, runtime socket root, `/dev/shm` arena, and synthetic `/proc`. Switching unplugs the outgoing display/audio conduits and `SIGSTOP`s its process tree (0% CPU, state kept in RAM); switching back sends `SIGCONT` and hot-attaches the compositor. Execution engine is probed per deploy: `uProot` first, `PRoot` fallback. Phantom-process daemons (GVFS, AT-SPI, portals, audio autospawners) are suppressed, and Android's real `settings_enable_monitor_phantom_procs` gate is read to lift the concurrency ceiling.
+- **Invariant:** two running distros never share a lock, socket, or SHM segment.
 
-### 1. The Multi-Hydrant Execution Handler & Stop Valve
+#### 5.2 Direct HWC + Native Wayland + DPU Cursor
+- **Problem:** VNC-style encode/copy pipelines cost CPU and frames.
+- **Mechanism:** frames are submitted to Android HWC via `ASurfaceControl` / `AHardwareBuffer` at the panel's native rate. The pointer lives on its own hardware plane (`cursor_sc`), so mouse motion never redraws the desktop. `entropic-presentd` tracks XDamage regions and hands `memfd` descriptors over a Unix socket (`SCM_RIGHTS`) with VSync frame credits. `entropic-wl-presentd` is a pure-C Wayland compositor (`wl_compositor`, `wl_shm`, `zwp_linux_dmabuf_v1`, `xdg_wm_base`, `wl_seat`) feeding the same `libentropic_hwc` backend.
+- **Invariant:** HWC-safe geometry (≤ 2560 px width, 8-pixel alignment, aspect preserved) with presets `720p`, `1080p`, `Cast 16:10`, and `Device Native`.
 
-Rather than treating Android as a single shared chroot, EntropicLinux models every installed distribution as an independent guest node called a **Hydrant**:
+#### 5.3 KGSL Turnip + Zink Vaults, libglvnd Proxy & UMA VRAM Layer
+- **Problem:** driver access, glibc/Mesa ABI contamination, and headless-X11 presentation.
+- **Mechanism:** `/dev/kgsl-3d0` is bound into the guest so Turnip and Zink dispatch directly to Adreno. Driver stacks sit in read-only `/opt/entropic/gpu` vaults. A per-ABI `libEGL_entropic.so` `libglvnd` vendor proxy blits backbuffers to X11 windows via `MIT-SHM` with no global `LD_PRELOAD`. A `VK_LAYER_ENTROPIC_vram` Vulkan layer exposes policy-enforced VRAM budgets so LMKD never kills the container.
+- **Invariant:** guest `/usr/lib` is never overwritten; shell chrome runs on stock distro libraries.
 
-- **Isolated Node Topology:** Each distribution receives its own deterministic display slot (`:10`, `:12`, `:14`, ...), dedicated runtime socket root, isolated `/dev/shm` arena, and private synthetic `/proc` state. Two running distributions never collide over X11 locks, D-Bus sockets, or shared memory segments.
-- **Process-Tree Suspension (The Stop Valve):** Switching between installed Linux systems does not force you to shut down your work. The host handler unplugs the outgoing display/audio conduits and suspends the background Hydrant's process tree (`SIGSTOP`), dropping it to **0% CPU utilization** while preserving its live application state in memory. Switching back sends `SIGCONT` and hot-attaches the display compositor instantly.
-- **Dual Execution Engines:** Every deployment automatically probes host kernel compatibility for `uProot` (low-overhead path interception) and transparently falls back to `PRoot` where required—never stranding a device on an incompatible syscall trap.
-- **Android Phantom Process Defense:** Background daemons that cannot function meaningfully inside rootless Android (such as GVFS FUSE monitors, AT-SPI accessibility buses, portal daemons, and PulseAudio/PipeWire autospawners) are deterministically suppressed, keeping steady-state process counts compact across concurrent distros while dynamically reading Android's real `settings_enable_monitor_phantom_procs` gate to unlock 96+ concurrent processes when enabled.
+#### 5.4 ConduitCube, Elimination Chamber & Self-Healing Forensics
+- **Problem:** per-device GPU/display quirks.
+- **Mechanism:** `SiliconVector` → `ConduitCubeCompiler` → `EliminationChamber` → `ConduitAdapterStore` (see [§3](#3-engineering-methodology)). The chamber live-tests `Turnip+Zink`, `Freedreno`, `PanVK`, `Venus`, `VirGL`, `Software` and the display transports (`Wayland DMA-BUF`, `Wayland SHM`, `X11 Turnip/Zink HWC`, `Safe 2D HWC`, `Hardware WebView`). The forensics engine (`RenderForensicsRunner`) exercises ALSA, VA-API, SHM, EGL, the VRAM layer, vault `ldd` integrity, and Qt `xcb_egl` without needing any specific app installed, then self-remediates.
+- **Invariant:** failed pipelines are greyed out in Settings with their exact measured failure reason.
 
----
+#### 5.5 Rootless IPC, Media & Peripheral Conduits
+- **SHM:** `libentropic_shm.so` redirects SysV SHM onto per-hydrant `/dev/shm` arenas.
+- **Sandbox:** a POSIX `sh` `bwrap` stand-in keeps `gdk-pixbuf` / Glycin from crashing panels on rolling distros.
+- **Audio:** 48 kHz S16_LE ALSA plug → Android **AAudio** FIFO; no PulseAudio daemon.
+- **Video:** guest VA-API (`LIBVA_DRIVER_NAME=termuxva`) → Unix socket → Android `MediaCodec`.
+- **Camera / clipboard / radio:** CameraX → `/dev/video0` V4L2 ring (`libentropic_v4l2.so`); bidirectional clipboard; `entropic-wifi` and `entropic-bt`.
 
-### 2. Direct Display Conduit (Hardware Composer & Zero-VNC Transport)
+#### 5.6 Plato's Cave Init Neutralization & ThinGUI / FatGUI
+- **Problem:** distros assume they own PID 1; on Android, PID 1 is Android `init`.
+- **Mechanism:** an init-family shadow adapter per distro (`systemd`, `sysvinit`, `openrc`, `runit`, `dinit`; `s6` ships dormant) keeps post-install hooks for all 8 package managers from hanging. **ThinGUI** is the minimal-RAM floor; **FatGUI** is the distro-authentic desktop (e.g. Ubuntu 24.04: left Dock, Yaru-Dark bar, Noble wallpapers). Switch in place from **Manage Distro** with `/home` preserved.
 
-Smooth desktop interaction and stutter-free video playback require eliminating unnecessary frame copies and synchronizing guest rendering with the physical screen's refresh cadence.
+<img src="assets/rule.svg" alt="" width="880">
 
-- **Hardware Composer Direct Submission:** Guest pixels are never JPEG/PNG encoded or streamed over VNC. The host display engine submits frames straight into Android's **Hardware Composer (HWC)** via `ASurfaceControl` and `AHardwareBuffer` transactions—bypassing Android's software view hierarchy and matching the physical display refresh rate (`60 Hz` / `90 Hz` / `120 Hz`).
-- **Dedicated Hardware Cursor Plane (`cursor_sc`):** The pointer is composited on its own independent hardware overlay plane directly by the Display Processing Unit (DPU). Moving the mouse never forces a full desktop redraw or invalidates dirty regions.
-- **Damage-Tracked Frame Credits & FD Passing:** On the X11 HWC lane, a lean native C presenter (`entropic-presentd`) tracks XDamage dirty regions directly inside the shared framebuffer arena and signals the Android HWC engine over a Unix domain socket with `memfd` / `SCM_RIGHTS` descriptor handoff and VSync frame-credit pacing—preventing producer-consumer frame pileups under load.
-- **Native Wayland Stacking Compositor Lane:** EntropicLinux also bundles a pure-C, zero-dependency Wayland compositor (`entropic-wl-presentd`) speaking `wl_compositor`, `wl_shm`, `zwp_linux_dmabuf_v1`, `xdg_wm_base`, and `wl_seat`—bridging Wayland clients straight into the same unified `libentropic_hwc` Hardware Composer backend without spinning up an X server.
-- **HWC-Safe Native Geometry Enforcement:** Mobile display controllers (such as Qualcomm single-SSPP MDSS/SDE pipelines) enforce strict hardware overlay width ceilings (`<= 2560px`) and alignment rules. EntropicLinux dynamically queries the device's physical panel mode, preserves exact aspect ratio within HWC-safe bounds, enforces 8-pixel alignment, sizes `/dev/shm` arenas accordingly, and provides instant casting presets (`720p`, `1080p`, `Cast 16:10`, and `Device Native`).
+<a name="6-coverage--capabilities-matrix"></a>
+<h2><img src="assets/sections/06.svg" alt="6. Coverage &amp; Capabilities Matrix" width="880"></h2>
 
----
+**22 ARM64 distros · 8 package managers (`apt`, `apk`, `xbps`, `pacman`, `dnf`, `zypper`, `portage`, `nix`) · 5 active init families + dormant `s6` · `glibc` and `musl`.**
 
-### 3. Direct 3D Silicon Acceleration & Isolated GPU Vaults
+### Core Systems (12)
 
-Running desktop OpenGL 4.6 and Vulkan 1.4 workloads (such as Kdenlive's Qt6/MLT OpenGL timeline and effects pipeline) inside an unrooted container requires solving three classic failures: driver access, ABI contamination, and window-system presentation.
+| Distribution | Init | Pkg | Libc | Default Desktop |
+| :--- | :--- | :--- | :--- | :--- |
+| **Devuan 6 Excalibur** | `sysvinit` | `apt` | `glibc` | XFCE4 |
+| **Ubuntu 24.04 LTS Noble** | `systemd` | `apt` | `glibc` | MATE (Full Ubuntu FatGUI) |
+| **Ubuntu Rolling** | `systemd` | `apt` | `glibc` | MATE (Full Ubuntu FatGUI) |
+| **Debian 13 Trixie** | `systemd` | `apt` | `glibc` | LXQt + Openbox |
+| **Debian Testing** | `systemd` | `apt` | `glibc` | LXQt + Openbox |
+| **Kali Linux ARM64** | `systemd` | `apt` | `glibc` | XFCE4 |
+| **Parrot OS ARM64** | `systemd` | `apt` | `glibc` | MATE |
+| **Linux Mint / LMDE Cinnamon** | `systemd` | `apt` | `glibc` | XFCE4 / Cinnamon 2D |
+| **elementary OS 8.1 Pantheon** | `systemd` | `apt` | `glibc` | XFCE4 / Wingpanel + Plank |
+| **Arch Linux ARM** | `systemd` | `pacman` | `glibc` | XFCE4 |
+| **Void Linux ARM64** | `runit` | `xbps` | `glibc` | XFCE4 |
+| **Alpine Linux ARM64** | `openrc` | `apk` | `musl` | XFCE4 |
 
-- **Direct KGSL Silicon Passthrough:** On Qualcomm Snapdragon devices, EntropicLinux binds `/dev/kgsl-3d0` directly into the guest execution space, allowing Mesa's **Turnip** (open-source Adreno Vulkan 1.4 ICD) and **Zink** (OpenGL-on-Vulkan translation layer) to dispatch command buffers directly to the Adreno GPU without root.
-- **Isolated `/opt/entropic/gpu` Driver Vaults:** EntropicLinux **never overwrites `/usr/lib`** inside your distribution. GPU driver stacks are staged inside ABI-keyed vaults mounted read-only at `/opt/entropic/gpu`. Desktop shell chrome (window managers and panels) can execute cleanly against the distro's stock libraries while user applications, terminals, and creative suites receive full hardware Turnip+Zink acceleration—preventing rolling-release glibc/Mesa skew from crashing the desktop. On `musl` distros (Alpine, Chimera), glibc GPU vaults are never installed (Tier 2 `gpu_vault_supported = false`), so native `musl` Mesa ICDs remain uncorrupted and users are never prompted to download a driver pack the deploy path would refuse.
-- **The `libglvnd` EGL Presentation Proxy:** Headless X11 servers lack hardware `DRI3` buffer sharing, which causes standard Mesa/Zink builds to render valid GPU frames off-screen that never appear inside application windows (leading to blank or transparent OpenGL canvases). EntropicLinux compiles a native `libglvnd` EGL Vendor Proxy ICD (`libEGL_entropic.so`) per guest ABI that intercepts EGL swap calls and blits Turnip+Zink GPU backbuffers straight onto the X11 window via zero-copy `MIT-SHM`—with **zero `LD_PRELOAD` blast radius** on non-GL system processes.
-- **UMA VRAM Budget & Pressure Layer:** Mobile SoCs share unified physical RAM between CPU and GPU. Unchecked OpenGL/Vulkan video editors can allocate until Android's Low Memory Killer Daemon (LMKD) terminates the entire container. EntropicLinux compiles a native Vulkan layer (`VK_LAYER_ENTROPIC_vram`) matching each distro's libc that exposes realistic, policy-enforced VRAM budgets to guest applications while keeping Android system headroom intact.
+### Experimental Systems (10)
 
----
+| Distribution | Init | Pkg | Libc | Default Desktop |
+| :--- | :--- | :--- | :--- | :--- |
+| **Pop!_OS / COSMIC ARM64** | `systemd` | `apt` | `glibc` | XFCE4 |
+| **Chimera Linux ARM64** | `dinit` | `apk` | `musl` | XFCE4 |
+| **Fedora 44 ARM64** | `systemd` | `dnf` | `glibc` | XFCE4 |
+| **openSUSE Tumbleweed** | `systemd` | `zypper` | `glibc` | XFCE4 |
+| **Rocky Linux 9 ARM64** | `systemd` | `dnf` | `glibc` | XFCE4 |
+| **AlmaLinux 10 ARM64** | `systemd` | `dnf` | `glibc` | XFCE4 |
+| **Oracle Linux 9 ARM64** | `systemd` | `dnf` | `glibc` | XFCE4 |
+| **Void Linux (musl)** | `runit` | `xbps` | `musl` | XFCE4 |
+| **Gentoo ARM64 (OpenRC)** | `openrc` | `portage` | `glibc` | XFCE4 (ARM64 binhost) |
+| **NixOS 26.05 ARM64** | `systemd` | `nix` | `glibc` | XFCE4 |
 
-### 4. The Hardware Conduit Adapter ("Rubik's Cube" Architecture)
+### Hardware Focus
 
-Mobile GPUs vary dramatically even within the same chipset vendor—an Adreno 710, Adreno 720, Adreno 740, and Adreno 830 do not share identical GMEM tiling, UBWC compression, or DMA-BUF alignment behavior. Hardcoding phone model tables is brittle and always falls behind new hardware.
+| Tier | Silicon | Path |
+| :--- | :--- | :--- |
+| **Primary (v1.0)** | Qualcomm Snapdragon / Adreno (stress-tested on Adreno 720; 6xx/7xx/8xx families) | `/dev/kgsl-3d0` + Turnip + Zink |
+| **Modular slot** | ARM Mali (`PanVK`), Exynos, other 4 GB+ ARM64 SoCs | Same probe → blueprint → Elimination Chamber pipeline |
 
-EntropicLinux replaces device tables with a **reductionist, compositional adapter builder**:
+<img src="assets/rule.svg" alt="" width="880">
 
-1. **Silicon Component Probing:** Instead of classifying a phone by marketing name, the probe measures real hardware axes independently—kernel GPU interface (`KGSL` / `Mali`), UMA memory headroom, Vulkan ICD availability, on-chip GMEM tile binning, UBWC compression behavior, OpenGL/Zink capability, WSI presentation paths, DMA-BUF export alignment, hardware video codec availability, and audio timing.
-2. **Compositional Constructor Assembly & Live Pixel Verification:** Like assembling faces of a Rubik's Cube from pre-engineered mechanical blocks, the compiler recursively evaluates candidate constructor combinations and validates them with a **live rendered-pixel CRC probe**—confirming that actual visible pixels emerge from the GPU backbuffer onto the display surface, not merely trusting driver string queries.
-3. **Bi-Directional Glovebox Quarantine:** When a specific chipset exhibits a quirk (for example, an Adreno 720 `SYSMEM` or `UBWC` edge case triggered by a specific toolkit), EntropicLinux does **not** throw away hardware acceleration globally. Instead, quirk flags are placed inside a shared-memory **Glovebox quarantine** scoped to the affected process/lane—allowing bi-directional interaction while keeping the rest of the graphics stack running at full hardware speed.
-4. **Master Silicon Blueprint (Build Once, Clone Everywhere):** Once the physical silicon is probed and a Primary Adapter is sealed with a verified capability score (actual vs. silicon potential), it is preserved as the device's **Master Silicon Blueprint**. Every other installed or future Linux distribution automatically receives a tailored clone of that blueprint with zero redundant probing—while still allowing per-distro overrides in the Advanced Workbench.
+<a name="7-suite-integration-contracts"></a>
+<h2><img src="assets/sections/07.svg" alt="7. Suite Integration Contracts" width="880"></h2>
 
----
+**Standalone Mode.** EntropicLinux runs on any Android launcher. Without the peers, it renders no companion controls.
 
-### 5. Elimination Chamber & Self-Healing Forensics
+**Paired with EntropicUI** (`com.entropic.ui`) — implemented contracts:
 
-- **Post-Adapter Elimination Chamber:** Immediately after sealing the Hardware Conduit Adapter, EntropicLinux runs an on-device **Elimination Chamber** that live-tests each GPU pipeline (`Turnip+Zink`, `Freedreno`, `PanVK`, `Venus`, `VirGL`, `Software`) and each Display Transport (`Wayland DMA-BUF`, `Wayland SHM`, `X11 Turnip/Zink HWC`, `Safe 2D HWC`, `Hardware WebView`). Any transport or pipeline that fails real on-device validation is **hard-eliminated and greyed out in Settings with its exact measured failure reason**, automatically stepping active configurations onto the highest-ranked verified survivor.
-- **Kdenlive-Agnostic Self-Healing Forensics:** Tucked inside Settings and targetable at any installed distribution, the forensics engine synthetically exercises every subsystem required by demanding desktop creative apps—ALSA 48 kHz conduit, VA-API bridge, `libentropic_shm.so`, `libEGL_entropic.so`, `libVkLayer_entropic_vram.so`, GPU vault `ldd` ABI integrity, Qt6/Qt5 `xcb_egl` integration, and multi-mode windowed Desktop-GL / GLES / GLX pixel readback—**without requiring Kdenlive or any specific app to be installed**. When a fault is detected, it executes closed-loop remediation automatically (recompiling shims, repairing configs, rebuilding and sealing the adapter + Glovebox, and refreshing the Elimination Chamber).
+| Surface | Contract |
+| :--- | :--- |
+| **Telemetry provider** | `content://com.entropic.linux.provider/distros` (also `distros/*`, `icons/*`), `DistroContentProvider` schema v1.0.0 — deployed distros, Hydrant running/suspended phase, GUI tier, adapter score, PID/RSS metrics, custom PNG icons via `openFile()`. Signature-gated by `com.entropic.linux.permission.CONTROL_SESSION`. |
+| **Push channel** | `ContentObserver` / `notifyChange` on every state, alias, icon, or install delta |
+| **Quick controls** | `DistroLaunchTrampolineActivity` (exported; authorizes verified callers) and the signature-gated `DistroControlTrampolineActivity`, driven by `EXTRA_UI_ACTION` ∈ `LAUNCH`, `SAFE_2D`, `SUSPEND`, `STOP`, `OPEN_CONSOLE`; callers must be `com.entropic.ui` with a matching signature, or carry the pinned launch token |
+| **Launcher aliases** | `<activity-alias>` entries carrying `com.entropic.linux.DISTRO_ID` metadata for "Show in App Drawer" |
+| **Return flow** | Systems Quick-Dropdown (`Systems (N Live) ▾`) and a 1-click **EntropicUI** return button (`EntropicUiCompanion`) keep Hydrants alive in the background |
 
----
+**Paired with EntropicCast** (`com.entropic.cast`) — **viewport-level, no direct IPC** (`[Pre-wired]` by geometry only; neither app calls the other's code for this):
+- EntropicLinux's display presets (`720p Fast`, `1080p Cast / Monitor`, `Cast 16:10 Workstation` at 1920×1200 @ 120 DPI, `Device Native`) size the HWC surface for a casting target.
+- Because Linux pixels are composed on the Android display via HWC, EntropicCast's screen-capture lane (`MediaProjection`) projects them like any other Android content.
+- Launching or stopping a cast is driven from EntropicCast itself, or from EntropicUI's top-bar Cast pill.
 
-### 6. Dedicated IPC, Media & Peripheral Conduits
+<img src="assets/rule.svg" alt="" width="880">
 
-Every non-graphics stream has its own isolated, rootless pillar:
+<a name="8-design-language-entropic--datum"></a>
+<h2><img src="assets/sections/08.svg" alt="8. Design Language (ENTROPIC // DATUM)" width="880"></h2>
 
-- **Rootless SysV SHM Conduit (`libentropic_shm.so`):** Android's kernel blocks traditional System V shared memory syscalls (`shmget`/`shmat`), causing X11 `MIT-SHM`, Qt, GTK, and Electron apps to either crawl over TCP/socket fallbacks or crash under seccomp `SIGSYS`. EntropicLinux redirects SysV SHM operations cleanly onto per-hydrant `/dev/shm` memory-mapped arenas.
-- **Rootless Bubblewrap Passthrough:** Modern rolling distributions (Ubuntu 26.04+, Debian Forky, Kali) rely on `gdk-pixbuf` / `Glycin` spawning `bwrap` with user namespaces to decode PNG/SVG icons—which fails inside unprivileged Android kernels and crashes desktop panels on their first icon load. EntropicLinux installs a lightweight POSIX `sh` `bwrap` stand-in that honors environment/working-directory/FD contracts while cleanly negotiating un-sandboxed fallback.
-- **Hardware Audio Conduit:** Direct 48 kHz S16_LE stereo ALSA plug routing into an Android **AAudio** FIFO sink—zero PulseAudio daemon bloat, zero network audio jitter.
-- **Hardware Video Codec Bridge:** Guest VA-API requests (`LIBVA_DRIVER_NAME=termuxva`) route over Unix domain socket directly to Android's native **`MediaCodec`** hardware decoders and encoders.
-- **Camera, Clipboard & Radio Bridges:** Android CameraX streams frames into a rootless `/dev/video0` V4L2 ring shim (`libentropic_v4l2.so`) with live front/back lens switching; Android clipboard syncs bidirectionally with X11/Wayland; host Wi-Fi and Bluetooth telemetry expose cleanly via `entropic-wifi` and `entropic-bt`.
+<img src="assets/datum-palette.svg" alt="ENTROPIC // DATUM palette" width="880">
 
----
+- **Surfaces:** `#111214` ground · `#191B1E` plate · `#0A0B0C` well · `#22252A` hover · `#2A2D32` rule · `#474C54` active rule
+- **Accents:** `#E05A2B` signal (`#24E05A2B` wash) · `#7DA678` proven · `#D4A14A` caution · `#C94A4A` stop
+- **Ink:** `#ECEAE4` primary · `#9E9C94` secondary · `#63615A` muted
 
-### 7. Plato's Cave Init Neutralization & Native Desktop Tiers
+**In-repo implementation:** `res/values/colors.xml` (`datum_ground`, `datum_signal`, `datum_signal_wash`, `datum_proven`, …), `ui/datum/DatumTokens.kt`, and the generator pipeline in [`datum/`](datum/) (`datum-tokens.json` → `compile_datum.py` → generated C headers and bundled overlay asset).
 
-Linux distributions assume their native init system owns PID 1. Inside rootless Android, PID 1 belongs to Android `init`.
+<img src="assets/rule.svg" alt="" width="880">
 
-- **Modular Init-System Shadowing ("Plato's Cave"):** Rather than forcing fake `systemd` stubs onto non-systemd distros, EntropicLinux arms an init-family-specific shadow adapter matching each distribution's real init architecture (`systemd`, `sysvinit`, `openrc`, `runit`, `dinit`; the `s6` adapter ships dormant with no catalog distro using it), ensuring package post-install hooks across all 7 package managers (`apt`, `apk`, `xbps`, `pacman`, `dnf`, `zypper`, `portage`) complete without hanging.
-- **ThinGUI vs. FatGUI (Switchable In-Place):**
-  - **ThinGUI:** Ultra-fast, minimal-RAM desktop floor for rapid boot and maximum headroom on heavy workloads.
-  - **FatGUI:** Genuine full native desktop experience—complete with distro-authentic window chrome, themes, icons, fonts, native wallpapers, searchable application launchers, opaque uncomposited-safe docks, and full desktop utility suites (for example, Ubuntu 24.04 FatGUI delivers the full-height left vertical Ubuntu-Dark Dock, Yaru-Dark top bar with Brisk Activities launcher, circular Ubuntu orange window controls, native Noble wallpapers, Settings, System Monitor, and Synaptic). Switch freely between FatGUI and ThinGUI in-place from **Manage Distro** while preserving `/home`.
-
----
-
-## Supported Linux Distributions
-
-EntropicLinux ships with bespoke runtime hooks, init adapters, and FatGUI/ThinGUI profiles for **18 ARM64 distributions** spanning **7 package managers**, **5 init systems** (`systemd`, `sysvinit`, `openrc`, `runit`, `dinit` — the `s6` adapter ships dormant, no catalog distro uses it), and both **`glibc`** and **`musl`**. The catalog is tiered by real ARM64 binary-repo and rootless-PRoot capability, and every entry carries honest GPU-vault metadata (`gpu_vault_supported` + ABI notes in `registry-fallback.json`):
-
-### Tier 1A — Guaranteed Core Workstations (10)
-
-GPU-vault-supported glibc workstations with full desktop profiles:
-
-| Distribution | Init System | Package Manager | Libc | Default Desktop | GPU Vault |
-| :--- | :--- | :--- | :--- | :--- | :--- |
-| **Debian 13 Trixie** | `systemd` | `apt` | `glibc` | LXQt + Openbox | native trixie vault |
-| **Devuan 6 Excalibur** | `sysvinit` | `apt` | `glibc` | XFCE4 | trixie-class vault |
-| **Ubuntu 24.04 LTS** | `systemd` | `apt` | `glibc` | MATE (Full Ubuntu FatGUI) | native noble vault |
-| **Void Linux ARM64** | `runit` | `xbps` | `glibc` | XFCE4 | native void vault |
-| **Arch Linux ARM** | `systemd` | `pacman` | `glibc` | XFCE4 | compat-mapped (resolute) |
-| **openSUSE Tumbleweed** | `systemd` | `zypper` | `glibc` | XFCE4 | native openSUSE vault |
-| **openSUSE Leap 16.0** | `systemd` | `zypper` | `glibc` | XFCE4 | compat-mapped (trixie) |
-| **Debian Testing** | `systemd` | `apt` | `glibc` | LXQt + Openbox | native testing vault |
-| **Kali Linux ARM64** | `systemd` | `apt` | `glibc` | XFCE4 | testing-class vault |
-| **Parrot OS 7 ARM64** | `systemd` | `apt` | `glibc` | MATE | trixie-class vault |
-
-### Tier 1B — Extended / Specialized glibc Workstations (5)
-
-Fully supported glibc desktops outside the core recommendation order:
-
-| Distribution | Init System | Package Manager | Libc | Default Desktop | GPU Vault |
-| :--- | :--- | :--- | :--- | :--- | :--- |
-| **Ubuntu 26.04 LTS Resolute** | `systemd` | `apt` | `glibc` | MATE (Full Ubuntu FatGUI) | native resolute vault |
-| **Fedora 44 ARM64** | `systemd` | `dnf` | `glibc` | XFCE4 | native fedora_44 vault (lockstep) |
-| **Rocky Linux 9 ARM64** | `systemd` | `dnf` | `glibc` | XFCE4 (EPEL 9) | none — EL9 glibc 2.34 predates all vault builds; Xvfb + Xfce software lanes |
-| **elementary OS 8.1 Pantheon** | `systemd` | `apt` | `glibc` | XFCE4 / Wingpanel + Plank | noble-class vault |
-| **Pop!_OS / COSMIC ARM64** | `systemd` | `apt` | `glibc` | XFCE4 (COSMIC FatGUI) | noble-class vault |
-
-### Tier 2 — Lightweight / Software-Only Desktops (2)
-
-`musl` guests; glibc GPU vaults are never installed (`gpu_vault_supported = false`), so these distros never prompt for a driver pack — the software/ThinGUI/DATUM lane is the supported configuration:
-
-| Distribution | Init System | Package Manager | Libc | Default Desktop | GPU Vault |
-| :--- | :--- | :--- | :--- | :--- | :--- |
-| **Alpine Linux ARM64** | `openrc` | `apk` | `musl` | XFCE4 | none (musl) |
-| **Chimera Linux ARM64** | `dinit` | `apk` | `musl` | XFCE4 | none (musl) |
-
-### Tier 3 — Specialized / Thin-Desktop & Toolchain (1)
-
-| Distribution | Init System | Package Manager | Libc | Default Desktop | GPU Vault |
-| :--- | :--- | :--- | :--- | :--- | :--- |
-| **Gentoo ARM64 (OpenRC)** | `openrc` | `portage` | `glibc` | XFCE4 (ARM64 binhost) | compat-mapped (trixie) |
-
----
-
-## EntropicUI Companion Coexistence (Optional)
-
-EntropicLinux runs **100% standalone** on any Android launcher, and automatically unlocks bidirectional desktop integration when paired with **[EntropicUI](https://github.com/chiefentropyofficer/EntropicUI)** (`com.entropic.ui`):
-
-- **Live Telemetry & Custom Icon Provider (`DistroContentProvider` v1.0.0):** Exposes deployed distributions, live Hydrant running/suspended status, GUI tier (`FatGUI`/`ThinGUI`), adapter score, RAM/PID metrics, and custom PNG icons via `openFile()` with real-time `ContentObserver` push updates (`notifyChange`) on every state delta.
-- **Authorized Companion Quick Controls:** `DistroLaunchTrampolineActivity` authorizes verified calls from `EntropicUI` for 1-click **Launch**, **Safe 2D**, **Suspend**, **Stop**, and **Open Console** directly from EntropicUI's bottom-right Start Menu / Ubuntu App Collection and Top-Bar Linux dropdown.
-- **In-App Quick Switcher & Desktop Home Return:** Both the EntropicLinux Launchpad/Cockpit titlebar and the fullscreen Desktop HUD expose a live **Systems Quick-Dropdown** (`Systems (N Live) ▾`) plus a 1-click **EntropicUI** return button that drops back to your desktop shell while keeping active Linux Hydrants running cleanly.
-
----
-
-## Hardware Focus & Requirements
-
-- **Primary Silicon Target (v1.0):** **Qualcomm Snapdragon / Adreno GPUs** via direct `/dev/kgsl-3d0` + Turnip/Zink—actively stress-tested on challenging hardware such as **Adreno 720** alongside broader Snapdragon 6xx/7xx/8xx families. The Conduit Cube architecture is intentionally modular so **ARM Mali (`PanVK`)**, **Exynos**, and other 4 GB+ RAM ARM64 mobile/tablet chipsets plug cleanly into the exact same probing, blueprint, and Elimination Chamber pipeline.
-- **OS & ABI:** Android 11 or newer (`minSdk 30`, `compileSdk 36`, `targetSdk 36`), **ARM64-v8a** (`aarch64`), **no root required**.
-- **Recommended System Toggle:** Enabling **Developer Options → Disable child process restrictions** lets Android lift its default 32-process cap so EntropicLinux can run 3+ concurrent desktop distributions and multi-threaded workloads (e.g., video editing/rendering) without phantom-process termination.
-
----
-
-## Repository Structure & Building
+<a name="9-repository-layout--building"></a>
+<h2><img src="assets/sections/09.svg" alt="9. Repository Layout &amp; Building" width="880"></h2>
 
 ```text
 EntropicLinux/
-├── app/src/main/
-│   ├── kotlin/com/entropic/linux/
-│   │   ├── conduit/      # Silicon probe, Rubik's Cube compiler, Glovebox, Blueprint & Elimination Chamber
-│   │   ├── runtime/      # Multi-hydrant supervisor, HWC/Wayland bridges, AAudio, MediaCodec VA, Self-Healing Forensics
-│   │   ├── deploy/       # Rootfs extraction (bsdtar), GPU vaults, permissions & launcher aliases
-│   │   ├── data/         # Distro catalog, registry resolver & reactive state models
-│   │   └── ui/           # Desktop-first Launchpad, Workstation Cockpit, Adapter Workbench & Fullscreen Desktop HUD
-│   ├── assets/scripts/   # Pure-C guest conduits, session orchestrator, FatGUI engine, init adapters & 18 distro hooks
-│   ├── jniLibs/arm64-v8a/# Prebuilt host/container native engines (HWC, Wayland, PRoot, uProot, bsdtar, busybox)
-│   └── res/              # Workstation dark layouts, vector chrome & distro emblems
-└── updater/              # Standalone on-device CodeAssist patch helper (dev-time console UI patcher)
+├── app/
+│   ├── module.toml                 # CodeAssist build definition
+│   └── src/main/
+│       ├── kotlin/com/entropic/linux/
+│       │   ├── conduit/            # SiliconVector, ConduitCubeCompiler, EliminationChamber, AdapterStore
+│       │   ├── runtime/            # Supervisor, HWC/Wayland bridges, AAudio, MediaCodec VA, forensics, GPU vaults
+│       │   ├── deploy/             # Rootfs extraction, DATUM overlay, launcher aliases, permission gate
+│       │   ├── data/               # Distro catalog, registry resolver, prefs
+│       │   ├── provider/           # DistroContentProvider
+│       │   └── ui/                 # console, desktop HUD, landing/onboarding, trampolines, datum
+│       ├── assets/scripts/         # Guest C conduits, session entry, FatGUI engine, init-adapters, 22 distro-hooks
+│       ├── cpp/                    # entropic_hwc.c, entropic_wl.c
+│       ├── jniLibs/arm64-v8a/      # Prebuilt: hwc, wl, proot, proot-loader, uproot, bsdtar, busybox
+│       └── res/                    # Layouts, vector chrome, DATUM colors, distro emblems
+├── datum/                          # DATUM tokens, fonts, compiler, generated headers and binaries
+├── native/                         # Optional rebuild scripts for JNI libs and presentd binaries
+└── updater/                        # On-device CodeAssist patch helper (java-lib)
 ```
 
-### Build Notes
-- Designed to build cleanly directly on-device in **Android CodeAssist** as well as standard Android Gradle environments (`compileSdk = 36`, `targetSdk = 36`, `minSdk = 30`, Java 8 source/target, `nonTransitiveRClass = true`).
-- All host native libraries (`libentropic_hwc.so`, `libproot.so`, `libuproot.so`, `libbsdtar.so`, `libbusybox.so`) are prebuilt in `app/src/main/jniLibs/arm64-v8a/`—**no NDK toolchain is required to build the APK**.
-- Guest-side C conduits (`entropic-presentd.c`, `entropic-wl-presentd.c`, `entropic-egl-present.c`, `entropic-shm-shim.c`, `entropic-vk-vram-layer.c`, `entropic-v4l2-shim.c`, `entropic-render-probe.c`, `entropic-cube-bench.c`) compile automatically inside each guest rootfs against its exact native `glibc` or `musl` headers on first launch, with checksum-tracked auto-rebuilds whenever updated.
+### Build Contract
+- **Package ID:** `com.entropic.linux` (`versionName 1.0.0`, `versionCode 100`)
+- **SDK / ABI / Java:** `minSdk 30`, `compileSdk 36`, `targetSdk 36`, ARM64-v8a, Java 8, `nonTransitiveRClass = true`
+- **Build Environment:** Android CodeAssist (`app/module.toml`) or Gradle. No NDK required for the APK; `native/` scripts are only for regenerating the prebuilt libraries.
+- **Guest conduits:** `entropic-presentd`, `entropic-wl-presentd`, `entropic-egl-present`, `entropic-shm-shim`, `entropic-vk-vram-layer`, `entropic-v4l2-shim`, `entropic-render-probe`, and `entropic-cube-bench` compile inside each guest against its native `glibc` or `musl` headers on first launch, with checksum-tracked rebuilds.
+- **Recommended Host Settings:** Android **Developer Options → Disable child process restrictions** lifts the default phantom-process cap for 3+ concurrent distros and heavy workloads.
 
----
+<img src="assets/rule.svg" alt="" width="880">
+
+<a name="10-deep-dive-docs--status"></a>
+<h2><img src="assets/sections/10.svg" alt="10. Deep-Dive Docs &amp; Status" width="880"></h2>
+
+- Guest and host contracts: [`app/src/main/assets/scripts/`](app/src/main/assets/scripts/) and [`native/JNI_MANIFEST.sha256`](native/JNI_MANIFEST.sha256) (checksums for prebuilt native libraries).
+- DATUM source of truth: [`datum/datum-tokens.json`](datum/datum-tokens.json).
+- Sibling repos: [EntropicCast](https://github.com/chiefentropyofficer/EntropicCast) · [EntropicUI](https://github.com/chiefentropyofficer/EntropicUI).
 
 <div align="center">
 
-**Built for desktop-class Linux on mobile silicon — zero VNC, zero root, zero compromise.**
+**Desktop-class Linux on mobile silicon — zero VNC, zero root, zero compromise.**
 
 </div>
