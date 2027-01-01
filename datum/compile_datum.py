@@ -45,8 +45,50 @@ ASSETS_DIR = REPO_ROOT / "app/src/main/assets"
 THEME_SYNC_SH = ASSETS_DIR / "scripts/entropic-theme-sync.sh"
 WL_PRESENTD_SRC = ASSETS_DIR / "scripts/entropic-wl-presentd.c"
 WL_PRESENTD_BIN = GEN_DIR / "bin/entropic-wl-presentd"
+X11_SHELL_SRC = ASSETS_DIR / "scripts/entropic-x11-shell.c"
+X11_SHELL_BIN = GEN_DIR / "bin/entropic-x11-shell"
+GEN_INCLUDE_DIR = GEN_DIR / "include"
 OVERLAY_TAR_GZ = ASSETS_DIR / "datum-overlay.tar.gz"
 OVERLAY_SHA256 = ASSETS_DIR / "datum-overlay.sha256"
+
+
+def posix_cksum(data: bytes) -> Tuple[int, int]:
+    """POSIX cksum (the `cksum` utility): CRC-32 over poly 0x04C11DB7 MSB-first with the
+    byte-length post-processed and the final result complemented. Verified byte-exact
+    against coreutils cksum. Shared contract with entropic-session-entry.sh (A1/A3)."""
+    crc = 0
+    for byte in data:
+        crc ^= byte << 24
+        for _ in range(8):
+            if crc & 0x80000000:
+                crc = ((crc << 1) ^ 0x04C11DB7) & 0xFFFFFFFF
+            else:
+                crc = (crc << 1) & 0xFFFFFFFF
+    n = len(data)
+    while True:
+        crc ^= (n & 0xFF) << 24
+        for _ in range(8):
+            if crc & 0x80000000:
+                crc = ((crc << 1) ^ 0x04C11DB7) & 0xFFFFFFFF
+            else:
+                crc = (crc << 1) & 0xFFFFFFFF
+        n >>= 8
+        if n == 0:
+            break
+    return (~crc) & 0xFFFFFFFF, len(data)
+
+
+def prebuilt_srcsum(c_src: Path) -> bytes:
+    """A1/A3 prebuilt auto-rebuild contract: `<crc> <size>\\n` of the concatenated
+    (C source + datum_tokens.h + datum_fonts.h) — exactly what the guest computes with
+    `cat <src> <tokens> <fonts> | cksum` before trusting an overlay prebuilt."""
+    payload = (
+        c_src.read_bytes()
+        + (GEN_INCLUDE_DIR / "datum_tokens.h").read_bytes()
+        + (GEN_INCLUDE_DIR / "datum_fonts.h").read_bytes()
+    )
+    crc, size = posix_cksum(payload)
+    return f"{crc} {size}\n".encode("ascii")
 
 # Printable ASCII 0x20..0x7E plus essential DATUM shell punctuation
 EXTRA_CODEPOINTS = [
@@ -1505,53 +1547,69 @@ int main(int argc, char **argv) {
 
 
 def check_presentd_compliance() -> List[str]:
-    """Verify Part C §7: zero pack_bgrx/raw color literals/k_font5x7 in presentd.c and static aarch64 ELF binary."""
+    """Verify Part C §7 (wl-presentd) + A3 (x11-shell): zero pack_bgrx/raw color
+    literals/k_font5x7 in both pure-C DATUM shells, static aarch64 ELF prebuilts,
+    and A1 srcsum contract files matching the CURRENT sources (drift detection)."""
     errors: List[str] = []
-    if not WL_PRESENTD_SRC.is_file():
-        errors.append(f"Missing {WL_PRESENTD_SRC}")
-        return errors
+    for src_path, bin_path in ((WL_PRESENTD_SRC, WL_PRESENTD_BIN), (X11_SHELL_SRC, X11_SHELL_BIN)):
+        if not src_path.is_file():
+            errors.append(f"Missing {src_path}")
+            continue
 
-    src = WL_PRESENTD_SRC.read_text(encoding="utf-8")
-    # Strip comments so docstrings citing the rule itself do not false-positive
-    src_no_comments = re.sub(r"/\*.*?\*/", "", src, flags=re.S)
-    src_no_comments = re.sub(r"//.*", "", src_no_comments)
+        src = src_path.read_text(encoding="utf-8")
+        # Strip comments so docstrings citing the rule itself do not false-positive
+        src_no_comments = re.sub(r"/\*.*?\*/", "", src, flags=re.S)
+        src_no_comments = re.sub(r"//.*", "", src_no_comments)
 
-    if re.search(r"\bpack_bgrx\s*\(", src_no_comments):
-        errors.append(f"{WL_PRESENTD_SRC}: forbidden pack_bgrx() call found")
-    if re.search(r"\bk_font5x7\b", src_no_comments):
-        errors.append(f"{WL_PRESENTD_SRC}: forbidden legacy k_font5x7 table found")
-    if '"datum_tokens.h"' not in src or '"datum_fonts.h"' not in src:
-        errors.append(f"{WL_PRESENTD_SRC}: must include generated datum_tokens.h and datum_fonts.h")
-    css_hex = re.findall(r'"#[0-9A-Fa-f]{6,8}"', src_no_comments)
-    if css_hex:
-        errors.append(f"{WL_PRESENTD_SRC}: raw hex color literal(s) found: {css_hex[:5]}")
-    # Disallow 0xFFxxxxxx color literals (excluding Wayland server object ID bases 0xFF000000 / 0xFF100000)
-    bad_u32 = [
-        m for m in re.findall(r"0xFF[0-9A-Fa-f]{6}u?", src_no_comments, flags=re.I)
-        if m.upper().rstrip("U") not in ("0XFF000000", "0XFF100000")
-    ]
-    if bad_u32:
-        errors.append(f"{WL_PRESENTD_SRC}: raw 32-bit color hex literal(s) found: {bad_u32[:5]}")
+        if re.search(r"\bpack_bgrx\s*\(", src_no_comments):
+            errors.append(f"{src_path}: forbidden pack_bgrx() call found")
+        if re.search(r"\bk_font5x7\b", src_no_comments):
+            errors.append(f"{src_path}: forbidden legacy k_font5x7 table found")
+        if '"datum_tokens.h"' not in src or '"datum_fonts.h"' not in src:
+            errors.append(f"{src_path}: must include generated datum_tokens.h and datum_fonts.h")
+        css_hex = re.findall(r'"#[0-9A-Fa-f]{6,8}"', src_no_comments)
+        if css_hex:
+            errors.append(f"{src_path}: raw hex color literal(s) found: {css_hex[:5]}")
+        # Disallow 0xFFxxxxxx color literals (excluding Wayland server object ID bases 0xFF000000 / 0xFF100000)
+        bad_u32 = [
+            m for m in re.findall(r"0xFF[0-9A-Fa-f]{6}u?", src_no_comments, flags=re.I)
+            if m.upper().rstrip("U") not in ("0XFF000000", "0XFF100000")
+        ]
+        if bad_u32:
+            errors.append(f"{src_path}: raw 32-bit color hex literal(s) found: {bad_u32[:5]}")
 
-    if not WL_PRESENTD_BIN.is_file():
-        errors.append(f"Missing prebuilt static aarch64-musl binary: {WL_PRESENTD_BIN} (run ./native/build-presentd.sh)")
-    else:
-        raw = WL_PRESENTD_BIN.read_bytes()
-        if len(raw) < 64 or raw[:4] != b"\x7fELF" or raw[4] != 2 or raw[5] != 1:
-            errors.append(f"{WL_PRESENTD_BIN}: not a 64-bit little-endian ELF binary")
+        builder = "./native/build-presentd.sh" if bin_path == WL_PRESENTD_BIN else "./native/build-x11-shell.sh"
+        if not bin_path.is_file():
+            errors.append(f"Missing prebuilt static aarch64-musl binary: {bin_path} (run {builder})")
         else:
-            e_machine = int.from_bytes(raw[18:20], "little")
-            if e_machine != 183:  # EM_AARCH64
-                errors.append(f"{WL_PRESENTD_BIN}: expected EM_AARCH64 (183), got {e_machine}")
-            e_phoff = int.from_bytes(raw[32:40], "little")
-            e_phentsize = int.from_bytes(raw[54:56], "little")
-            e_phnum = int.from_bytes(raw[56:58], "little")
-            for idx in range(e_phnum):
-                off = e_phoff + idx * e_phentsize
-                p_type = int.from_bytes(raw[off:off + 4], "little")
-                if p_type == 3:  # PT_INTERP
-                    errors.append(f"{WL_PRESENTD_BIN}: dynamically linked (PT_INTERP present); must be static musl")
-                    break
+            raw = bin_path.read_bytes()
+            if len(raw) < 64 or raw[:4] != b"\x7fELF" or raw[4] != 2 or raw[5] != 1:
+                errors.append(f"{bin_path}: not a 64-bit little-endian ELF binary")
+            else:
+                e_machine = int.from_bytes(raw[18:20], "little")
+                if e_machine != 183:  # EM_AARCH64
+                    errors.append(f"{bin_path}: expected EM_AARCH64 (183), got {e_machine}")
+                e_phoff = int.from_bytes(raw[32:40], "little")
+                e_phentsize = int.from_bytes(raw[54:56], "little")
+                e_phnum = int.from_bytes(raw[56:58], "little")
+                for idx in range(e_phnum):
+                    off = e_phoff + idx * e_phentsize
+                    p_type = int.from_bytes(raw[off:off + 4], "little")
+                    if p_type == 3:  # PT_INTERP
+                        errors.append(f"{bin_path}: dynamically linked (PT_INTERP present); must be static musl")
+                        break
+
+        # A1 drift gate: the committed srcsum contract must match the CURRENT sources.
+        srcsum_path = bin_path.with_name(bin_path.name + ".srcsum")
+        expected_sum = prebuilt_srcsum(src_path)
+        if not srcsum_path.is_file():
+            errors.append(f"Missing {srcsum_path} (run python3 datum/compile_datum.py to regenerate)")
+        elif srcsum_path.read_bytes() != expected_sum:
+            errors.append(
+                f"{srcsum_path}: srcsum drift — contract file does not match current {src_path.name} "
+                f"+ datum headers (rebuild the prebuilt and regenerate; a mismatched prebuilt must never "
+                f"bypass guest recompilation)"
+            )
     return errors
 
 
@@ -1571,8 +1629,17 @@ def build_overlay_tarball(outputs: Dict[Path, str]) -> Tuple[bytes, str, int]:
     entries["bin/entropic-theme-sync.sh"] = (THEME_SYNC_SH.read_bytes(), 0o755)
 
     # 2b. Include prebuilt static aarch64-linux-musl entropic-wl-presentd (Part C §7)
-    if WL_PRESENTD_BIN.is_file():
-        entries["bin/entropic-wl-presentd"] = (WL_PRESENTD_BIN.read_bytes(), 0o755)
+    #     and entropic-x11-shell (A3), each with its source-checksum contract file (A1):
+    #     a prebuilt may only skip guest recompilation when its .srcsum matches the
+    #     guest's `cat src tokens fonts | cksum` — see prebuilt_srcsum().
+    for src, bin_path in ((WL_PRESENTD_SRC, WL_PRESENTD_BIN), (X11_SHELL_SRC, X11_SHELL_BIN)):
+        if not bin_path.is_file():
+            raise FileNotFoundError(
+                f"Missing prebuilt static aarch64-musl binary: {bin_path} (run ./native/build-presentd.sh"
+                + (" and ./native/build-x11-shell.sh)" if bin_path == X11_SHELL_BIN else ")")
+            )
+        entries[f"bin/{bin_path.name}"] = (bin_path.read_bytes(), 0o755)
+        entries[f"bin/{bin_path.name}.srcsum"] = (prebuilt_srcsum(src), 0o644)
 
     # 3. Include bundled SIL-OFL fonts + license under share/fonts/
     if FONTS_DIR.is_dir():
@@ -1654,9 +1721,27 @@ def main() -> int:
             print(f"[LAW:ERR] {e}", file=sys.stderr)
         return 1
 
-    # 3b. Build deterministic datum-overlay.tar.gz + sha256 in memory
-    overlay_bytes, overlay_sha, overlay_count = build_overlay_tarball(outputs)
-    expected_sha_txt = f"{overlay_sha}  datum-overlay.tar.gz\n"
+    # 3b. Build deterministic datum-overlay.tar.gz + sha256 in memory.
+    #     The overlay embeds both static aarch64 prebuilts + their A1 srcsum contracts, so it can
+    #     only be built when they exist. The header/bootstrap flow (native/build-*.sh invoke this
+    #     compiler just to generate datum headers before the toolchain runs) must stay usable on a
+    #     fresh clone with no prebuilts yet — in that case the overlay step is skipped loudly and
+    #     --check reports the missing binaries via the PRESENTD compliance gate instead.
+    prebuilts_ready = WL_PRESENTD_BIN.is_file() and X11_SHELL_BIN.is_file()
+    overlay_bytes = b""
+    overlay_sha = ""
+    overlay_count = 0
+    expected_sha_txt = ""
+    if prebuilts_ready:
+        overlay_bytes, overlay_sha, overlay_count = build_overlay_tarball(outputs)
+        expected_sha_txt = f"{overlay_sha}  datum-overlay.tar.gz\n"
+    elif not args.check:
+        print(
+            "[OVERLAY:SKIP] static aarch64 prebuilts missing — generated DATUM headers/themes only. "
+            "Run ./native/build-presentd.sh and ./native/build-x11-shell.sh, then re-run "
+            "python3 datum/compile_datum.py to regenerate the overlay tarball.",
+            file=sys.stderr,
+        )
 
     # 4. Write or verify freshness
     if args.check:
@@ -1664,10 +1749,11 @@ def main() -> int:
         for path, expected in outputs.items():
             if not path.is_file() or path.read_text(encoding="utf-8") != expected:
                 stale.append(str(path.relative_to(REPO_ROOT)))
-        if not OVERLAY_TAR_GZ.is_file() or OVERLAY_TAR_GZ.read_bytes() != overlay_bytes:
-            stale.append(str(OVERLAY_TAR_GZ.relative_to(REPO_ROOT)))
-        if not OVERLAY_SHA256.is_file() or OVERLAY_SHA256.read_text(encoding="utf-8") != expected_sha_txt:
-            stale.append(str(OVERLAY_SHA256.relative_to(REPO_ROOT)))
+        if prebuilts_ready:
+            if not OVERLAY_TAR_GZ.is_file() or OVERLAY_TAR_GZ.read_bytes() != overlay_bytes:
+                stale.append(str(OVERLAY_TAR_GZ.relative_to(REPO_ROOT)))
+            if not OVERLAY_SHA256.is_file() or OVERLAY_SHA256.read_text(encoding="utf-8") != expected_sha_txt:
+                stale.append(str(OVERLAY_SHA256.relative_to(REPO_ROOT)))
         if stale:
             print(f"[DRIFT:ERR] Generated files out of date (run python3 datum/compile_datum.py): {stale}", file=sys.stderr)
             return 1
@@ -1675,13 +1761,24 @@ def main() -> int:
         for path, content in outputs.items():
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(content, encoding="utf-8")
-        OVERLAY_TAR_GZ.parent.mkdir(parents=True, exist_ok=True)
-        OVERLAY_TAR_GZ.write_bytes(overlay_bytes)
-        OVERLAY_SHA256.write_text(expected_sha_txt, encoding="utf-8")
-        print(
-            f"Generated {len(outputs)} DATUM artifacts under {GEN_DIR.relative_to(REPO_ROOT)}/ "
-            f"+ overlay tarball ({overlay_count} files, {len(overlay_bytes) // 1024} KiB, sha256={overlay_sha[:16]})"
-        )
+        if prebuilts_ready:
+            OVERLAY_TAR_GZ.parent.mkdir(parents=True, exist_ok=True)
+            OVERLAY_TAR_GZ.write_bytes(overlay_bytes)
+            OVERLAY_SHA256.write_text(expected_sha_txt, encoding="utf-8")
+            # A1: persist the srcsum contract files next to the prebuilts (verified in --check mode)
+            for src_path, bin_path in ((WL_PRESENTD_SRC, WL_PRESENTD_BIN), (X11_SHELL_SRC, X11_SHELL_BIN)):
+                srcsum_path = bin_path.with_name(bin_path.name + ".srcsum")
+                srcsum_path.parent.mkdir(parents=True, exist_ok=True)
+                srcsum_path.write_bytes(prebuilt_srcsum(src_path))
+            print(
+                f"Generated {len(outputs)} DATUM artifacts under {GEN_DIR.relative_to(REPO_ROOT)}/ "
+                f"+ overlay tarball ({overlay_count} files, {len(overlay_bytes) // 1024} KiB, sha256={overlay_sha[:16]})"
+            )
+        else:
+            print(
+                f"Generated {len(outputs)} DATUM artifacts under {GEN_DIR.relative_to(REPO_ROOT)}/ "
+                f"(overlay tarball NOT regenerated — prebuilts missing)"
+            )
 
     # 5. Kotlin & XML parity check
     parity_errors = check_kotlin_and_xml_parity(data)
@@ -1708,11 +1805,15 @@ def main() -> int:
     p = data["palettes"]["paper"]
     g_fg = signal_fg_token(data, "graphite")
     p_fg = signal_fg_token(data, "paper")
+    overlay_note = (
+        f"overlay={overlay_sha[:16]} ({len(overlay_bytes) // 1024} KiB)" if prebuilts_ready
+        else "overlay=SKIPPED (prebuilts missing — see PRESENTD gate)"
+    )
     print(
         f"DATUM COMPILER GATES PASSED: "
         f"graphite({g_fg}/signal={contrast_ratio(g[g_fg], g['signal']):.2f}:1, ink/ground={contrast_ratio(g['ink'], g['ground']):.2f}:1, muted/ground={contrast_ratio(g['ink_muted'], g['ground']):.2f}:1) | "
         f"paper({p_fg}/signal={contrast_ratio(p[p_fg], p['signal']):.2f}:1, ink/ground={contrast_ratio(p['ink'], p['ground']):.2f}:1) | "
-        f"overlay={overlay_sha[:16]} ({len(overlay_bytes) // 1024} KiB)"
+        f"{overlay_note}"
     )
     return 0
 
