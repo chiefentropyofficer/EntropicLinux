@@ -65,17 +65,26 @@ class ContainerSupervisor(private val context: Context) {
     val xlorieLib: File get() = hwcLib
     val virglServerBin: File get() = File(nativeDir, "libvirglserver.so")
 
+    companion object {
+        @Volatile
+        private var processWideUprootRole: UprootBinaryRole? = null
+    }
+
     val hardwareProbe: HardwareProbe = HardwareProbe(context)
     val vaultManager: GpuVaultManager = GpuVaultManager(context, bsdtarBin)
     val datumOverlayManager: com.entropic.linux.deploy.DatumOverlayManager =
         com.entropic.linux.deploy.DatumOverlayManager(context, bsdtarBin)
     val ladderResolver: GpuLadderResolver = GpuLadderResolver(context, prootBin, prootLoaderBin, vaultManager)
 
+    // Process-wide cache: ConsoleActivity prefetches this on a background coroutine at
+    // onCreate, so the Settings pane render never has to fork+wait (up to 1.5s on the UI
+    // thread) for the `uproot --help` probe on first open.
     @Volatile
     private var cachedUprootRole: UprootBinaryRole? = null
 
     fun detectUprootRole(): UprootBinaryRole {
         cachedUprootRole?.let { return it }
+        processWideUprootRole?.let { return it }
         if (!uprootBin.isFile || !uprootBin.canExecute()) {
             return UprootBinaryRole.ABSENT.also { cachedUprootRole = it }
         }
@@ -97,6 +106,7 @@ class ContainerSupervisor(private val context: Context) {
             }
         }.getOrDefault(UprootBinaryRole.ABSENT)
         cachedUprootRole = role
+        processWideUprootRole = role
         return role
     }
 

@@ -423,7 +423,18 @@ object AdapterBuilderDialog {
                 }
             }
         }
-        dlg.setOnDismissListener { buildJob?.cancel() }
+        // A destroyed activity must release this non-cancelable modal: it previously stayed
+        // on screen with a disabled button on a dead window (leak + trap).
+        val quickDestroyObserver = androidx.lifecycle.LifecycleEventObserver { _, event ->
+            if (event == androidx.lifecycle.Lifecycle.Event.ON_DESTROY) {
+                runCatching { dlg.dismiss() }
+            }
+        }
+        runCatching { activity.lifecycle.addObserver(quickDestroyObserver) }
+        dlg.setOnDismissListener {
+            buildJob?.cancel()
+            runCatching { activity.lifecycle.removeObserver(quickDestroyObserver) }
+        }
         com.entropic.linux.ui.datum.DatumAnchors.anchorDialogBelowSpine(dlg, activity, widthMode = 2)
         dlg.show()
     }
@@ -456,14 +467,26 @@ object AdapterBuilderDialog {
             .show()
 
         val compiler = ConduitCubeCompiler(activity, supervisor, synthGenerator)
-        activity.lifecycleScope.launch {
-            val vec: SiliconVector = withContext(Dispatchers.IO) {
-                compiler.probeSiliconOnly(distro, cfg, caps)
+        // Dismiss the non-cancelable modal if the activity dies mid-probe: a cancelled
+        // coroutine used to skip the dismiss() line entirely, leaking the window (and
+        // leaving a dead modal on screen).
+        val destroyObserver = androidx.lifecycle.LifecycleEventObserver { _, event ->
+            if (event == androidx.lifecycle.Lifecycle.Event.ON_DESTROY) {
+                runCatching { progressDlg.dismiss() }
             }
-            runCatching { progressDlg.dismiss() }
-            if (activity.isFinishing || activity.isDestroyed) return@launch
-
-            openWorkbenchDialog(activity, distro, cfg, caps, prefs, supervisor, synthGenerator, vec, onFinished)
+        }
+        runCatching { activity.lifecycle.addObserver(destroyObserver) }
+        activity.lifecycleScope.launch {
+            try {
+                val vec: SiliconVector = withContext(Dispatchers.IO) {
+                    compiler.probeSiliconOnly(distro, cfg, caps)
+                }
+                if (activity.isFinishing || activity.isDestroyed) return@launch
+                openWorkbenchDialog(activity, distro, cfg, caps, prefs, supervisor, synthGenerator, vec, onFinished)
+            } finally {
+                runCatching { progressDlg.dismiss() }
+                runCatching { activity.lifecycle.removeObserver(destroyObserver) }
+            }
         }
     }
 

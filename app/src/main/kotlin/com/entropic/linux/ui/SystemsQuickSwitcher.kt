@@ -22,6 +22,7 @@ import com.entropic.linux.data.PrefsStore
 import com.entropic.linux.deploy.PermissionGate
 import com.entropic.linux.runtime.EntropicSessionService
 import com.entropic.linux.runtime.EntropicUiCompanion
+import com.entropic.linux.runtime.DeviceCaps
 import com.entropic.linux.runtime.HardwareProbe
 import com.entropic.linux.runtime.LiveHydrantSnapshot
 import com.entropic.linux.ui.datum.DatumDrawables
@@ -77,9 +78,10 @@ object SystemsQuickSwitcher {
         val uiInstalled = EntropicUiCompanion.isInstalled(activity)
 
         // F11: the console disables Launch/Open until the setup gate clears (required
-        // permissions + deployable hardware); a quick-switcher tap must not bypass it. One
-        // probe per dropdown open — the console itself pays this on every refresh tick.
-        val gateCaps = HardwareProbe(activity).probe()
+        // permissions + deployable hardware); a quick-switcher tap must not bypass it.
+        // F11b: the sysfs probe is cached process-wide for a short TTL — every dropdown
+        // open used to pay a fresh synchronous HardwareProbe on the UI thread.
+        val gateCaps = cachedGateCaps(activity)
         val launchGateReady = PermissionGate(activity, prefs).evaluate(gateCaps).allRequiredGranted &&
             gateCaps.canDeploy
 
@@ -476,6 +478,23 @@ object SystemsQuickSwitcher {
             setPadding(dp(8), dp(5), dp(8), dp(5))
             EntropicUiCompanion.attachDesktopHover(this, idle, hover)
             setOnClickListener { onClick() }
+        }
+    }
+
+    private companion object {
+        @Volatile
+        private var cachedCaps: DeviceCaps? = null
+        @Volatile
+        private var cachedCapsAtMs = 0L
+
+        private fun cachedGateCaps(activity: android.app.Activity): DeviceCaps {
+            val now = android.os.SystemClock.elapsedRealtime()
+            val c = cachedCaps
+            if (c != null && now - cachedCapsAtMs < 3_000L) return c
+            val fresh = HardwareProbe(activity).probe()
+            cachedCaps = fresh
+            cachedCapsAtMs = now
+            return fresh
         }
     }
 }

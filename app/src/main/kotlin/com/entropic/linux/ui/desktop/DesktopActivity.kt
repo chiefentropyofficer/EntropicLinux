@@ -144,6 +144,52 @@ class DesktopActivity : AppCompatActivity() {
     private var liveFramesReceived = false
     private var lastFrameSeq: Long = 0L
     private var currentPhase: String = EntropicSessionService.PHASE_BOOTING
+
+    // Probe/icon caches: launch, resume and self-heal popups each used to run a fresh
+    // synchronous HardwareProbe on the UI thread, and every onResume re-decoded the
+    // 512px custom icon uncapped. Cache the probe (TTL) and the icon (file stamp).
+    private var cachedCapsProbe: com.entropic.linux.runtime.DeviceCaps? = null
+    private var cachedCapsProbeAtMs = 0L
+    private var cachedIconStamp = Long.MIN_VALUE
+    private var cachedIconBitmap: android.graphics.Bitmap? = null
+
+    private fun cachedCaps(): com.entropic.linux.runtime.DeviceCaps {
+        val now = android.os.SystemClock.elapsedRealtime()
+        val cached = cachedCapsProbe
+        if (cached != null && now - cachedCapsProbeAtMs < 10_000L) return cached
+        val fresh = HardwareProbe(this).probe()
+        cachedCapsProbe = fresh
+        cachedCapsProbeAtMs = now
+        return fresh
+    }
+
+    private fun cachedTaskIcon(customIcon: File, fallbackRes: Int): android.graphics.Bitmap {
+        val stamp = if (customIcon.isFile) {
+            runCatching { customIcon.lastModified() * 31L + customIcon.length() }.getOrDefault(0L)
+        } else -1L
+        if (stamp != -1L && cachedIconBitmap != null && cachedIconStamp == stamp) return cachedIconBitmap!!
+        val bmp = if (customIcon.isFile) {
+            runCatching { decodeCappedBitmap(customIcon, 192) }.getOrNull()
+        } else {
+            drawableToBitmap(fallbackRes)
+        }
+        if (stamp != -1L) {
+            cachedIconBitmap = bmp
+            cachedIconStamp = stamp
+        }
+        return bmp ?: drawableToBitmap(fallbackRes)
+    }
+
+    private fun decodeCappedBitmap(file: File, maxDim: Int): android.graphics.Bitmap? {
+        val bounds = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        android.graphics.BitmapFactory.decodeFile(file.absolutePath, bounds)
+        var sample = 1
+        while (bounds.outWidth / sample > maxDim || bounds.outHeight / sample > maxDim) sample *= 2
+        return android.graphics.BitmapFactory.decodeFile(
+            file.absolutePath,
+            android.graphics.BitmapFactory.Options().apply { inSampleSize = sample }
+        )
+    }
     private var launchRequestedAtMs: Long = 0L
     private var sawLivePhaseThisLaunch: Boolean = false
     private var userExplicitlyPaused: Boolean = false
@@ -411,7 +457,7 @@ class DesktopActivity : AppCompatActivity() {
         if (effectiveDriver == com.entropic.linux.data.DisplayDriver.WEBVIEW_FLOOR) {
             return LaunchMode.HEADLESS_WEB
         }
-        val caps = HardwareProbe(this).probe()
+        val caps = cachedCaps()
         return if (!caps.canRunGui) LaunchMode.HEADLESS_WEB else cfg.launchMode
     }
 
@@ -527,11 +573,7 @@ class DesktopActivity : AppCompatActivity() {
         val def = catalog.findById(distroId)
         val label = displayDistroName()
         val customIcon = AliasManager.customIconFile(this, distroId)
-        val bmp = if (customIcon.isFile) {
-            runCatching { BitmapFactory.decodeFile(customIcon.absolutePath) }.getOrNull()
-        } else {
-            drawableToBitmap(def?.iconResId ?: R.drawable.ic_distro_devuan)
-        }
+        val bmp = cachedTaskIcon(customIcon, def?.iconResId ?: R.drawable.ic_distro_devuan)
         val bg = Color.parseColor("#111214")
         @Suppress("DEPRECATION")
         val desc = ActivityManager.TaskDescription(label, bmp, bg)
@@ -769,7 +811,24 @@ class DesktopActivity : AppCompatActivity() {
         }
     }
 
+    // Tracked dialogs: a backgrounded-then-destroyed activity leaked every open
+    // AlertDialog window (and posted runnables could .show() on a finishing activity ->
+    // BadTokenException). All tracked dialogs are dismissed in onDestroy.
+    private val trackedDialogs = java.util.concurrent.CopyOnWriteArrayList<android.app.Dialog>()
+
+    private fun trackDialog(d: android.app.Dialog) {
+        trackedDialogs.add(d)
+        d.setOnDismissListener { trackedDialogs.remove(d) }
+    }
+
+    private fun dismissAllTrackedDialogs() {
+        while (trackedDialogs.isNotEmpty()) {
+            runCatching { trackedDialogs.removeAt(0).dismiss() }
+        }
+    }
+
     override fun onDestroy() {
+        dismissAllTrackedDialogs()
         SystemsQuickSwitcher.dismiss()
         // F7: release the self-heal dialog's window before the activity goes away.
         runCatching { activeSelfHealDialog?.dismiss() }
@@ -822,14 +881,20 @@ class DesktopActivity : AppCompatActivity() {
         suppressClipboardAutoPushUntilMs = android.os.SystemClock.elapsedRealtime() + 1200L
         displayBridge.requestClipboardFromLinux()
         uiHandler.postDelayed({
-            val txt = displayBridge.readLinuxClipboardText()
-            if (txt.isNullOrEmpty()) {
-                Toast.makeText(this, "No Linux clipboard selection yet", Toast.LENGTH_SHORT).show()
-            } else {
-                val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                cm?.setPrimaryClip(ClipData.newPlainText("EntropicLinux", txt))
-                lastPushedClipboard = txt
-                Toast.makeText(this, "Copied Linux clipboard to Android (${txt.length} chars)", Toast.LENGTH_SHORT).show()
+            // The up-to-256KB clipboard.out read runs on the status IO executor; the clip
+            // set + Toast come back to the UI thread.
+            statusIoExecutor.execute {
+                val txt = displayBridge.readLinuxClipboardText()
+                uiHandler.post {
+                    if (txt.isNullOrEmpty()) {
+                        Toast.makeText(this, "No Linux clipboard selection yet", Toast.LENGTH_SHORT).show()
+                    } else {
+                        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                        cm?.setPrimaryClip(ClipData.newPlainText("EntropicLinux", txt))
+                        lastPushedClipboard = txt
+                        Toast.makeText(this, "Copied Linux clipboard to Android (${txt.length} chars)", Toast.LENGTH_SHORT).show()
+                    }
+                }
             }
         }, 160L)
     }
@@ -843,7 +908,7 @@ class DesktopActivity : AppCompatActivity() {
                 if (which == 0) pushAndroidClipboardToLinux(showToast = true) else pullLinuxClipboardToAndroid()
             }
             .setNegativeButton("Close", null)
-            .show()
+            .show().also { trackDialog(it) }
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
@@ -1394,7 +1459,7 @@ class DesktopActivity : AppCompatActivity() {
                         dlg.dismiss()
                         Toast.makeText(this, "Pointer: ${modes[idx].label}", Toast.LENGTH_SHORT).show()
                     }
-                    .show()
+                    .show().also { trackDialog(it) }
                 }
                 1 -> {
                     val next = when {
@@ -1427,7 +1492,7 @@ class DesktopActivity : AppCompatActivity() {
             }
         }
         .setNegativeButton("Close", null)
-        .show()
+        .show().also { trackDialog(it) }
     }
 
     private fun updateInteraction(next: InteractionSettings) {
@@ -1517,6 +1582,15 @@ class DesktopActivity : AppCompatActivity() {
             ?: if (files.phase.isNotBlank()) files.phase else EntropicContracts.readSessionPhase(this)
         if (phase != currentPhase && (phase == EntropicSessionService.PHASE_PAUSED || phase == EntropicSessionService.PHASE_RUNNING || phase == EntropicSessionService.PHASE_STOPPING)) {
             applyPhaseUi(phase)
+        } else if (phase == EntropicSessionService.PHASE_STOPPED &&
+            currentPhase == EntropicSessionService.PHASE_BOOTING &&
+            !EntropicContracts.isSessionProcessRunning(this)
+        ) {
+            // The tick deliberately never applies STOPPED (transient phases during restarts),
+            // but a :session process that died WITHOUT a final broadcast (LMKD kill, native
+            // crash) would otherwise leave the BOOTING overlay spinning forever at 1 Hz.
+            // Only the definitively-dead-session case falls through to the STOPPED UI here.
+            applyPhaseUi(EntropicSessionService.PHASE_STOPPED)
         }
         val name = displayDistroName()
         btnHudDpiCycle.text = "DPI: ${cfg.displayDpi}"
@@ -1675,7 +1749,7 @@ class DesktopActivity : AppCompatActivity() {
             cfg.latchedDisplayDriver ?: com.entropic.linux.data.DisplayDriver.X11_ZINK_HWC
         }
         val vramMb = com.entropic.linux.runtime.VramBudgetPolicy.resolvePlan(
-            caps = HardwareProbe(this).probe(),
+            caps = cachedCaps(),
             distro = def,
             cfg = cfg,
             activePipe = cfg.latchedPipe ?: cfg.gpuPipe,
@@ -1989,7 +2063,7 @@ class DesktopActivity : AppCompatActivity() {
                         putExtra(EntropicContracts.EXTRA_DISTRO_ID, distroId)
                     })
                 }
-                .show()
+                .show().also { trackDialog(it) }
         }
         btnHudSafeReboot.setOnClickListener {
             toggleHud(forceHide = true)
@@ -2053,10 +2127,10 @@ class DesktopActivity : AppCompatActivity() {
                             putExtra(EntropicContracts.EXTRA_DISTRO_ID, distroId)
                         })
                     }
-                    .show()
+                    .show().also { trackDialog(it) }
             }
             .setNegativeButton("Close", null)
-            .show()
+            .show().also { trackDialog(it) }
     }
 
     private fun isEntropicTierActive(targetId: String = distroId): Boolean {
@@ -2191,7 +2265,7 @@ class DesktopActivity : AppCompatActivity() {
                 toggleHud(forceHide = true)
             }
             .setNegativeButton("Cancel", null)
-            .show()
+            .show().also { trackDialog(it) }
     }
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {

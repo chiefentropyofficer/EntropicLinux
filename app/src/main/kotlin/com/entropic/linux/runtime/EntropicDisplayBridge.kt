@@ -230,19 +230,28 @@ class EntropicDisplayBridge(private val context: Context) {
         }
     }
 
+    // 256KB clipboard file writes ran on the UI thread (every window-focus gain) — the
+    // file half of the bridge now runs on its own daemon IO thread, keeping write->notify
+    // ordering; the native input notification stays on the caller's thread.
+    private val clipboardIoExecutor = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
+        Thread(r, "entropic-clip-io").apply { isDaemon = true }
+    }
+
     fun pushClipboardToLinux(text: String) {
         if (text.isEmpty()) return
-        runCatching {
-            val target = clipboardInFile
-            target.parentFile?.mkdirs()
-            val tmp = File(target.parentFile, "clipboard.in.tmp")
-            tmp.writeText(text.take(256 * 1024), Charsets.UTF_8)
-            tmp.renameTo(target)
-        }
-        handleLock.read {
-            val h = nativeHandle
-            if (h != 0L) {
-                EntropicHwcNative.nativeSendInput(h, EntropicHwcNative.IN_CLIPBOARD_SYNC, 0, 0)
+        clipboardIoExecutor.execute {
+            runCatching {
+                val target = clipboardInFile
+                target.parentFile?.mkdirs()
+                val tmp = File(target.parentFile, "clipboard.in.tmp")
+                tmp.writeText(text.take(256 * 1024), Charsets.UTF_8)
+                tmp.renameTo(target)
+            }
+            handleLock.read {
+                val h = nativeHandle
+                if (h != 0L) {
+                    EntropicHwcNative.nativeSendInput(h, EntropicHwcNative.IN_CLIPBOARD_SYNC, 0, 0)
+                }
             }
         }
     }

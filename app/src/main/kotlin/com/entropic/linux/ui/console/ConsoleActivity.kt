@@ -55,6 +55,7 @@ import com.entropic.linux.data.DistroDefinition
 import com.entropic.linux.data.GpuPipe
 import com.entropic.linux.data.GuiTier
 import com.entropic.linux.data.LaunchMode
+import com.entropic.linux.data.GlobalSettings
 import com.entropic.linux.data.PrefsStore
 import com.entropic.linux.data.RegistryResolver
 import com.entropic.linux.data.RuntimeEngine
@@ -282,6 +283,13 @@ class ConsoleActivity : AppCompatActivity() {
             }
         })
 
+        // Prefetch the uproot engine role on a background coroutine: the Settings pane
+        // render calls detectUprootRole synchronously, and the first call forks
+        // `uproot --help` and waits up to 1.5s — previously ON the UI thread.
+        lifecycleScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+            runCatching { supervisor.detectUprootRole() }
+        }
+
         handleLaunchExtras(intent)
     }
 
@@ -331,7 +339,7 @@ class ConsoleActivity : AppCompatActivity() {
             src.removeExtra(EXTRA_APPLY_GUI_TIER)
             val targetId = src.getStringExtra(EntropicContracts.EXTRA_DISTRO_ID)
                 ?.takeIf { it.isNotBlank() }
-                ?: prefs.getGlobalSettings().activeDistroId
+                ?: globalSettingsCached().activeDistroId
             val targetDef = catalog.findById(targetId)
             val tier = GuiTier.fromWire(applyGuiTier)
             if (targetDef != null) {
@@ -345,7 +353,7 @@ class ConsoleActivity : AppCompatActivity() {
             firstLaunchAdapterPrompted = true
             val targetId = src.getStringExtra(EntropicContracts.EXTRA_DISTRO_ID)
                 ?.takeIf { it.isNotBlank() }
-                ?: prefs.getGlobalSettings().activeDistroId
+                ?: globalSettingsCached().activeDistroId
             val targetDef = catalog.findById(targetId)
                 ?: catalog.allDistros().firstOrNull { def ->
                     val c = prefs.getDistroConfig(def.id, def.defaultDe)
@@ -486,7 +494,7 @@ class ConsoleActivity : AppCompatActivity() {
                 sessionReceiverRegistered = true
             }
         }
-        if (prefs.getGlobalSettings().pendingAliasSync && !EntropicContracts.isSessionLive(this)) {
+        if (globalSettingsCached().pendingAliasSync && !EntropicContracts.isSessionLive(this)) {
             aliasManager.syncAllAliases()
         }
         if (!deployInProgress) {
@@ -521,7 +529,24 @@ class ConsoleActivity : AppCompatActivity() {
         refreshAllUi()
     }
 
+    // Tracked dialogs: a backgrounded-then-destroyed activity leaked every open
+    // AlertDialog window (and posted runnables could .show() on a finishing activity ->
+    // BadTokenException). All tracked dialogs are dismissed in onDestroy.
+    private val trackedDialogs = java.util.concurrent.CopyOnWriteArrayList<android.app.Dialog>()
+
+    private fun trackDialog(d: android.app.Dialog) {
+        trackedDialogs.add(d)
+        d.setOnDismissListener { trackedDialogs.remove(d) }
+    }
+
+    private fun dismissAllTrackedDialogs() {
+        while (trackedDialogs.isNotEmpty()) {
+            runCatching { trackedDialogs.removeAt(0).dismiss() }
+        }
+    }
+
     override fun onDestroy() {
+        dismissAllTrackedDialogs()
         // F7: release the held modal's window before the activity goes away —
         // activeConsoleAlert otherwise leaks its Window on every destroy.
         runCatching { activeConsoleAlert?.dismiss() }
@@ -746,13 +771,18 @@ class ConsoleActivity : AppCompatActivity() {
         btnClearLog.setOnClickListener { shellAdapter.clear() }
 
         btnExportLog.setOnClickListener {
-            val targetDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
-            val file = File(targetDir, "entropic-log-${System.currentTimeMillis()}.txt")
-            runCatching {
-                file.writeText(shellAdapter.dumpPlainText())
-                Toast.makeText(this, "Saved to Downloads/${file.name}", Toast.LENGTH_LONG).show()
-            }.onFailure { err ->
-                Toast.makeText(this, "Could not save log: ${err.message}", Toast.LENGTH_LONG).show()
+            lifecycleScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+                val targetDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+                val file = File(targetDir, "entropic-log-${System.currentTimeMillis()}.txt")
+                val text = shellAdapter.dumpPlainText()
+                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
+                    runCatching {
+                        file.writeText(text)
+                        Toast.makeText(this@ConsoleActivity, "Saved to Downloads/${file.name}", Toast.LENGTH_LONG).show()
+                    }.onFailure { err ->
+                        Toast.makeText(this@ConsoleActivity, "Could not save log: ${err.message}", Toast.LENGTH_LONG).show()
+                    }
+                }
             }
         }
 
@@ -773,8 +803,13 @@ class ConsoleActivity : AppCompatActivity() {
                 appendShellLine("[INFO] No desktop session has run yet.")
             } else {
                 appendShellLine("--- Recent Session Log ---")
-                logFile.readLines().takeLast(120).forEach { appendShellLine(it) }
-                appendShellLine("--- End Session Log ---")
+                lifecycleScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+                    val tail = readLogTail(logFile, 120)
+                    kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
+                        tail.forEach { appendShellLine(it) }
+                        appendShellLine("--- End Session Log ---")
+                    }
+                }
             }
         }
     }
@@ -791,7 +826,7 @@ class ConsoleActivity : AppCompatActivity() {
     }
 
     private fun activeDistroDef(): DistroDefinition {
-        val activeId = prefs.getGlobalSettings().activeDistroId
+        val activeId = globalSettingsCached().activeDistroId
         return catalog.findById(activeId) ?: catalog.allDistros().first()
     }
 
@@ -817,7 +852,7 @@ class ConsoleActivity : AppCompatActivity() {
                 catalog = catalog,
                 prefs = prefs,
                 liveHydrants = snap.liveHydrants,
-                currentDistroId = prefs.getGlobalSettings().activeDistroId,
+                currentDistroId = globalSettingsCached().activeDistroId,
                 onLaunch = { id, safe2d ->
                     catalog.findById(id)?.let { def ->
                         val cfg = prefs.getDistroConfig(def.id, def.defaultDe)
@@ -871,6 +906,50 @@ class ConsoleActivity : AppCompatActivity() {
     @Volatile private var cachedCaps: DeviceCaps? = null
     @Volatile private var cachedCapsAtMs: Long = 0L
     @Volatile private var capsRefreshInFlight: Boolean = false
+
+    /**
+     * Per-tick render caches: the 1.5s refreshAllUi poll previously re-read and re-parsed
+     * adapter/chamber/global-settings JSON and re-decoded every custom icon on the UI thread
+     * each tick. Each cached value is keyed to its backing file's (mtime*31+length) stamp so
+     * any writer (this process or :session) invalidates it immediately.
+     */
+    private val renderFileStampCache = HashMap<String, Pair<Long, Any?>>()
+
+    @Suppress("UNCHECKED_CAST")
+    private fun <T> cachedByFileStamp(key: String, file: File?, loader: () -> T): T {
+        val stamp = if (file != null && file.isFile) {
+            runCatching { file.lastModified() * 31L + file.length() }.getOrDefault(0L)
+        } else 0L
+        val cached = renderFileStampCache[key]
+        if (cached != null && cached.first == stamp) return cached.second as T
+        val fresh = loader()
+        renderFileStampCache[key] = stamp to fresh
+        return fresh
+    }
+
+    /** Stamp-cached global settings: a stat call per tick instead of a locked cross-process file read. */
+    private fun globalSettingsCached(): GlobalSettings =
+        cachedByFileStamp(
+            "global:settings",
+            File(EntropicContracts.configDir(this), EntropicContracts.FILE_STATE_JSON)
+        ) { prefs.getGlobalSettings() }
+
+    /** Bounded tail read (last [maxBytes] window) — never materializes a multi-MB log in memory. */
+    private fun readLogTail(file: File, maxLines: Int): List<String> {
+        if (!file.isFile) return emptyList()
+        return runCatching {
+            java.io.RandomAccessFile(file, "r").use { raf ->
+                val window = 256L * 1024L
+                val len = raf.length()
+                val start = if (len > window) len - window else 0L
+                raf.seek(start)
+                val buf = ByteArray((len - start).toInt())
+                raf.readFully(buf)
+                val text = String(buf, Charsets.UTF_8)
+                text.split('\n').filter { it.isNotBlank() }.takeLast(maxLines)
+            }
+        }.getOrDefault(emptyList())
+    }
 
     private fun currentCaps(): DeviceCaps {
         val now = android.os.SystemClock.elapsedRealtime()
@@ -941,8 +1020,14 @@ class ConsoleActivity : AppCompatActivity() {
         }
         tvTelemetryStatus.text = "$stateWord • $gpuBrief • ${readBatteryOrSocTempC()}"
         val activeDefForMeta = activeDistroDef()
-        val adapterMeta = ConduitAdapterStore.loadPrimary(this, activeDefForMeta.id)
-        val chamberMeta = EliminationChamberStore.load(this, activeDefForMeta.id)
+        val adapterMeta = cachedByFileStamp(
+            "adapter:${activeDefForMeta.id}",
+            ConduitAdapterStore.primaryFile(this, activeDefForMeta.id)
+        ) { ConduitAdapterStore.loadPrimary(this, activeDefForMeta.id) }
+        val chamberMeta = cachedByFileStamp(
+            "chamber:${activeDefForMeta.id}",
+            EliminationChamberStore.distroFile(this, activeDefForMeta.id)
+        ) { EliminationChamberStore.load(this, activeDefForMeta.id) }
         tvSidebarAdapterMeta.text = when {
             adapterMeta != null && chamberMeta != null -> {
                 val okDrvs = DisplayDriver.entries.count { it != DisplayDriver.AUTO && chamberMeta.isDriverSupported(it) }
@@ -1108,7 +1193,7 @@ class ConsoleActivity : AppCompatActivity() {
             container.addView(bannerText("Finish the Setup checklist first to install or open Linux.", R.color.entropic_amber))
         }
 
-        val global = prefs.getGlobalSettings()
+        val global = globalSettingsCached()
         val snap = latestSnapshot.takeIf { it.revision > 0L } ?: DistroStateHub.refreshNow(this)
         val installedIds = snap.installedIds
         val runningIds = snap.runningIds
@@ -1253,7 +1338,7 @@ class ConsoleActivity : AppCompatActivity() {
                     refreshAllUi()
                 }
                 .setNegativeButton("Close", null)
-                .show()
+                .show().also { trackDialog(it) }
         })
         sortRow.addView(TextView(this).apply {
             text = "Showing ${distros.size} of ${catalog.allDistros().size}"
@@ -1302,7 +1387,9 @@ class ConsoleActivity : AppCompatActivity() {
             val topRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
             topRow.addView(ImageView(this).apply {
                 val customIcon = AliasManager.customIconFile(this@ConsoleActivity, def.id)
-                val bmp = if (customIcon.isFile) runCatching { BitmapFactory.decodeFile(customIcon.absolutePath) }.getOrNull() else null
+                val bmp = if (customIcon.isFile) cachedByFileStamp("icon:${customIcon.absolutePath}", customIcon) {
+                    runCatching { BitmapFactory.decodeFile(customIcon.absolutePath) }.getOrNull()
+                } else null
                 if (bmp != null) setImageBitmap(bmp) else setImageResource(def.iconResId)
                 scaleType = ImageView.ScaleType.FIT_CENTER
                 layoutParams = LinearLayout.LayoutParams(dp(46), dp(46)).apply { marginEnd = dp(12) }
@@ -1436,7 +1523,7 @@ class ConsoleActivity : AppCompatActivity() {
                         .setTitle(cfg.customLabel.ifBlank { def.displayName })
                         .setItems(actions.map { it.first }.toTypedArray()) { _, idx -> actions[idx].second() }
                         .setNegativeButton("Close", null)
-                        .show()
+                        .show().also { trackDialog(it) }
                 }
                 buttons += makeActionButton(primaryLabel, BtnTone.PRIMARY, enabled = gateReady && caps.canDeploy) {
                     launchDistro(def, safeGraphics = false, forceProot = false, mode = targetMode)
@@ -1495,15 +1582,37 @@ class ConsoleActivity : AppCompatActivity() {
                 checkStorageAndDeploy(def, caps, chosenTier)
             }
             .setNegativeButton("Cancel", null)
-            .show()
+            .show().also { trackDialog(it) }
     }
 
     private fun checkStorageAndDeploy(def: DistroDefinition, caps: DeviceCaps, tier: com.entropic.linux.data.GuiTier) {
-        val audit = com.entropic.linux.runtime.StorageGate.audit(this, caps, def, tier)
-        if (audit.isSufficientNow) {
-            startDeployment(def)
-            return
+        // The audit walks the whole cache/distros tree recursively and can delete gigabytes
+        // in the reclaim path — it must never run on the click thread (multi-second freeze
+        // / ANR exactly while the user waits mid-install). Audit off-main, then decide.
+        lifecycleScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+            val audit = com.entropic.linux.runtime.StorageGate.audit(this@ConsoleActivity, caps, def, tier)
+            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
+                if (!audit.isSufficientNow && audit.reclaimableBytes > 32L * 1024L * 1024L) {
+                    showStorageDeficitDialog(def, tier, audit, caps)
+                    return@withContext
+                }
+                if (audit.isSufficientNow) {
+                    startDeployment(def)
+                } else if (tier == com.entropic.linux.data.GuiTier.FAT) {
+                    showFatFallbackDialog(def, caps, tier, audit)
+                } else {
+                    showStorageDeficitDialog(def, tier, audit, caps)
+                }
+            }
         }
+    }
+
+    private fun showStorageDeficitDialog(
+        def: DistroDefinition,
+        tier: com.entropic.linux.data.GuiTier,
+        audit: com.entropic.linux.runtime.StorageAudit,
+        caps: DeviceCaps
+    ) {
         val b = AlertDialog.Builder(this)
             .setTitle("Free Up Storage Space")
             .setMessage(
@@ -1514,11 +1623,17 @@ class ConsoleActivity : AppCompatActivity() {
         if (audit.reclaimableBytes > 32L * 1024L * 1024L) {
             b.setPositiveButton("Reclaim ${audit.formatGb(audit.reclaimableBytes)} & Retry") { dlg, _ ->
                 dlg.dismiss()
-                val freed = com.entropic.linux.runtime.StorageGate.reclaimInternalCaches(this)
-                Toast.makeText(this, "Reclaimed ${audit.formatGb(freed)} of internal caches.", Toast.LENGTH_SHORT).show()
-                val freshCaps = hardwareProbe.probe()
-                val after = com.entropic.linux.runtime.StorageGate.audit(this, freshCaps, def, tier)
-                if (after.isSufficientNow) startDeployment(def) else checkStorageAndDeploy(def, freshCaps, tier)
+                // GB-scale deletion + re-audit + re-probe stay off the UI thread; only the
+                // Toast and the retry decision come back to Main.
+                lifecycleScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+                    val freed = com.entropic.linux.runtime.StorageGate.reclaimInternalCaches(this@ConsoleActivity)
+                    val freshCaps = hardwareProbe.probe()
+                    val after = com.entropic.linux.runtime.StorageGate.audit(this@ConsoleActivity, freshCaps, def, tier)
+                    kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
+                        Toast.makeText(this@ConsoleActivity, "Reclaimed ${audit.formatGb(freed)} of internal caches.", Toast.LENGTH_SHORT).show()
+                        if (after.isSufficientNow) startDeployment(def) else checkStorageAndDeploy(def, freshCaps, tier)
+                    }
+                }
             }
         } else if (tier == com.entropic.linux.data.GuiTier.FAT) {
             b.setPositiveButton("Use Entropic GUI instead") { dlg, _ ->
@@ -1536,6 +1651,35 @@ class ConsoleActivity : AppCompatActivity() {
         b.setNegativeButton("Cancel", null)
         b.show()
     }
+
+    private fun showFatFallbackDialog(
+        def: DistroDefinition,
+        caps: DeviceCaps,
+        tier: com.entropic.linux.data.GuiTier,
+        audit: com.entropic.linux.runtime.StorageAudit
+    ) {
+        val b = AlertDialog.Builder(this)
+            .setTitle("Free Up Storage Space")
+            .setMessage(
+                "${def.displayName} (${tier.shortBadge}) requires ${audit.formatGb(audit.requiredBytes)}, " +
+                    "but only ${audit.formatGb(audit.freeBytes)} is free (short by ${audit.formatGb(audit.deficitBytes)}).\n\n" +
+                    "Reclaimable EntropicLinux package/download caches: ${audit.formatGb(audit.reclaimableBytes)}."
+            )
+        b.setPositiveButton("Use Entropic GUI instead") { dlg, _ ->
+            dlg.dismiss()
+            prefs.updateDistroConfig(def.id, def.defaultDe) {
+                it.copy(guiTier = com.entropic.linux.data.GuiTier.ENTROPIC, guiWmSafe = true)
+            }
+            checkStorageAndDeploy(def, caps, com.entropic.linux.data.GuiTier.ENTROPIC)
+        }
+        b.setNeutralButton("Open Android Storage") { _, _ ->
+            runCatching { startActivity(Intent(android.provider.Settings.ACTION_INTERNAL_STORAGE_SETTINGS)) }
+                .onFailure { runCatching { startActivity(Intent(android.provider.Settings.ACTION_SETTINGS)) } }
+        }
+        b.setNegativeButton("Cancel", null)
+        b.show()
+    }
+
 
     private fun startDeployment(def: DistroDefinition) {
         if (deployInProgress) return
@@ -1866,7 +2010,7 @@ class ConsoleActivity : AppCompatActivity() {
                 }
             }
             .setNegativeButton("Cancel", null)
-            .show()
+            .show().also { trackDialog(it) }
     }
 
     private fun confirmBackupSnapshot(def: DistroDefinition) {
@@ -1896,7 +2040,7 @@ class ConsoleActivity : AppCompatActivity() {
                 }
             }
             .setNegativeButton("Cancel", null)
-            .show()
+            .show().also { trackDialog(it) }
     }
 
     private fun confirmRestoreSnapshot(def: DistroDefinition) {
@@ -1926,7 +2070,7 @@ class ConsoleActivity : AppCompatActivity() {
                 }
             }
             .setNegativeButton("Cancel", null)
-            .show()
+            .show().also { trackDialog(it) }
     }
 
     private fun confirmWipe(def: DistroDefinition) {
@@ -1984,7 +2128,7 @@ class ConsoleActivity : AppCompatActivity() {
                 }
             }
             .setNegativeButton("Cancel", null)
-            .show()
+            .show().also { trackDialog(it) }
     }
 
     private fun confirmResetToDeployState(def: DistroDefinition) {
@@ -2019,7 +2163,7 @@ class ConsoleActivity : AppCompatActivity() {
                 }
             }
             .setNegativeButton("Cancel", null)
-            .show()
+            .show().also { trackDialog(it) }
     }
 
     private fun runInteractiveDiagnosticCommand(commandLine: String) {
@@ -2171,13 +2315,17 @@ class ConsoleActivity : AppCompatActivity() {
             Toast.makeText(this, "Run a system check first to save a report.", Toast.LENGTH_SHORT).show()
             return
         }
-        val dlDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
-        val dst = File(dlDir, "entropic-report-${System.currentTimeMillis()}.txt")
-        runCatching {
-            src.copyTo(dst, overwrite = true)
-            Toast.makeText(this, "Saved to Downloads/${dst.name}", Toast.LENGTH_LONG).show()
-        }.onFailure { err ->
-            Toast.makeText(this, "Could not save report: ${err.message}", Toast.LENGTH_LONG).show()
+        lifecycleScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+            val dlDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+            val dst = File(dlDir, "entropic-report-${System.currentTimeMillis()}.txt")
+            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
+                runCatching {
+                    src.copyTo(dst, overwrite = true)
+                    Toast.makeText(this@ConsoleActivity, "Saved to Downloads/${dst.name}", Toast.LENGTH_LONG).show()
+                }.onFailure { err ->
+                    Toast.makeText(this@ConsoleActivity, "Could not save report: ${err.message}", Toast.LENGTH_LONG).show()
+                }
+            }
         }
     }
 
@@ -2301,7 +2449,7 @@ class ConsoleActivity : AppCompatActivity() {
         val container = containerSettings
         container.removeAllViews()
 
-        val global = prefs.getGlobalSettings()
+        val global = globalSettingsCached()
         val activeDef = activeDistroDef()
         val activeCfg = prefs.getDistroConfig(activeDef.id, activeDef.defaultDe)
         val gates = hardwareProbe.evaluateGpuGates(caps, activeDef.mesaAbiKey, supervisor.vaultManager, activeDef.gpuVaultSupported)
@@ -2646,22 +2794,28 @@ class ConsoleActivity : AppCompatActivity() {
         }
         if (ConduitAdapterStore.hasPrevious(this, activeDef.id)) {
             adapterBtns += makeActionButton("Rollback Previous", BtnTone.OUTLINED, enabled = isDistroInstalled && !deployInProgress) {
-                val restored = ConduitAdapterStore.rollbackToPrevious(this, activeDef.id)
-                if (restored != null) {
-                    val compiler = ConduitCubeCompiler(this, supervisor, synthGenerator)
-                    compiler.compileAdapterIntoRuntime(restored, EntropicContracts.nodeRuntimeDir(this, activeDef.id))
-                    val fp = hardwareProbe.computeFingerprint(activeDef.mesaAbiKey, supervisor.vaultManager)
-                    prefs.latchResolvedPipe(activeDef.id, restored.resolvedGpuPipe, restored.verifiedRenderer, fp, activeDef.defaultDe)
-                    prefs.updateDistroConfig(activeDef.id, activeDef.defaultDe) {
-                        it.copy(
-                            latchedDisplayDriver = restored.resolvedDisplayDriver,
-                            displayDriverSummary = "Rolled back: ${restored.scorecard.percentage}% (${restored.verifiedRenderer.take(28)})"
-                        )
+                // copy+rename, runtime compile, vault fingerprint scan and prefs writes all
+                // leave the click thread.
+                lifecycleScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+                    val restored = ConduitAdapterStore.rollbackToPrevious(this@ConsoleActivity, activeDef.id)
+                    kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
+                        if (restored != null) {
+                            val compiler = ConduitCubeCompiler(this@ConsoleActivity, supervisor, synthGenerator)
+                            compiler.compileAdapterIntoRuntime(restored, EntropicContracts.nodeRuntimeDir(this@ConsoleActivity, activeDef.id))
+                            val fp = hardwareProbe.computeFingerprint(activeDef.mesaAbiKey, supervisor.vaultManager)
+                            prefs.latchResolvedPipe(activeDef.id, restored.resolvedGpuPipe, restored.verifiedRenderer, fp, activeDef.defaultDe)
+                            prefs.updateDistroConfig(activeDef.id, activeDef.defaultDe) {
+                                it.copy(
+                                    latchedDisplayDriver = restored.resolvedDisplayDriver,
+                                    displayDriverSummary = "Rolled back: ${restored.scorecard.percentage}% (${restored.verifiedRenderer.take(28)})"
+                                )
+                            }
+                            Toast.makeText(this@ConsoleActivity, "Restored previous Primary Adapter (${restored.scorecard.percentage}%).", Toast.LENGTH_LONG).show()
+                            refreshAllUi()
+                        } else {
+                            Toast.makeText(this@ConsoleActivity, "No previous adapter backup available.", Toast.LENGTH_SHORT).show()
+                        }
                     }
-                    Toast.makeText(this, "Restored previous Primary Adapter (${restored.scorecard.percentage}%).", Toast.LENGTH_LONG).show()
-                    refreshAllUi()
-                } else {
-                    Toast.makeText(this, "No previous adapter backup available.", Toast.LENGTH_SHORT).show()
                 }
             }
         }
@@ -2767,23 +2921,27 @@ class ConsoleActivity : AppCompatActivity() {
             runEliminationChamberStandalone(activeDef)
         }
         drvBtns += makeActionButton("Run Staging Probe", BtnTone.TONAL) {
-            val sc = com.entropic.linux.runtime.DisplayDriverSelector.probeAndSelect(
-                context = this,
-                distro = activeDef,
-                cfg = activeCfg.copy(displayDriver = DisplayDriver.AUTO),
-                caps = caps,
-                effectivePipe = activeCfg.latchedPipe ?: activeCfg.gpuPipe,
-                onLog = { appendShellLine(it) }
-            )
-            prefs.updateDistroConfig(activeDef.id, activeDef.defaultDe) {
-                it.copy(
-                    displayDriver = DisplayDriver.AUTO,
-                    latchedDisplayDriver = sc.selected,
-                    displayDriverSummary = sc.summary
+            lifecycleScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+                val sc = com.entropic.linux.runtime.DisplayDriverSelector.probeAndSelect(
+                    context = this@ConsoleActivity,
+                    distro = activeDef,
+                    cfg = activeCfg.copy(displayDriver = DisplayDriver.AUTO),
+                    caps = caps,
+                    effectivePipe = activeCfg.latchedPipe ?: activeCfg.gpuPipe,
+                    onLog = { }
                 )
+                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
+                    prefs.updateDistroConfig(activeDef.id, activeDef.defaultDe) {
+                        it.copy(
+                            displayDriver = DisplayDriver.AUTO,
+                            latchedDisplayDriver = sc.selected,
+                            displayDriverSummary = sc.summary
+                        )
+                    }
+                    Toast.makeText(this@ConsoleActivity, "Selected: ${sc.selected.displayLabel}", Toast.LENGTH_LONG).show()
+                    refreshAllUi()
+                }
             }
-            Toast.makeText(this, "Selected: ${sc.selected.displayLabel}", Toast.LENGTH_LONG).show()
-            refreshAllUi()
         }
         driverCard.addView(makeScrollableButtonRow(drvBtns))
         addCollapsibleSettingsSection(container, "driver", "Display driver", "Wayland/X11 transport & Elimination Chamber", driverCard)
@@ -2830,7 +2988,7 @@ class ConsoleActivity : AppCompatActivity() {
                         renderSettingsPane(caps)
                     }
                     .setNegativeButton("Close", null)
-                    .show()
+                    .show().also { trackDialog(it) }
             }
         }
         forensicsBtns += makeActionButton("Export Session Snapshot", BtnTone.OUTLINED) {
@@ -2899,7 +3057,7 @@ class ConsoleActivity : AppCompatActivity() {
                     refreshAllUi()
                 }
                 .setNegativeButton("Close", null)
-                .show()
+                .show().also { trackDialog(it) }
         }
         vramBtns += makeActionButton(
             if (activeCfg.vramEnforcement == com.entropic.linux.data.VramEnforcement.STRICT) "Wall: Strict" else "Wall: Advisory",
@@ -2932,7 +3090,7 @@ class ConsoleActivity : AppCompatActivity() {
                     }
                 }
                 .setNegativeButton("Close", null)
-                .show()
+                .show().also { trackDialog(it) }
         }
         if (activeDef.supportsFatGui &&
             activeCfg.guiTier == GuiTier.FAT &&
@@ -3043,7 +3201,7 @@ class ConsoleActivity : AppCompatActivity() {
                 def?.let { launchDistro(it, safeGraphics = true, forceProot = true, mode = LaunchMode.DESKTOP) }
             }
             .setNegativeButton("Dismiss", null)
-            .show()
+            .show().also { trackDialog(it) }
     }
 
     private fun appendShellLine(line: String) {
@@ -3245,7 +3403,7 @@ class ConsoleActivity : AppCompatActivity() {
             makeActionButton("Cam: ${s.cameraLens.replaceFirstChar { it.uppercase(Locale.US) }}", BtnTone.TONAL) {
                 val nextLens = when (s.cameraLens) { "front" -> "back"; "back" -> "off"; else -> "front" }
                 InteractionStore.save(this, s.copy(cameraLens = nextLens))
-                val activeId = prefs.getGlobalSettings().activeDistroId
+                val activeId = globalSettingsCached().activeDistroId
                 EntropicContracts.writeTextAtomic(File(EntropicContracts.nodeRuntimeDir(this, activeId), "cam.cfg"), "$nextLens\n")
                 EntropicContracts.writeTextAtomic(File(EntropicContracts.entropicRuntimeDir(this), "cam.cfg"), "$nextLens\n")
                 if (EntropicContracts.isDistroLive(this, activeId)) {
@@ -3393,7 +3551,7 @@ class ConsoleActivity : AppCompatActivity() {
                 }
             }
             .setNegativeButton("Cancel", null)
-            .show()
+            .show().also { trackDialog(it) }
     }
 
     private fun promptMountDestination(hostPath: String) {
@@ -3422,7 +3580,7 @@ class ConsoleActivity : AppCompatActivity() {
                 saveFolderMount(activeDef, hostPath, MountTargetRoot.MNT, nameInput.text.toString())
             }
             .setNegativeButton("Cancel", null)
-            .show()
+            .show().also { trackDialog(it) }
     }
 
     private fun saveFolderMount(def: DistroDefinition, hostPath: String, root: MountTargetRoot, rawName: String) {
@@ -3483,7 +3641,7 @@ class ConsoleActivity : AppCompatActivity() {
         val stateObj = if (stateFile.isFile) runCatching { org.json.JSONObject(stateFile.readText()) }.getOrNull() else null
         val phase = stateObj?.optString("session_phase")?.takeIf { it.isNotBlank() } ?: EntropicContracts.readSessionPhase(this)
         if (phase == EntropicSessionService.PHASE_STOPPED) return
-        val distroId = stateObj?.optString("distro_id").orEmpty().ifBlank { prefs.getGlobalSettings().activeDistroId }
+        val distroId = stateObj?.optString("distro_id").orEmpty().ifBlank { globalSettingsCached().activeDistroId }
         val def = catalog.findById(distroId)
         val cfg = def?.let { prefs.getDistroConfig(it.id, it.defaultDe) }
         val label = cfg?.customLabel?.ifBlank { def.displayName } ?: stateObj?.optString("distro_name").orEmpty().ifBlank { distroId }
@@ -3735,35 +3893,41 @@ class ConsoleActivity : AppCompatActivity() {
                     Toast.makeText(this, "Copied diagnostic trace to clipboard.", Toast.LENGTH_SHORT).show()
                 }
             }
-            .show()
+            .show().also { trackDialog(it) }
     }
 
     private fun exportSessionSnapshot(def: DistroDefinition) {
-        val out = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "entropic-session-${def.id}.txt")
-        val rtDir = EntropicContracts.nodeRuntimeDir(this, def.id)
-        val sessionLog = File(EntropicContracts.logsDir(this), EntropicContracts.FILE_SESSION_LOG)
-        val text = buildString {
-            appendLine("=== ENTROPIC SESSION SNAPSHOT (${def.displayName}) ===")
-            appendLine("Phase=${EntropicContracts.readSessionPhase(this@ConsoleActivity)} Live=${EntropicContracts.isDistroLive(this@ConsoleActivity, def.id)}")
-            for (name in listOf("hwc-trace.log", "presentd.log", "xvfb.log", "desktop.log", "wl-presentd.log", "panel-rescue.log")) {
-                val f = File(rtDir, name)
-                if (f.isFile && f.length() > 0L) {
-                    appendLine("--- $name ---")
-                    runCatching { f.readLines().takeLast(35).forEach { appendLine(it) } }
+        // Full-file log reads + the external-storage write run off the click thread; only
+        // the result Toast comes back to Main.
+        lifecycleScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+            val out = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "entropic-session-${def.id}.txt")
+            val rtDir = EntropicContracts.nodeRuntimeDir(this@ConsoleActivity, def.id)
+            val sessionLog = File(EntropicContracts.logsDir(this@ConsoleActivity), EntropicContracts.FILE_SESSION_LOG)
+            val text = buildString {
+                appendLine("=== ENTROPIC SESSION SNAPSHOT (${def.displayName}) ===")
+                appendLine("Phase=${EntropicContracts.readSessionPhase(this@ConsoleActivity)} Live=${EntropicContracts.isDistroLive(this@ConsoleActivity, def.id)}")
+                for (name in listOf("hwc-trace.log", "presentd.log", "xvfb.log", "desktop.log", "wl-presentd.log", "panel-rescue.log")) {
+                    val f = File(rtDir, name)
+                    if (f.isFile && f.length() > 0L) {
+                        appendLine("--- $name ---")
+                        readLogTail(f, 35).forEach { appendLine(it) }
+                    }
+                }
+                if (sessionLog.isFile) {
+                    appendLine("--- session.log ---")
+                    readLogTail(sessionLog, 60).forEach { appendLine(it) }
                 }
             }
-            if (sessionLog.isFile) {
-                appendLine("--- session.log ---")
-                runCatching { sessionLog.readLines().takeLast(60).forEach { appendLine(it) } }
+            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
+                runCatching {
+                    out.writeText(text)
+                    Toast.makeText(this@ConsoleActivity, "Saved Downloads/${out.name}", Toast.LENGTH_LONG).show()
+                }.onFailure {
+                    val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                    runCatching { cm?.setPrimaryClip(ClipData.newPlainText("Entropic Snapshot", text)) }
+                    Toast.makeText(this@ConsoleActivity, "Copied snapshot to clipboard.", Toast.LENGTH_SHORT).show()
+                }
             }
-        }
-        runCatching {
-            out.writeText(text)
-            Toast.makeText(this, "Saved Downloads/${out.name}", Toast.LENGTH_LONG).show()
-        }.onFailure {
-            val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-            runCatching { cm?.setPrimaryClip(ClipData.newPlainText("Entropic Snapshot", text)) }
-            Toast.makeText(this, "Copied snapshot to clipboard.", Toast.LENGTH_SHORT).show()
         }
     }
 
@@ -3834,7 +3998,7 @@ class ConsoleActivity : AppCompatActivity() {
         if (firstLaunchAdapterPrompted || deployInProgress || forensicsInProgress) return
         if (isFinishing || isDestroyed) return
         if (activeConsoleAlert?.isShowing == true) return
-        val activeId = prefs.getGlobalSettings().activeDistroId
+        val activeId = globalSettingsCached().activeDistroId
         val installed = catalog.allDistros().filter { def ->
             val cfg = prefs.getDistroConfig(def.id, def.defaultDe)
             cfg.isDeployed && EntropicContracts.isDistroFilesystemReady(this, def.id)
@@ -3890,7 +4054,7 @@ class ConsoleActivity : AppCompatActivity() {
                 openAdvancedAdapterBuilder(target)
             }
             .setNegativeButton("Later", null)
-            .show()
+            .show().also { trackDialog(it) }
     }
 
     companion object {

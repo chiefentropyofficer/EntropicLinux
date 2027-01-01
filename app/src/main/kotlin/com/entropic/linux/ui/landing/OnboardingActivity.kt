@@ -1,4 +1,6 @@
 package com.entropic.linux.ui.landing
+import androidx.lifecycle.lifecycleScope
+import kotlinx.coroutines.Dispatchers
 
 import android.Manifest
 import android.content.Intent
@@ -41,8 +43,19 @@ class OnboardingActivity : AppCompatActivity() {
     private lateinit var tvStepPill: TextView
     private lateinit var stepDotsRow: LinearLayout
 
+    private companion object {
+        const val STATE_STEP = "entropic.onboarding.step"
+        const val STATE_DEEP_MODE = "entropic.onboarding.deep_mode"
+    }
+
     private var step: Int = 0 // 0=Mode, 1=DeepConfig, 2=Permissions, 3=Logs, 4=Hardware
     private var deepMode: Boolean = false
+
+    override fun onSaveInstanceState(outState: android.os.Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putInt(STATE_STEP, step)
+        outState.putBoolean(STATE_DEEP_MODE, deepMode)
+    }
 
     private val notifLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -70,6 +83,11 @@ class OnboardingActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // Process death mid-wizard previously restarted at step 0 every time.
+        savedInstanceState?.let { ss ->
+            step = ss.getInt(STATE_STEP, 0).coerceIn(0, 4)
+            deepMode = ss.getBoolean(STATE_DEEP_MODE, false)
+        }
         WindowCompat.setDecorFitsSystemWindows(window, false)
         prefs = PrefsStore(this)
         permissionGate = PermissionGate(this, prefs)
@@ -388,15 +406,24 @@ class OnboardingActivity : AppCompatActivity() {
     }
 
     private fun renderHardwareStep() {
-        val caps = hardwareProbe.probe()
-        val gpuText = when {
-            caps.kgslRw -> "Qualcomm Adreno (Direct KGSL + Turnip Vulkan)"
-            caps.maliRw -> "ARM Mali (PanVK Vulkan)"
-            else -> "Compatibility 2D"
+        // Probe + prefs write on IO (sysfs reads + fsync/cross-process-lock write), then
+        // render on Main — the final onboarding step previously blocked the UI thread.
+        lifecycleScope.launch(Dispatchers.IO) {
+            val caps = hardwareProbe.probe()
+            val gpuText = when {
+                caps.kgslRw -> "Qualcomm Adreno (Direct KGSL + Turnip Vulkan)"
+                caps.maliRw -> "ARM Mali (PanVK Vulkan)"
+                else -> "Compatibility 2D"
+            }
+            val summary = "${caps.manufacturer} ${caps.model} • ${String.format(Locale.US, "%.1f", caps.totalRamGb)}GB RAM • $gpuText"
+            prefs.updateGlobalSettings { it.copy(hardwareBaselineSummary = summary) }
+            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
+                renderHardwareStepUi(caps, gpuText)
+            }
         }
-        val summary = "${caps.manufacturer} ${caps.model} • ${String.format(Locale.US, "%.1f", caps.totalRamGb)}GB RAM • $gpuText"
-        prefs.updateGlobalSettings { it.copy(hardwareBaselineSummary = summary) }
+    }
 
+    private fun renderHardwareStepUi(caps: com.entropic.linux.runtime.DeviceCaps, gpuText: String) {
         stepHost.addView(titleText("Ready"))
 
         val card = cardBox()
@@ -414,7 +441,6 @@ class OnboardingActivity : AppCompatActivity() {
         addRow("Perf Cores", caps.perfCoreMask.ifBlank { "Auto" })
         val g = prefs.getGlobalSettings()
         addRow("Log Saving", if (g.saveLogsEnabled) "On (${g.logFolderPath.ifBlank { "Selected Folder" }})" else "Off (Internal only)", "#7DA678")
-        stepHost.addView(card)
 
         val finishBtn = actionPill("Enter Launchpad", true) {
             prefs.updateGlobalSettings { it.copy(onboardingComplete = true) }
