@@ -140,7 +140,16 @@ EOF
         fi
         ;;
     apk)
-        apk update
+        # R7-17: bare `apk update` under set -eu aborted the whole Alpine/Chimera deploy at
+        # stage 1/5 on a transient mirror outage — the apt branch got a retry loop for
+        # exactly this failure (see the comment above) but apk never did. Retry and
+        # continue regardless; the guarded `apk add` chains surface real repo errors.
+        _apk_update_ok=0
+        for _try in 1 2 3; do
+            if apk update 2>/dev/null; then _apk_update_ok=1; break; fi
+            sleep 5
+        done
+        [ "$_apk_update_ok" = "1" ] || log_warn "apk update failed after 3 attempts; continuing to bulk install (repo errors will surface via apk add)"
         if [ "$IS_CHIMERA" = "1" ]; then
             # S13: keep names that are unverified on Chimera (dbus-x11, mesa-*) OUT of the bulk
             # install so a single wrong package name can never abort the whole deploy at stage 1/5.
@@ -180,6 +189,14 @@ EOF
             ca-certificates sudo bash dbus dbus-x11 xdpyinfo xrandr mesa-demos alsa-utils \
             fontconfig dejavu-fonts-ttf curl procps-ng util-linux openssh \
             mesa-dri vulkan-loader xorg-server-xvfb gcc "$DEV_LIBC" \
+            libX11-devel libXext-devel libXdamage-devel libXfixes-devel libXtst-devel libXrandr-devel || \
+        # R7-21: Void was the only one of the 8 managers whose MAIN base list was bare —
+        # one renamed/missing package aborted the entire deploy at stage 1/5 (the apt
+        # branch comment above asserts "every other package branch here has fallback
+        # chains"). Reduced fallback: the same core minus the names most likely to churn.
+        xbps-install -Sy \
+            ca-certificates sudo bash dbus fontconfig dejavu-fonts-ttf curl procps-ng \
+            mesa-dri xorg-server-xvfb gcc "$DEV_LIBC" \
             libX11-devel libXext-devel libXdamage-devel libXfixes-devel libXtst-devel libXrandr-devel
         xbps-install -Sy mesa-vulkan-freedreno 2>/dev/null || true
         xbps-install -Sy ttyd 2>/dev/null || true
@@ -285,6 +302,16 @@ fi
 
 echo "${USERNAME} ALL=(ALL) NOPASSWD:ALL" > "/etc/sudoers.d/${USERNAME}"
 chmod 0440 "/etc/sudoers.d/${USERNAME}" 2>/dev/null || true
+
+# R7-32: Chimera installs opendoas but no sudo binary — the NOPASSWD sudoers file above is
+# inert there, and with a locked password the entropic user had no privilege-elevation path
+# at all after `su entropic`. Write the doas permit rule Chimera actually consults
+# (/etc/doas.d/); harmless no-op on non-Chimera distros (doas simply absent).
+if [ "$IS_CHIMERA" = "1" ] || [ "${DISTRO_ID:-}" = "chimera_arm64" ]; then
+    mkdir -p /etc/doas.d 2>/dev/null || true
+    printf 'permit nopass %s\n' "$USERNAME" > /etc/doas.d/entropic.conf 2>/dev/null || true
+    chmod 0600 /etc/doas.d/entropic.conf 2>/dev/null || true
+fi
 
 log_stage "2/5" "Installing desktop environment (${DE_FLAVOR} via ${PKG_MGR})"
 
@@ -598,8 +625,11 @@ case "$GUI_TIER" in
         log_stage "5/5" "Applying Full Native Fat GUI Desktop (${DISTRO_ID}, class=${ENTROPIC_FAT_CLASS:-A})"
         if [ -f /tmp/entropic/entropic-fatgui-apply.sh ]; then
             sh /tmp/entropic/entropic-fatgui-apply.sh || log_warn "entropic-fatgui-apply.sh reported warnings; continuing..."
-        elif [ -f /tmp/entropic/distro-hook.sh ]; then
-            . /tmp/entropic/distro-hook.sh || true
+        elif [ -f "/tmp/entropic/distro-hook-${DISTRO_ID}.sh" ]; then
+            # R7-34: the host stages hooks per-distro now (distro-hook-<id>.sh) — sourcing
+            # the old shared plain name let another distro's concurrent deploy/fatgui
+            # clobber it mid-flight.
+            . "/tmp/entropic/distro-hook-${DISTRO_ID}.sh" || true
             if command -v distro_post_deploy_beautify >/dev/null 2>&1; then
                 distro_post_deploy_beautify || log_warn "Distro Fat beautification reported warnings; verifying assets..."
             fi

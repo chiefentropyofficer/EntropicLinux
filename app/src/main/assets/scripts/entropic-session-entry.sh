@@ -67,14 +67,34 @@ if [ "$LAUNCH_MODE" = "headless_web" ]; then
     HAS_CODE=0
     command -v ttyd >/dev/null 2>&1 && HAS_TTYD=1
     command -v code-server >/dev/null 2>&1 && HAS_CODE=1
+    # R7-19: every hydrant runs as the same app UID and sees sibling distros' processes
+    # through the shared /proc — a token passed via env (or argv) is readable from
+    # /proc/<pid>/environ (cmdline) by any sibling distro's guest, which then gets a fully
+    # authenticated shell on THIS distro's terminal (127.0.0.1 is shared; PRoot does not
+    # isolate the network namespace). code-server now takes its secret from a 0600 config
+    # file (same trust domain as web_auth.token) instead of the PASSWORD environment
+    # variable, so nothing publishes it via environ.
+    CODE_CFG="/tmp/entropic/code-server.yaml"
+    if [ "$HAS_CODE" = "1" ]; then
+        (umask 077; cat > "$CODE_CFG" << COEOF
+bind-addr: 127.0.0.1:8080
+auth: password
+password: ${WEB_TOKEN}
+COEOF
+)
+        chmod 600 "$CODE_CFG" 2>/dev/null || true
+    fi
     if [ "$HAS_CODE" = "1" ] && [ "$HAS_TTYD" = "1" ]; then
-        PASSWORD="$WEB_TOKEN" code-server --bind-addr 127.0.0.1:8080 --auth password &
+        code-server --config "$CODE_CFG" --bind-addr 127.0.0.1:8080 &
+        # Residual, documented exposure: ttyd's only HTTP-auth mechanism is its -c
+        # credential argument, which lives in argv (/proc/<pid>/cmdline). Removing it needs
+        # one of the host-side designs the R7-19 fix names (authenticated local proxy, or
+        # /proc scoping beyond what an unprivileged PRoot bind can express).
         run_pinned ttyd -W -O -c "entropic:${WEB_TOKEN}" -p 7681 -i 127.0.0.1 /bin/bash
     elif [ "$HAS_TTYD" = "1" ]; then
         run_pinned ttyd -W -O -c "entropic:${WEB_TOKEN}" -p 7681 -i 127.0.0.1 /bin/bash
     elif [ "$HAS_CODE" = "1" ]; then
-        export PASSWORD="$WEB_TOKEN"
-        run_pinned code-server --bind-addr 127.0.0.1:8080 --auth password
+        run_pinned code-server --config "$CODE_CFG" --bind-addr 127.0.0.1:8080
     fi
     printf '[ENTROPIC:WEB] Install ttyd or code-server inside this distro to serve http://127.0.0.1:7681\n'
     while true; do sleep 3600; done
@@ -88,20 +108,40 @@ fi
 # 0. Arm Plato's Cave multi-init shadow suite & detect libc (musl vs glibc)
 if [ -d /tmp/entropic/init-adapters ]; then
     [ -f /tmp/entropic/init-adapters/init-adapter-common.sh ] && sh /tmp/entropic/init-adapters/init-adapter-common.sh || true
-    case "${ENTROPIC_DISTRO_ID:-}" in
-        alpine_arm64|gentoo_openrc)
+    # R7-20/R7-35: dispatch on the INIT SYSTEM first — floor-init arms adapters by
+    # ENTROPIC_INIT_SYSTEM at deploy time and profile.conf (sourced above) carries it into
+    # every session. The old DISTRO_ID hardcode re-armed the systemd adapter on EVERY
+    # session start for any registry-added distro with init_system: openrc/runit/sysvinit/
+    # dinit/s6, and its `s6|s6_*` arm could never match any real distro id (dead code —
+    # no catalog or registry distro uses an s6 id). DISTRO_ID stays as the fallback only
+    # for rootfs generations deployed before profile.conf carried the variable.
+    _init_family="${ENTROPIC_INIT_SYSTEM:-}"
+    case "${_init_family}" in
+        openrc|runit|sysvinit|dinit|s6) ;;
+        *)
+            case "${ENTROPIC_DISTRO_ID:-}" in
+                alpine_arm64|gentoo_openrc) _init_family=openrc ;;
+                void_glibc) _init_family=runit ;;
+                devuan_excalibur) _init_family=sysvinit ;;
+                chimera_arm64) _init_family=dinit ;;
+                *) _init_family=systemd ;;
+            esac
+            ;;
+    esac
+    case "${_init_family}" in
+        openrc)
             [ -f /tmp/entropic/init-adapters/init-adapter-openrc.sh ] && sh /tmp/entropic/init-adapters/init-adapter-openrc.sh || true
             ;;
-        void_glibc)
+        runit)
             [ -f /tmp/entropic/init-adapters/init-adapter-runit.sh ] && sh /tmp/entropic/init-adapters/init-adapter-runit.sh || true
             ;;
-        devuan_excalibur)
+        sysvinit)
             [ -f /tmp/entropic/init-adapters/init-adapter-sysv.sh ] && sh /tmp/entropic/init-adapters/init-adapter-sysv.sh || true
             ;;
-        chimera_arm64)
+        dinit)
             [ -f /tmp/entropic/init-adapters/init-adapter-dinit.sh ] && sh /tmp/entropic/init-adapters/init-adapter-dinit.sh || true
             ;;
-        s6|s6_*)
+        s6)
             [ -f /tmp/entropic/init-adapters/init-adapter-s6.sh ] && sh /tmp/entropic/init-adapters/init-adapter-s6.sh || true
             ;;
         *)
@@ -112,6 +152,13 @@ elif [ -f /tmp/entropic/entropic-systemd-shadow.sh ] && [ ! -x /usr/local/bin/sy
     sh /tmp/entropic/entropic-systemd-shadow.sh || true
 fi
 mkdir -p /run/systemd/system /run/systemd/entropic-units /run/entropic-init/units /run/dbus 2>/dev/null || true
+# R7-31: /run is never bind-mounted fresh, so both unit dirs' *.pid files persist across
+# sessions in the rootfs. A recycled pid number now belongs to any same-UID Android process
+# (possibly another distro's guest): a stale pid made svc-ctl/systemctl 'start' no-op (the
+# shim believes the service is up), 'status' lie, and 'stop' TERM the innocent process.
+# Clear both dirs at adapter-arming time — the same freshness contract the S10 fix applies
+# to /tmp/entropic/service.pids every session.
+rm -f /run/systemd/entropic-units/*.pid /run/entropic-init/units/*.pid 2>/dev/null || true
 
 # Self-heal /etc/asound.conf (48kHz S16_LE stereo plug conduit) & /etc/profile.d/entropic-hw.sh for existing rootfs
 cat << 'EASOUNDEOF' > /etc/asound.conf 2>/dev/null || true

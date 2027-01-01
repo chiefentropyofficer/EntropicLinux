@@ -270,7 +270,11 @@ class RootfsManager(
                     Os.chmod(out.absolutePath, 0x1ED)
                 }
             }
-            val hookOut = File(runtimeDir, "distro-hook.sh")
+            // R7-34: stage per-distro (distro-hook-<id>.sh), mirroring the session-side
+            // per-distro staging — the old shared plain name let distro Y's deploy clobber
+            // the hook while distro X's deploy/fatgui was still sourcing it, installing
+            // wrong-distro packages into X's rootfs.
+            val hookOut = File(runtimeDir, "distro-hook-${distro.id}.sh")
             runCatching { hookOut.delete() }
             runCatching {
                 context.assets.open("scripts/distro-hooks/${distro.id}.sh").use { input ->
@@ -868,7 +872,8 @@ class RootfsManager(
         val cfg = prefs.getDistroConfig(distro.id, distro.defaultDe)
 
         val rtDir = EntropicContracts.entropicRuntimeDir(context)
-        val hookOut = File(rtDir, "distro-hook.sh")
+        // R7-34: same per-distro staging as the deploy path — see the comment there.
+        val hookOut = File(rtDir, "distro-hook-${distro.id}.sh")
         runCatching { hookOut.delete() }
         runCatching {
             context.assets.open("scripts/distro-hooks/${distro.id}.sh").use { input ->

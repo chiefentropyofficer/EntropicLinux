@@ -346,8 +346,10 @@ fat)
 
     # 1. Run bespoke per-distro hook beautifier if defined
     HOOK_RAN=0
-    if [ -f /tmp/entropic/distro-hook.sh ]; then
-        . /tmp/entropic/distro-hook.sh || true
+    if [ -f "/tmp/entropic/distro-hook-${DISTRO_ID}.sh" ]; then
+        # R7-34: per-distro staged hook (see RootfsManager) — the shared plain name could
+        # be clobbered by another distro's concurrent deploy/tier-switch mid-source.
+        . "/tmp/entropic/distro-hook-${DISTRO_ID}.sh" || true
         if command -v distro_post_deploy_beautify >/dev/null 2>&1; then
             distro_post_deploy_beautify || printf '[FATGUI:WARN] Distro hook beautify reported warnings\n'
             HOOK_RAN=1

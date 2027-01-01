@@ -17,7 +17,10 @@ distro_post_deploy_beautify() {
     apt-get -o Dpkg::Options::=--force-unsafe-io install -y --no-install-recommends \
         curl ca-certificates fonts-inter plank elementary-icon-theme xfce4-whiskermenu-plugin 2>/dev/null || true
 
-    if curl -fsSL "https://keyserver.ubuntu.com/pks/lookup?op=get&search=0x364837CF91E070910231C2FE8219B3A0AEF3D498" \
+    # R7-36: --max-time 25 mirrors parrot_arm64's flag set — a black-holed keyserver on
+    # mobile data used to stall the fat beautify up to kernel TCP timeout (~15-30 min)
+    # inside the 45-min watchdog.
+    if curl -fsSL --max-time 25 "https://keyserver.ubuntu.com/pks/lookup?op=get&search=0x364837CF91E070910231C2FE8219B3A0AEF3D498" \
         -o /etc/apt/keyrings/elementary.asc 2>/dev/null && [ -s /etc/apt/keyrings/elementary.asc ]; then
         cat << 'EOFR' > /etc/apt/sources.list.d/elementary.list
 deb [arch=arm64 signed-by=/etc/apt/keyrings/elementary.asc] https://ppa.launchpadcontent.net/elementary-os/stable/ubuntu noble main

@@ -523,6 +523,22 @@ EOF
     fi
 }
 
+    # R7-33: this hook is invoked from the Wayland lane too (session-entry calls
+    # entropic_distro_prepare before run_clean_display_proc is defined — that helper
+    # lives on the X11 path). The hook used to die with "run_clean_display_proc: not
+    # found" at its first _gset, the caller's `|| true` swallowed it, and every later
+    # prepare step was silently skipped. Devuan demonstrates the intended contract:
+    # export the Wayland session identity and return early instead of running the
+    # X11-shell overrides.
+    if [ "${ENTROPIC_DISPLAY_DRIVER:-}" = "wayland_dmabuf" ] || [ "${ENTROPIC_DISPLAY_DRIVER:-}" = "wayland_shm" ]; then
+        export XDG_SESSION_TYPE="wayland"
+        export XDG_CURRENT_DESKTOP="DATUM"
+        export DESKTOP_SESSION="datum"
+        export NO_AT_BRIDGE=1
+        unset LIBGL_DRI3_DISABLE
+        printf '[ENTROPIC:HOOK:ubuntu_lts] DATUM Wayland split ready (skipped X11-shell overrides)\n'
+        return 0
+    fi
 entropic_distro_prepare() {
     export XDG_SESSION_TYPE="x11"
     export XDG_CURRENT_DESKTOP="MATE"

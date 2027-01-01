@@ -236,7 +236,10 @@ elif [ "$PKG_MGR" = "apk" ]; then
         IS_CHIMERA=1
     fi
     log_stage "1/5" "Refreshing APK repositories (${DISTRO_ID}, chimera=${IS_CHIMERA})"
-    apk update
+    # R7-18: apt/dnf/zypper refreshes are all guarded — a momentary network failure here
+    # aborted the entire 5-stage suite with nothing installed. Continue on failure; the
+    # guarded apk add chains surface real repository errors.
+    apk update 2>/dev/null || log_warn "apk update failed; continuing (repo errors will surface via apk add)"
 
     log_stage "2/5" "Installing Terminal & Dev CLI (tmux, htop, neovim, geany, git)"
     if [ "$IS_CHIMERA" = "1" ]; then
@@ -264,7 +267,8 @@ elif [ "$PKG_MGR" = "apk" ]; then
 
 elif [ "$PKG_MGR" = "xbps" ]; then
     log_stage "1/5" "Synchronizing Void XBPS repositories (${DISTRO_ID})"
-    xbps-install -Sy
+    # R7-18: same class as the apk branch — guard the index refresh.
+    xbps-install -Sy 2>/dev/null || log_warn "xbps-install -Sy failed; continuing (repo errors will surface via xbps-install -y)"
 
     log_stage "2/5" "Installing Terminal & Dev CLI (tmux, htop, btop, neovim, geany, git)"
     xbps-install -y tmux htop btop ripgrep git neovim geany unzip p7zip base-devel || \
@@ -287,7 +291,8 @@ elif [ "$PKG_MGR" = "xbps" ]; then
 
 elif [ "$PKG_MGR" = "pacman" ]; then
     log_stage "1/5" "Refreshing Arch Linux ARM pacman databases (${DISTRO_ID})"
-    pacman -Sy --noconfirm
+    # R7-18: same class as the apk branch — guard the DB refresh.
+    pacman -Sy --noconfirm 2>/dev/null || log_warn "pacman -Sy failed; continuing (repo errors will surface via pacman -S)"
 
     log_stage "2/5" "Installing Terminal & Dev CLI (tmux, htop, btop, neovim, geany, git)"
     pacman -S --noconfirm --needed tmux htop btop ripgrep git neovim geany unzip p7zip base-devel || \

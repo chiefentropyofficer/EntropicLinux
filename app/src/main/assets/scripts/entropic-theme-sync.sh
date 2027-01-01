@@ -108,9 +108,19 @@ datum_set_ini_key() {
     # (stow etc.). Resolve it — the same contract as datum_write_managed_css —
     # instead of taking the missing-file branch and clobbering the link with a
     # two-line stub that destroys every pre-existing key in the linked file.
+    # R7-22: a symlink whose target does not exist (a stow placeholder for a file the
+    # repo does not manage yet) previously fell through to the missing-file branch and
+    # the mv -f replaced the SYMLINK itself with a regular stub — link structure
+    # destroyed. Skip with a warning instead of clobbering.
     if [ -L "$_ini_file" ]; then
         _ini_resolved="$(readlink -f "$_ini_file" 2>/dev/null || true)"
-        [ -n "$_ini_resolved" ] && [ -f "$_ini_resolved" ] && _ini_file="$_ini_resolved" && _ini_tmp="${_ini_file}.entropic.tmp.$$"
+        if [ -n "$_ini_resolved" ] && [ -f "$_ini_resolved" ]; then
+            _ini_file="$_ini_resolved"
+            _ini_tmp="${_ini_file}.entropic.tmp.$$"
+        else
+            printf 'entropic-theme-sync: datum_set_ini_key: %s is a symlink whose target does not exist (stow placeholder?) — skipping to preserve the link\n' "$_ini_file" >&2
+            return 0
+        fi
     fi
 
     if [ ! -f "$_ini_file" ]; then
@@ -179,6 +189,17 @@ datum_sync_xfce_xsettings() {
     _xfile="${_xfd}/xsettings.xml"
     mkdir -p "$_xfd" 2>/dev/null || return 0
 
+    # R7-16: the R6-4 symlink resolution ran AFTER the marker-check branch below, so a
+    # symlinked xsettings.xml whose target LACKED the '<channel name="xsettings"' marker
+    # (a stow placeholder / differently-formatted dotfiles file) fell into the stub
+    # branch, which wrote its tmp next to the UNRESOLVED path and mv'd over the link —
+    # severing the user's symlink structure exactly as R6-4 intended to prevent.
+    # Resolution now happens first: every later read/write targets the resolved file.
+    if [ -L "$_xfile" ]; then
+        _xr="$(readlink -f "$_xfile" 2>/dev/null || true)"
+        [ -n "$_xr" ] && [ -f "$_xr" ] && _xfile="$_xr"
+    fi
+
     if [ ! -f "$_xfile" ] || ! grep -q '<channel name="xsettings"' "$_xfile" 2>/dev/null; then
         _xtmp="${_xfile}.entropic.tmp.$$"
         cat << EXSETEOF > "$_xtmp" 2>/dev/null || { rm -f "$_xtmp"; return 0; }
@@ -195,12 +216,6 @@ datum_sync_xfce_xsettings() {
 EXSETEOF
         mv -f "$_xtmp" "$_xfile" 2>/dev/null || rm -f "$_xtmp"
         return 0
-    fi
-
-    # R6-4: resolve a symlinked xsettings.xml instead of replacing the link itself
-    if [ -L "$_xfile" ]; then
-        _xr="$(readlink -f "$_xfile" 2>/dev/null || true)"
-        [ -n "$_xr" ] && [ -f "$_xr" ] && _xfile="$_xr"
     fi
 
     _xtmp="${_xfile}.entropic.tmp.$$"
