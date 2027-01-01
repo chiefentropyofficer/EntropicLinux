@@ -81,6 +81,7 @@ typedef void *GLsync;
 #define GL_EXTENSIONS                    0x1F03u
 #define GL_FRONT                         0x0404u
 #define GL_BACK                          0x0405u
+#define GL_NO_ERROR                      0x0000u
 #define GL_RGBA                          0x1908u
 #define GL_BGRA                          0x80E1u
 #define GL_UNSIGNED_BYTE                 0x1401u
@@ -137,6 +138,7 @@ typedef EGLContext (*PFN_eglGetCurrentContext)(void);
 
 /* GL proc typedefs */
 typedef const unsigned char *(*PFN_glGetString)(GLenum);
+typedef GLenum (*PFN_glGetError)(void);
 typedef void   (*PFN_glGetIntegerv)(GLenum, GLint *);
 typedef void   (*PFN_glPixelStorei)(GLenum, GLint);
 typedef void   (*PFN_glReadBuffer)(GLenum);
@@ -258,6 +260,7 @@ static PFN_eglGetCurrentContext              g_real_getCurCtx = NULL;
 /* Cached GL procs (resolved once via Mesa getProcAddress) */
 static int                 g_gl_resolved = 0;
 static PFN_glGetString     g_glGetString = NULL;
+static PFN_glGetError      g_glGetError = NULL;
 static PFN_glGetIntegerv   g_glGetIntegerv = NULL;
 static PFN_glPixelStorei   g_glPixelStorei = NULL;
 static PFN_glReadBuffer    g_glReadBuffer = NULL;
@@ -455,6 +458,7 @@ static void ensure_gl_procs_locked(void) {
     if (g_gl_resolved) return;
     g_gl_resolved = 1;
     g_glGetString       = (PFN_glGetString)resolve_gl_proc("glGetString");
+    g_glGetError        = (PFN_glGetError)resolve_gl_proc("glGetError");
     g_glGetIntegerv     = (PFN_glGetIntegerv)resolve_gl_proc("glGetIntegerv");
     g_glPixelStorei     = (PFN_glPixelStorei)resolve_gl_proc("glPixelStorei");
     g_glReadBuffer      = (PFN_glReadBuffer)resolve_gl_proc("glReadBuffer");
@@ -704,6 +708,16 @@ static void yflip_copy_rect(uint8_t *dst_base, int dst_stride,
 }
 
 /* ==================== CORE PRESENT PIPELINE (CALLED BEFORE REAL SWAP) ==================== */
+/* D22: sticky GL errors from our internal readback/state poking must never leak into
+ * the host app (Qt6 checks GL state between frames). Drain in a bounded loop until
+ * GL_NO_ERROR after each internal error-prone operation, before returning control. */
+static void drain_gl_error_locked(void) {
+    if (!g_glGetError) return;
+    for (int i = 0; i < 8; i++) {
+        if (g_glGetError() == GL_NO_ERROR) break;
+    }
+}
+
 static void present_surface_before_swap(EGLDisplay edpy, EGLSurface surf,
                                         const EGLint *rects, EGLint n_rects) {
     if (!g_real_querySurf || !g_real_getCurCtx || !g_real_getCurSurf) return;
@@ -954,6 +968,7 @@ static void present_surface_before_swap(EGLDisplay edpy, EGLSurface surf,
             copied = 1;
         }
     }
+    drain_gl_error_locked(); /* D22: clear any readback/fence/map failure before touching app state */
 
     /* Restore ALL saved GL state unconditionally (default FBO 0 read buffer BEFORE rebinding app FBO) */
     if (ts->has_pbo) {
@@ -971,6 +986,7 @@ static void present_surface_before_swap(EGLDisplay edpy, EGLSurface surf,
     } else if (g_glBindFramebuffer && prev_read_fbo != 0) {
         g_glBindFramebuffer(GL_FRAMEBUFFER, (GLuint)prev_read_fbo);
     }
+    drain_gl_error_locked(); /* D22: the restore ops themselves must leave a clean error state */
 
     /* Commit to Xvfb over isolated private Display* */
     if (copied) {
@@ -982,8 +998,19 @@ static void present_surface_before_swap(EGLDisplay edpy, EGLSurface surf,
         } else {
             long row_b = (long)dst_stride;
             int max_rows = (row_b > 0) ? (int)(g_max_req_bytes / row_b) : rh;
-            if (max_rows < 1) max_rows = 1;
-            for (int off = 0; off < rh; off += max_rows) {
+            if (max_rows < 1) {
+                /* D24: a single row already exceeds the server's max request size;
+                 * flooring to 1 would send an oversized PutImage the server rejects.
+                 * Skip with a one-shot diagnostic instead of stalling the pipeline. */
+                static int s_xput_skip_logged = 0;
+                if (!s_xput_skip_logged) {
+                    s_xput_skip_logged = 1;
+                    fprintf(stderr, "[entropic-egl] XPutImage skipped: row bytes %ld exceed max request %ld\n",
+                            row_b, g_max_req_bytes);
+                }
+                max_rows = 0;
+            }
+            for (int off = 0; off < rh && max_rows > 0; off += max_rows) {
                 int chunk = rh - off;
                 if (chunk > max_rows) chunk = max_rows;
                 p_XPutImage(g_xdpy, ts->win, ts->gc, ts->xput_img,
@@ -1071,7 +1098,9 @@ static EGLSurface wrap_eglCreatePlatformWindowSurface(EGLDisplay dpy, EGLConfig 
                                                       void *native_window, const EGLAttrib *attribs) {
     if (!g_real_createPlatWinSurf) return EGL_NO_SURFACE;
     EGLSurface surf = g_real_createPlatWinSurf(dpy, cfg, native_window, attribs);
-    Window win = native_window ? (Window)(*(const uint32_t *)native_window) : 0;
+    /* D21: the X11 platform passes a Window*; Window is 64-bit unsigned long on LP64,
+     * so read the full spec type, not just the low 32 bits */
+    Window win = native_window ? (Window)(*(const Window *)native_window) : 0;
     register_window_surface(dpy, surf, win);
     return surf;
 }
@@ -1080,7 +1109,8 @@ static EGLSurface wrap_eglCreatePlatformWindowSurfaceEXT(EGLDisplay dpy, EGLConf
                                                          void *native_window, const EGLint *attribs) {
     if (!g_real_createPlatWinSurfEXT) return EGL_NO_SURFACE;
     EGLSurface surf = g_real_createPlatWinSurfEXT(dpy, cfg, native_window, attribs);
-    Window win = native_window ? (Window)(*(const uint32_t *)native_window) : 0;
+    /* D21: same 64-bit Window read for the EXT platform variant */
+    Window win = native_window ? (Window)(*(const Window *)native_window) : 0;
     register_window_surface(dpy, surf, win);
     return surf;
 }
@@ -1151,42 +1181,55 @@ static void *wrap_getProcAddress(const char *procName) {
     void *real = g_mesa_getProcAddress(procName);
     if (!real) return NULL;
 
+    /* D23: glvnd may call this from any thread; publish the g_real_* pointers under
+     * the same mutex __egl_Main already uses so wrappers never observe torn state */
+    pthread_mutex_lock(&g_mtx);
     if (strcmp(procName, "eglCreateWindowSurface") == 0) {
         g_real_createWinSurf = (PFN_eglCreateWindowSurface)real;
+        pthread_mutex_unlock(&g_mtx);
         return (void *)wrap_eglCreateWindowSurface;
     }
     if (strcmp(procName, "eglCreatePlatformWindowSurface") == 0) {
         g_real_createPlatWinSurf = (PFN_eglCreatePlatformWindowSurface)real;
+        pthread_mutex_unlock(&g_mtx);
         return (void *)wrap_eglCreatePlatformWindowSurface;
     }
     if (strcmp(procName, "eglCreatePlatformWindowSurfaceEXT") == 0) {
         g_real_createPlatWinSurfEXT = (PFN_eglCreatePlatformWindowSurfaceEXT)real;
+        pthread_mutex_unlock(&g_mtx);
         return (void *)wrap_eglCreatePlatformWindowSurfaceEXT;
     }
     if (strcmp(procName, "eglDestroySurface") == 0) {
         g_real_destroySurf = (PFN_eglDestroySurface)real;
+        pthread_mutex_unlock(&g_mtx);
         return (void *)wrap_eglDestroySurface;
     }
     if (strcmp(procName, "eglDestroyContext") == 0) {
         g_real_destroyCtx = (PFN_eglDestroyContext)real;
+        pthread_mutex_unlock(&g_mtx);
         return (void *)wrap_eglDestroyContext;
     }
     if (strcmp(procName, "eglTerminate") == 0) {
         g_real_terminate = (PFN_eglTerminate)real;
+        pthread_mutex_unlock(&g_mtx);
         return (void *)wrap_eglTerminate;
     }
     if (strcmp(procName, "eglSwapBuffers") == 0) {
         g_real_swapBuffers = (PFN_eglSwapBuffers)real;
+        pthread_mutex_unlock(&g_mtx);
         return (void *)wrap_eglSwapBuffers;
     }
     if (strcmp(procName, "eglSwapBuffersWithDamageKHR") == 0) {
         g_real_swapDamageKHR = (PFN_eglSwapBuffersWithDamage)real;
+        pthread_mutex_unlock(&g_mtx);
         return (void *)wrap_eglSwapBuffersWithDamageKHR;
     }
     if (strcmp(procName, "eglSwapBuffersWithDamageEXT") == 0) {
         g_real_swapDamageEXT = (PFN_eglSwapBuffersWithDamage)real;
+        pthread_mutex_unlock(&g_mtx);
         return (void *)wrap_eglSwapBuffersWithDamageEXT;
     }
+    pthread_mutex_unlock(&g_mtx);
     return real;
 }
 

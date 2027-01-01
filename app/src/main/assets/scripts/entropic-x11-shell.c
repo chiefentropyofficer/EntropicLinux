@@ -468,6 +468,55 @@ static bool read_all(int fd, void *buf, size_t len) {
     return true;
 }
 
+static long now_ms(void);
+
+/* V3: protocol deadlines must run on the MONOTONIC clock. now_ms() uses the
+ * wall clock — a backward step (NTP correction, manual set) inflated the poll
+ * budget, and an extreme step made (int)remain negative, which blocks poll()
+ * indefinitely (permanent shell hang). */
+static long mono_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (long)(ts.tv_sec * 1000L) + (long)(ts.tv_nsec / 1000000L);
+}
+
+/* R2: EAGAIN-tolerant exact reader for the non-blocking X socket. read_all()
+ * consumes k < len bytes and then discards them when the socket EAGAINs
+ * mid-packet — permanently misframing the 32-byte event stream. This variant
+ * keeps every byte it consumed and waits (bounded by timeout_ms overall) for
+ * the rest, so a split server write can never shift the framing.
+ * V2: *consumed reports how many bytes were taken from the socket even when
+ * the read does not complete, so the caller can stash them instead of
+ * discarding a partial packet (see x_query_wm_name). */
+static bool read_all_poll(int fd, void *buf, size_t len, int timeout_ms, size_t *consumed) {
+    uint8_t *p = (uint8_t *)buf;
+    size_t off = 0;
+    long deadline = mono_ms() + timeout_ms;
+    while (off < len) {
+        long remain = deadline - mono_ms();
+        if (remain <= 0) break;
+        struct pollfd pfd = { .fd = fd, .events = POLLIN, .revents = 0 };
+        int pr = poll(&pfd, 1, (int)remain);
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (pr == 0) break; /* timed out */
+        ssize_t n = read(fd, p + off, len - off);
+        if (n > 0) {
+            off += (size_t)n;
+        } else if (n < 0 && errno == EINTR) {
+            continue;
+        } else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            continue; /* poll said readable but the race lost — retry within budget */
+        } else {
+            break;
+        }
+    }
+    if (consumed) *consumed = off;
+    return off == len;
+}
+
 static uint16_t u16(const uint8_t *p) { return (uint16_t)(p[0] | (p[1] << 8)); }
 static uint32_t u32(const uint8_t *p) { return (uint32_t)(p[0] | (p[1] << 8) | (p[2] << 16) | (p[3] << 24)); }
 static int16_t  s16(const uint8_t *p) { return (int16_t)u16(p); }
@@ -486,6 +535,16 @@ static bool x_connect(XConn *x, const char *disp_str) {
         close(fd);
         return false;
     }
+
+    /* W6: bound the handshake. The socket is still BLOCKING here (O_NONBLOCK
+     * is applied only after setup succeeds), so a server that accepts, reads
+     * the setup request and then never replies would hang read_all() forever
+     * — the last unbounded protocol read in this file. A 10 s socket timeout
+     * turns that stall into an ordinary setup failure; read_all already
+     * treats the resulting EAGAIN as fatal. */
+    struct timeval r7_tv = { .tv_sec = 10, .tv_usec = 0 };
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &r7_tv, sizeof(r7_tv));
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &r7_tv, sizeof(r7_tv));
 
     char aname[65] = {0};
     uint8_t adata[64] = {0};
@@ -696,9 +755,36 @@ static void x_kill_client(XConn *x, uint32_t wid) {
     x_send_req(x, req, sizeof(req));
 }
 
+/* W1: true when ev_buf holds a trailing incomplete unit — its continuation
+ * is then the next bytes on the socket. Walks the same framing grammar as
+ * the main loop (32-byte events; replies with a 32+4*extra_words body). A
+ * query invoked from handle_event while a partial is pending would read
+ * those continuation bytes off the socket and re-chunk them from a
+ * misaligned offset: a continuation led by 0x00 or 0x01 gets consumed as an
+ * Error/Reply and ev_buf develops a permanent gap (misframed stream). */
+static bool x_evbuf_has_partial(const XConn *x) {
+    size_t pos = 0;
+    while (x->ev_len - pos >= 32u) {
+        size_t sz = 32u;
+        if ((x->ev_buf[pos] & 0x7Fu) == 1u) {
+            uint32_t extra_words = u32(x->ev_buf + pos + 4);
+            sz = 32u + (size_t)extra_words * 4u;
+            if (sz > sizeof(x->ev_buf)) return true; /* hostile unit — the main loop's D10 drop clears it */
+        }
+        if (x->ev_len - pos < sz) return true;
+        pos += sz;
+    }
+    return pos != x->ev_len;
+}
+
 static bool x_query_wm_name(XConn *x, uint32_t wid, char *out, size_t out_cap) {
     if (!out || out_cap == 0) return false;
     out[0] = '\0';
+    /* W1: defer while a partial unit is pending — the title text is cosmetic
+     * and the next main-loop iteration re-runs this query on an aligned
+     * stream (the saved-events + part-tail machinery then preserves wire
+     * order exactly). */
+    if (x_evbuf_has_partial(x)) return false;
     uint32_t req[6];
     req[0] = 20u | (6u << 16); /* GetProperty, delete=0 */
     req[1] = wid;
@@ -708,28 +794,74 @@ static bool x_query_wm_name(XConn *x, uint32_t wid, char *out, size_t out_cap) {
     req[5] = 64u;  /* long length (256 bytes max) */
     if (!x_send_req(x, req, sizeof(req))) return false;
 
-    /* Read packets until reply (1) or error (0), buffering interleaved events into x->ev_buf */
-    uint8_t saved_evs[32 * 32];
+    /* Read packets until reply (1) or error (0), buffering interleaved events into x->ev_buf.
+     * D10: cap is 128 events; a burst beyond it is dropped with a one-shot diagnostic
+     * rather than silently (the X server replays nothing, so drops are the only option
+     * short of blocking the shell on a busy connection). */
+    uint8_t saved_evs[128 * 32];
     size_t saved_len = 0;
     bool got_name = false;
+    /* V2: bytes consumed off the socket but not framed into a complete packet
+     * are stashed here (never discarded) so the main loop's length-aware
+     * framing completes them when the rest arrives — a discarded partial
+     * permanently misframed the event stream. Sized to cover a legitimate
+     * GetProperty reply (32 + <=288 payload — this shell's own requests cap
+     * long_length at 64 longs). A nonconformant reply larger than the stash
+     * cannot be reframed and is dropped WITH a diagnostic (W4) — only a
+     * hostile or broken server sends one. Appended to ev_buf AFTER the saved
+     * events to preserve wire order. */
+    uint8_t part_tail[352];
+    size_t part_tail_len = 0;
     for (int iter = 0; iter < 64; iter++) {
         struct pollfd pfd = { .fd = x->fd, .events = POLLIN };
         if (poll(&pfd, 1, 80) <= 0) break;
         uint8_t pkt[32];
-        if (!read_all(x->fd, pkt, 32)) break;
+        size_t got = 0;
+        if (!read_all_poll(x->fd, pkt, 32, 250, &got)) {
+            if (got > 0 && part_tail_len + got <= sizeof(part_tail)) {
+                memcpy(part_tail + part_tail_len, pkt, got);
+                part_tail_len += got;
+            }
+            break;
+        }
         if (pkt[0] == 1u) { /* Reply */
             uint32_t extra_words = u32(pkt + 4);
             uint32_t val_len = u32(pkt + 16);
             size_t extra_bytes = (size_t)extra_words * 4u;
             uint8_t *extra = extra_bytes ? (uint8_t *)malloc(extra_bytes) : NULL;
             if (extra_bytes && extra) {
-                if (read_all(x->fd, extra, extra_bytes) && val_len > 0) {
-                    size_t n = val_len < extra_bytes ? val_len : extra_bytes;
-                    if (n >= out_cap) n = out_cap - 1;
-                    memcpy(out, extra, n);
-                    out[n] = '\0';
-                    got_name = true;
+                size_t egot = 0;
+                if (read_all_poll(x->fd, extra, extra_bytes, 250, &egot)) {
+                    if (val_len > 0) {
+                        size_t n = val_len < extra_bytes ? val_len : extra_bytes;
+                        if (n >= out_cap) n = out_cap - 1;
+                        memcpy(out, extra, n);
+                        out[n] = '\0';
+                        got_name = true;
+                    }
+                } else if (part_tail_len + 32u + egot <= sizeof(part_tail)) {
+                    /* header consumed, payload partial: stash both so the main
+                     * loop's reply-drain completes the framing */
+                    memcpy(part_tail + part_tail_len, pkt, 32u);
+                    part_tail_len += 32u;
+                    memcpy(part_tail + part_tail_len, extra, egot);
+                    part_tail_len += egot;
+                } else {
+                    /* W4: a nonconformant reply (extra_words > 80 — larger
+                     * than any legitimate answer to this shell's own
+                     * 256-byte query) stalled mid-payload. The stash cannot
+                     * hold it and the wire cannot be reframed after a partial
+                     * drop (contrary to an earlier comment, there is no D10
+                     * resync from mid-stream); say so loudly instead of
+                     * silently corrupting the stream. */
+                    slog("GetProperty reply partial (%zu of %zu bytes) exceeds the %zu-byte stash; dropping (nonconformant server)",
+                         egot, extra_bytes, sizeof(part_tail));
                 }
+            } else if (extra_bytes > 0 && part_tail_len + 32u <= sizeof(part_tail)) {
+                /* malloc failed but the header was consumed: the payload is
+                 * still coming — stash the header so the stream stays framed */
+                memcpy(part_tail + part_tail_len, pkt, 32u);
+                part_tail_len += 32u;
             }
             free(extra);
             break;
@@ -739,12 +871,24 @@ static bool x_query_wm_name(XConn *x, uint32_t wid, char *out, size_t out_cap) {
             if (saved_len + 32 <= sizeof(saved_evs)) {
                 memcpy(saved_evs + saved_len, pkt, 32);
                 saved_len += 32;
+            } else if (saved_len == sizeof(saved_evs)) {
+                static bool s_evdrop_logged = false;
+                if (!s_evdrop_logged) {
+                    s_evdrop_logged = true;
+                    slog("event burst during GetProperty exceeded %d-entry buffer; dropping extras", 128);
+                }
             }
         }
     }
     if (saved_len > 0 && x->ev_len + saved_len <= sizeof(x->ev_buf)) {
         memcpy(x->ev_buf + x->ev_len, saved_evs, saved_len);
         x->ev_len += saved_len;
+    }
+    /* V2: wire order is [events saved above][partial packet] — append the
+     * tail after them so the main loop frames the stream exactly as sent. */
+    if (part_tail_len > 0 && x->ev_len + part_tail_len <= sizeof(x->ev_buf)) {
+        memcpy(x->ev_buf + x->ev_len, part_tail, part_tail_len);
+        x->ev_len += part_tail_len;
     }
     return got_name;
 }
@@ -757,7 +901,13 @@ static void x_put_image_chunked(XConn *x, uint32_t wid, const uint32_t *px, int3
     if (max_bytes > 262144) max_bytes = 262144;
     size_t hdr_bytes = 24u;
     int32_t max_rows = (int32_t)((max_bytes - hdr_bytes) / row_bytes);
-    if (max_rows < 1) max_rows = 1;
+    if (max_rows < 1) {
+        /* D14: even a single row exceeds the server's max request size; flooring to 1
+         * would send an oversized PutImage the server rejects (and a rejecting server
+         * kills the request/reply sequence). Skip with a diagnostic instead. */
+        slog("PutImage skipped: row_bytes=%zu exceeds server max request %zu", row_bytes, max_bytes);
+        return;
+    }
 
     uint8_t *buf = (uint8_t *)malloc(hdr_bytes + (size_t)max_rows * row_bytes);
     if (!buf) return;
@@ -1491,6 +1641,15 @@ static void emit_android_open_hook(const char *pkg) {
     }
 }
 
+/* D13: keep the toast banner pinned to the same notification across list removals —
+ * call after every memmove that drops cnt entries at index idx. */
+static void notes_removed_at(ShellState *st, int idx, int cnt) {
+    if (st->toast_idx < 0) return;
+    if (st->toast_idx < idx) return;                          /* below the removal: unaffected */
+    if (st->toast_idx < idx + cnt) { st->toast_idx = -1; return; } /* the toasted note itself is gone */
+    st->toast_idx -= cnt;
+}
+
 static uint32_t notify_post_pkg(ShellState *st, const char *app, uint32_t replaces, const char *summary, const char *body, int urgency, const char *android_pkg) {
     if (!app || !app[0]) app = "System";
     int mode = rule_mode(st, app);
@@ -1499,7 +1658,11 @@ static uint32_t notify_post_pkg(ShellState *st, const char *app, uint32_t replac
     Notif *n = NULL;
     if (replaces) for (int i = 0; i < st->note_n; i++) if (st->notes[i].id == replaces) { n = &st->notes[i]; break; }
     if (!n) {
-        if (st->note_n >= MAX_NOTIFS) { memmove(&st->notes[0], &st->notes[1], sizeof(Notif) * (MAX_NOTIFS - 1)); st->note_n--; }
+        if (st->note_n >= MAX_NOTIFS) {
+            memmove(&st->notes[0], &st->notes[1], sizeof(Notif) * (MAX_NOTIFS - 1));
+            st->note_n--;
+            notes_removed_at(st, 0, 1);
+        }
         n = &st->notes[st->note_n++];
     }
     memset(n, 0, sizeof(*n));
@@ -1647,7 +1810,12 @@ static void dbus_handle_msg(ShellState *st, const uint8_t *m, size_t total, size
                 rd_al(&r, 8);
                 char key[32]; rd_str(&r, key, sizeof(key));
                 if (r.bad || r.o >= r.n) break;
-                uint8_t sl = r.d[r.o++]; char vs = (char)r.d[r.o]; r.o += sl + 1;
+                uint8_t sl = r.d[r.o++];
+                /* D12: bounds-check the signature byte so we never read past the
+                 * hint array into adjacent memory */
+                if (r.o >= r.n) { r.bad = true; break; }
+                char vs = (char)r.d[r.o];
+                r.o += sl + 1;
                 if (vs == 'y') { if (r.o < r.n) { if (!strcmp(key, "urgency")) urgency = r.d[r.o]; r.o++; } }
                 else if (vs == 'b' || vs == 'i' || vs == 'u') rd_u32(&r);
                 else if (vs == 's') { char tmp[8]; rd_str(&r, tmp, sizeof(tmp)); }
@@ -1665,7 +1833,12 @@ static void dbus_handle_msg(ShellState *st, const uint8_t *m, size_t total, size
         if (want_reply) dbus_send(st, 2, serial, sender, NULL, NULL, NULL, NULL, "ssss", &b);
     } else if (!strcmp(member, "CloseNotification")) {
         uint32_t id = rd_u32(&r);
-        for (int i = 0; i < st->note_n; i++) if (st->notes[i].id == id) { memmove(&st->notes[i], &st->notes[i + 1], sizeof(Notif) * (size_t)(st->note_n - i - 1)); st->note_n--; break; }
+        for (int i = 0; i < st->note_n; i++) if (st->notes[i].id == id) {
+            memmove(&st->notes[i], &st->notes[i + 1], sizeof(Notif) * (size_t)(st->note_n - i - 1));
+            st->note_n--;
+            notes_removed_at(st, i, 1); /* D13 */
+            break;
+        }
         st->panel.dirty = true; st->ncw.dirty = true;
         if (want_reply) dbus_send(st, 2, serial, sender, NULL, NULL, NULL, NULL, NULL, NULL);
     } else if (!strcmp(iface, "org.freedesktop.DBus.Peer")) {
@@ -2899,7 +3072,7 @@ static void nc_click(ShellState *st, int32_t ex, int32_t ey, uint8_t btn) {
     if (st->nc_tab == 0) {
         if (ey >= L.ctl_y && ey < L.ctl_y + L.ctl_h) {
             int32_t cw0 = nc_chip_w(st, "Clear all", true);
-            if (ex >= pad && ex < pad + cw0) { st->note_n = 0; st->nc_scroll = 0; }
+            if (ex >= pad && ex < pad + cw0) { st->note_n = 0; st->nc_scroll = 0; st->toast_idx = -1; }
             else if (ex >= pad + cw0 + datum_dp_px(6, st->density)) { st->dnd = !st->dnd; save_config(st); }
             st->ncw.dirty = true; st->panel.dirty = true;
             return;
@@ -2912,11 +3085,16 @@ static void nc_click(ShellState *st, int32_t ex, int32_t ey, uint8_t btn) {
             if (ex >= st->ncw.w - pad - datum_dp_px(22, st->density) && yin < datum_dp_px(24, st->density)) {
                 memmove(&st->notes[idx], &st->notes[idx + 1], sizeof(Notif) * (size_t)(st->note_n - idx - 1));
                 st->note_n--;
+                notes_removed_at(st, idx, 1); /* D13 */
             } else if (yin < datum_dp_px(24, st->density)) {
                 char app[48]; snprintf(app, sizeof(app), "%s", st->notes[idx].app);
                 rule_set(st, app, (rule_mode(st, app) + 1) % 4);
                 if (rule_mode(st, app) == 3) { /* permanently silenced: also purge existing */
-                    for (int i = st->note_n - 1; i >= 0; i--) if (!strcasecmp(st->notes[i].app, app)) { memmove(&st->notes[i], &st->notes[i + 1], sizeof(Notif) * (size_t)(st->note_n - i - 1)); st->note_n--; }
+                    for (int i = st->note_n - 1; i >= 0; i--) if (!strcasecmp(st->notes[i].app, app)) {
+                        memmove(&st->notes[i], &st->notes[i + 1], sizeof(Notif) * (size_t)(st->note_n - i - 1));
+                        st->note_n--;
+                        notes_removed_at(st, i, 1); /* D13 */
+                    }
                 }
                 save_config(st);
             } else if (st->notes[idx].android_pkg[0]) {
@@ -3974,7 +4152,6 @@ int main(int argc, char **argv) {
         struct pollfd pfds[2] = { { .fd = st.x.fd, .events = POLLIN }, { .fd = st.dbus_fd, .events = POLLIN } };
         struct pollfd pfd = pfds[0];
         int to = ms_until_next_minute();
-        if (to > 15000) to = 15000;
         if (st.toast_until) { long rem = st.toast_until - now_ms(); if (rem < 20) rem = 20; if (rem < to) to = (int)rem; }
         if (to > 2000) to = 2000; /* spool scan cadence */
         int pr = poll(pfds, 2, to);
@@ -3999,9 +4176,24 @@ int main(int argc, char **argv) {
             memcpy(st.x.ev_buf + st.x.ev_len, tmp, copy_n);
             st.x.ev_len += copy_n;
             while (st.x.ev_len >= 32u) {
+                /* D10: a Reply (code 1) whose query gave up still lands here. It is not a
+                 * 32-byte event — its 4*extra_words payload (length at bytes 4-7) must be
+                 * drained too, or every following "event" is misframed (garbage window ids,
+                 * phantom input). Replies are never expected in this loop, so just skip them. */
+                size_t ev_size = 32u;
+                if ((st.x.ev_buf[0] & 0x7Fu) == 1u) {
+                    uint32_t extra_words = u32(st.x.ev_buf + 4);
+                    ev_size = 32u + (size_t)extra_words * 4u;
+                    if (ev_size > sizeof(st.x.ev_buf)) {
+                        slog("stray reply of %u words exceeds event buffer; resyncing", (unsigned)extra_words);
+                        st.x.ev_len = 0;
+                        break;
+                    }
+                    if (st.x.ev_len < ev_size) break; /* wait for the rest of the reply */
+                }
                 handle_event(&st, st.x.ev_buf);
-                st.x.ev_len -= 32u;
-                if (st.x.ev_len > 0) memmove(st.x.ev_buf, st.x.ev_buf + 32u, st.x.ev_len);
+                st.x.ev_len -= ev_size;
+                if (st.x.ev_len > 0) memmove(st.x.ev_buf, st.x.ev_buf + ev_size, st.x.ev_len);
             }
         }
         time_t now = time(NULL);

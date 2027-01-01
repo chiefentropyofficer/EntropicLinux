@@ -307,7 +307,7 @@ static int recv_dmabuf_packet(int fd, DmabufClientMsg *out_hdr, int out_fds[2], 
     iov.iov_base = out_hdr;
     iov.iov_len  = sizeof(*out_hdr);
 
-    char cbuf[CMSG_SPACE(sizeof(int) * 2)];
+    char cbuf[CMSG_SPACE(sizeof(int) * 8)];
     memset(cbuf, 0, sizeof(cbuf));
 
     struct msghdr msg;
@@ -318,20 +318,28 @@ static int recv_dmabuf_packet(int fd, DmabufClientMsg *out_hdr, int out_fds[2], 
     msg.msg_controllen = sizeof(cbuf);
 
     ssize_t n = recvmsg(fd, &msg, MSG_DONTWAIT | MSG_CMSG_CLOEXEC);
-    if (n != (ssize_t)sizeof(*out_hdr)) return -1;
 
-    int got_fds = 0;
+    /* D17: collect EVERY delivered fd first so no malformed-packet path can leak one
+     * (the 0666-mode socket lets any local process spam partial/oversized frames). */
+    int got[8];
+    int got_n = 0;
     for (struct cmsghdr *cmsg = CMSG_FIRSTHDR(&msg); cmsg != NULL; cmsg = CMSG_NXTHDR(&msg, cmsg)) {
         if (cmsg->cmsg_level == SOL_SOCKET && cmsg->cmsg_type == SCM_RIGHTS) {
             size_t payload = cmsg->cmsg_len - CMSG_LEN(0);
             int cnt = (int)(payload / sizeof(int));
-            if (cnt > 2) cnt = 2;
-            memcpy(out_fds, CMSG_DATA(cmsg), (size_t)cnt * sizeof(int));
-            got_fds = cnt;
-            break;
+            const int *fds = (const int *)CMSG_DATA(cmsg);
+            for (int i = 0; i < cnt && got_n < 8; i++) got[got_n++] = fds[i];
         }
     }
-    *out_fd_count = got_fds;
+
+    if (n != (ssize_t)sizeof(*out_hdr) || got_n > 2) {
+        /* short/long frame or too many fds: close ALL delivered fds and drop the client */
+        for (int i = 0; i < got_n; i++) close(got[i]);
+        return -1;
+    }
+
+    for (int i = 0; i < got_n; i++) out_fds[i] = got[i];
+    *out_fd_count = got_n;
     return 0;
 }
 
@@ -491,6 +499,45 @@ static void clip_request_linux_selection(Display *dpy, ClipboardState *cs) {
     }
 }
 
+/* D19: XA_STRING is Latin-1 on the wire; transcoding UTF-8 selection bytes for it
+ * keeps legacy clients mojibake-free. Unencodable / invalid code points -> '?'. */
+static size_t utf8_to_latin1(const char *in, size_t in_len, char *out, size_t out_cap) {
+    size_t o = 0, i = 0;
+    while (i < in_len && o + 1 < out_cap) {
+        unsigned char c = (unsigned char)in[i];
+        uint32_t cp;
+        size_t used;
+        if (c < 0x80u) {
+            cp = c; used = 1;
+        } else if ((c & 0xE0u) == 0xC0u && i + 1 < in_len &&
+                   ((unsigned char)in[i + 1] & 0xC0u) == 0x80u) {
+            cp = ((uint32_t)(c & 0x1Fu) << 6) | ((uint32_t)(unsigned char)in[i + 1] & 0x3Fu);
+            used = 2;
+        } else if ((c & 0xF0u) == 0xE0u && i + 2 < in_len &&
+                   ((unsigned char)in[i + 1] & 0xC0u) == 0x80u &&
+                   ((unsigned char)in[i + 2] & 0xC0u) == 0x80u) {
+            cp = ((uint32_t)(c & 0x0Fu) << 12) |
+                 ((uint32_t)((unsigned char)in[i + 1] & 0x3Fu) << 6) |
+                 ((uint32_t)(unsigned char)in[i + 2] & 0x3Fu);
+            used = 3;
+        } else if ((c & 0xF8u) == 0xF0u && i + 3 < in_len &&
+                   ((unsigned char)in[i + 1] & 0xC0u) == 0x80u &&
+                   ((unsigned char)in[i + 2] & 0xC0u) == 0x80u &&
+                   ((unsigned char)in[i + 3] & 0xC0u) == 0x80u) {
+            cp = ((uint32_t)(c & 0x07u) << 18) |
+                 ((uint32_t)((unsigned char)in[i + 1] & 0x3Fu) << 12) |
+                 ((uint32_t)((unsigned char)in[i + 2] & 0x3Fu) << 6) |
+                 ((uint32_t)(unsigned char)in[i + 3] & 0x3Fu);
+            used = 4;
+        } else {
+            cp = '?'; used = 1; /* stray continuation / truncated sequence */
+        }
+        i += used;
+        out[o++] = (cp <= 0xFFu) ? (char)cp : '?';
+    }
+    return o;
+}
+
 static void clip_handle_request(Display *dpy, ClipboardState *cs, const XSelectionRequestEvent *req) {
     XSelectionEvent resp;
     memset(&resp, 0, sizeof(resp));
@@ -510,9 +557,21 @@ static void clip_handle_request(Display *dpy, ClipboardState *cs, const XSelecti
         resp.property = prop;
     } else if (req->target == cs->atom_utf8 || req->target == XA_STRING) {
         if (cs->buf != NULL && cs->len > 0) {
-            XChangeProperty(dpy, req->requestor, prop, req->target, 8, PropModeReplace,
-                            (const unsigned char *)cs->buf, (int)cs->len);
-            resp.property = prop;
+            if (req->target == XA_STRING) {
+                /* D19: serve Latin-1 for XA_STRING (output never exceeds the UTF-8 input) */
+                char *latin = (char *)malloc(cs->len + 1u);
+                if (latin != NULL) {
+                    size_t n = utf8_to_latin1(cs->buf, cs->len, latin, cs->len + 1u);
+                    XChangeProperty(dpy, req->requestor, prop, XA_STRING, 8, PropModeReplace,
+                                    (const unsigned char *)latin, (int)n);
+                    free(latin);
+                    resp.property = prop;
+                }
+            } else {
+                XChangeProperty(dpy, req->requestor, prop, req->target, 8, PropModeReplace,
+                                (const unsigned char *)cs->buf, (int)cs->len);
+                resp.property = prop;
+            }
         }
     }
     XSendEvent(dpy, req->requestor, False, 0, (XEvent *)&resp);
@@ -734,6 +793,9 @@ int main(int argc, char **argv) {
     int client_fd     = -1;
     int dma_client_fd = -1;
     int x11_fd        = ConnectionNumber(dpy);
+    /* D16: stream-safe 24-byte InputMsg ring (mirrors entropic-wl-presentd's hwc_rx) */
+    uint8_t in_rx[1024];
+    size_t in_rx_len = 0;
     uint64_t seq      = 0ull;
     uint64_t ack_seq  = 0ull;
     uint64_t last_emit_ns = 0ull;
@@ -805,6 +867,7 @@ int main(int argc, char **argv) {
                 if (client_fd >= 0) close(client_fd);
                 client_fd = cfd;
                 ack_seq = seq;
+                in_rx_len = 0; /* D16: fresh client, fresh input framing */
 
                 PresentPacket hello;
                 memset(&hello, 0, sizeof(hello));
@@ -819,6 +882,7 @@ int main(int argc, char **argv) {
                     tlog("ERR HELLO_FDS sendmsg failed errno=%d(%s)", errno, strerror(errno));
                     close(client_fd);
                     client_fd = -1;
+                    in_rx_len = 0;
                 } else {
                     tlog("CLIENT_ACCEPT fd=%d sent HELLO_FDS (xwd_fd=%d ctrl_fd=%d)", client_fd, xwd_fd, ctrl_fd);
                     if (has_fixes) {
@@ -840,10 +904,28 @@ int main(int argc, char **argv) {
 
         /* 2. Drain input + VSync credits from Android :display */
         if (idx_client >= 0 && client_fd >= 0 && (pfds[idx_client].revents & (POLLIN | POLLHUP | POLLERR))) {
-            InputMsg in_msg;
+            /* D16: a 24-byte InputMsg may legally arrive fragmented on SOCK_STREAM.
+             * Buffer partial reads in a ring with a remainder memmove (the exact
+             * framing entropic-wl-presentd uses) — discarding a partial read would
+             * permanently desync input AND IN_FRAME_ACK credits. */
             while (1) {
-                ssize_t r = recv(client_fd, &in_msg, sizeof(in_msg), MSG_DONTWAIT);
-                if (r == (ssize_t)sizeof(in_msg)) {
+                if (in_rx_len >= sizeof(in_rx)) in_rx_len = 0; /* only reachable on garbage */
+                ssize_t r = recv(client_fd, in_rx + in_rx_len, sizeof(in_rx) - in_rx_len, MSG_DONTWAIT);
+                if (r > 0) {
+                    in_rx_len += (size_t)r;
+                } else if (r == 0 || (r < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
+                    close(client_fd);
+                    client_fd = -1;
+                    in_rx_len = 0;
+                    break;
+                } else {
+                    if (r < 0 && errno == EINTR) continue;
+                    break; /* EAGAIN: nothing more right now */
+                }
+                size_t off = 0;
+                while (off + sizeof(InputMsg) <= in_rx_len) {
+                    InputMsg in_msg;
+                    memcpy(&in_msg, in_rx + off, sizeof(in_msg));
                     if (in_msg.type == IN_MOUSE_MOVE) {
                         if (has_xtest) XTestFakeMotionEvent(dpy, -1, in_msg.a, in_msg.b, CurrentTime);
                         hdr->cursor_x = in_msg.a;
@@ -886,12 +968,12 @@ int main(int argc, char **argv) {
                             clip_request_linux_selection(dpy, &clip);
                         }
                     }
-                } else if (r == 0 || (r < 0 && errno != EAGAIN && errno != EWOULDBLOCK)) {
-                    close(client_fd);
-                    client_fd = -1;
-                    break;
-                } else {
-                    break;
+                    off += sizeof(InputMsg);
+                }
+                if (off > 0) {
+                    size_t rem = in_rx_len - off;
+                    if (rem > 0) memmove(in_rx, in_rx + off, rem);
+                    in_rx_len = rem;
                 }
             }
         }
@@ -910,32 +992,49 @@ int main(int argc, char **argv) {
             int dfd_cnt = 0;
             if (recv_dmabuf_packet(dma_client_fd, &dmsg, dfds, &dfd_cnt) == 0) {
                 if (dmsg.magic == DMABUF_CLIENT_MAGIC && dfd_cnt >= 1 && client_fd >= 0) {
-                    seq++;
-                    hdr->transport_mode  = MODE_DMABUF_GPU;
-                    hdr->dmabuf_fourcc   = dmsg.fourcc;
-                    hdr->dmabuf_modifier = dmsg.modifier;
-                    __atomic_store_n(&hdr->frame_seq, seq, __ATOMIC_RELEASE);
+                    /* D18: validate dimensions against the actual buffer BEFORE the uint16_t
+                     * tile casts (65536 would wrap to an empty tile) and before the host
+                     * imports the dma-buf with these extents. */
+                    struct stat dst;
+                    int have_stat = (fstat(dfds[0], &dst) == 0) ? 1 : 0;
+                    int dims_ok = (dmsg.width > 0u && dmsg.height > 0u &&
+                                   dmsg.width <= 0xFFFFu && dmsg.height <= 0xFFFFu &&
+                                   dmsg.stride > 0u &&
+                                   (!have_stat || (dst.st_size > 0 &&
+                                    (uint64_t)dmsg.stride * (uint64_t)dmsg.height <= (uint64_t)dst.st_size))) ? 1 : 0;
+                    if (!dims_ok) {
+                        tlog("WARN dmabuf commit rejected: %ux%u stride=%u fd_size=%lld",
+                             dmsg.width, dmsg.height, dmsg.stride,
+                             have_stat ? (long long)dst.st_size : -1LL);
+                    } else {
+                        seq++;
+                        hdr->transport_mode  = MODE_DMABUF_GPU;
+                        hdr->dmabuf_fourcc   = dmsg.fourcc;
+                        hdr->dmabuf_modifier = dmsg.modifier;
+                        __atomic_store_n(&hdr->frame_seq, seq, __ATOMIC_RELEASE);
 
-                    PresentPacket dpkt;
-                    memset(&dpkt, 0, sizeof(dpkt));
-                    dpkt.type       = PKT_DMABUF_COMMIT;
-                    dpkt.rect_count = 1u;
-                    dpkt.seq        = seq;
-                    dpkt.width      = dmsg.width;
-                    dpkt.height     = dmsg.height;
-                    dpkt.stride     = dmsg.stride;
-                    dpkt.format     = dmsg.fourcc;
-                    dpkt.rects[0].x1 = 0u;
-                    dpkt.rects[0].y1 = 0u;
-                    dpkt.rects[0].x2 = (uint16_t)dmsg.width;
-                    dpkt.rects[0].y2 = (uint16_t)dmsg.height;
-                    if (send_packet_with_fds(client_fd, &dpkt, dfds, dfd_cnt) != 0 &&
-                        errno != EAGAIN && errno != EWOULDBLOCK) {
-                        tlog("CLIENT_DROP on dmabuf commit errno=%d(%s)", errno, strerror(errno));
-                        close(client_fd);
-                        client_fd = -1;
+                        PresentPacket dpkt;
+                        memset(&dpkt, 0, sizeof(dpkt));
+                        dpkt.type       = PKT_DMABUF_COMMIT;
+                        dpkt.rect_count = 1u;
+                        dpkt.seq        = seq;
+                        dpkt.width      = dmsg.width;
+                        dpkt.height     = dmsg.height;
+                        dpkt.stride     = dmsg.stride;
+                        dpkt.format     = dmsg.fourcc;
+                        dpkt.rects[0].x1 = 0u;
+                        dpkt.rects[0].y1 = 0u;
+                        dpkt.rects[0].x2 = (uint16_t)dmsg.width;
+                        dpkt.rects[0].y2 = (uint16_t)dmsg.height;
+                        if (send_packet_with_fds(client_fd, &dpkt, dfds, dfd_cnt) != 0 &&
+                            errno != EAGAIN && errno != EWOULDBLOCK) {
+                            tlog("CLIENT_DROP on dmabuf commit errno=%d(%s)", errno, strerror(errno));
+                            close(client_fd);
+                            client_fd = -1;
+                            in_rx_len = 0;
+                        }
+                        last_emit_ns = now_ns();
                     }
-                    last_emit_ns = now_ns();
                 }
                 for (int k = 0; k < dfd_cnt; k++) {
                     if (dfds[k] >= 0) close(dfds[k]);
@@ -1037,6 +1136,7 @@ int main(int argc, char **argv) {
                     tlog("CLIENT_DROP on commit errno=%d(%s)", errno, strerror(errno));
                     close(client_fd);
                     client_fd = -1;
+                    in_rx_len = 0;
                 }
             }
         }

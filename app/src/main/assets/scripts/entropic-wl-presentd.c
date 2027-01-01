@@ -29,6 +29,7 @@
 #include <fcntl.h>
 #include <math.h>
 #include <poll.h>
+#include <setjmp.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stdbool.h>
@@ -171,6 +172,8 @@ typedef struct {
 #define WL_MAX_POSITIONERS  24
 #define WL_MAX_DMABUF_P     16
 #define WL_MAX_FDS_Q        96
+#define WL_MAX_TX_FDS       4
+#define WL_TX_BUDGET        65536u
 #define WL_RX_CAP           65536
 #define WL_TX_CAP           131072
 
@@ -437,6 +440,11 @@ typedef struct {
     size_t       rx_len;
     uint8_t      tx[WL_TX_CAP];
     size_t       tx_len;
+    /* D9: SCM_RIGHTS fds queued for deferred flush, each pinned to the tx byte
+     * offset of the message it must ride; drained by the POLLOUT path */
+    int          tx_fd[WL_MAX_TX_FDS];
+    size_t       tx_fd_off[WL_MAX_TX_FDS];
+    int          tx_fd_n;
     int          rx_fds[WL_MAX_FDS_Q];
     int          rx_fd_head;
     int          rx_fd_tail;
@@ -1179,7 +1187,12 @@ static void dbus_handle_msg(Comp *g, const uint8_t *m, size_t total, size_t hdr_
                 rd_al(&r, 8);
                 char key[32]; rd_str(&r, key, sizeof(key));
                 if (r.bad || r.o >= r.n) break;
-                uint8_t sl = r.d[r.o++]; char vs = (char)r.d[r.o]; r.o += sl + 1;
+                uint8_t sl = r.d[r.o++];
+                /* D7: the signature byte lives one past the length byte; bounds-check
+                 * it so we never read past the hint array into adjacent memory */
+                if (r.o >= r.n) { r.bad = true; break; }
+                char vs = (char)r.d[r.o];
+                r.o += sl + 1;
                 if (vs == 'y') { if (r.o < r.n) { if (!strcmp(key, "urgency")) urgency = r.d[r.o]; r.o++; } }
                 else if (vs == 'b' || vs == 'i' || vs == 'u') rd_u32(&r);
                 else if (vs == 's') { char tmp[8]; rd_str(&r, tmp, sizeof(tmp)); }
@@ -1508,6 +1521,127 @@ static void load_default_cursor_sprite(Comp *g, bool notify_hwc) {
     }
 }
 
+/* ==================== R7: REGISTERED-RANGE SIGBUS RECOVERY ====================
+ *
+ * R1/V1 close the create_pool/resize declared-size holes, but a client keeps
+ * its own fd to the pool file and can ftruncate() it AFTER the compositor
+ * verified and mapped it — the mapping then extends past the real EOF and
+ * the first pool read SIGBUSes, killing the whole single-threaded compositor
+ * and every client with it (the N3 impact class; weston installs the same
+ * class of defense). Every client-shared mapping — shm pools and the
+ * per-commit dmabuf maps — is registered here. A SIGBUS inside a registered
+ * range while a guard is armed recovers via siglongjmp to the innermost
+ * guard, which closes the offending client and unwinds normally. A SIGBUS
+ * anywhere else, or with no guard armed, is a real bug and dies loudly
+ * (SIG_DFL; returning re-executes the faulting instruction).
+ *
+ * All shared-memory reads happen on this single thread, so the registry and
+ * the guard stack need no locking; the handler only reads them from signal
+ * context. Guard nesting is bounded by composite_surface_and_subsurfaces'
+ * own depth cap (4) plus the leaf sites, so 16 slots are ample. */
+static void wl_close_client(Comp *g, int ci); /* R7 recovery (definition in Part D) */
+
+#define R7_GUARD_MAX_DEPTH 16
+
+typedef struct {
+    const uint8_t *base;
+    size_t len;
+    int ci;
+    int live;
+} R7Range;
+
+static R7Range g_r7_ranges[WL_MAX_CLIENTS * WL_MAX_POOLS + WL_MAX_SURFACES];
+static sigjmp_buf g_r7_jmp[R7_GUARD_MAX_DEPTH];
+static volatile sig_atomic_t g_r7_depth = 0;
+static volatile sig_atomic_t g_r7_hit_ci = -1;
+
+static void r7_range_add(const void *base, size_t len, int ci) {
+    if (!base || len == 0) return;
+    const size_t n = sizeof(g_r7_ranges) / sizeof(g_r7_ranges[0]);
+    for (size_t i = 0; i < n; i++) {
+        if (!g_r7_ranges[i].live) {
+            g_r7_ranges[i].base = (const uint8_t *)base;
+            g_r7_ranges[i].len = len;
+            g_r7_ranges[i].ci = ci;
+            g_r7_ranges[i].live = 1;
+            return;
+        }
+    }
+    /* Unreachable in practice (live pools + one dmabuf map per composite
+     * level sit far below the table size): drop the registration rather
+     * than fail the map — reads of this mapping then fault loudly if the
+     * client truncates it, exactly like the pre-R7 behavior. */
+}
+
+static void r7_range_del(const void *base, size_t len) {
+    if (!base) return;
+    const size_t n = sizeof(g_r7_ranges) / sizeof(g_r7_ranges[0]);
+    for (size_t i = 0; i < n; i++) {
+        if (g_r7_ranges[i].live &&
+            g_r7_ranges[i].base == (const uint8_t *)base &&
+            g_r7_ranges[i].len == len) {
+            g_r7_ranges[i].live = 0;
+            return;
+        }
+    }
+}
+
+static void r7_sigbus_handler(int sig, siginfo_t *si, void *uctx) {
+    (void)uctx;
+    if (g_r7_depth > 0) {
+        uintptr_t a = (uintptr_t)si->si_addr;
+        const size_t n = sizeof(g_r7_ranges) / sizeof(g_r7_ranges[0]);
+        for (size_t i = 0; i < n; i++) {
+            R7Range *r = &g_r7_ranges[i];
+            if (r->live && a >= (uintptr_t)r->base &&
+                a - (uintptr_t)r->base < (uintptr_t)r->len) {
+                g_r7_hit_ci = r->ci;
+                siglongjmp(g_r7_jmp[g_r7_depth - 1], 1);
+            }
+        }
+    }
+    /* Not a registered client mapping, or no guard armed: a real bug.
+     * Restore the default disposition and return — the faulting
+     * instruction re-executes and the process dies loudly. */
+    signal(sig, SIG_DFL);
+}
+
+static void r7_install(void) {
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_sigaction = r7_sigbus_handler;
+    sa.sa_flags = SA_SIGINFO;
+    sigemptyset(&sa.sa_mask);
+    if (sigaction(SIGBUS, &sa, NULL) != 0) {
+        wlog("R7_SIGBUS_INSTALL_FAILED errno=%d", errno);
+    }
+}
+
+/* Runs in NORMAL context after siglongjmp (sigsetjmp was taken with
+ * savesigs=1, so the signal mask is restored). Closes the client whose
+ * mapping was yanked out from under the read. */
+static void r7_recover(Comp *g, int ci) {
+    int hit = (int)g_r7_hit_ci;
+    g_r7_hit_ci = -1;
+    wlog("SHM_SIGBUS ci=%d (client mapping truncated mid-read)", hit);
+    if (hit >= 0 && hit < WL_MAX_CLIENTS) wl_close_client(g, hit);
+    (void)ci;
+}
+
+/* Standard guard shape at each read site (explicit, no macro, so every
+ * recovery path is reviewable in place):
+ *
+ *     if (sigsetjmp(g_r7_jmp[g_r7_depth], savesigs=1) == 0) {
+ *         g_r7_depth++;
+ *         ... reads of client-shared memory ...
+ *         g_r7_depth--;
+ *     } else {
+ *         g_r7_depth--;
+ *         r7_recover(g, ci);
+ *         return;   (per-site)
+ *     }
+ */
+
 static void upload_wl_cursor_surface(Comp *g, WlClient *c, int surf_idx, int32_t xhot, int32_t yhot) {
     if (!g->ctrl_map) return;
     if (surf_idx < 0 || surf_idx >= WL_MAX_SURFACES) {
@@ -1530,46 +1664,75 @@ static void upload_wl_cursor_surface(Comp *g, WlClient *c, int surf_idx, int32_t
         load_default_cursor_sprite(g, true);
         return;
     }
+    /* D1 defense: same geometry re-check the blit path applies */
+    if (b->stride <= 0 || (uint64_t)b->offset > (uint64_t)pool->size ||
+        (uint64_t)b->stride < (uint64_t)b->width * 4ull) {
+        load_default_cursor_sprite(g, true);
+        return;
+    }
     size_t need = (size_t)b->offset + (size_t)b->stride * (size_t)b->height;
     if (need > pool->size) {
         load_default_cursor_sprite(g, true);
         return;
     }
+    size_t src_cap = pool->size - (size_t)b->offset;
+    uint32_t row_cols = (uint32_t)b->stride / 4u;
     uint32_t cw = (uint32_t)((b->width > (int32_t)CURSOR_MAX_DIM) ? (int32_t)CURSOR_MAX_DIM : b->width);
     uint32_t ch = (uint32_t)((b->height > (int32_t)CURSOR_MAX_DIM) ? (int32_t)CURSOR_MAX_DIM : b->height);
+    if (cw > row_cols) cw = row_cols; /* D1 defense: never exceed the row pitch */
     const uint8_t *src = (const uint8_t *)pool->base + b->offset;
     uint8_t *dst = g->ctrl_map + CURSOR_OFFSET;
-    bool any_visible_px = false;
+    volatile bool any_visible_px = false;
+    /* R7: volatile so the values survive the sigsetjmp below (-Wclobbered):
+     * they are only read on the normal path, but the compiler must keep them
+     * in memory rather than registers across the setjmp. */
+    volatile int32_t hot_x = xhot, hot_y = yhot;
 
-    for (uint32_t y = 0; y < ch; y++) {
-        const uint8_t *sr = src + (size_t)y * (size_t)b->stride;
-        uint8_t *dr = dst + (size_t)y * cw * 4u;
-        for (uint32_t x = 0; x < cw; x++) {
-            uint8_t sb = sr[x * 4u + 0];
-            uint8_t sg = sr[x * 4u + 1];
-            uint8_t sr_c = sr[x * 4u + 2];
-            uint8_t sa = (b->format == WL_SHM_XRGB8888) ? 255u : sr[x * 4u + 3];
-            dr[x * 4u + 0] = sr_c; /* BGRA -> RGBA for cursor_sc */
-            dr[x * 4u + 1] = sg;
-            dr[x * 4u + 2] = sb;
-            dr[x * 4u + 3] = sa;
-            if (sa > 20u) any_visible_px = true;
+    /* R7: the client can ftruncate its own pool fd under this mapping at any
+     * moment — guard the read. */
+    if (sigsetjmp(g_r7_jmp[g_r7_depth], 1) == 0) {
+        g_r7_depth++;
+        for (uint32_t y = 0; y < ch; y++) {
+            size_t row_off = (size_t)y * (size_t)b->stride;
+            if (row_off >= src_cap) break; /* D1 defense: past mapping */
+            size_t row_avail = src_cap - row_off;
+            uint32_t row_px = cw;
+            if ((size_t)row_px * 4u > row_avail) row_px = (uint32_t)(row_avail / 4u);
+            const uint8_t *sr = src + row_off;
+            uint8_t *dr = dst + (size_t)y * cw * 4u;
+            for (uint32_t x = 0; x < row_px; x++) {
+                uint8_t sb = sr[x * 4u + 0];
+                uint8_t sg = sr[x * 4u + 1];
+                uint8_t sr_c = sr[x * 4u + 2];
+                uint8_t sa = (b->format == WL_SHM_XRGB8888) ? 255u : sr[x * 4u + 3];
+                dr[x * 4u + 0] = sr_c; /* BGRA -> RGBA for cursor_sc */
+                dr[x * 4u + 1] = sg;
+                dr[x * 4u + 2] = sb;
+                dr[x * 4u + 3] = sa;
+                if (sa > 20u) any_visible_px = true;
+            }
         }
+        g_r7_depth--;
+    } else {
+        g_r7_depth--;
+        r7_recover(g, (int)(c - g->clients));
+        load_default_cursor_sprite(g, true);
+        return;
     }
     if (!any_visible_px) {
         load_default_cursor_sprite(g, true);
         return;
     }
-    if (xhot < 0) xhot = 0;
-    if (yhot < 0) yhot = 0;
-    if ((uint32_t)xhot >= cw) xhot = (int32_t)(cw - 1u);
-    if ((uint32_t)yhot >= ch) yhot = (int32_t)(ch - 1u);
+    if (hot_x < 0) hot_x = 0;
+    if (hot_y < 0) hot_y = 0;
+    if ((uint32_t)hot_x >= cw) hot_x = (int32_t)(cw - 1u);
+    if ((uint32_t)hot_y >= ch) hot_y = (int32_t)(ch - 1u);
 
     CtrlHeader *hdr = (CtrlHeader *)g->ctrl_map;
     hdr->cursor_w = cw;
     hdr->cursor_h = ch;
-    hdr->cursor_xhot = (uint32_t)xhot;
-    hdr->cursor_yhot = (uint32_t)yhot;
+    hdr->cursor_xhot = (uint32_t)hot_x;
+    hdr->cursor_yhot = (uint32_t)hot_y;
     hdr->cursor_visible = 1u;
     hdr->cursor_seq = ++g->cursor_seq;
     g->cursor_is_default = false;
@@ -1807,6 +1970,16 @@ static void populate_launcher_apps(Comp *g) {
     }
 }
 
+/* D3: launched apps must never inherit the compositor's sockets or shm arenas */
+static void close_all_fds_above_2(void) {
+#ifdef __NR_close_range
+    /* Linux 5.9+: one atomic sweep */
+    if (syscall(__NR_close_range, 3u, ~0u, 0u) == 0) return;
+#endif
+    long mf = sysconf(_SC_OPEN_MAX);
+    for (int fdi = 3; fdi < (int)mf; fdi++) close(fdi);
+}
+
 static void spawn_detached_app(const char *cmd) {
     if (!cmd || !cmd[0]) return;
     wlog("LAUNCH app='%s'", cmd);
@@ -1826,6 +1999,9 @@ static void spawn_detached_app(const char *cmd) {
                 dup2(logfd, STDERR_FILENO);
                 if (logfd > 2) close(logfd);
             }
+            /* D3: drop every compositor-owned fd (HWC + Wayland sockets, fb/ctrl arenas)
+             * before exec so long-running children can't double-connect or hold arenas */
+            close_all_fds_above_2();
             char full_cmd[384];
             snprintf(full_cmd, sizeof(full_cmd),
                      "[ -f /etc/profile.d/entropic-hw.sh ] && . /etc/profile.d/entropic-hw.sh; exec %s",
@@ -1846,51 +2022,130 @@ static void wl_close_client(Comp *g, int ci);
 static void wl_flush_tx(Comp *g, int ci) {
     WlClient *c = &g->clients[ci];
     if (!c->active || c->fd < 0 || c->tx_len == 0) return;
-    ssize_t n = send(c->fd, c->tx, c->tx_len, MSG_NOSIGNAL | MSG_DONTWAIT);
-    if (n > 0) {
-        size_t rem = c->tx_len - (size_t)n;
-        if (rem > 0) memmove(c->tx, c->tx + n, rem);
-        c->tx_len = rem;
-    } else if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
-        wl_close_client(g, ci);
+    /* D9: bounded per-iteration writes; the POLLOUT pollfd wakes us to drain the rest */
+    size_t budget = WL_TX_BUDGET;
+    while (c->active && c->tx_len > 0 && budget > 0) {
+        size_t chunk = c->tx_len;
+        int fd = -1;
+        if (c->tx_fd_n > 0) {
+            if (c->tx_fd_off[0] == 0) {
+                /* FD rides the first byte of this sendmsg; never send past the next FD boundary */
+                fd = c->tx_fd[0];
+                if (c->tx_fd_n > 1) chunk = c->tx_fd_off[1];
+            } else {
+                chunk = c->tx_fd_off[0];
+            }
+        }
+        if (chunk > budget) chunk = budget;
+        ssize_t n;
+        if (fd >= 0) {
+            struct iovec iov = { c->tx, chunk };
+            struct msghdr msg;
+            memset(&msg, 0, sizeof(msg));
+            msg.msg_iov = &iov;
+            msg.msg_iovlen = 1;
+            char cbuf[CMSG_SPACE(sizeof(int))];
+            memset(cbuf, 0, sizeof(cbuf));
+            msg.msg_control = cbuf;
+            msg.msg_controllen = sizeof(cbuf);
+            struct cmsghdr *cm = CMSG_FIRSTHDR(&msg);
+            cm->cmsg_level = SOL_SOCKET;
+            cm->cmsg_type = SCM_RIGHTS;
+            cm->cmsg_len = CMSG_LEN(sizeof(int));
+            memcpy(CMSG_DATA(cm), &fd, sizeof(int));
+            n = sendmsg(c->fd, &msg, MSG_NOSIGNAL | MSG_DONTWAIT);
+            if (n > 0) {
+                /* FD was delivered with the first byte; our copy is done */
+                close(fd);
+                for (int k = 1; k < c->tx_fd_n; k++) {
+                    c->tx_fd[k - 1] = c->tx_fd[k];
+                    c->tx_fd_off[k - 1] = c->tx_fd_off[k];
+                }
+                c->tx_fd_n--;
+            }
+        } else {
+            n = send(c->fd, c->tx, chunk, MSG_NOSIGNAL | MSG_DONTWAIT);
+        }
+        if (n > 0) {
+            /* every remaining fd attachment shifts left with the consumed bytes */
+            for (int k = 0; k < c->tx_fd_n; k++) c->tx_fd_off[k] -= (size_t)n;
+            size_t rem = c->tx_len - (size_t)n;
+            if (rem > 0) memmove(c->tx, c->tx + n, rem);
+            c->tx_len = rem;
+            budget -= (size_t)n;
+        } else if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+            wl_close_client(g, ci);
+            return;
+        } else {
+            break; /* send buffer full: wait for POLLOUT */
+        }
     }
 }
 
+/* Takes ownership of attach_fd on every path (closes it once delivered or on client death). */
 static void wl_send_raw(Comp *g, int ci, const void *data, size_t len, int attach_fd) {
     WlClient *c = &g->clients[ci];
-    if (!c->active || c->fd < 0 || len == 0) return;
+    if (!c->active || c->fd < 0 || len == 0) {
+        if (attach_fd >= 0) close(attach_fd);
+        return;
+    }
 
     if (attach_fd >= 0) {
-        /* Drain queued bytes completely first so ancillary FD stays aligned on exact message boundary */
-        uint64_t drain_end = now_ns() + 20000000ull;
-        while (c->active && c->tx_len > 0 && now_ns() < drain_end) {
-            wl_flush_tx(g, ci);
-            if (!c->active || c->tx_len == 0) break;
-            struct pollfd pf = { c->fd, POLLOUT, 0 };
-            if (poll(&pf, 1, 4) <= 0) break;
-        }
-        if (!c->active || c->tx_len > 0) return;
-        struct iovec iov = { (void *)data, len };
-        struct msghdr msg;
-        memset(&msg, 0, sizeof(msg));
-        msg.msg_iov = &iov;
-        msg.msg_iovlen = 1;
-        char cbuf[CMSG_SPACE(sizeof(int))];
-        memset(cbuf, 0, sizeof(cbuf));
-        msg.msg_control = cbuf;
-        msg.msg_controllen = sizeof(cbuf);
-        struct cmsghdr *cm = CMSG_FIRSTHDR(&msg);
-        cm->cmsg_level = SOL_SOCKET;
-        cm->cmsg_type = SCM_RIGHTS;
-        cm->cmsg_len = CMSG_LEN(sizeof(int));
-        memcpy(CMSG_DATA(cm), &attach_fd, sizeof(int));
-        for (int tries = 0; tries < 4; tries++) {
+        /* D9: an SCM_RIGHTS fd must land on the exact message boundary. If the socket
+         * is backlogged, queue the fd pinned to its byte offset and let the POLLOUT
+         * path flush it — never spin-drain on the single compositor thread. */
+        if (c->tx_len == 0) {
+            struct iovec iov = { (void *)data, len };
+            struct msghdr msg;
+            memset(&msg, 0, sizeof(msg));
+            msg.msg_iov = &iov;
+            msg.msg_iovlen = 1;
+            char cbuf[CMSG_SPACE(sizeof(int))];
+            memset(cbuf, 0, sizeof(cbuf));
+            msg.msg_control = cbuf;
+            msg.msg_controllen = sizeof(cbuf);
+            struct cmsghdr *cm = CMSG_FIRSTHDR(&msg);
+            cm->cmsg_level = SOL_SOCKET;
+            cm->cmsg_type = SCM_RIGHTS;
+            cm->cmsg_len = CMSG_LEN(sizeof(int));
+            memcpy(CMSG_DATA(cm), &attach_fd, sizeof(int));
             ssize_t n = sendmsg(c->fd, &msg, MSG_NOSIGNAL | MSG_DONTWAIT);
-            if (n >= 0) break;
-            if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) break;
-            struct pollfd pf = { c->fd, POLLOUT, 0 };
-            (void)poll(&pf, 1, 5);
+            if (n == (ssize_t)len) {
+                close(attach_fd);
+                return;
+            }
+            if (n > 0) {
+                /* FD delivered with the first byte; only the plain byte remainder is left */
+                close(attach_fd);
+                size_t rem = len - (size_t)n;
+                if (rem > WL_TX_CAP) {
+                    wlog("TX overflow client=%d; closing", ci);
+                    wl_close_client(g, ci);
+                    return;
+                }
+                memcpy(c->tx, (const uint8_t *)data + n, rem);
+                c->tx_len = rem;
+                return;
+            }
+            if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+                close(attach_fd);
+                wl_close_client(g, ci);
+                return;
+            }
+            /* EAGAIN: fall through and queue data with the fd attached at offset 0 */
         }
+        if (c->tx_fd_n >= WL_MAX_TX_FDS || c->tx_len + len > WL_TX_CAP) {
+            /* Client severely backlogged */
+            wlog("TX overflow client=%d; closing", ci);
+            close(attach_fd);
+            wl_close_client(g, ci);
+            return;
+        }
+        memcpy(c->tx + c->tx_len, data, len);
+        c->tx_fd[c->tx_fd_n] = attach_fd;
+        c->tx_fd_off[c->tx_fd_n] = c->tx_len;
+        c->tx_fd_n++;
+        c->tx_len += len;
         return;
     }
 
@@ -1948,6 +2203,21 @@ static int wl_pop_fd(WlClient *c) {
     int fd = c->rx_fds[c->rx_fd_head];
     c->rx_fd_head = (c->rx_fd_head + 1) % WL_MAX_FDS_Q;
     return fd;
+}
+
+/* Post wl_display.error(object_id, code, message) and dismiss the client.
+ * Codes: 0=invalid_object 1=invalid_method 2=no_memory 3=implementation
+ * (wl_shm.error codes ride the same event with the wl_shm object id). */
+static void wl_post_error(Comp *g, int ci, uint32_t object_id, uint32_t code, const char *msg) {
+    WlClient *c = &g->clients[ci];
+    if (!c->active) return;
+    uint32_t p[2 + 24];
+    p[0] = object_id;
+    p[1] = code;
+    size_t words = 2u + wl_put_str(&p[2], (msg && msg[0]) ? msg : "protocol error");
+    wl_send_msg(g, ci, 1u, 0 /* wl_display.error */, p, words, -1);
+    wl_flush_tx(g, ci);
+    wl_close_client(g, ci);
 }
 
 static WlObj *wl_find_obj(WlClient *c, uint32_t id) {
@@ -2769,30 +3039,38 @@ static void datum_query_radio_async(Comp *g, const char *cmd) {
 }
 
 /* ==================== SURFACE BLITTING & LIVE THUMBNAIL SCALING ==================== */
+/* src_cap = number of readable bytes at src. Reads are bounds-clamped per row so a
+ * buffer that slipped past create_buffer validation can never index past the mapping. */
 static void blit_bgra_surface(
-    Comp *g, const uint8_t *src, uint32_t src_stride, int32_t sw, int32_t sh,
+    Comp *g, const uint8_t *src, size_t src_cap, uint32_t src_stride, int32_t sw, int32_t sh,
     int32_t dx, int32_t dy, bool alpha_blend
 ) {
-    if (!g->fb_px || !src || sw <= 0 || sh <= 0) return;
+    if (!g->fb_px || !src || sw <= 0 || sh <= 0 || src_stride < 4u || src_cap == 0) return;
     int32_t x0 = dx, y0 = dy, sx0 = 0, sy0 = 0, bw = sw, bh = sh;
     if (x0 < g->clip_x0) { sx0 = g->clip_x0 - x0; bw -= sx0; x0 = g->clip_x0; }
     if (y0 < g->clip_y0) { sy0 = g->clip_y0 - y0; bh -= sy0; y0 = g->clip_y0; }
     if (x0 + bw > g->clip_x1) bw = g->clip_x1 - x0;
     if (y0 + bh > g->clip_y1) bh = g->clip_y1 - y0;
     if (bw <= 0 || bh <= 0) return;
+    /* D1 defense: never read columns past the row pitch */
+    uint32_t row_cols = src_stride / 4u;
+    if ((uint32_t)sx0 >= row_cols) return;
+    if (bw > (int32_t)(row_cols - (uint32_t)sx0)) bw = (int32_t)(row_cols - (uint32_t)sx0);
 
-    if (!alpha_blend) {
-        size_t row_bytes = (size_t)bw * 4u;
-        for (int32_t y = 0; y < bh; y++) {
-            const uint8_t *s = src + (size_t)(sy0 + y) * src_stride + (size_t)sx0 * 4u;
-            uint8_t *d = (uint8_t *)(g->fb_px + (size_t)(y0 + y) * g->fb_w + x0);
-            memcpy(d, s, row_bytes);
-        }
-    } else {
-        for (int32_t y = 0; y < bh; y++) {
-            const uint8_t *s = src + (size_t)(sy0 + y) * src_stride + (size_t)sx0 * 4u;
-            uint8_t *d = (uint8_t *)(g->fb_px + (size_t)(y0 + y) * g->fb_w + x0);
-            for (int32_t x = 0; x < bw; x++) {
+    for (int32_t y = 0; y < bh; y++) {
+        /* D1 defense: never read past the end of the mapping (last row may be short) */
+        size_t row_off = (size_t)(sy0 + y) * (size_t)src_stride;
+        if (row_off >= src_cap) break;
+        size_t row_avail = src_cap - row_off - (size_t)sx0 * 4u;
+        int32_t rbw = bw;
+        if (row_avail < (size_t)rbw * 4u) rbw = (int32_t)(row_avail / 4u);
+        if (rbw <= 0) break;
+        const uint8_t *s = src + row_off + (size_t)sx0 * 4u;
+        uint8_t *d = (uint8_t *)(g->fb_px + (size_t)(y0 + y) * g->fb_w + x0);
+        if (!alpha_blend) {
+            memcpy(d, s, (size_t)rbw * 4u);
+        } else {
+            for (int32_t x = 0; x < rbw; x++) {
                 uint32_t sa = s[3];
                 if (sa == 255u) {
                     d[0] = s[0]; d[1] = s[1]; d[2] = s[2]; d[3] = 255u;
@@ -2820,23 +3098,42 @@ static bool blit_surface_thumbnail(Comp *g, int ci, int si, RectI dst) {
     if (!b->in_use || b->is_dmabuf || b->pool_idx < 0 || b->pool_idx >= WL_MAX_POOLS || b->width <= 0 || b->height <= 0) return false;
     WlShmPool *pool = &c->pools[b->pool_idx];
     if (!pool->in_use || !pool->base) return false;
+    /* D1 defense: same stride>0 / offset / dimension checks as create_buffer — a
+     * negative stride used to wrap to a huge size_t and read BEFORE the pool base */
+    if (b->stride <= 0 || (uint64_t)b->offset > (uint64_t)pool->size ||
+        (uint64_t)b->stride < (uint64_t)b->width * 4ull) return false;
     size_t need = (size_t)b->offset + (size_t)b->stride * (size_t)b->height;
     if (need > pool->size || dst.w <= 0 || dst.h <= 0) return false;
+    size_t src_cap = pool->size - (size_t)b->offset;
+    uint32_t row_cols = (uint32_t)b->stride / 4u;
 
     const uint8_t *src = (const uint8_t *)pool->base + b->offset;
-    for (int32_t y = 0; y < dst.h; y++) {
-        int32_t dy = dst.y + y;
-        if (dy < g->clip_y0 || dy >= g->clip_y1) continue;
-        int32_t sy = (int32_t)(((int64_t)y * b->height) / dst.h);
-        const uint8_t *srow = src + (size_t)sy * (size_t)b->stride;
-        uint32_t *drow = g->fb_px + (size_t)dy * g->fb_w;
-        for (int32_t x = 0; x < dst.w; x++) {
-            int32_t dx = dst.x + x;
-            if (dx < g->clip_x0 || dx >= g->clip_x1) continue;
-            int32_t sx = (int32_t)(((int64_t)x * b->width) / dst.w);
-            const uint8_t *sp = srow + (size_t)sx * 4u;
-            drow[dx] = ((uint32_t)255u << 24) | ((uint32_t)sp[2] << 16) | ((uint32_t)sp[1] << 8) | (uint32_t)sp[0];
+    /* R7: guard the pool read (client-side ftruncate defense). */
+    if (sigsetjmp(g_r7_jmp[g_r7_depth], 1) == 0) {
+        g_r7_depth++;
+        for (int32_t y = 0; y < dst.h; y++) {
+            int32_t dy = dst.y + y;
+            if (dy < g->clip_y0 || dy >= g->clip_y1) continue;
+            int32_t sy = (int32_t)(((int64_t)y * b->height) / dst.h);
+            size_t row_off = (size_t)sy * (size_t)b->stride;
+            if (row_off >= src_cap) continue; /* D1 defense: past mapping */
+            const uint8_t *srow = src + row_off;
+            uint32_t *drow = g->fb_px + (size_t)dy * g->fb_w;
+            for (int32_t x = 0; x < dst.w; x++) {
+                int32_t dx = dst.x + x;
+                if (dx < g->clip_x0 || dx >= g->clip_x1) continue;
+                int32_t sx = (int32_t)(((int64_t)x * b->width) / dst.w);
+                if ((uint32_t)sx >= row_cols) continue; /* D1 defense: past row pitch */
+                if ((size_t)sx * 4u + 4u > src_cap - row_off) continue; /* D1 defense: past mapping */
+                const uint8_t *sp = srow + (size_t)sx * 4u;
+                drow[dx] = ((uint32_t)255u << 24) | ((uint32_t)sp[2] << 16) | ((uint32_t)sp[1] << 8) | (uint32_t)sp[0];
+            }
         }
+        g_r7_depth--;
+    } else {
+        g_r7_depth--;
+        r7_recover(g, ci);
+        return false;
     }
     return true;
 }
@@ -2849,16 +3146,24 @@ static void composite_surface_and_subsurfaces(Comp *g, int ci, int si, int32_t b
     WlBuffer *b = &c->buffers[s->committed_buf_idx];
     if (!b->in_use || b->width <= 0 || b->height <= 0 || b->stride <= 0) return;
 
-    const uint8_t *src = NULL;
-    void *dma_map = NULL;
-    size_t dma_len = 0;
+    /* R7: volatile because these live across the sigsetjmp guard below
+     * (-Wclobbered): the pointer VARIABLES are volatile, the memory they
+     * point at is not — reads through them are ordinary loads. */
+    const uint8_t * volatile src = NULL;
+    volatile size_t src_cap = 0;
+    void * volatile dma_map = NULL;
+    volatile size_t dma_len = 0;
     if (!b->is_dmabuf) {
         if (b->pool_idx < 0 || b->pool_idx >= WL_MAX_POOLS) return;
         WlShmPool *pool = &c->pools[b->pool_idx];
         if (!pool->in_use || !pool->base) return;
+        /* D1 defense: re-check offset/stride geometry before trusting the mapping */
+        if (b->stride <= 0 || (uint64_t)b->offset > (uint64_t)pool->size ||
+            (uint64_t)b->stride < (uint64_t)b->width * 4ull) return;
         size_t need = (size_t)b->offset + (size_t)b->stride * (size_t)b->height;
         if (need > pool->size) return;
         src = (const uint8_t *)pool->base + b->offset;
+        src_cap = pool->size - (size_t)b->offset;
     } else {
         if (b->dmabuf_fd < 0) return;
         struct wl_dma_buf_sync sync_st = { WL_DMA_BUF_SYNC_START | WL_DMA_BUF_SYNC_READ };
@@ -2882,15 +3187,37 @@ static void composite_surface_and_subsurfaces(Comp *g, int ci, int si, int32_t b
             }
             return;
         }
+        /* R7: register the transient mapping — a hostile client can pass a
+         * memfd as its "dmabuf" and ftruncate it under the blit exactly like
+         * a shm pool. */
+        r7_range_add(dma_map, dma_len, ci);
         src = (const uint8_t *)dma_map + b->offset;
+        src_cap = dma_len - (size_t)b->offset;
     }
 
-    bool alpha = (b->format == WL_SHM_ARGB8888 || b->format == DRM_FORMAT_ARGB8888);
+    volatile bool alpha = (b->format == WL_SHM_ARGB8888 || b->format == DRM_FORMAT_ARGB8888);
     if (s->xdg_toplevel_id != 0 && s->has_ssd && depth == 0) alpha = false;
 
-    blit_bgra_surface(g, src, (uint32_t)b->stride, b->width, b->height, base_x, base_y, alpha);
+    /* R7: src is either a shm pool mapping (the client can ftruncate its own
+     * fd under it at any time) or a transiently-mapped dmabuf fd (a hostile
+     * client can pass a truncatable memfd there the same way) — guard the
+     * blit. */
+    if (sigsetjmp(g_r7_jmp[g_r7_depth], 1) == 0) {
+        g_r7_depth++;
+        blit_bgra_surface(g, src, src_cap, (uint32_t)b->stride, b->width, b->height, base_x, base_y, alpha);
+        g_r7_depth--;
+    } else {
+        g_r7_depth--;
+        if (dma_map && dma_map != MAP_FAILED) {
+            r7_range_del(dma_map, dma_len);
+            munmap(dma_map, dma_len);
+        }
+        r7_recover(g, ci);
+        return;
+    }
 
     if (dma_map && dma_map != MAP_FAILED) {
+        r7_range_del(dma_map, dma_len); /* R7 */
         munmap(dma_map, dma_len);
         struct wl_dma_buf_sync sync_end = { WL_DMA_BUF_SYNC_END | WL_DMA_BUF_SYNC_READ };
         (void)ioctl(b->dmabuf_fd, WL_DMA_BUF_IOCTL_SYNC, &sync_end);
@@ -3901,7 +4228,9 @@ static void present_frame_if_ready(Comp *g, bool force) {
         pkt.width = (uint32_t)b->width;
         pkt.height = (uint32_t)b->height;
         pkt.stride = (uint32_t)b->stride;
-        pkt.format = FMT_BGRX8888;
+        /* D8: report the committed buffer's actual DRM fourcc (ARGB8888/XRGB8888),
+         * exactly like presentd's EDMA relay — not a hardcoded HWC SHM format */
+        pkt.format = b->format;
         pkt.rects[0].x2 = (uint16_t)b->width;
         pkt.rects[0].y2 = (uint16_t)b->height;
         if (send_hwc_packet(g->hwc_fd, &pkt, &direct_fd, 1) == 0) {
@@ -3910,7 +4239,8 @@ static void present_frame_if_ready(Comp *g, bool force) {
                 wl_send_msg(g, dci, b->obj_id, 0 /* release */, NULL, 0, -1);
             }
             CtrlHeader *hdr = (CtrlHeader *)g->ctrl_map;
-            hdr->frame_seq = g->frame_seq;
+            /* D5: match presentd — release-store the host-shared sequence fields */
+            __atomic_store_n(&hdr->frame_seq, g->frame_seq, __ATOMIC_RELEASE);
             hdr->transport_mode = MODE_DMABUF_GPU;
             g->last_commit_ns = now;
             g->scene_dirty = false;
@@ -3941,7 +4271,8 @@ static void present_frame_if_ready(Comp *g, bool force) {
     }
 
     CtrlHeader *hdr = (CtrlHeader *)g->ctrl_map;
-    hdr->frame_seq = g->frame_seq;
+    /* D5: match presentd — release-store the host-shared sequence fields */
+    __atomic_store_n(&hdr->frame_seq, g->frame_seq, __ATOMIC_RELEASE);
     hdr->transport_mode = MODE_SHM_DIRECT;
 
     if (send_hwc_packet(g->hwc_fd, &pkt, NULL, 0) != 0) {
@@ -4006,7 +4337,7 @@ static void handle_clipboard_sync(Comp *g, int32_t dir) {
         uint32_t sp[32];
         size_t sw = wl_put_str(sp, "text/plain;charset=utf-8");
         wl_send_msg(g, g->sel_ci, c->data_src_id, 1 /* send(mime, fd) */, sp, sw, pfd[1]);
-        close(pfd[1]);
+        /* pfd[1] ownership passes to wl_send_raw (queued if socket is full) */
 
         /* Brief non-blocking drain (up to 90ms) */
         char buf[65536];
@@ -4791,10 +5122,12 @@ static void wl_focus_next_topmost(Comp *g) {
 }
 
 static char evdev_to_search_char(uint32_t evdev, bool shift) {
-    static const char k_row1[12] = "1234567890-=";
-    static const char k_qwer[10] = "qwertyuiop";
-    static const char k_asdf[9]  = "asdfghjkl";
-    static const char k_zxcv[7]  = "zxcvbnm";
+    /* Unsized so the NUL fits (GCC 15 -Wextra flags the dropped-terminator form);
+     * indices below stay within the visible characters exactly as before. */
+    static const char k_row1[] = "1234567890-=";
+    static const char k_qwer[] = "qwertyuiop";
+    static const char k_asdf[] = "asdfghjkl";
+    static const char k_zxcv[] = "zxcvbnm";
     char ch = 0;
     if (evdev >= 2u && evdev <= 13u) ch = k_row1[evdev - 2u];
     else if (evdev >= 16u && evdev <= 25u) ch = k_qwer[evdev - 16u];
@@ -4812,7 +5145,7 @@ static void handle_hwc_input(Comp *g, const InputMsg *m) {
     if (m->type == IN_FRAME_ACK) {
         uint64_t a = ((uint64_t)(uint32_t)m->b << 32) | (uint64_t)(uint32_t)m->a;
         if (a > g->ack_seq) g->ack_seq = a;
-        if (g->ctrl_map) ((CtrlHeader *)g->ctrl_map)->ack_seq = g->ack_seq;
+        if (g->ctrl_map) __atomic_store_n(&((CtrlHeader *)g->ctrl_map)->ack_seq, g->ack_seq, __ATOMIC_RELEASE);
         fire_pending_frame_callbacks(g);
         return;
     }
@@ -5260,13 +5593,20 @@ static void wl_close_client(Comp *g, int ci) {
     WlClient *c = &g->clients[ci];
     if (!c->active) return;
     if (c->fd >= 0) { close(c->fd); c->fd = -1; }
+    for (int k = 0; k < c->tx_fd_n; k++) {
+        if (c->tx_fd[k] >= 0) close(c->tx_fd[k]);
+    }
+    c->tx_fd_n = 0;
     while (c->rx_fd_head != c->rx_fd_tail) {
         int f = wl_pop_fd(c);
         if (f >= 0) close(f);
     }
     for (int i = 0; i < WL_MAX_POOLS; i++) {
         if (c->pools[i].in_use) {
-            if (c->pools[i].base && c->pools[i].size > 0) munmap(c->pools[i].base, c->pools[i].size);
+            if (c->pools[i].base && c->pools[i].size > 0) {
+                r7_range_del(c->pools[i].base, c->pools[i].size); /* R7 */
+                munmap(c->pools[i].base, c->pools[i].size);
+            }
             if (c->pools[i].fd >= 0) close(c->pools[i].fd);
         }
     }
@@ -5328,7 +5668,13 @@ static void read_wl_str(const uint32_t *args, size_t nwords, char *out, size_t c
 static void wl_dispatch(Comp *g, int ci, uint32_t obj_id, uint16_t op, const uint32_t *args, size_t nwords) {
     WlClient *c = &g->clients[ci];
     WlObj *o = wl_find_obj(c, obj_id);
-    if (!o) return;
+    if (!o) {
+        /* D2: a request for an unknown/destroyed object never pops the SCM_RIGHTS fd
+         * it may carry, desyncing the whole fd queue — kill the client instead of
+         * silently dropping it (matches reference libwayland behaviour). */
+        wl_post_error(g, ci, obj_id, 0u /* wl_display.error.invalid_object */, "invalid object");
+        return;
+    }
 
     switch (o->kind) {
         case OBJ_DISPLAY:
@@ -5422,7 +5768,8 @@ static void wl_dispatch(Comp *g, int ci, uint32_t obj_id, uint16_t op, const uin
                     s->pending_buf_idx = -1;
                     s->committed_buf_idx = -1;
                     s->buf_scale = 1;
-                    wl_add_obj(c, args[0], OBJ_SURFACE, idx);
+                    /* D4: roll the slot back if the object table is full (buffer paths already did) */
+                    if (!wl_add_obj(c, args[0], OBJ_SURFACE, idx)) s->in_use = false;
                 }
             } else if (op == 1 && nwords >= 1) {
                 wl_add_obj(c, args[0], OBJ_REGION, 0);
@@ -5437,28 +5784,93 @@ static void wl_dispatch(Comp *g, int ci, uint32_t obj_id, uint16_t op, const uin
                 int idx = -1;
                 for (int i = 0; i < WL_MAX_POOLS; i++) if (!c->pools[i].in_use) { idx = i; break; }
                 if (idx >= 0 && fd >= 0 && sz > 0 && sz <= (512u * 1024u * 1024u)) {
-                    void *m = mmap(NULL, sz, PROT_READ, MAP_SHARED, fd, 0);
-                    if (m != MAP_FAILED) {
-                        c->pools[idx].in_use = true;
-                        c->pools[idx].obj_id = pid;
-                        c->pools[idx].fd = fd;
-                        c->pools[idx].base = m;
-                        c->pools[idx].size = sz;
-                        if (!wl_add_obj(c, pid, OBJ_SHM_POOL, idx)) {
-                            munmap(m, sz); close(fd);
-                            memset(&c->pools[idx], 0, sizeof(c->pools[idx]));
-                            c->pools[idx].fd = -1;
+                    /* R1: clamp the mapping to the fd's REAL size. mmap past EOF
+                     * succeeds on memfd/tmpfs and only faults on access (SIGBUS),
+                     * so a client-declared 512 MB pool over a 4 KB memfd would
+                     * kill the whole compositor on first commit — the N3 class. */
+                    struct stat st;
+                    if (fstat(fd, &st) == 0 && st.st_size > 0) {
+                        if ((uint64_t)st.st_size < (uint64_t)sz) sz = (size_t)st.st_size;
+                        void *m = mmap(NULL, sz, PROT_READ, MAP_SHARED, fd, 0);
+                        if (m != MAP_FAILED) {
+                            c->pools[idx].in_use = true;
+                            c->pools[idx].obj_id = pid;
+                            c->pools[idx].fd = fd;
+                            c->pools[idx].base = m;
+                            c->pools[idx].size = sz;
+                            if (!wl_add_obj(c, pid, OBJ_SHM_POOL, idx)) {
+                                munmap(m, sz); close(fd);
+                                memset(&c->pools[idx], 0, sizeof(c->pools[idx]));
+                                c->pools[idx].fd = -1;
+                                wlog("SHM_POOL_REJECTED ci=%d obj=%u object_table_full", ci, pid);
+                                wl_post_error(g, ci, 1u, 3u /* wl_display.error.implementation */,
+                                              "wl_shm: client object table full");
+                            } else {
+                                r7_range_add(m, sz, ci); /* R7 */
+                            }
+                        } else {
+                            close(fd);
+                            wlog("SHM_POOL_REJECTED ci=%d obj=%u mmap_failed sz=%zu", ci, pid, sz);
+                            wl_post_error(g, ci, obj_id, 2u /* wl_shm.error.invalid_fd */,
+                                          "wl_shm: create_pool mmap failed");
                         }
-                    } else close(fd);
-                } else if (fd >= 0) close(fd);
+                    } else {
+                        /* fstat failed or the fd is empty: unverifiable — reject */
+                        close(fd);
+                        wlog("SHM_POOL_REJECTED ci=%d obj=%u fd_size_unverifiable sz=%zu", ci, pid, sz);
+                        wl_post_error(g, ci, obj_id, 2u /* wl_shm.error.invalid_fd */,
+                                      "wl_shm: create_pool fd size unverifiable");
+                    }
+                } else {
+                    /* V5: reject LOUDLY and specifically (weston posts a wl_shm
+                     * error at once) — the old silent drop made the client learn
+                     * late and generically, via an invalid-object error on the
+                     * pool id's first use. fd ownership stays correct on every
+                     * path. */
+                    if (fd >= 0) close(fd);
+                    wlog("SHM_POOL_REJECTED ci=%d obj=%u bad_request", ci, pid);
+                    if (fd < 0) {
+                        wl_post_error(g, ci, obj_id, 2u /* wl_shm.error.invalid_fd */,
+                                      "wl_shm: create_pool arrived without an fd");
+                    } else if (idx < 0) {
+                        wl_post_error(g, ci, 1u, 3u /* wl_display.error.implementation */,
+                                      "wl_shm: pool table full");
+                    } else {
+                        wl_post_error(g, ci, obj_id, 2u /* wl_shm.error.invalid_fd */,
+                                      "wl_shm: create_pool size out of range");
+                    }
+                }
             }
             break;
 
         case OBJ_SHM_POOL:
-            if (op == 0 && nwords >= 6) { /* create_buffer */
+            if (op == 0 && nwords >= 6) { /* create_buffer(id, offset, w, h, stride, format) */
                 int bidx = -1;
                 for (int i = 0; i < WL_MAX_BUFFERS; i++) if (!c->buffers[i].in_use) { bidx = i; break; }
-                if (bidx >= 0) {
+                if (bidx < 0) break;
+                WlShmPool *pool = (o->aux >= 0 && o->aux < WL_MAX_POOLS) ? &c->pools[o->aux] : NULL;
+                int32_t bw = (int32_t)args[2], bh = (int32_t)args[3], bstride = (int32_t)args[4];
+                int32_t boff = (int32_t)args[1];
+                uint32_t bfmt = args[5];
+                bool bad_fmt = (bfmt != WL_SHM_ARGB8888 && bfmt != WL_SHM_XRGB8888);
+                /* D1: wl_shm buffers are 100% client-controlled; validate dimensions,
+                 * format and geometry in uint64_t at this single choke point so no
+                 * consumer (blit / cursor / thumbnail) can ever index past the mapping.
+                 * Both supported formats are exactly 4 bytes per pixel. */
+                if (!pool || !pool->in_use ||
+                    bw <= 0 || bh <= 0 || bstride <= 0 || boff < 0 || bad_fmt ||
+                    (uint64_t)bstride < (uint64_t)bw * 4ull ||
+                    (uint64_t)boff > (uint64_t)pool->size ||
+                    (uint64_t)boff + (uint64_t)bstride * (uint64_t)bh > (uint64_t)pool->size) {
+                    wlog("SHM_BUFFER_REJECTED ci=%d %dx%d stride=%d off=%d fmt=%u pool=%zu",
+                         ci, bw, bh, bstride, boff, bfmt, pool ? pool->size : 0u);
+                    wl_post_error(g, ci, obj_id, bad_fmt ? 0u /* wl_shm.error.invalid_format */
+                                                         : 1u /* wl_shm.error.invalid_stride */,
+                                  bad_fmt ? "wl_shm: unsupported buffer format"
+                                          : "wl_shm: invalid buffer stride/geometry");
+                    return;
+                }
+                {
                     WlBuffer *b = &c->buffers[bidx];
                     memset(b, 0, sizeof(*b));
                     b->in_use = true;
@@ -5467,16 +5879,19 @@ static void wl_dispatch(Comp *g, int ci, uint32_t obj_id, uint16_t op, const uin
                     b->pool_idx = o->aux;
                     b->dmabuf_fd = -1;
                     b->offset = args[1];
-                    b->width = (int32_t)args[2];
-                    b->height = (int32_t)args[3];
-                    b->stride = (int32_t)args[4];
-                    b->format = args[5];
+                    b->width = bw;
+                    b->height = bh;
+                    b->stride = bstride;
+                    b->format = bfmt;
                     if (!wl_add_obj(c, args[0], OBJ_BUFFER, bidx)) b->in_use = false;
                 }
             } else if (op == 1) { /* destroy */
                 if (o->aux >= 0 && o->aux < WL_MAX_POOLS) {
                     WlShmPool *p = &c->pools[o->aux];
-                    if (p->base && p->size > 0) munmap(p->base, p->size);
+                    if (p->base && p->size > 0) {
+                        r7_range_del(p->base, p->size); /* R7 */
+                        munmap(p->base, p->size);
+                    }
                     if (p->fd >= 0) close(p->fd);
                     memset(p, 0, sizeof(*p));
                     p->fd = -1;
@@ -5487,11 +5902,29 @@ static void wl_dispatch(Comp *g, int ci, uint32_t obj_id, uint16_t op, const uin
                     WlShmPool *p = &c->pools[o->aux];
                     size_t nsz = (size_t)args[0];
                     if (p->in_use && p->fd >= 0 && nsz > p->size && nsz <= (512u * 1024u * 1024u)) {
-                        void *nm = mmap(NULL, nsz, PROT_READ, MAP_SHARED, p->fd, 0);
-                        if (nm != MAP_FAILED) {
-                            if (p->base) munmap(p->base, p->size);
-                            p->base = nm;
-                            p->size = nsz;
+                        /* R1/V1: fail CLOSED, exactly like create_pool — remap only
+                         * when the fd's real size is verified AND strictly larger
+                         * than the current mapping. On fstat failure or a
+                         * shrunk/empty file, keep the existing mapping: the old
+                         * form skipped the clamp when fstat failed or st_size==0,
+                         * so a client could ftruncate(0) its memfd and then
+                         * resize(512MB) — mmap past EOF succeeds on tmpfs and the
+                         * first commit blit SIGBUSed the whole compositor. */
+                        struct stat st;
+                        if (fstat(p->fd, &st) == 0 &&
+                            (uint64_t)st.st_size > (uint64_t)p->size) {
+                            size_t want = nsz;
+                            if ((uint64_t)st.st_size < (uint64_t)want) want = (size_t)st.st_size;
+                            void *nm = mmap(NULL, want, PROT_READ, MAP_SHARED, p->fd, 0);
+                            if (nm != MAP_FAILED) {
+                                if (p->base) {
+                                    r7_range_del(p->base, p->size); /* R7 */
+                                    munmap(p->base, p->size);
+                                }
+                                p->base = nm;
+                                p->size = want;
+                                r7_range_add(nm, want, ci); /* R7 */
+                            }
                         }
                     }
                 }
@@ -5508,7 +5941,8 @@ static void wl_dispatch(Comp *g, int ci, uint32_t obj_id, uint16_t op, const uin
                     c->dmabuf_params[idx].fd = -1;
                     c->dmabuf_params[idx].offset = 0;
                     c->dmabuf_params[idx].stride = 0;
-                    wl_add_obj(c, args[0], OBJ_DMABUF_PARAMS, idx);
+                    /* D4: roll the slot back if the object table is full (buffer paths already did) */
+                    if (!wl_add_obj(c, args[0], OBJ_DMABUF_PARAMS, idx)) c->dmabuf_params[idx].in_use = false;
                 }
             } else if (op == 0) wl_del_obj(g, ci, obj_id);
             break;
@@ -5787,15 +6221,28 @@ static void wl_dispatch(Comp *g, int ci, uint32_t obj_id, uint16_t op, const uin
                     if (pos->anchor == 1 || pos->anchor == 5 || pos->anchor == 7) ry = pos->ay + pos->oy; /* top */
                     if (pos->anchor == 4 || pos->anchor == 7 || pos->anchor == 8) rx = pos->ax + pos->aw + pos->ox; /* right */
                 }
-                int32_t gx = par_x + rx, gy = par_y + ry;
+                int32_t gx, gy;
                 DatumMetrics pm;
                 datum_compute_metrics(g, &pm);
-                if (gx + rw > pm.field_x + pm.field_w) gx = pm.field_x + pm.field_w - rw - 4;
-                if (gy + rh > pm.field_y + pm.field_h) gy = pm.field_y + pm.field_h - rh - 4;
-                if (gx < pm.field_x) gx = pm.field_x;
-                if (gy < pm.spine_bottom) gy = pm.spine_bottom;
+                /* D6: derive in 64-bit (client positioner offsets can overflow int32)
+                 * and keep the configure position relative to the parent >= 0 so
+                 * strict clients never see a wrapped-negative popup position */
+                int64_t gx64 = (int64_t)par_x + (int64_t)rx;
+                int64_t gy64 = (int64_t)par_y + (int64_t)ry;
+                if (gx64 + rw > pm.field_x + pm.field_w) gx64 = pm.field_x + pm.field_w - rw - 4;
+                if (gy64 + rh > pm.field_y + pm.field_h) gy64 = pm.field_y + pm.field_h - rh - 4;
+                if (gx64 < pm.field_x) gx64 = pm.field_x;
+                if (gy64 < pm.spine_bottom) gy64 = pm.spine_bottom;
+                int32_t rel_x = (int32_t)(gx64 - (int64_t)par_x);
+                int32_t rel_y = (int32_t)(gy64 - (int64_t)par_y);
+                if (rel_x < 0) { rel_x = 0; gx64 = par_x; }
+                if (rel_y < 0) { rel_y = 0; gy64 = par_y; }
+                if (gx64 < pm.field_x) gx64 = pm.field_x;
+                if (gy64 < pm.spine_bottom) gy64 = pm.spine_bottom;
+                gx = (int32_t)gx64;
+                gy = (int32_t)gy64;
                 ps->x = gx; ps->y = gy;
-                uint32_t pp[4] = { (uint32_t)(gx - par_x), (uint32_t)(gy - par_y), (uint32_t)rw, (uint32_t)rh };
+                uint32_t pp[4] = { (uint32_t)rel_x, (uint32_t)rel_y, (uint32_t)rw, (uint32_t)rh };
                 wl_send_msg(g, ci, args[0], 0 /* xdg_popup::configure */, pp, 4, -1);
                 uint32_t sp[1] = { ++c->next_serial };
                 wl_send_msg(g, ci, obj_id, 0 /* xdg_surface::configure */, sp, 1, -1);
@@ -5915,7 +6362,7 @@ static void wl_dispatch(Comp *g, int ci, uint32_t obj_id, uint16_t op, const uin
                     munmap(km, sizeof(k_xkb_keymap));
                     uint32_t kp[2] = { 1u /* XKB_V1 */, (uint32_t)sizeof(k_xkb_keymap) };
                     wl_send_msg(g, ci, args[0], 0 /* keymap */, kp, 2, kfd);
-                    close(kfd);
+                    /* kfd ownership passes to wl_send_raw (queued if socket is full) */
                 }
                 uint32_t ri[2] = { 25u, 400u };
                 wl_send_msg(g, ci, args[0], 5 /* repeat_info */, ri, 2, -1);
@@ -6087,10 +6534,15 @@ static void wl_process_rx(Comp *g, int ci) {
         if (c->rx_len < size) break;
         uint32_t args[256];
         size_t nwords = (size - 8u) / 4u;
-        if (nwords <= 256u) {
-            if (nwords > 0) memcpy(args, c->rx + 8, nwords * 4u);
-            wl_dispatch(g, ci, obj_id, op, args, nwords);
+        if (nwords > 256u) {
+            /* D2: an oversized (possibly fd-carrying) message must never be silently
+             * dropped — that would strand its queued fds and desync every later
+             * create_pool. Kill the client as a protocol error instead. */
+            wl_post_error(g, ci, 1u, 3u /* wl_display.error.implementation */, "message too large");
+            return;
         }
+        if (nwords > 0) memcpy(args, c->rx + 8, nwords * 4u);
+        wl_dispatch(g, ci, obj_id, op, args, nwords);
         if (!c->active) return;
         size_t rem = c->rx_len - size;
         if (rem > 0) memmove(c->rx, c->rx + size, rem);
@@ -6269,6 +6721,8 @@ int main(int argc, char **argv) {
         printf("entropic-wl-presentd-v2-datum-pantheon\n");
         return 0;
     }
+
+    r7_install(); /* R7: registered-range SIGBUS recovery */
 
     Comp *g = (Comp *)calloc(1, sizeof(*g));
     if (!g) return 1;
@@ -6462,13 +6916,12 @@ int main(int argc, char **argv) {
 
         /* Accept Android libentropic_hwc.so display connection */
         if (pfds[hwc_acc_idx].revents & POLLIN) {
-            int nfd = accept(g->hwc_listen_fd, NULL, NULL);
+            /* D3: accepted sockets must be FD_CLOEXEC so spawned apps can't inherit them */
+            int nfd = accept4(g->hwc_listen_fd, NULL, NULL, SOCK_CLOEXEC | SOCK_NONBLOCK);
             if (nfd >= 0) {
                 if (g->hwc_fd >= 0) close(g->hwc_fd);
                 g->hwc_fd = nfd;
                 g->hwc_rx_len = 0;
-                int fl = fcntl(nfd, F_GETFL, 0);
-                if (fl >= 0) fcntl(nfd, F_SETFL, fl | O_NONBLOCK);
                 g->ack_seq = g->frame_seq;
 
                 PresentPacket hello;
@@ -6489,10 +6942,9 @@ int main(int argc, char **argv) {
 
         /* Accept new Wayland client */
         if (pfds[wl_acc_idx].revents & POLLIN) {
-            int cfd = accept(g->wl_listen_fd, NULL, NULL);
+            /* D3: accepted sockets must be FD_CLOEXEC so spawned apps can't inherit them */
+            int cfd = accept4(g->wl_listen_fd, NULL, NULL, SOCK_CLOEXEC | SOCK_NONBLOCK);
             if (cfd >= 0) {
-                int fl = fcntl(cfd, F_GETFL, 0);
-                if (fl >= 0) fcntl(cfd, F_SETFL, fl | O_NONBLOCK);
                 int slot = -1;
                 for (int i = 0; i < WL_MAX_CLIENTS; i++) if (!g->clients[i].active) { slot = i; break; }
                 if (slot >= 0) {
