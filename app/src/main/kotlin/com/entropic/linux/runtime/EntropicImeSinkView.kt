@@ -84,12 +84,21 @@ class EntropicImeSinkView(
             }
 
             override fun deleteSurroundingText(beforeLength: Int, afterLength: Int): Boolean {
-                // In a real editor this deletes text OUTSIDE the composing region; the
-                // region itself stays alive across the call (the next setComposingText
-                // still REPLACES the old region). Clearing our tracking here corrupted
-                // interleaved flows ("abc" + deleteSurrounding(0,0) + "abd" emitted
-                // "abcabd"): keep the region, emit only the real deletion.
-                if (beforeLength > 0) onBackspaceCount(beforeLength)
+                // In a real editor this deletes text OUTSIDE the composing region; the region
+                // itself survives (the next setComposingText still REPLACES the old region).
+                // In the guest the region was already streamed as literal text at the tail,
+                // so editor-equivalent deletion is: remove (beforeLength + region) chars,
+                // then re-emit the region — net effect deletes exactly the pre-region chars
+                // and keeps the composition intact for the next composing update.
+                if (beforeLength > 0) {
+                    val comp = composing
+                    if (comp.isNotEmpty()) {
+                        onBackspaceCount(beforeLength + comp.length)
+                        onCommitString(comp)
+                    } else {
+                        onBackspaceCount(beforeLength)
+                    }
+                }
                 return true
             }
 

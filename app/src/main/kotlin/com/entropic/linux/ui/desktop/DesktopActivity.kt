@@ -1582,7 +1582,7 @@ class DesktopActivity : AppCompatActivity() {
             ?: if (files.phase.isNotBlank()) files.phase else EntropicContracts.readSessionPhase(this)
         if (phase != currentPhase && (phase == EntropicSessionService.PHASE_PAUSED || phase == EntropicSessionService.PHASE_RUNNING || phase == EntropicSessionService.PHASE_STOPPING)) {
             applyPhaseUi(phase)
-        } else if (phase == EntropicSessionService.PHASE_STOPPED &&
+        } else if ((phase == EntropicSessionService.PHASE_STOPPED || phase == EntropicSessionService.PHASE_BOOTING) &&
             currentPhase == EntropicSessionService.PHASE_BOOTING &&
             !EntropicContracts.isSessionProcessRunning(this) &&
             android.os.SystemClock.elapsedRealtime() - launchRequestedAtMs > 12_000L
@@ -1590,9 +1590,12 @@ class DesktopActivity : AppCompatActivity() {
             // The tick deliberately never applies STOPPED (transient phases during restarts),
             // but a :session process that died WITHOUT a final broadcast (LMKD kill, native
             // crash) would otherwise leave the BOOTING overlay spinning forever at 1 Hz.
-            // The 12s age gate absorbs process-list lag while a STICKY-restarted :session
-            // boots (runningAppProcesses lags reality under exactly the LMKD pressure that
-            // killed the session) — premature close tore the desktop down mid-restart.
+            // The phase file itself can be left at either STOPPED (post-stop write landed)
+            // or stuck at BOOTING (killed mid-boot, before any transition) — both dead
+            // states now recover. The 12s age gate absorbs process-list lag while a
+            // STICKY-restarted :session boots (runningAppProcesses lags reality under
+            // exactly the LMKD pressure that killed the session) — premature close tore
+            // the desktop down mid-restart.
             applyPhaseUi(EntropicSessionService.PHASE_STOPPED)
         }
         val name = displayDistroName()

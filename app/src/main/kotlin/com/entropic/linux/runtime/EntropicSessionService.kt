@@ -1877,8 +1877,16 @@ class EntropicSessionService : Service() {
     }
 
     private fun renewWakeLockIfActive() {
+        // Same "genuinely live" predicate as the termination branches: RUNNING always
+        // counts; BOOTING counts only while its sessionJob is alive (or has not been
+        // assigned yet). A zombie BOOTING node — sessionJob completed after an exception
+        // escaped the coroutine — previously kept this renew path re-acquiring the partial
+        // wake lock (and the telemetry loop) forever: silent battery drain.
         val hasActiveSession = nodes.values.any {
-            !it.shutdownRequested.get() && (it.phase == PHASE_RUNNING || it.phase == PHASE_BOOTING)
+            !it.shutdownRequested.get() && (
+                it.phase == PHASE_RUNNING ||
+                    (it.phase == PHASE_BOOTING && (it.sessionJob == null || it.sessionJob?.isActive == true))
+                )
         }
         if (!hasActiveSession) {
             releaseWakeLock()
@@ -2128,7 +2136,10 @@ class EntropicSessionService : Service() {
                 val cmd = runCatching {
                     File("/proc/$ppid/cmdline").readText().replace('\u0000', ' ').trim()
                 }.getOrNull().orEmpty()
-                if (cmd.startsWith(packageName)) return true
+                // Boundary-exact match: "com.entropic.linux" or "com.entropic.linux:session"
+                // style process names — a same-prefix foreign package must not count (it
+                // only ever over-protected orphans from sweeping, but keep it unambiguous).
+                if (cmd == packageName || cmd.startsWith("$packageName:")) return true
                 cur = ppid
             } else {
                 return false

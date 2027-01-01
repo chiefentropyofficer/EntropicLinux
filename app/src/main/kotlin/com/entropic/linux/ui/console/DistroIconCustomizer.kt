@@ -339,12 +339,18 @@ object DistroIconCustomizer {
             .setTitle("Customize ${def.displayName}")
             .setView(scroll)
             .setPositiveButton(positiveTitle) { _, _ ->
-                val label = persistSelection()
-                if (hasManifestAlias) {
-                    val outcome = aliasManager.setAliasDesiredState(def.id, true)
-                    Toast.makeText(activity, "Saved '$label' • App Drawer: $outcome", Toast.LENGTH_LONG).show()
-                } else {
-                    pinHomeShortcut(label)
+                // Route the confirmation through the persisted-completion callback: the
+                // alias toggle and pin shortcut proceed only after the async write has
+                // actually landed (pinning embeds the in-memory icon, so the ordering that
+                // matters is the confirmation never preceding the persistence).
+                val label = nameInput.text.toString().trim().ifBlank { def.displayName }
+                persistSelection {
+                    if (hasManifestAlias) {
+                        val outcome = aliasManager.setAliasDesiredState(def.id, true)
+                        Toast.makeText(activity, "Drawer icon: $outcome", Toast.LENGTH_LONG).show()
+                    } else {
+                        pinHomeShortcut(label)
+                    }
                 }
             }
             .setNeutralButton("Save Only") { _, _ ->

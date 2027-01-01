@@ -47,17 +47,26 @@ class SynthProcGenerator(private val context: Context) {
 
         // All bind-mounted runtime files are written atomically (tmp + rename): a
         // mid-session regeneration of a LIVE hydrant must never expose a truncated
-        // /proc/stat, /proc/meminfo or /etc/resolv.conf to the running guest.
+        // /proc/stat, /proc/meminfo or /etc/resolv.conf to the running guest. A failed
+        // write FAILS LOUDLY (IllegalStateException): a silently skipped file left the
+        // guest booting with the REAL host /proc/meminfo and no DNS while the deploy was
+        // reported successful.
+        fun atomicOrFail(target: File, content: String) {
+            EntropicContracts.writeTextAtomic(target, content)
+            if (!target.isFile || target.length() == 0L) {
+                throw IllegalStateException("Failed to write runtime file ${target.absolutePath} (disk full or permission?)")
+            }
+        }
         val statFile = File(synthDir, "stat")
-        EntropicContracts.writeTextAtomic(statFile, buildSyntheticProcStat(cpuCount))
+        atomicOrFail(statFile, buildSyntheticProcStat(cpuCount))
         val loadAvgFile = File(synthDir, "loadavg")
-        EntropicContracts.writeTextAtomic(loadAvgFile, "0.15 0.12 0.10 1/256 1024\n")
+        atomicOrFail(loadAvgFile, "0.15 0.12 0.10 1/256 1024\n")
         val uptimeSec = SystemClock.elapsedRealtime() / 1000.0
         val idleSec = uptimeSec * cpuCount * 0.75
         val uptimeFile = File(synthDir, "uptime")
-        EntropicContracts.writeTextAtomic(uptimeFile, String.format(java.util.Locale.US, "%.2f %.2f\n", uptimeSec, idleSec))
+        atomicOrFail(uptimeFile, String.format(java.util.Locale.US, "%.2f %.2f\n", uptimeSec, idleSec))
         val resolvFile = File(runtimeDir, "resolv.conf")
-        EntropicContracts.writeTextAtomic(resolvFile, buildLiveResolvConf())
+        atomicOrFail(resolvFile, buildLiveResolvConf())
         val resolvedDriver = if (config.displayDriver != com.entropic.linux.data.DisplayDriver.AUTO) {
             config.displayDriver
         } else {
@@ -70,9 +79,9 @@ class SynthProcGenerator(private val context: Context) {
         val distroDef = distroId?.let { runCatching { com.entropic.linux.data.DistroCatalog(context).findById(it) }.getOrNull() }
         val vramPlan = VramBudgetPolicy.resolvePlan(effectiveCaps, distroDef, config, effectivePipe, resolvedDriver)
         val memInfoFile = File(synthDir, "meminfo")
-        EntropicContracts.writeTextAtomic(memInfoFile, buildSyntheticProcMemInfo(vramPlan.splitSystemRamMb, effectiveCaps))
+        atomicOrFail(memInfoFile, buildSyntheticProcMemInfo(vramPlan.splitSystemRamMb, effectiveCaps))
         val displayEnvFile = File(runtimeDir, EntropicContracts.FILE_DISPLAY_ENV)
-        EntropicContracts.writeTextAtomic(
+        atomicOrFail(
             displayEnvFile,
             buildDisplayEnv(
                 config, forceSoftware, effectivePipe, abiKey, effectiveCaps,

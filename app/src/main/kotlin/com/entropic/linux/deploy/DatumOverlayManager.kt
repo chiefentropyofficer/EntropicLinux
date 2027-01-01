@@ -215,14 +215,38 @@ class DatumOverlayManager(
             if (entry.name !in keepNames && !entry.name.contains(".staging")) {
                 EntropicContracts.deleteTreeSafely(entry, context.filesDir)
             } else if (entry.name !in keepNames && entry.name.contains(".staging")) {
-                val stale = runCatching {
-                    (System.currentTimeMillis() - entry.lastModified()) > 30L * 60L * 1000L
-                }.getOrDefault(false)
+                // Stale-abandoned gate: a dir mtime alone only reflects direct-child
+                // mutations — a slow live extraction (children created early, bytes
+                // flowing for 30+ min below them) measured as idle and got deleted
+                // mid-extract. Freshness therefore scans the whole (small) tree for ANY
+                // recently-touched entry and short-circuits on the first hit.
+                val stale = runCatching { isTreeIdleForMoreThan(entry, 30L * 60L * 1000L) }.getOrDefault(false)
                 if (stale) {
                     EntropicContracts.deleteTreeSafely(entry, context.filesDir)
                 }
             }
         }
+    }
+
+    /**
+     * True when nothing under [root] has been modified within [thresholdMs]. Short-circuits
+     * false (fresh) on the first recently-touched entry; bounded walk (an oversized tree is
+     * conservatively treated as fresh rather than scanning unbounded).
+     */
+    private fun isTreeIdleForMoreThan(root: File, thresholdMs: Long, maxEntries: Int = 4096): Boolean {
+        val freshBefore = System.currentTimeMillis() - thresholdMs
+        var visited = 0
+        val stack = ArrayDeque<File>()
+        stack.addLast(root)
+        while (stack.isNotEmpty()) {
+            val cur = stack.removeLast()
+            visited++
+            if (visited > maxEntries) return false
+            if (cur.lastModified() > freshBefore) return false
+            val kids = runCatching { cur.listFiles()?.toList() }.getOrNull() ?: continue
+            for (k in kids) stack.addLast(k)
+        }
+        return true
     }
 
     private fun ensureRealSubdir(root: File, vararg segments: String): File? {
