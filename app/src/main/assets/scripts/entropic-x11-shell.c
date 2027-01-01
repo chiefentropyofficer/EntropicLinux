@@ -577,6 +577,9 @@ static bool x_connect(XConn *x, const char *disp_str) {
     uint8_t *setup = (uint8_t *)malloc(extra_bytes);
     if (!setup) { close(fd); return false; }
     if (!read_all(fd, setup, extra_bytes)) { free(setup); close(fd); return false; }
+    /* B9: a short/lying setup reply must never be parsed — the fixed header alone is
+     * 22 bytes past the first 8; a truncated payload would read past the allocation. */
+    if (extra_bytes < 30u) { free(setup); close(fd); return false; }
 
     /* Offsets relative to byte 8 (start of setup payload) */
     x->rid_base = u32(setup + 4);
@@ -1786,7 +1789,12 @@ static void dbus_handle_msg(ShellState *st, const uint8_t *m, size_t total, size
             else if (code == 2) snprintf(iface, sizeof(iface), "%.*s", (int)(l < sizeof(iface) - 1 ? l : sizeof(iface) - 1), (const char *)m + o);
             else if (code == 7) snprintf(sender, sizeof(sender), "%.*s", (int)(l < sizeof(sender) - 1 ? l : sizeof(sender) - 1), (const char *)m + o);
             o += l + 1;
-        } else if (vs == 'g') { uint8_t l = m[o++]; o += (size_t)l + 1; }
+        } else if (vs == 'g') { /* A4: 'g' length byte may land exactly on the message boundary */
+            if (o >= total) break;
+            uint8_t l = m[o++];
+            if (o + (size_t)l + 1 > total) break;
+            o += (size_t)l + 1;
+        }
         else if (vs == 'u') { o = (o + 3) & ~(size_t)3; o += 4; }
         else break;
     }
@@ -3918,7 +3926,14 @@ static void handle_event(ShellState *st, const uint8_t *ev) {
                 add_or_update_win(st, wid, 0, st->panel_h, st->x.scr_w, st->x.scr_h - st->panel_h - st->dock_h, true);
             } else {
                 cw->mapped = true;
-                if (cw->frame_wid != 0) cw->title_dirty = true;
+                if (cw->frame_wid != 0) {
+                    cw->title_dirty = true;
+                    /* B2: re-map of a withdrawn framed client — restore its frame too */
+                    if (cw->ws == st->cur_ws && !cw->minimized) {
+                        x_map_window(&st->x, cw->frame_wid);
+                        x_raise_window(&st->x, cw->frame_wid);
+                    }
+                }
                 layout_dock_window(st);
             }
         }
@@ -3929,7 +3944,16 @@ static void handle_event(ShellState *st, const uint8_t *ev) {
         if (!is_shell_win(st, wid)) {
             ClientWin *cw = find_win(st, wid);
             if (cw && cw->minimized) break;
-            if (cw && cw->frame_wid != 0) break; /* wait for DestroyNotify or explicit minimize */
+            if (cw && cw->frame_wid != 0) {
+                /* B2: ICCCM withdrawal (XWithdrawWindow, dockapps) — unmap the frame too
+                 * instead of leaving an empty ghost frame on screen that corrupts dock
+                 * autohide overlap accounting. Keep the record so a re-map restores it. */
+                x_unmap_window(&st->x, cw->frame_wid);
+                cw->mapped = false;
+                cw->title_dirty = true;
+                layout_dock_window(st);
+                break;
+            }
             remove_win(st, wid);
         }
         break;

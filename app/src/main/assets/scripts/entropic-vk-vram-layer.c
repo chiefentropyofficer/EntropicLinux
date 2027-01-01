@@ -20,6 +20,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
+#include <sys/file.h>
 #include <signal.h>
 #include <stdatomic.h>
 #include <stdint.h>
@@ -400,9 +401,12 @@ static EntropicVramLedger *get_ledger(void) {
     if (fstat(fd, &st) != 0 || (size_t)st.st_size < sizeof(EntropicVramLedger)) {
         if (ftruncate(fd, (off_t)sizeof(EntropicVramLedger)) != 0) { close(fd); return NULL; }
     }
+    /* B7: serialize the first-open init across processes — two racing first openers
+     * could each see magic==0 and memset over the other's pid-slot accounting,
+     * under-counting usage and weakening the strict VRAM wall (fail-open). */
+    flock(fd, LOCK_EX);
     void *m = mmap(NULL, sizeof(EntropicVramLedger), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-    close(fd);
-    if (m == MAP_FAILED) return NULL;
+    if (m == MAP_FAILED) { flock(fd, LOCK_UN); close(fd); return NULL; }
     EntropicVramLedger *l = (EntropicVramLedger *)m;
     if (l->magic != LEDGER_MAGIC) {
         memset(l, 0, sizeof(*l));
@@ -410,6 +414,8 @@ static EntropicVramLedger *get_ledger(void) {
         l->hard_cap_bytes = g_fallback_cap_bytes;
         atomic_store(&l->host_dynamic_budget, g_fallback_cap_bytes);
     }
+    flock(fd, LOCK_UN);
+    close(fd);
     g_ledger = l;
     return l;
 }
@@ -705,7 +711,16 @@ static VkResult hook_vkCreateInstance(const void *pCreateInfo, const void *pAllo
         for (int i = 0; i < MAX_DISPATCH_SLOTS; i++) {
             if (g_inst_tbl[i].key == k || g_inst_tbl[i].key == NULL) { slot = i; break; }
         }
-        if (slot < 0) slot = MAX_DISPATCH_SLOTS - 1;
+        if (slot < 0) {
+            /* B6: every slot holds a live instance — fail closed (destroy the just-created
+             * instance) instead of overwriting the last entry: the displaced instance would
+             * key-miss and every later hook on it failed closed anyway. */
+            pthread_mutex_unlock(&g_mtx);
+            PFN_vkDestroyInstance next_di = (PFN_vkDestroyInstance)next_gipa(*pInstance, "vkDestroyInstance");
+            if (next_di) next_di(*pInstance, NULL);
+            *pInstance = VK_NULL_HANDLE;
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+        }
         g_inst_tbl[slot].key = k;
         g_inst_tbl[slot].gipa = next_gipa;
         g_inst_tbl[slot].gpdpa = next_gpdpa;
@@ -858,7 +873,15 @@ static VkResult hook_vkCreateDevice(VkPhysicalDevice pd, const void *pCreateInfo
         for (int i = 0; i < MAX_DISPATCH_SLOTS; i++) {
             if (g_dev_tbl[i].key == k || g_dev_tbl[i].key == NULL) { slot = i; break; }
         }
-        if (slot < 0) slot = 0;
+        if (slot < 0) {
+            /* B6: every slot holds a live device — fail closed instead of clobbering
+             * entry 0 and silently displacing a live device's dispatch pointers. */
+            pthread_mutex_unlock(&g_mtx);
+            PFN_vkDestroyDevice next_dd = (PFN_vkDestroyDevice)next_gdpa(*pDevice, "vkDestroyDevice");
+            if (next_dd) next_dd(*pDevice, NULL);
+            *pDevice = VK_NULL_HANDLE;
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+        }
         g_dev_tbl[slot].key = k;
         g_dev_tbl[slot].dev = *pDevice;
         g_dev_tbl[slot].gdpa = next_gdpa;
@@ -922,6 +945,15 @@ PFN_vkVoidFunction vkGetInstanceProcAddr(VkInstance inst, const char *pName) {
     if (strcmp(pName, "vkDeviceWaitIdle") == 0)      return (PFN_vkVoidFunction)hook_vkDeviceWaitIdle;
     pthread_mutex_lock(&g_mtx);
     InstDispatch *id = find_inst_dispatch_locked(inst);
+    if (!id && inst == NULL) {
+        /* B6: global commands (e.g. vkEnumerateInstanceVersion) arrive with a NULL
+         * instance — with 2+ live entries the N8 fallback returned NULL and apps
+         * treated the command as unavailable; any live entry resolves global
+         * commands equally well. */
+        for (int i = 0; i < MAX_DISPATCH_SLOTS; i++) {
+            if (g_inst_tbl[i].key != NULL) { id = &g_inst_tbl[i]; break; }
+        }
+    }
     PFN_vkGetInstanceProcAddr gipa = id ? id->gipa : NULL;
     pthread_mutex_unlock(&g_mtx);
     return gipa ? gipa(inst, pName) : NULL;

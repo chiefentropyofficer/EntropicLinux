@@ -39,21 +39,30 @@ class AliasManager(
             val shouldEnable = cfg.isDeployed && fsReady && cfg.aliasEnabled
 
             val component = ComponentName(context.packageName, distro.aliasClass)
-            val currentState = pm.getComponentEnabledSetting(component)
-            val targetState = if (shouldEnable) {
-                PackageManager.COMPONENT_ENABLED_STATE_ENABLED
-            } else {
-                PackageManager.COMPONENT_ENABLED_STATE_DISABLED
-            }
-
-            if (currentState != targetState) {
-                pm.setComponentEnabledSetting(
-                    component,
-                    targetState,
-                    PackageManager.DONT_KILL_APP
-                )
-                changedCount++
-            }
+            // E3: alias_class is free-form remote-registry data — a class not declared in
+            // this package's manifest makes get/setComponentEnabledSetting throw
+            // IllegalArgumentException (crashing every Landing/Console onResume). Guard per
+            // component so one bad catalog entry can never crash-loop the UI; invalid or
+            // foreign-reused classes are simply skipped.
+            val toggled = runCatching {
+                val currentState = pm.getComponentEnabledSetting(component)
+                val targetState = if (shouldEnable) {
+                    PackageManager.COMPONENT_ENABLED_STATE_ENABLED
+                } else {
+                    PackageManager.COMPONENT_ENABLED_STATE_DISABLED
+                }
+                if (currentState != targetState) {
+                    pm.setComponentEnabledSetting(
+                        component,
+                        targetState,
+                        PackageManager.DONT_KILL_APP
+                    )
+                    true
+                } else {
+                    false
+                }
+            }.getOrDefault(false)
+            if (toggled) changedCount++
         }
 
         // F16: only touch the state file when the pending flag was actually set — the old

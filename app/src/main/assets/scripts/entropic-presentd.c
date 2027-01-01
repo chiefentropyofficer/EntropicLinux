@@ -690,7 +690,11 @@ int main(int argc, char **argv) {
                 fb_fmt         = (rmask == 0x00FF0000u) ? FMT_BGRX8888 : FMT_RGBX8888;
                 xwd_pix_off    = (size_t)hsz + (size_t)nc * (size_t)sz_XWDColor;
                 size_t needed  = xwd_pix_off + (size_t)fb_stride * (size_t)fb_h;
-                if (ver == XWD_FILE_VERSION && fb_bpp == 32u && fb_w > 0u && fb_h > 0u && (size_t)xwd_st.st_size >= needed) {
+                /* A7: XWD geometry must fit the uint16 tile range (the dmabuf relay's D18 rule) —
+                 * a width of 65536+ would wrap tiles_mark_full's uint16 casts to an empty tile. */
+                if (ver == XWD_FILE_VERSION && fb_bpp == 32u && fb_w > 0u && fb_h > 0u &&
+                    fb_w <= 0xFFFFu && fb_h <= 0xFFFFu && fb_stride >= 4u * fb_w &&
+                    (size_t)xwd_st.st_size >= needed) {
                     xwd_map_size = needed;
                     tlog("STEP2 OK XWD %ux%u bpp=%u stride=%u off=%zu size=%lld",
                          fb_w, fb_h, fb_bpp, fb_stride, xwd_pix_off, (long long)xwd_st.st_size);

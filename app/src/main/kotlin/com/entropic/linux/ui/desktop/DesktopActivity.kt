@@ -194,6 +194,11 @@ class DesktopActivity : AppCompatActivity() {
     private var sawLivePhaseThisLaunch: Boolean = false
     private var userExplicitlyPaused: Boolean = false
     private var shuttingDownThisDistro: Boolean = false
+
+    /** E2: one-shot safe-graphics request forwarded from the HUD Systems quick switcher
+     *  ("2D" button) — singleTask means the request lands in onNewIntent; not reading it
+     *  made the "2D" launch boot the normal GPU mode and crash again. */
+    private var pendingSafeGraphics: Boolean = false
     private var pendingAttachUntilMs: Long = 0L
     private var lastStartDispatchMs: Long = 0L
     private var lastStartDispatchDistro: String = ""
@@ -321,6 +326,7 @@ class DesktopActivity : AppCompatActivity() {
             ?.takeIf { it.isNotBlank() }
             ?: prefs.getGlobalSettings().activeDistroId
         activeLaunchMode = resolveLaunchMode(intent)
+        pendingSafeGraphics = intent.getBooleanExtra(EntropicContracts.EXTRA_SAFE_GRAPHICS, false)
 
         updateTaskDescription()
 
@@ -625,7 +631,9 @@ class DesktopActivity : AppCompatActivity() {
             action = EntropicContracts.ACTION_START_SESSION
             putExtra(EntropicContracts.EXTRA_DISTRO_ID, distroId)
             putExtra(EntropicSessionService.EXTRA_LAUNCH_MODE, activeLaunchMode.wireValue)
+            if (pendingSafeGraphics) putExtra(EntropicContracts.EXTRA_SAFE_GRAPHICS, true)
         })
+        pendingSafeGraphics = false
     }
 
     private fun scheduleValveRefreshPulses() {
@@ -710,6 +718,7 @@ class DesktopActivity : AppCompatActivity() {
         intent.getStringExtra(EntropicContracts.EXTRA_DISTRO_ID)
             ?.takeIf { it.isNotBlank() }
             ?.let { distroId = it }
+        pendingSafeGraphics = intent.getBooleanExtra(EntropicContracts.EXTRA_SAFE_GRAPHICS, pendingSafeGraphics)
         val newMode = resolveLaunchMode(intent)
         val modeChanged = (newMode != activeLaunchMode)
         val switchingOrRestarting = (distroId != prevDistro) ||

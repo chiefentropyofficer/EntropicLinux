@@ -1163,7 +1163,12 @@ static void dbus_handle_msg(Comp *g, const uint8_t *m, size_t total, size_t hdr_
             else if (code == 2) snprintf(iface, sizeof(iface), "%.*s", (int)(l < sizeof(iface) - 1 ? l : sizeof(iface) - 1), (const char *)m + o);
             else if (code == 7) snprintf(sender, sizeof(sender), "%.*s", (int)(l < sizeof(sender) - 1 ? l : sizeof(sender) - 1), (const char *)m + o);
             o += l + 1;
-        } else if (vs == 'g') { uint8_t l = m[o++]; o += (size_t)l + 1; }
+        } else if (vs == 'g') { /* A4: 'g' length byte may land exactly on the message boundary */
+            if (o >= total) break;
+            uint8_t l = m[o++];
+            if (o + (size_t)l + 1 > total) break;
+            o += (size_t)l + 1;
+        }
         else if (vs == 'u') { o = (o + 3) & ~(size_t)3; o += 4; }
         else break;
     }
@@ -5777,10 +5782,10 @@ static void wl_dispatch(Comp *g, int ci, uint32_t obj_id, uint16_t op, const uin
             break;
 
         case OBJ_SHM:
-            if (op == 0 && nwords >= 2) { /* create_pool(id, size) + fd */
-                int fd = wl_pop_fd(c);
-                uint32_t pid = args[0];
-                size_t sz = (size_t)args[1];
+            if (op == 0) { /* create_pool(id, size) + fd */
+                int fd = wl_pop_fd(c); /* A2: pop even on truncated payloads — this request always carries an fd */
+                uint32_t pid = (nwords >= 1) ? args[0] : 0u;
+                size_t sz = (nwords >= 2) ? (size_t)args[1] : 0u;
                 int idx = -1;
                 for (int i = 0; i < WL_MAX_POOLS; i++) if (!c->pools[i].in_use) { idx = i; break; }
                 if (idx >= 0 && fd >= 0 && sz > 0 && sz <= (512u * 1024u * 1024u)) {
@@ -5948,14 +5953,18 @@ static void wl_dispatch(Comp *g, int ci, uint32_t obj_id, uint16_t op, const uin
             break;
 
         case OBJ_DMABUF_PARAMS:
-            if (op == 1 && nwords >= 5) { /* add(plane, off, stride, mod_hi, mod_lo) + fd */
-                int fd = wl_pop_fd(c);
-                if (o->aux >= 0 && o->aux < WL_MAX_DMABUF_P && args[0] == 0) {
-                    if (c->dmabuf_params[o->aux].fd >= 0) close(c->dmabuf_params[o->aux].fd);
-                    c->dmabuf_params[o->aux].fd = fd;
-                    c->dmabuf_params[o->aux].offset = (int32_t)args[1];
-                    c->dmabuf_params[o->aux].stride = (int32_t)args[2];
-                } else if (fd >= 0) close(fd);
+            if (op == 1) { /* add(plane, off, stride, mod_hi, mod_lo) + fd */
+                int fd = wl_pop_fd(c); /* A2: pop even on truncated payloads — this request always carries an fd */
+                if (nwords >= 5) {
+                    if (o->aux >= 0 && o->aux < WL_MAX_DMABUF_P && args[0] == 0) {
+                        if (c->dmabuf_params[o->aux].fd >= 0) close(c->dmabuf_params[o->aux].fd);
+                        c->dmabuf_params[o->aux].fd = fd;
+                        c->dmabuf_params[o->aux].offset = (int32_t)args[1];
+                        c->dmabuf_params[o->aux].stride = (int32_t)args[2];
+                    } else if (fd >= 0) close(fd);
+                } else if (fd >= 0) {
+                    close(fd); /* A2: truncated params.add — drop its fd instead of stranding it in the queue */
+                }
             } else if (op == 2 && nwords >= 4) { /* create */
                 int bidx = -1;
                 for (int i = 0; i < WL_MAX_BUFFERS; i++) if (!c->buffers[i].in_use) { bidx = i; break; }
@@ -6045,13 +6054,14 @@ static void wl_dispatch(Comp *g, int ci, uint32_t obj_id, uint16_t op, const uin
                     }
                     wl_del_obj(g, ci, obj_id);
                     if (was_mapped) mark_dirty_full(g);
-                } else if (op == 1 && nwords >= 3) { /* attach */
+                } else if (op == 1 && nwords >= 2) { /* attach(serial, buffer): exactly 2 payload words */
                     s->has_pending_attach = true;
                     if (args[0] == 0) {
                         s->pending_buf_idx = -1;
                     } else {
                         WlObj *bo = wl_find_obj(c, args[0]);
                         if (bo && bo->kind == OBJ_BUFFER) s->pending_buf_idx = bo->aux;
+                        else s->pending_buf_idx = -1; /* A5: unknown/destroyed id must not resurrect a stale buffer */
                     }
                 } else if (op == 2 && nwords >= 4) { /* damage */
                     if (!s->is_cursor_role) {
@@ -6960,7 +6970,10 @@ int main(int argc, char **argv) {
         }
 
         /* Read 24-byte InputMsg stream from Android libentropic_hwc.so (stream-safe ring) */
-        if (hwc_cli_idx >= 0 && pfds[hwc_cli_idx].revents) {
+        /* A3: only act on revents that belong to the CURRENT connection — the accept block
+         * above may have just replaced g->hwc_fd, and stale HUP/POLLIN from the old fd must
+         * never close or recv on the freshly accepted one. */
+        if (hwc_cli_idx >= 0 && pfds[hwc_cli_idx].revents && pfds[hwc_cli_idx].fd == g->hwc_fd) {
             if ((pfds[hwc_cli_idx].revents & (POLLHUP | POLLERR)) && !(pfds[hwc_cli_idx].revents & POLLIN)) {
                 close(g->hwc_fd);
                 g->hwc_fd = -1;

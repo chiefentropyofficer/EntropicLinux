@@ -134,6 +134,7 @@ static void on_child_fork(void) {
 static size_t align_page(size_t sz) {
     long ps = sysconf(_SC_PAGESIZE);
     size_t p = (ps > 0) ? (size_t)ps : 4096u;
+    if (sz > SIZE_MAX - (p - 1u)) return 0; /* B10: near-SIZE_MAX sizes used to wrap to a tiny/0 allocation */
     return (sz + p - 1u) & ~(p - 1u);
 }
 
@@ -319,6 +320,12 @@ int shmget(key_t key, size_t size, int shmflg) {
     }
     if (size == 0) size = 4096u;
     size_t alloc_sz = align_page(size);
+    if (alloc_sz == 0) { /* B10: align_page overflow-wrapped — reject instead of allocating ~0 bytes */
+        flock(g_reg_fd, LOCK_UN);
+        pthread_mutex_unlock(&g_local_mtx);
+        errno = EINVAL;
+        return -1;
+    }
 
     /* Enforce per-hydrant ENTROPIC_SHM_MAX_MB aggregate SysV SHM quota (bounded UMA memory) */
     uint64_t shm_max_bytes = 0;
@@ -447,7 +454,10 @@ void *shmat(int shmid, const void *shmaddr, int shmflg) {
     flock(g_reg_fd, LOCK_EX);
 
     ShmSlot *slot = find_by_id(reg, shmid);
-    if (!slot) {
+    if (!slot || slot->marked_rmid) {
+        /* B5: the kernel fails shmat() with EINVAL on a segment already IPC_RMID'd —
+         * attaching anyway resurrected removed segments (and their /dev/shm files),
+         * which then stayed un-GC-able for the late attacher's lifetime. */
         flock(g_reg_fd, LOCK_UN);
         pthread_mutex_unlock(&g_local_mtx);
         errno = EINVAL;
@@ -1060,7 +1070,12 @@ static void shim_dmabuf_record_close(int fd) {
     if (fd < 0) return;
     uint64_t sz = 0;
     int removed = 0;
-    pthread_mutex_lock(&g_gpu_mtx);
+    /* B8: close() may legitimately be called from a signal handler (SIGALRM/SIGIO
+     * timeout/flush idioms). If the interrupted thread holds g_gpu_mtx mid-ioctl, a
+     * blocking lock here deadlocks the whole process — trylock instead and skip
+     * the tracking on contention; the real close below still proceeds and the
+     * accounting reaps the entry on the next sweep. */
+    if (pthread_mutex_trylock(&g_gpu_mtx) != 0) return;
     for (int i = 0; i < MAX_RAW_GPU_TRACK; i++) {
         if (g_dmabuf_fds[i].size > 0 && g_dmabuf_fds[i].fd == fd) {
             sz += g_dmabuf_fds[i].size;

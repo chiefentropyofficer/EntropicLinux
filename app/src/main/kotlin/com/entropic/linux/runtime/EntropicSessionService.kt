@@ -220,16 +220,25 @@ class EntropicSessionService : Service() {
                     if (restartNow && node != null) {
                         val mode = node.launchMode
                         val safeGfx = (pipe == GpuPipe.SOFTWARE)
-                        synchronized(valveLock) {
-                            teardownNodeProcessOnly(node)
-                            nodes.remove(id, node)
-                            scrubHydrantLocks(id)
-                            if (attachedDistroId == id) {
-                                unplugHosesLocked()
-                                attachedDistroId = null
+                        // D1: teardownNodeProcessOnly can sleep up to 600ms in its
+                        // destroy-wait loop plus /proc walks in scrubHydrantLocks — running
+                        // that under onStartCommand blocked the MAIN thread (ANR risk on the
+                        // in-place display-restart path). Orchestrate off the main thread.
+                        serviceScope.launch {
+                            synchronized(valveLock) {
+                                val liveNode = nodes[id]
+                                if (liveNode != null) {
+                                    teardownNodeProcessOnly(liveNode)
+                                    nodes.remove(id, liveNode)
+                                }
+                                scrubHydrantLocks(id)
+                                if (attachedDistroId == id) {
+                                    unplugHosesLocked()
+                                    attachedDistroId = null
+                                }
                             }
+                            openValveAndAttach(id, safeGraphics = safeGfx, forceProot = false, modeOverride = mode)
                         }
-                        openValveAndAttach(id, safeGraphics = safeGfx, forceProot = false, modeOverride = mode)
                     }
                 }
                 return START_STICKY

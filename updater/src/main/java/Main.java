@@ -111,8 +111,13 @@ public class Main {
                     cleaned.append(sb, copyFrom, sb.length());
                     patchedTag = cleaned.append(close).toString();
                 } else {
-                    String attr = "\n        android:src=\"@android:drawable/ic_menu_revert\""
-                        + "\n        android:contentDescription=\"Back to Landing\"";
+                    String attr = "\n        android:src=\"@android:drawable/ic_menu_revert\"";
+                    // E5: never emit a duplicate android:contentDescription — a tag that
+                    // already carries one (but no src-style attribute) made the patch
+                    // produce invalid XML with two contentDescription attributes.
+                    if (!tagBody.contains("android:contentDescription")) {
+                        attr += "\n        android:contentDescription=\"Back to Landing\"";
+                    }
                     patchedTag = tagBody + attr + close;
                 }
                 layoutUpdated = tagM.replaceFirst(Matcher.quoteReplacement(patchedTag));

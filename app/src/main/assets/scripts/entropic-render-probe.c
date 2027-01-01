@@ -268,6 +268,7 @@ static void run_egl_test(Display *dpy, int use_gles) {
     EGLContext ctx = p_eglCreateContext(edpy, cfg, EGL_NO_CONTEXT, use_gles ? ctx_gles : NULL);
     if (ctx == EGL_NO_CONTEXT || !p_eglMakeCurrent(edpy, surf, surf, ctx)) {
         printf("%s: FAIL eglCreateContext/MakeCurrent err=0x%x xerr=%d\n", mode, p_eglGetError(), g_xerr_count);
+        if (ctx != EGL_NO_CONTEXT) p_eglDestroyContext(edpy, ctx); /* B10a: leaked when MakeCurrent failed */
         p_eglDestroySurface(edpy, surf); XDestroyWindow(dpy, win); p_eglTerminate(edpy); dlclose(libegl); return;
     }
 

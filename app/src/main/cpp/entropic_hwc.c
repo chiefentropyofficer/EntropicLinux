@@ -1014,6 +1014,9 @@ static bool vk_init_if_needed_locked(EntropicHwcCtx *ctx) {
     ici.pApplicationInfo = &app;
     if (v->CreateInstance(&ici, NULL, &v->instance) != VK_SUCCESS) return false;
 
+#ifndef VK_INCOMPLETE
+#define VK_INCOMPLETE 5
+#endif
 #define LOAD_INST(fn) v->fn = (PFN_vk##fn)v->GetInstanceProcAddr(v->instance, "vk" #fn)
     LOAD_INST(DestroyInstance);
     LOAD_INST(EnumeratePhysicalDevices);
@@ -1030,7 +1033,11 @@ static bool vk_init_if_needed_locked(EntropicHwcCtx *ctx) {
     if (v->EnumeratePhysicalDevices(v->instance, &gpu_count, NULL) != VK_SUCCESS || gpu_count == 0) return false;
     VkPhysicalDevice gpus[4];
     if (gpu_count > 4) gpu_count = 4;
-    v->EnumeratePhysicalDevices(v->instance, &gpu_count, gpus);
+    /* B4: the buffer call may fail even after the count call succeeded — unchecked it
+     * left garbage stack data in gpus[0], feeding an invalid dispatchable handle to
+     * every later driver entry point (UB inside the HWC process). */
+    VkResult enum_rc = v->EnumeratePhysicalDevices(v->instance, &gpu_count, gpus);
+    if ((enum_rc != VK_SUCCESS && enum_rc != VK_INCOMPLETE) || gpu_count == 0) return false;
     v->phys_dev = gpus[0];
 
     uint32_t ext_count = 0;

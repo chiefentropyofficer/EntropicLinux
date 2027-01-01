@@ -88,5 +88,12 @@ entropic_distro_watchdog() {
 }
 
 entropic_datum_deps() {
+    # C2: local-db presence gate — 'pacman -Sy' refreshed repo databases on EVERY session
+    # start, and --needed partial upgrades risk dependency skew on a rolling repo.
+    _missing=0
+    for _pkg in alsa-utils dbus wayland xorg-xwayland; do
+        pacman -Qi "$_pkg" >/dev/null 2>&1 || { _missing=1; break; }
+    done
+    [ "$_missing" = "0" ] && return 0
     pacman -Sy --noconfirm --needed alsa-utils dbus wayland xorg-xwayland 2>/dev/null || true
 }

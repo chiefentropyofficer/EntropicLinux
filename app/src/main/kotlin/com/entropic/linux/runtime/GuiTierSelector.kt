@@ -78,7 +78,7 @@ object GuiTierSelector {
         val reqFatDiskGb = maxOf(distro.estFatDiskGb.toDouble(), 4.5)
         val reasons = mutableListOf<String>()
         if (!caps.canRunGui) reasons += "device graphics below GUI floor"
-        if (totalRamMb < 3800) reasons += "total RAM %.1f GB < 4.0 GB floor".format(totalRamMb / 1024.0)
+        if (totalRamMb < 3800) reasons += "total RAM %.1f GB < 3.8 GB floor".format(totalRamMb / 1024.0)
         if (availRamMb < 1100) reasons += "free RAM %d MB < 1100 MB floor".format(availRamMb)
         if (freeGb < reqFatDiskGb) reasons += "free storage %.1f GB < %.1f GB needed for Fat GUI".format(freeGb, reqFatDiskGb)
         if (caps.totalCpuCount < 4) reasons += "CPU cores ${caps.totalCpuCount} < 4"

@@ -605,12 +605,14 @@ static int ensure_x11_surface_buffers_locked(TrackedSurface *ts, int w, int h) {
             s->img = p_XShmCreateImage(g_xdpy, ts->visual, (unsigned int)ts->depth,
                                        ZPixmap, NULL, &s->info, (unsigned int)w, (unsigned int)h);
             if (!s->img || s->img->bits_per_pixel != 32) {
+                if (s->img) { XDestroyImage(s->img); s->img = NULL; } /* A6: partial-init failure leaked the XImage */
                 all_ok = 0;
                 break;
             }
             size_t bytes = (size_t)s->img->bytes_per_line * (size_t)s->img->height;
             s->info.shmid = shmget(IPC_PRIVATE, bytes, IPC_CREAT | 0666);
             if (s->info.shmid < 0) {
+                XDestroyImage(s->img); s->img = NULL; /* A6 */
                 all_ok = 0;
                 break;
             }
@@ -618,6 +620,7 @@ static int ensure_x11_surface_buffers_locked(TrackedSurface *ts, int w, int h) {
             if (s->info.shmaddr == (char *)-1) {
                 shmctl(s->info.shmid, IPC_RMID, NULL);
                 s->info.shmid = -1;
+                XDestroyImage(s->img); s->img = NULL; /* A6 */
                 all_ok = 0;
                 break;
             }

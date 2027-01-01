@@ -214,6 +214,13 @@ object EliminationChamberStore {
         val hasWaylandLibs = hasGuestLib(rootfs, "libwayland-client.so")
 
         val pMap = LinkedHashMap<GpuPipe, ChamberEntry>()
+        // E1: a musl-source blueprint's libc eliminations must never project onto a glibc
+        // target — that greyed out the Adreno pipe on Debian/Ubuntu citing a musl error.
+        // Drop musl-libc eliminations when the target has a ready vault; genuine hardware
+        // eliminations measured by glibc blueprints still project unchanged.
+        fun muslSafeBase(base: ChamberEntry?): ChamberEntry? =
+            if (base != null && !base.supported && !isMusl &&
+                base.reason.contains("musl", ignoreCase = true)) null else base
         for (p in GpuPipe.orderedByPriority) {
             val base = blueprint.pipes[p]
             pMap[p] = when (p) {
@@ -221,13 +228,13 @@ object EliminationChamberStore {
                     isMusl -> ChamberEntry(false, "ELIMINATED", reason = "musl libc cannot load glibc KGSL GPU vault")
                     !caps.kgslRw -> ChamberEntry(false, "ELIMINATED", reason = "Adreno /dev/kgsl-3d0 unavailable on device")
                     !hasKgslVault -> ChamberEntry(false, "ELIMINATED", reason = "Adreno KGSL driver vault not installed for ${targetDistro.mesaAbiKey}")
-                    else -> base ?: ChamberEntry(false, "ELIMINATED", reason = "Not yet verified on device")
+                    else -> muslSafeBase(base) ?: ChamberEntry(false, "ELIMINATED", reason = "Not yet verified on device")
                 }
                 GpuPipe.PANVK_ZINK -> when {
                     isMusl -> ChamberEntry(false, "ELIMINATED", reason = "musl libc cannot load glibc PanVK GPU vault")
                     !caps.maliRw -> ChamberEntry(false, "ELIMINATED", reason = "ARM Mali /dev/mali0 unavailable on device")
                     !hasPanvkVault -> ChamberEntry(false, "ELIMINATED", reason = "Mali PanVK vault not installed for ${targetDistro.mesaAbiKey}")
-                    else -> base ?: ChamberEntry(false, "ELIMINATED", reason = "Not yet verified on device")
+                    else -> muslSafeBase(base) ?: ChamberEntry(false, "ELIMINATED", reason = "Not yet verified on device")
                 }
                 GpuPipe.VENUS_ZINK, GpuPipe.VIRGL -> base ?: ChamberEntry(
                     false, "ELIMINATED",

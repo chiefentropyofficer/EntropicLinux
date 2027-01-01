@@ -16,6 +16,16 @@ case "$ACT" in
         if [ -x "/etc/init.d/${SVC}" ]; then
             "/etc/init.d/${SVC}" start 2>/dev/null || /usr/local/sbin/entropic-svc-ctl start "$SVC" "/etc/init.d/${SVC} start"
         fi
+        # C7: the primary init.d path daemonizes without ever registering on the service
+        # PID bus (only the FALLBACK path was tracked) — adopt the daemon's pidfile pid
+        # so the Android-side teardown sweep can see the service.
+        for _pf in "/run/${SVC}.pid" "/var/run/${SVC}.pid" "/run/${SVC}/${SVC}.pid"; do
+            [ -r "$_pf" ] || continue
+            _dp="$(cat "$_pf" 2>/dev/null || true)"
+            case "$_dp" in ''|*[!0-9]*) continue ;; esac
+            /usr/local/sbin/entropic-svc-ctl adopt-pid "$SVC" "$_dp" 2>/dev/null || true
+            break
+        done
         exit 0
         ;;
     stop)

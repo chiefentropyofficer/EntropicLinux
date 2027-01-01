@@ -66,6 +66,12 @@ log_stage() {
     printf '\n[ENTROPIC:STAGE %s] %s\n' "$1" "$2"
 }
 
+log_warn() {
+    # C1: referenced by the apt-retry path but never defined — under set -eu the missing
+    # utility aborted the whole suite at stage 1/5 exactly when it promised to continue.
+    printf '[ENTROPIC:WARN] %s\n' "$1"
+}
+
 apt_try() {
     apt-get -o Dpkg::Options::=--force-unsafe-io install -y --no-install-recommends "$@"
 }

@@ -697,7 +697,7 @@ chown -R "${USERNAME}:${USERNAME}" "${USER_HOME}" 2>/dev/null || true
 fc-cache -f >/dev/null 2>&1 || true
 
 case "$PKG_MGR" in
-    apt)     apt-get clean; rm -rf /var/lib/apt/lists/* ;;
+    apt)     apt-get clean 2>/dev/null || true; rm -rf /var/lib/apt/lists/* 2>/dev/null || true ;;
     apk)     rm -rf /var/cache/apk/* ;;
     xbps)    xbps-remove -O -y 2>/dev/null || true ;;
     pacman)  pacman -Sc --noconfirm 2>/dev/null || true ;;

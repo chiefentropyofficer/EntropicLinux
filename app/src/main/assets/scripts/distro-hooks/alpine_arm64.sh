@@ -75,5 +75,12 @@ entropic_distro_watchdog() {
 }
 
 entropic_datum_deps() {
+    # C2: presence gate — 'apk add --no-cache' downloads the index unconditionally, which
+    # ran a network round-trip on EVERY session start even with all deps installed.
+    _missing=0
+    for _pkg in alsa-utils dbus wayland-libs-client xwayland; do
+        apk info -e "$_pkg" >/dev/null 2>&1 || { _missing=1; break; }
+    done
+    [ "$_missing" = "0" ] && return 0
     apk add --no-cache alsa-utils dbus wayland-libs-client xwayland 2>/dev/null || true
 }

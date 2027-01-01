@@ -132,6 +132,7 @@ typedef uint64_t VkDeviceMemory;
 typedef void   (*PFN_vkVoidFunction)(void);
 
 #define VK_SUCCESS 0
+#define VK_INCOMPLETE 5 /* B3: spec value — a cap-clamped enumeration legally returns this */
 #define VK_MAKE_VERSION(maj, min, pat) (((uint32_t)(maj) << 22) | ((uint32_t)(min) << 12) | (uint32_t)(pat))
 #define VK_STRUCTURE_TYPE_APPLICATION_INFO 0
 #define VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO 1
@@ -813,7 +814,9 @@ static int cmd_probe_silicon(void) {
                 if (pEnumDevs && pEnumDevs(inst, &gcnt, NULL) == VK_SUCCESS && gcnt > 0) {
                     VkPhysicalDevice gpus[4];
                     if (gcnt > 4) gcnt = 4;
-                    if (pEnumDevs(inst, &gcnt, gpus) == VK_SUCCESS && gcnt > 0) {
+                    /* B3: cap-clamped enumerations legally return VK_INCOMPLETE with valid devices */
+                    VkResult erc2 = pEnumDevs(inst, &gcnt, gpus);
+                    if ((erc2 == VK_SUCCESS || erc2 == VK_INCOMPLETE) && gcnt > 0) {
                         VkPhysicalDevice pd = gpus[0];
                         VkPhysicalDeviceProperties2Padded p2;
                         VkPhysicalDeviceSubgroupProperties sg;
@@ -1810,7 +1813,11 @@ static void run_k5_dmabuf_stride(KernelOutcome *out) {
 
     uint32_t gcnt = 1;
     VkPhysicalDevice pd = NULL;
-    if (!pEnumDevs || pEnumDevs(inst, &gcnt, &pd) != VK_SUCCESS || !pd) {
+    VkResult erc = pEnumDevs ? pEnumDevs(inst, &gcnt, &pd) : VK_ERROR_INITIALIZATION_FAILED;
+    /* B3: enumerating with gcnt=1 on a multi-device stack (Turnip + lavapipe) legally
+     * returns VK_INCOMPLETE with a valid device in pd — treating it as failure made
+     * the kernel report "no VkPhysicalDevice" on exactly the devices it targets. */
+    if (!pEnumDevs || (erc != VK_SUCCESS && erc != VK_INCOMPLETE) || !pd) {
         snprintf(out->reason, sizeof(out->reason), "no VkPhysicalDevice");
         if (pDestroyInst) pDestroyInst(inst, NULL);
         dlclose(vklib);

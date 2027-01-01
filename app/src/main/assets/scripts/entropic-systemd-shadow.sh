@@ -96,6 +96,12 @@ start_unit() {
         /bin/sh -c "$cmd_line" >>"$logf" 2>&1 &
     fi
     printf '%s\n' "$!" > "${UNIT_DIR}/${k}.pid"
+    # C4: shadow-started services were invisible to session teardown — the Android-side
+    # orphan sweep reads only the S10 service PID bus (/tmp/entropic/service.pids via
+    # session.pids). Adopt the spawned pid there (namespaced key, no adapter collision).
+    if [ -x /usr/local/sbin/entropic-svc-ctl ]; then
+        /usr/local/sbin/entropic-svc-ctl adopt-pid "systemd-${k}" "$!" 2>/dev/null || true
+    fi
     return 0
 }
 

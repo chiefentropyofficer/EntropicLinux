@@ -122,6 +122,27 @@ case "$ACTION" in
             || rm -f "${PID_BUS}.tmp.$$" 2>/dev/null || true
         exit 0
         ;;
+    adopt-pid)
+        # C4/C7: register an ALREADY-RUNNING daemon pid (started by a SysV init.d script
+        # or the systemd shadow) on the service PID bus so session teardown can sweep it.
+        _npid="${1:-}"
+        case "$_npid" in ''|*[!0-9]*) exit 0 ;; esac
+        entropic_proc_alive "$_npid" || exit 0
+        printf '%s\n' "$_npid" > "$PF"
+        {
+            if [ -s "$PID_BUS" ]; then
+                while IFS= read -r _old; do
+                    case "$_old" in ''|*[!0-9]*) continue ;; esac
+                    [ "$_old" = "$_npid" ] && continue
+                    entropic_proc_alive "$_old" && printf '%s\n' "$_old"
+                done < "$PID_BUS"
+            fi
+            printf '%s\n' "$_npid"
+        } > "${PID_BUS}.tmp.$$" 2>/dev/null \
+            && mv -f "${PID_BUS}.tmp.$$" "$PID_BUS" 2>/dev/null \
+            || rm -f "${PID_BUS}.tmp.$$" 2>/dev/null || true
+        exit 0
+        ;;
     stop)
         if [ -f "$PF" ]; then
             _p="$(cat "$PF" 2>/dev/null || true)"

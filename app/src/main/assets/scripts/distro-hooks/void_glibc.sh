@@ -61,6 +61,13 @@ entropic_distro_watchdog() {
 }
 
 entropic_datum_deps() {
+    # C2: presence gate — 'xbps-install -Sy' refreshed repo databases on EVERY session
+    # start even with all deps installed (xbps-query <exact-name> matches installed pkgs).
+    _missing=0
+    for _pkg in alsa-utils dbus wayland xorg-server-xwayland; do
+        xbps-query "$_pkg" >/dev/null 2>&1 || { _missing=1; break; }
+    done
+    [ "$_missing" = "0" ] && return 0
     # 'wayland' (not 'libwayland') is Void's Wayland client-library package: one wrong name
     # aborts the ENTIRE xbps transaction, taking alsa-utils/dbus/xwayland down with it.
     xbps-install -Sy alsa-utils dbus wayland xorg-server-xwayland 2>/dev/null || true

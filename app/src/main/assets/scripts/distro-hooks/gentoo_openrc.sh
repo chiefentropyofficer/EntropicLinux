@@ -27,6 +27,13 @@ entropic_distro_prepare() {
 
 entropic_datum_deps() {
     if command -v emerge >/dev/null 2>&1; then
+        # C2: has_version presence gate — the binhost Packages index fetch ran on EVERY
+        # session start even when all four atoms were already installed.
+        _missing=0
+        for _atom in media-sound/alsa-utils sys-apps/dbus dev-libs/wayland x11-base/xwayland; do
+            portageq has_version / "$_atom" >/dev/null 2>&1 || { _missing=1; break; }
+        done
+        [ "$_missing" = "0" ] && return 0
         emerge --getbinpkgonly --noreplace media-sound/alsa-utils sys-apps/dbus dev-libs/wayland x11-base/xwayland 2>/dev/null || true
     fi
 }

@@ -686,7 +686,16 @@ class ConduitCubeCompiler(
                 }
                 else -> {
                     val bpId = blueprint.chosenRecipeIds[slot]
-                    (bpId?.let { ConduitRecipeRegistry.findById(it, adaptedVec) })
+                    // E1: a SOFTWARE blueprint (any musl build — vaults are disabled there, so
+                    // they always solve to llvmpipe) must never have its software recipes
+                    // cloned verbatim onto a hardware-capable glibc target: the old inherit
+                    // path re-sealed ICD_LLVMPIPE_CPU / GL_SWRAST_FLOOR / BINNING_BYPASS_SW
+                    // together with the blueprint's "verified" scorecard, booting Debian in
+                    // llvmpipe while Settings greyed out the Adreno pipe citing a musl error.
+                    // Re-solve hardware slots from the TARGET's own silicon vector instead.
+                    val inheritOk = blueprint.resolvedGpuPipe != GpuPipe.SOFTWARE ||
+                        isMusl || needSoftwareFloor
+                    (if (inheritOk) bpId?.let { ConduitRecipeRegistry.findById(it, adaptedVec) } else null)
                         ?: ConduitRecipeRegistry.candidatesForSlot(slot, adaptedVec).firstOrNull()
                 }
             }
@@ -712,8 +721,13 @@ class ConduitCubeCompiler(
         val chosenMap = resolvedRecipes.associate { it.slot to it.id }
         val resolvedPipe = resolvedRecipes.firstNotNullOfOrNull { it.mapsToGpuPipe } ?: GpuPipe.SOFTWARE
         val resolvedDriver = resolvedRecipes.firstNotNullOfOrNull { it.mapsToDisplayDriver } ?: DisplayDriver.X11_SW_HWC
+        val reSolvedFromSoftware = blueprint.resolvedGpuPipe == GpuPipe.SOFTWARE && resolvedPipe != GpuPipe.SOFTWARE
         val verifiedRenderer = if (resolvedPipe == GpuPipe.SOFTWARE) {
             "llvmpipe (${if (isMusl) "musl" else "Safe 2D"})"
+        } else if (reSolvedFromSoftware) {
+            // E1: a re-solved hardware clone must not inherit the software blueprint's
+            // renderer string ("llvmpipe (musl)") as its verified renderer.
+            resolvedPipe.displayLabel
         } else {
             blueprint.verifiedRenderer
         }

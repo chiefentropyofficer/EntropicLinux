@@ -1093,8 +1093,11 @@ rm -f "/tmp/.X${DISP_NUM}-lock" "/tmp/.X11-unix/X${DISP_NUM}" \
       /tmp/entropic/entropic-dmabuf.sock /tmp/entropic/entropic-display.hdr \
       /tmp/entropic/presentd.log /tmp/entropic/xvfb.log \
       /tmp/entropic/session.pids /tmp/entropic/service.pids /tmp/entropic/shutdown.flag \
-      /tmp/entropic/.presentd-build.lock /tmp/entropic/.shm-build.lock /tmp/entropic/.v4l2-build.lock /tmp/entropic/.egl-present-build.lock \
       /dev/shm/.entropic_sysv_v2 /dev/shm/.entropic_sysv_v3 /dev/shm/entropic_seg_* 2>/dev/null || true
+# C6: the four build locks are DIRECTORIES (mkdir-based, atomic) — rm -f silently cannot
+# remove them, so a SIGKILLed build leaked its lock dir and the next boot spun the full
+# lock-wait timeout (up to ~90s across all four sections) before force-breaking.
+rm -rf /tmp/entropic/.presentd-build.lock /tmp/entropic/.shm-build.lock /tmp/entropic/.v4l2-build.lock /tmp/entropic/.egl-present-build.lock 2>/dev/null || true
 
 FB_DIR="/dev/shm"
 if [ ! -d "$FB_DIR" ] || [ ! -w "$FB_DIR" ]; then
@@ -1225,7 +1228,11 @@ cleanup_display() {
         exit 0
     fi
 }
-trap cleanup_display EXIT INT TERM
+# C3: on INT/TERM the handler must EXIT after teardown — returning made the shell resume
+# its interrupted wait, and the <12s self-healing branch then relaunched the desktop
+# against the just-torn-down Xvfb (and rewrote session.pids after cleanup deleted it).
+trap cleanup_display EXIT
+trap 'cleanup_display; exit 143' INT TERM
 
 # 4. Xvfb GPU Gate for desktop clients (Turnip+Zink Rung 1, fifo WSI default for thermal safety)
 export DISPLAY="$DISP_STR"

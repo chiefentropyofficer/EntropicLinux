@@ -2491,7 +2491,10 @@ class ConsoleActivity : AppCompatActivity() {
         addFolderMountsCard(mountsHost, activeDef, caps)
         addCollapsibleSettingsSection(container, "mounts", "Folder mounts", "Shared Android folders and log export path", mountsHost)
 
-        val chamber = EliminationChamberStore.load(this, activeDef.id)
+        val chamber = cachedByFileStamp(
+            "chamber:${activeDef.id}",
+            EliminationChamberStore.distroFile(this, activeDef.id)
+        ) { EliminationChamberStore.load(this, activeDef.id) }
         val nativeProf = hardwareProbe.queryNativeDisplayProfile()
 
         val gpuCard = makeCardLayout()
@@ -2745,9 +2748,19 @@ class ConsoleActivity : AppCompatActivity() {
 
         val adapterCard = makeCardLayout()
         adapterCard.addView(sectionHeader("Hardware Conduit Adapter (Rubik's Cube)"))
-        val savedAdapter = ConduitAdapterStore.loadPrimary(this, activeDef.id)
+        // E4: renderSettingsPane runs from refreshAllUi() on every ~1.5s tick — these
+        // JSON parses must go through the stamp cache like the sidebar meta above. (The
+        // glovebox SHM read below stays LIVE: its content mutates in place without any
+        // mtime/length change, so a stamp cache would serve stale quarantine data.)
+        val savedAdapter = cachedByFileStamp(
+            "adapter:${activeDef.id}",
+            ConduitAdapterStore.primaryFile(this, activeDef.id)
+        ) { ConduitAdapterStore.loadPrimary(this, activeDef.id) }
         val hwSig = ConduitAdapterStore.computeHardwareSignature(caps)
-        val masterBlueprint = ConduitAdapterStore.loadBlueprint(this, hwSig)
+        val masterBlueprint = cachedByFileStamp(
+            "blueprint",
+            ConduitAdapterStore.blueprintFile(this)
+        ) { ConduitAdapterStore.loadBlueprint(this, hwSig) }
         val liveGbPath = File(EntropicContracts.nodeRuntimeDir(this, activeDef.id), EntropicContracts.FILE_GLOVEBOX_SHM)
         val liveGb = GloveboxIo.readShm(liveGbPath)
         val adapterStatusText = if (savedAdapter != null) {

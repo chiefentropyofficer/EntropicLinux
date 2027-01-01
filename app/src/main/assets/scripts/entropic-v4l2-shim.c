@@ -121,6 +121,16 @@ static pthread_once_t g_cam_watch_once = PTHREAD_ONCE_INIT;
 
 static void v4l2_on_child_fork(void) {
     pthread_mutex_init(&g_lock, NULL);
+    /* B10: release inherited per-vfd ring mappings and descriptors before clearing the
+     * table — a surviving child (e.g. Chromium sandbox) held every cam.ring mapping
+     * until exit when the memset silently dropped the pointers. */
+    for (int i = 0; i < MAX_VFDS; i++) {
+        VirtualVideoFd *v = &g_vfds[i];
+        if (!v->in_use) continue;
+        if (v->ring_map != NULL && v->ring_map != MAP_FAILED) real_munmap(v->ring_map, v->ring_size);
+        if (v->ring_fd >= 0) real_close(v->ring_fd);
+        if (v->ctrl_fd >= 0) real_close(v->ctrl_fd);
+    }
     memset(g_vfds, 0, sizeof(g_vfds));
     atomic_store_explicit(&g_vfd_active, 0, memory_order_relaxed);
     /* N2: the watcher thread did not survive fork; drop its eventfd and
@@ -491,10 +501,15 @@ static int copy_latest_frame(VirtualVideoFd *v, void *dst, size_t dst_cap, uint3
 ssize_t read(int fd, void *buf, size_t count) {
     resolve_syms();
     if (!is_vfd(fd)) return real_read(fd, buf, count);
+    /* B1: hold g_lock across the whole vfd read — copy_latest_frame mutates the ring
+     * mapping (munmap/remap) and memcpys out of it, racing the locked close()/dup2(). */
+    pthread_mutex_lock(&g_lock);
     VirtualVideoFd *v = &g_vfds[fd];
     if (!v->streaming) { v->streaming = 1; send_ctrl(v, CMD_START); }
     uint32_t got = 0; uint64_t seq = 0;
-    if (copy_latest_frame(v, buf, count, &got, &seq) != 0) return -1;
+    int rc = copy_latest_frame(v, buf, count, &got, &seq);
+    pthread_mutex_unlock(&g_lock);
+    if (rc != 0) return -1;
     return (ssize_t)got;
 }
 
@@ -813,17 +828,16 @@ static void fill_v4l2_fmt(VirtualVideoFd *v, struct v4l2_format *fmt) {
     fmt->fmt.pix.priv = 0;
 }
 
+/* B1: the whole vfd ioctl body runs under g_lock. It was previously completely
+ * unlocked, racing the locked close()/dup2() paths: a DQBUF/read mid-close could
+ * memcpy out of a ring being munmapped (use-after-munmap), a stale ring_map read
+ * from before close's memset caused double-munmap of a reused address, and a
+ * recycled ctrl_fd closed a foreign fd. */
 #ifdef __GLIBC__
-int ioctl(int fd, unsigned long request, ...) {
+static int vfd_ioctl_locked(VirtualVideoFd *v, unsigned long req, void *arg) {
 #else
-int ioctl(int fd, int request, ...) {
+static int vfd_ioctl_locked(VirtualVideoFd *v, unsigned long req, void *arg) {
 #endif
-    resolve_syms();
-    va_list ap; va_start(ap, request); void *arg = va_arg(ap, void *); va_end(ap);
-    unsigned long req = (unsigned long)request;
-    if (!is_vfd(fd)) return real_ioctl(fd, req, arg);
-
-    VirtualVideoFd *v = &g_vfds[fd];
     switch (req) {
         case VIDIOC_QUERYCAP: {
             struct v4l2_capability *cap = (struct v4l2_capability *)arg;
@@ -872,7 +886,7 @@ int ioctl(int fd, int request, ...) {
             if (fmt->type != V4L2_BUF_TYPE_VIDEO_CAPTURE) { errno = EINVAL; return -1; }
             uint32_t nw = (fmt->fmt.pix.width >= 1000u) ? 1280u : 640u;
             uint32_t nh = (nw == 1280u) ? 720u : 480u;
-            if (request == VIDIOC_S_FMT) {
+            if (req == VIDIOC_S_FMT) {
                 v->width = nw; v->height = nh;
                 v->frame_bytes = nw * nh * 2u;
                 v->slot_stride = align4k(v->frame_bytes);
@@ -1007,4 +1021,20 @@ int ioctl(int fd, int request, ...) {
         case VIDIOC_QUERYCTRL: errno = EINVAL; return -1;
         default: errno = ENOTTY; return -1;
     }
+}
+
+#ifdef __GLIBC__
+int ioctl(int fd, unsigned long request, ...) {
+#else
+int ioctl(int fd, int request, ...) {
+#endif
+    resolve_syms();
+    va_list ap; va_start(ap, request); void *arg = va_arg(ap, void *); va_end(ap);
+    unsigned long req = (unsigned long)request;
+    if (!is_vfd(fd)) return real_ioctl(fd, req, arg);
+
+    pthread_mutex_lock(&g_lock);
+    int r = vfd_ioctl_locked(&g_vfds[fd], req, arg);
+    pthread_mutex_unlock(&g_lock);
+    return r;
 }

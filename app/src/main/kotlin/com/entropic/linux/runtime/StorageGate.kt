@@ -157,6 +157,7 @@ object StorageGate {
         "var/cache/xbps",
         "var/cache/apk",
         "var/cache/dnf",
+        "var/cache/libdnf5", // D3: dnf5's actual cache location (Fedora 41+)
         "var/cache/zypp/packages",
         "var/cache/binpkgs"
     )

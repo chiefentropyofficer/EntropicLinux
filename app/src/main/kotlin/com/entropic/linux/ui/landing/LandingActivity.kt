@@ -837,6 +837,22 @@ class LandingActivity : AppCompatActivity() {
         .show().also { trackDialog(it) }
     }
 
+    /** E4: stamp cache — renderLaunchpad rebuilds every tile on each DistroStateHub tick
+     *  (~1.5s while a session is live); the per-tile adapter JSON re-parse janked the UI
+     *  thread. Same (mtime,length) pattern as ConsoleActivity's cachedByFileStamp. */
+    private val renderFileStampCache = HashMap<String, Pair<Long, Any?>>()
+
+    private fun <T> cachedByFileStamp(key: String, file: File?, loader: () -> T): T {
+        val stamp = if (file != null && file.isFile) {
+            runCatching { (file.lastModified() shl 32) or (file.length() and 0xFFFFFFFFL) }.getOrDefault(0L)
+        } else 0L
+        val cached = renderFileStampCache[key]
+        if (cached != null && cached.first == stamp) return cached.second as T
+        val fresh = loader()
+        renderFileStampCache[key] = stamp to fresh
+        return fresh
+    }
+
     private fun buildDistroTile(def: DistroDefinition, hydrant: LiveHydrantInfo?): LinearLayout {
         val cfg = prefs.getDistroConfig(def.id, def.defaultDe)
         val label = cfg.customLabel.ifBlank { def.displayName }
@@ -897,7 +913,10 @@ class LandingActivity : AppCompatActivity() {
                 setTextColor(Color.parseColor("#ECEAE4"))
                 maxLines = 1
         })
-        val savedAdapter = ConduitAdapterStore.loadPrimary(this, def.id)
+        val savedAdapter = cachedByFileStamp(
+            "adapter:${def.id}",
+            ConduitAdapterStore.primaryFile(this, def.id)
+        ) { ConduitAdapterStore.loadPrimary(this, def.id) }
         val guiLabel = cfg.guiTier.wireValue.replaceFirstChar { it.uppercase() }
         val metaText = when {
             isUninstalling -> "Uninstalling…"

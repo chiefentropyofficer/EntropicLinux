@@ -82,5 +82,12 @@ entropic_distro_watchdog() {
 }
 
 entropic_datum_deps() {
+    # C2 (V9 pattern): rpm -q presence gate — dnf re-resolved remote metadata on EVERY
+    # session start (30s+ on slow mirrors) even with all deps installed.
+    _missing=0
+    for _pkg in alsa-utils dbus-daemon libwayland-client xorg-x11-server-Xwayland; do
+        rpm -q "$_pkg" >/dev/null 2>&1 || { _missing=1; break; }
+    done
+    [ "$_missing" = "0" ] && return 0
     dnf install -y --setopt=install_weak_deps=False alsa-utils dbus-daemon libwayland-client xorg-x11-server-Xwayland 2>/dev/null || true
 }

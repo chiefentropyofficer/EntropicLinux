@@ -656,9 +656,10 @@ entropic_distro_watchdog() {
             /usr/bin/marco --no-composite --replace >/tmp/entropic/wm-rescue.log 2>&1 &
         sleep 0.5
     fi
-    if [ -x /usr/bin/mate-panel ]; then
-        hydrant_pkill mate-panel
-        sleep 0.2
+    if ! hydrant_pgrep mate-panel >/dev/null 2>&1 && [ -x /usr/bin/mate-panel ]; then
+        # C5: guard restored (was in ubuntu_lts, lost in the rolling variant) — without it
+        # the watchdog unconditionally killed a HEALTHY panel whenever the 6s geometry probe
+        # missed (cold fontconfig caches, localized panel titles).
         entropic_write_resolute_panel_dconf
         run_clean_gui_proc env DISPLAY="$DISPLAY" DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-}" \
             HOME="$HOME" XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" XDG_SESSION_TYPE="x11" XDG_CURRENT_DESKTOP="MATE" \

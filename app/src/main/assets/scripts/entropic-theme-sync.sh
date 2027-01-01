@@ -24,6 +24,14 @@ datum_write_managed_css() {
     _css_dir="$(dirname "$_css_target")"
     mkdir -p "$_css_dir" 2>/dev/null || return 0
 
+    # C9: the target may be a symlink into the user's dotfiles repo — the old code avoided
+    # READING through it but still replaced the link itself with a regular file. Operate on
+    # the resolved path so the user's symlink stays intact.
+    if [ -L "$_css_target" ]; then
+        _resolved="$(readlink -f "$_css_target" 2>/dev/null || true)"
+        [ -n "$_resolved" ] && [ -f "$_resolved" ] && _css_target="$_resolved"
+    fi
+
     _css_tmp="${_css_target}.entropic.tmp.$$"
     : > "$_css_tmp" || return 0
 
@@ -59,6 +67,12 @@ datum_write_managed_hash_block() {
 
     _hb_tmp="${_hb_target}.entropic.tmp.$$"
     : > "$_hb_tmp" || return 0
+
+    # C9: resolve a symlinked target so the user's symlink is never replaced by a file.
+    if [ -L "$_hb_target" ]; then
+        _hb_resolved="$(readlink -f "$_hb_target" 2>/dev/null || true)"
+        [ -n "$_hb_resolved" ] && [ -f "$_hb_resolved" ] && _hb_target="$_hb_resolved" && _hb_tmp="${_hb_target}.entropic.tmp.$$"
+    fi
 
     if [ -n "$_hb_body" ]; then
         printf '%s\n%s\n%s\n' "$DATUM_HASH_BEGIN" "$_hb_body" "$DATUM_HASH_END" >> "$_hb_tmp"
