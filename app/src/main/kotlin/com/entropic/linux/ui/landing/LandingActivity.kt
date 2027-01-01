@@ -480,7 +480,13 @@ class LandingActivity : AppCompatActivity() {
         } else {
             readLiveHydrants()
         }
-        val activeCount = liveHydrants.count { it.attached && it.phase != EntropicSessionService.PHASE_PAUSED }
+        val activeCount = liveHydrants.count {
+            // F13: a hydrant in Stopping is not actively Running — exclude it so the
+            // telemetry word and tile rails never label a shutting-down distro "Running".
+            it.attached && it.phase != EntropicSessionService.PHASE_PAUSED &&
+                it.phase != EntropicSessionService.PHASE_STOPPING &&
+                it.phase != EntropicSessionService.PHASE_STOPPED
+        }
         val suspendedCount = liveHydrants.count { it.phase == EntropicSessionService.PHASE_PAUSED }
         val phase = if (snap.revision > 0L) snap.sessionPhase else {
             if (sessionLive) EntropicContracts.readSessionPhase(this) else EntropicSessionService.PHASE_STOPPED
@@ -490,7 +496,10 @@ class LandingActivity : AppCompatActivity() {
             activeCount > 0 && suspendedCount > 0 -> "Running (+$suspendedCount Suspended)"
             activeCount > 0 -> "Running"
             suspendedCount > 0 -> "$suspendedCount Suspended"
-            phase == EntropicSessionService.PHASE_STOPPING -> "Stopping"
+            // F13: hydrants spinning down are neither Running nor Ready — say so instead of
+            // falling through to the "Running" default.
+            liveHydrants.any { it.phase == EntropicSessionService.PHASE_STOPPING } ||
+                phase == EntropicSessionService.PHASE_STOPPING -> "Stopping"
             else -> "Running"
         }
         val capTag = if (isPhantomCapUnlocked()) "Cap:96" else "Cap:24"
@@ -792,9 +801,12 @@ class LandingActivity : AppCompatActivity() {
         val label = cfg.customLabel.ifBlank { def.displayName }
         val isUninstalling = DistroStateHub.isUninstalling(def.id)
         val isPaused = hydrant?.phase == EntropicSessionService.PHASE_PAUSED
-        val isRunning = hydrant != null && !isPaused
+        // F13: Stopping is its own state — neither Live nor Paused.
+        val isStopping = hydrant?.phase == EntropicSessionService.PHASE_STOPPING
+        val isRunning = hydrant != null && !isPaused && !isStopping
         val railColor = when {
             isUninstalling -> "#D4A14A"
+            isStopping -> "#D4A14A"
             isRunning -> "#E05A2B"
             isPaused -> "#D4A14A"
             else -> "#2A2D32"
@@ -805,7 +817,9 @@ class LandingActivity : AppCompatActivity() {
             background = cardDrawable("#191B1E", railColor, 2)
             if (isUninstalling) alpha = 0.65f
             setOnClickListener { if (!isUninstalling) handleDistroTileTap(def) }
-            setAdaptiveMenuTrigger { if (!isUninstalling) openDistroContextMenu(def, hydrant) }
+            // F17: named arg — the trigger now takes an optional second hover hook, so the
+            // menu lambda can no longer ride in as a bare trailing lambda.
+            setAdaptiveMenuTrigger(onMenu = { if (!isUninstalling) openDistroContextMenu(def, hydrant) })
         }
 
         // 3dp solid matte status edge rail
@@ -846,6 +860,7 @@ class LandingActivity : AppCompatActivity() {
         val guiLabel = cfg.guiTier.wireValue.replaceFirstChar { it.uppercase() }
         val metaText = when {
             isUninstalling -> "Uninstalling…"
+            isStopping -> "Stopping ${hydrant?.display.orEmpty()}"
             hydrant != null && hydrant.pidCount > 0 ->
             "${if (isRunning) "Live" else "Paused"} ${hydrant.display} • ${hydrant.pidCount}p/${hydrant.rssMb}M"
             isRunning -> "Live ${hydrant?.display.orEmpty()} • $guiLabel"
@@ -862,7 +877,7 @@ class LandingActivity : AppCompatActivity() {
                 textSize = 10f
                 typeface = Typeface.MONOSPACE
                 setTextColor(Color.parseColor(when {
-                            isUninstalling || isPaused -> "#D4A14A"
+                            isUninstalling || isStopping || isPaused -> "#D4A14A"
                             isRunning -> "#E05A2B"
                             else -> "#9E9C94"
                 }))
@@ -1016,6 +1031,10 @@ class LandingActivity : AppCompatActivity() {
 
     private fun launchDistroDirect(def: DistroDefinition, safe2d: Boolean = false) {
         prefs.updateGlobalSettings { it.copy(activeDistroId = def.id) }
+        // F3: honor the distro's configured launch mode (Browser / Remote Link) instead of
+        // forcing Full Desktop — the service and DesktopActivity disagreed on the lane.
+        // PrefsStore already falls back to DESKTOP when the mode is unset.
+        val targetMode = prefs.getDistroConfig(def.id, def.defaultDe).launchMode
         // Seed BOOTING atomically before starting DesktopActivity so :display never races against a stale STOPPED phase
         EntropicContracts.writeTextAtomic(
             File(EntropicContracts.entropicRuntimeDir(this), EntropicContracts.FILE_SESSION_PHASE),
@@ -1025,7 +1044,7 @@ class LandingActivity : AppCompatActivity() {
                 action = EntropicContracts.ACTION_START_SESSION
                 putExtra(EntropicContracts.EXTRA_DISTRO_ID, def.id)
                 putExtra(EntropicContracts.EXTRA_SAFE_GRAPHICS, safe2d)
-                putExtra(EntropicSessionService.EXTRA_LAUNCH_MODE, LaunchMode.DESKTOP.wireValue)
+                putExtra(EntropicSessionService.EXTRA_LAUNCH_MODE, targetMode.wireValue)
         })
         openDesktopWindow(def.id)
     }

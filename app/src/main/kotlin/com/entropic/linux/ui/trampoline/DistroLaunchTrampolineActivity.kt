@@ -166,13 +166,19 @@ open class DistroLaunchTrampolineActivity : Activity() {
         // token-gated (drawer aliases / metaData resolution). The referrer is set by the system
         // for genuine icon taps and names the launching app; a HOME-category match means it came
         // from a launcher, not from an arbitrary third-party app firing an explicit intent.
-        // It is spoofable via crafted REFERRER extras on behalf of a determined caller, so this
-        // is a filter for naive blind-starts, not a security boundary — the token-gated
-        // ACTION_VIEW path above is the hardened one.
+        // Hardened one notch: when the caller's package identity IS knowable
+        // (Activity.getCallingPackage(), e.g. startActivityForResult-style calls) and it
+        // disagrees with the referrer host, the referrer was crafted via REFERRER_NAME extras —
+        // reject. Launchers use plain startActivity (no calling package), so genuine icon taps
+        // and the null-referrer legacy edge case still pass. This remains a filter for naive
+        // blind-starts, not a security boundary — the token-gated ACTION_VIEW path above is the
+        // hardened one.
         val ref = referrer ?: return true
         // Activity.getReferrer() already returns a Uri whose host is the calling package.
         val pkg = ref.host ?: return true
         if (pkg == packageName) return true
+        val caller = callingPackage
+        if (caller != null && caller != pkg) return false
         return runCatching {
             val home = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME)
             val resolvers = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {

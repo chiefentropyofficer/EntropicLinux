@@ -19,8 +19,10 @@ import com.entropic.linux.EntropicContracts
 import com.entropic.linux.data.DistroCatalog
 import com.entropic.linux.data.GuiTier
 import com.entropic.linux.data.PrefsStore
+import com.entropic.linux.deploy.PermissionGate
 import com.entropic.linux.runtime.EntropicSessionService
 import com.entropic.linux.runtime.EntropicUiCompanion
+import com.entropic.linux.runtime.HardwareProbe
 import com.entropic.linux.runtime.LiveHydrantSnapshot
 import com.entropic.linux.ui.datum.DatumDrawables
 import com.entropic.linux.ui.datum.DatumTokens
@@ -73,6 +75,13 @@ object SystemsQuickSwitcher {
         }
         val suspendedCount = liveHydrants.count { it.phase == EntropicSessionService.PHASE_PAUSED }
         val uiInstalled = EntropicUiCompanion.isInstalled(activity)
+
+        // F11: the console disables Launch/Open until the setup gate clears (required
+        // permissions + deployable hardware); a quick-switcher tap must not bypass it. One
+        // probe per dropdown open — the console itself pays this on every refresh tick.
+        val gateCaps = HardwareProbe(activity).probe()
+        val launchGateReady = PermissionGate(activity, prefs).evaluate(gateCaps).allRequiredGranted &&
+            gateCaps.canDeploy
 
         val card = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
@@ -194,7 +203,12 @@ object SystemsQuickSwitcher {
                     )
                     setOnClickListener {
                         dismiss()
-                        onLaunch(def.id, false)
+                        if (launchGateReady) {
+                            onLaunch(def.id, false)
+                        } else {
+                            Toast.makeText(activity, "Finish the Setup checklist before launching.", Toast.LENGTH_SHORT).show()
+                            onOpenManage(def.id)
+                        }
                     }
                 }
                 EntropicUiCompanion.attachDesktopHover(row, rowIdle, rowHover)
@@ -261,7 +275,12 @@ object SystemsQuickSwitcher {
                 } else {
                     row.addView(makeMiniBtn(activity, "2D", DatumTokens.PLATE_HOVER, DatumTokens.INK_SECONDARY, DatumTokens.RULE_ACTIVE) {
                         dismiss()
-                        onLaunch(def.id, true)
+                        if (launchGateReady) {
+                            onLaunch(def.id, true)
+                        } else {
+                            Toast.makeText(activity, "Finish the Setup checklist before launching.", Toast.LENGTH_SHORT).show()
+                            onOpenManage(def.id)
+                        }
                     }.apply {
                         layoutParams = LinearLayout.LayoutParams(
                             ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
@@ -278,7 +297,12 @@ object SystemsQuickSwitcher {
                         DatumTokens.SIGNAL
                     ) {
                         dismiss()
-                        onLaunch(def.id, false)
+                        if (launchGateReady) {
+                            onLaunch(def.id, false)
+                        } else {
+                            Toast.makeText(activity, "Finish the Setup checklist before launching.", Toast.LENGTH_SHORT).show()
+                            onOpenManage(def.id)
+                        }
                     }.apply {
                         layoutParams = LinearLayout.LayoutParams(
                             ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT

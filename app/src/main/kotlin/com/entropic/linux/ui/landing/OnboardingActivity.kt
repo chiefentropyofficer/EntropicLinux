@@ -429,8 +429,19 @@ class OnboardingActivity : AppCompatActivity() {
     private fun resolveTreePath(uri: Uri): String {
         val docId = runCatching { DocumentsContract.getTreeDocumentId(uri) }.getOrNull().orEmpty()
         return when {
-            docId.startsWith("primary:") -> "/storage/emulated/0/" + docId.removePrefix("primary:").trim('/')
-            docId.isNotBlank() -> docId
+            docId.startsWith("primary:") -> {
+                val sub = docId.removePrefix("primary:").trim('/')
+                if (sub.isEmpty()) "/storage/emulated/0" else "/storage/emulated/0/$sub"
+            }
+            // F14: secondary volumes (SD / USB OTG) use "<volume-uuid>:<sub>" doc-ids — map
+            // them to the real /storage/<volume-uuid> mount instead of returning the raw
+            // doc-id (which is not a filesystem path at all).
+            docId.contains(":") -> {
+                val vol = docId.substringBefore(':')
+                val sub = docId.substringAfter(':').trim('/')
+                if (sub.isEmpty()) "/storage/$vol" else "/storage/$vol/$sub"
+            }
+            // Unresolvable doc-id shape: show the URI itself rather than a bogus path.
             else -> uri.toString()
         }
     }

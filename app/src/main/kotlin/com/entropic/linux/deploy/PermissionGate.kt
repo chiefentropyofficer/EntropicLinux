@@ -12,6 +12,7 @@ import android.os.PowerManager
 import android.provider.Settings
 import androidx.core.content.ContextCompat
 import com.entropic.linux.data.PrefsStore
+import com.entropic.linux.runtime.DeviceCaps
 import com.entropic.linux.runtime.HardwareProbe
 import com.entropic.linux.runtime.OemProfile
 import com.entropic.linux.runtime.PhantomProcessGate
@@ -80,10 +81,10 @@ class PermissionGate(
         )
     }
 
-    fun evaluate(): ReadinessReport {
+    /** [caps] lets callers that already hold a fresh probe (e.g. the console's TTL cache) skip re-probing. */
+    fun evaluate(caps: DeviceCaps? = null): ReadinessReport {
         val global = prefs.getGlobalSettings()
-        val caps = hardwareProbe.probe()
-        val oem = cardForOem(caps.oemProfile)
+        val oem = cardForOem((caps ?: hardwareProbe.probe()).oemProfile)
         val storageOk = Environment.isExternalStorageManager()
         val notifOk = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             ContextCompat.checkSelfPermission(

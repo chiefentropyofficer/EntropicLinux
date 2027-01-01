@@ -10,6 +10,16 @@ import java.io.RandomAccessFile
 
 class PrefsStore(private val context: Context) {
 
+    /**
+     * F8b: renders call getDistroConfig() many times per pass (the console paid 18+ locked
+     * file read+parse round-trips per render). Memoize parsed configs per distro and
+     * revalidate each hit against the state file's (mtime, length): the file stays the
+     * source of truth and every write — from this process or :session/:display — changes
+     * the stamp and invalidates the entry. updateDistroConfig() writes through.
+     */
+    private class CachedDistroConfig(val mtime: Long, val len: Long, val cfg: DistroRuntimeConfig)
+    private val distroConfigCache = HashMap<String, CachedDistroConfig>()
+
     private val stateFile: File
         get() = File(EntropicContracts.configDir(context), EntropicContracts.FILE_STATE_JSON)
 
@@ -117,11 +127,23 @@ class PrefsStore(private val context: Context) {
     }
 
     fun getDistroConfig(distroId: String, defaultDe: DesktopFlavor = DesktopFlavor.XFCE): DistroRuntimeConfig {
+        val key = "$distroId|${defaultDe.wireValue}"
+        val stateF = stateFile
+        // Stat BEFORE reading: a racing writer can only leave a stale stamp (costing one
+        // extra re-read), never a stale cache hit.
+        val mtime = if (stateF.isFile) stateF.lastModified() else 0L
+        val len = if (stateF.isFile) stateF.length() else 0L
+        synchronized(LOCK) {
+            val hit = distroConfigCache[key]
+            if (hit != null && hit.mtime == mtime && hit.len == len) return hit.cfg
+        }
         val distrosObj = readRoot().optJSONObject("distros")
-        val d = distrosObj?.optJSONObject(distroId) ?: return DistroRuntimeConfig(
-            distroId = distroId,
-            deFlavor = defaultDe
-        )
+        val d = distrosObj?.optJSONObject(distroId)
+        if (d == null) {
+            val defaults = DistroRuntimeConfig(distroId = distroId, deFlavor = defaultDe)
+            synchronized(LOCK) { distroConfigCache[key] = CachedDistroConfig(mtime, len, defaults) }
+            return defaults
+        }
 
         val pipeWire = d.optString("gpu_pipe", "")
             .ifBlank { d.optString("gpu_backend", GpuPipe.TURNIP_ZINK.wireValue) }
@@ -196,7 +218,9 @@ class PrefsStore(private val context: Context) {
             customLabel = d.optString("custom_label", ""),
             customIconUrl = d.optString("custom_icon_url", ""),
             customMounts = customMounts
-        )
+        ).also { cfg ->
+            synchronized(LOCK) { distroConfigCache[key] = CachedDistroConfig(mtime, len, cfg) }
+        }
     }
 
     fun updateDistroConfig(
@@ -273,6 +297,13 @@ class PrefsStore(private val context: Context) {
         }
         distrosObj.put(distroId, d)
         writeRootUnlocked(root)
+        // F8b: write-through — the transform result is exactly what the file now holds, so
+        // seed the cache with the fresh stamp instead of forcing the next read to re-parse.
+        val stateF = stateFile
+        synchronized(LOCK) {
+            distroConfigCache["$distroId|${defaultDe.wireValue}"] =
+                CachedDistroConfig(stateF.lastModified(), stateF.length(), updated)
+        }
         updated
     }
 

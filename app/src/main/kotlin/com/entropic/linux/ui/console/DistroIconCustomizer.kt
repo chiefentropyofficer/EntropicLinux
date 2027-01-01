@@ -24,12 +24,46 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import java.io.File
 import java.io.FileOutputStream
 import java.util.concurrent.TimeUnit
 
 object DistroIconCustomizer {
 
     private const val CDN_BASE = "https://cdn.jsdelivr.net/gh/homarr-labs/dashboard-icons/png/"
+
+    /** F15: icons never need more than 512px on any launcher density — decode with an
+     *  inSampleSize capped to that target instead of materializing full-resolution bitmaps
+     *  (a stray 4K PNG used to become a 64MB ARGB bitmap for a 56dp preview). */
+    private const val MAX_ICON_DIM_PX = 512
+
+    private fun sampleSizeFor(width: Int, height: Int): Int {
+        var sample = 1
+        while (width / sample > MAX_ICON_DIM_PX || height / sample > MAX_ICON_DIM_PX) {
+            sample *= 2
+        }
+        return sample
+    }
+
+    private fun decodeCappedBytes(bytes: ByteArray): Bitmap? {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+        return BitmapFactory.decodeByteArray(
+            bytes, 0, bytes.size,
+            BitmapFactory.Options().apply { inSampleSize = sampleSizeFor(bounds.outWidth, bounds.outHeight) }
+        )
+    }
+
+    private fun decodeCappedFile(file: File): Bitmap? {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeFile(file.absolutePath, bounds)
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+        return BitmapFactory.decodeFile(
+            file.absolutePath,
+            BitmapFactory.Options().apply { inSampleSize = sampleSizeFor(bounds.outWidth, bounds.outHeight) }
+        )
+    }
 
     private val POPULAR_SLUGS = listOf(
         "linux", "debian", "ubuntu", "kali-linux", "arch-linux", "fedora", "alpine-linux",
@@ -57,7 +91,7 @@ object DistroIconCustomizer {
         val d = activity.resources.displayMetrics.density
         fun dp(v: Int) = (v * d).toInt()
 
-        var selectedBitmap: Bitmap? = if (iconFile.isFile) runCatching { BitmapFactory.decodeFile(iconFile.absolutePath) }.getOrNull() else null
+        var selectedBitmap: Bitmap? = if (iconFile.isFile) runCatching { decodeCappedFile(iconFile) }.getOrNull() else null
         var selectedUrl: String = cfg.customIconUrl
         var resetToDefault = false
 
@@ -244,15 +278,20 @@ object DistroIconCustomizer {
                 "Pin Home Shortcut"
             }
             isAllCaps = false
-            setOnClickListener {
-                if (hasManifestAlias) {
-                    val outcome = aliasManager.setAliasDesiredState(def.id, !cfg.aliasEnabled)
-                    Toast.makeText(activity, "App Drawer icon: $outcome", Toast.LENGTH_SHORT).show()
-                    onUpdated()
-                } else {
-                    val label = nameInput.text.toString().trim().ifBlank { def.displayName }
-                    pinHomeShortcut(label)
-                }
+        }
+        btnDrawerAlias.setOnClickListener {
+            if (hasManifestAlias) {
+                // F15: read the persisted state — the dialog-open cfg snapshot goes stale
+                // after the first toggle — and refresh the label from it, so repeated taps
+                // keep flipping the real state instead of re-applying the first one.
+                val nowEnabled = prefs.getDistroConfig(def.id, def.defaultDe).aliasEnabled
+                val outcome = aliasManager.setAliasDesiredState(def.id, !nowEnabled)
+                btnDrawerAlias.text = if (!nowEnabled) "Hide Drawer Icon" else "Show in App Drawer"
+                Toast.makeText(activity, "App Drawer icon: $outcome", Toast.LENGTH_SHORT).show()
+                onUpdated()
+            } else {
+                val label = nameInput.text.toString().trim().ifBlank { def.displayName }
+                pinHomeShortcut(label)
             }
         }
         extraRow.addView(btnReset)
@@ -313,7 +352,7 @@ object DistroIconCustomizer {
             if (!resp.isSuccessful) return@use null
             val bytes = resp.body?.bytes() ?: return@use null
             if (bytes.isEmpty() || bytes.size > 4 * 1024 * 1024) return@use null
-            BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+            decodeCappedBytes(bytes)
         }
     }.getOrNull()
 }

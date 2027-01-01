@@ -4,8 +4,6 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
-import android.graphics.Bitmap
-import android.graphics.BitmapFactory
 import com.entropic.linux.EntropicContracts
 import com.entropic.linux.R
 import com.entropic.linux.data.DistroCatalog
@@ -58,7 +56,12 @@ class AliasManager(
             }
         }
 
-        prefs.updateGlobalSettings { it.copy(pendingAliasSync = false) }
+        // F16: only touch the state file when the pending flag was actually set — the old
+        // unconditional write made every first-run sync a no-op read-modify-write of the
+        // whole state JSON (plus its .bak copy).
+        if (prefs.getGlobalSettings().pendingAliasSync) {
+            prefs.updateGlobalSettings { it.copy(pendingAliasSync = false) }
+        }
         if (changedCount > 0) {
             EntropicUiCompanion.notifyProviderChanged(context)
         }

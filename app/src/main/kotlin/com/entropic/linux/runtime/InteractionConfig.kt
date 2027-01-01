@@ -67,7 +67,10 @@ object AdaptiveInput {
  *    TOOL_TYPE_FINGER when FORCE_MOUSE is active or a physical mouse buttonState is present), and
  *    hovering swaps any flat GradientDrawable 1dp border to #E05A2B without animation.
  */
-fun View.setAdaptiveMenuTrigger(onMenu: () -> Unit) {
+fun View.setAdaptiveMenuTrigger(
+    onMenu: () -> Unit,
+    onHover: ((View, MotionEvent) -> Unit)? = null
+) {
     var lastPointerWasMouse = false
     var lastMenuAtMs = 0L
     val strokePx = (resources.displayMetrics.density).toInt().coerceAtLeast(1)
@@ -96,6 +99,9 @@ fun View.setAdaptiveMenuTrigger(onMenu: () -> Unit) {
                 }
             }
         }
+        // F17: optional hover decorator so callers can compose a background swap into this
+        // listener instead of attaching a second setOnHoverListener that would clobber it.
+        onHover?.invoke(v, ev)
         false
     }
     setOnTouchListener { _, ev ->

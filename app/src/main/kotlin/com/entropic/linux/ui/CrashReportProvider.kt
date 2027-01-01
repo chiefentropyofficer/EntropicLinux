@@ -12,10 +12,25 @@ import java.io.File
 
 /** Saves recent process deaths internally on each app start. Diagnostic only. */
 class CrashReportProvider : ContentProvider() {
+
+    companion object {
+        // F6: tombstone reads + a logcat subprocess + file writes must never run on the main
+        // thread at cold start — drain them on a single background daemon thread instead.
+        private val ioExecutor = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
+            Thread(r, "entropic-crash-io").apply { isDaemon = true }
+        }
+    }
+
     override fun onCreate(): Boolean {
         val app = context?.applicationContext ?: return true
         if (Build.VERSION.SDK_INT >= 30) {
-            try { save(app) } catch (t: Throwable) { Log.e("EntropicCrash", "report failed", t) }
+            ioExecutor.execute {
+                try {
+                    save(app)
+                } catch (t: Throwable) {
+                    Log.e("EntropicCrash", "report failed", t)
+                }
+            }
         }
         return true
     }

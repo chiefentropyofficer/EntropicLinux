@@ -306,11 +306,14 @@ class ConsoleActivity : AppCompatActivity() {
             requestedTab == "SHELL" -> switchTab(NavTab.SHELL)
             requestedTab == "PERMISSIONS" -> switchTab(NavTab.PERMISSIONS)
             requestedTab == "DISTROS" -> switchTab(NavTab.DISTROS)
-            !readiness.allRequiredGranted -> switchTab(NavTab.PERMISSIONS)
+            // F10: an explicit recovery request outranks the permission redirect — the
+            // trampoline sets EXTRA_OPEN_RECOVERY when a deployed rootfs needs checking,
+            // and the not-yet-granted arm used to swallow that routing completely.
             src.getBooleanExtra(EntropicContracts.EXTRA_OPEN_RECOVERY, false) -> {
                 switchTab(NavTab.HARDWARE)
                 appendShellLine("[RECOVERY] System needs checking before opening.")
             }
+            !readiness.allRequiredGranted -> switchTab(NavTab.PERMISSIONS)
             else -> switchTab(NavTab.DISTROS)
         }
 
@@ -518,6 +521,14 @@ class ConsoleActivity : AppCompatActivity() {
         refreshAllUi()
     }
 
+    override fun onDestroy() {
+        // F7: release the held modal's window before the activity goes away —
+        // activeConsoleAlert otherwise leaks its Window on every destroy.
+        runCatching { activeConsoleAlert?.dismiss() }
+        activeConsoleAlert = null
+        super.onDestroy()
+    }
+
     private fun isLandscape(): Boolean =
         resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE ||
             resources.configuration.screenWidthDp >= 600
@@ -567,7 +578,7 @@ class ConsoleActivity : AppCompatActivity() {
 
     private fun applyOrientationChrome() {
         val desktopMode = isLandscape()
-        topTelemetryBar.minimumHeight = if (desktopMode) dp(40) else dp(40)
+        topTelemetryBar.minimumHeight = dp(40)
         // Enforce identical 6-slot icon+text bottom strip across BOTH portrait and landscape
         navIconRail.visibility = View.GONE
         navRailDivider.visibility = View.GONE
@@ -854,9 +865,39 @@ class ConsoleActivity : AppCompatActivity() {
         }
     }
 
+    // F8a: refreshAllUi() fires on every DistroStateHub poll and used to run two full
+    // hardware probes per tick (one direct, one buried inside PermissionGate.evaluate()).
+    // Serve render ticks from a short-TTL cache and refresh it off the main thread.
+    @Volatile private var cachedCaps: DeviceCaps? = null
+    @Volatile private var cachedCapsAtMs: Long = 0L
+    @Volatile private var capsRefreshInFlight: Boolean = false
+
+    private fun currentCaps(): DeviceCaps {
+        val now = android.os.SystemClock.elapsedRealtime()
+        val cached = cachedCaps
+        if (cached == null) {
+            // First frame has nothing to serve yet — pay one synchronous probe, then keep warm.
+            val fresh = hardwareProbe.probe()
+            cachedCaps = fresh
+            cachedCapsAtMs = now
+            return fresh
+        }
+        if (now - cachedCapsAtMs >= CAPS_CACHE_TTL_MS && !capsRefreshInFlight) {
+            capsRefreshInFlight = true
+            lifecycleScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+                runCatching { hardwareProbe.probe() }.onSuccess { fresh ->
+                    cachedCaps = fresh
+                    cachedCapsAtMs = android.os.SystemClock.elapsedRealtime()
+                }
+                capsRefreshInFlight = false
+            }
+        }
+        return cached
+    }
+
     private fun refreshAllUi() {
-        val readiness = permissionGate.evaluate()
-        val caps = hardwareProbe.probe()
+        val caps = currentCaps()
+        val readiness = permissionGate.evaluate(caps)
         val sessionRunning = EntropicContracts.isSessionLive(this)
         val sessionPhase = if (sessionRunning) EntropicContracts.readSessionPhase(this) else EntropicSessionService.PHASE_STOPPED
         val showControls = sessionRunning && sessionPhase != EntropicSessionService.PHASE_STOPPED
@@ -931,7 +972,7 @@ class ConsoleActivity : AppCompatActivity() {
             setPadding(0, 0, 0, dp(10))
         })
 
-        val report = permissionGate.evaluate()
+        val report = permissionGate.evaluate(currentCaps())
         val permCards = mutableListOf<View>()
         for (item in report.items) {
             val card = makeCardLayout()
@@ -1071,7 +1112,10 @@ class ConsoleActivity : AppCompatActivity() {
         val snap = latestSnapshot.takeIf { it.revision > 0L } ?: DistroStateHub.refreshNow(this)
         val installedIds = snap.installedIds
         val runningIds = snap.runningIds
-        val sourcePool = if (!catalogFilter.isDefault || global.showExpandableDistros) {
+        // F4: the Settings "extended systems" gate applies unconditionally — previously ANY
+        // active filter chip (!catalogFilter.isDefault) widened the pool to allDistros(),
+        // silently unhiding every experimental-tier distro past the gate.
+        val sourcePool = if (global.showExpandableDistros) {
             catalog.allDistros()
         } else {
             catalog.visibleDistros(includeExpandable = false)
@@ -2027,7 +2071,7 @@ class ConsoleActivity : AppCompatActivity() {
     private fun renderHardwarePane() {
         val def = activeDistroDef()
         val cfg = prefs.getDistroConfig(def.id, def.defaultDe)
-        val caps = hardwareProbe.probe()
+        val caps = currentCaps()
 
         if (showTechDetails) {
             tvHardwareReport.typeface = Typeface.MONOSPACE
@@ -3853,6 +3897,7 @@ class ConsoleActivity : AppCompatActivity() {
         const val EXTRA_RUN_FORENSICS_DISTRO = "com.entropic.linux.EXTRA_RUN_FORENSICS_DISTRO"
         const val EXTRA_OPEN_ADAPTER_BUILDER = "com.entropic.linux.EXTRA_OPEN_ADAPTER_BUILDER"
         const val EXTRA_APPLY_GUI_TIER = "com.entropic.linux.EXTRA_APPLY_GUI_TIER"
+        private const val CAPS_CACHE_TTL_MS = 3000L
         @Volatile
         private var firstLaunchAdapterPrompted: Boolean = false
     }

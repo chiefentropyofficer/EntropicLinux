@@ -29,6 +29,7 @@ import android.os.Looper
 import android.view.Display
 import android.view.Gravity
 import android.view.KeyEvent
+import android.view.MotionEvent
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import android.view.View
@@ -152,8 +153,27 @@ class DesktopActivity : AppCompatActivity() {
     private var lastStartDispatchDistro: String = ""
     private var activeSelfHealDialog: AlertDialog? = null
     private var holdingFatalRecoveryPopup: Boolean = false
+    private var pendingCameraCycleAfterGrant: Boolean = false
+    private var lastHudChipsSignature: String = ""
 
     private val uiHandler = Handler(Looper.getMainLooper())
+
+    /** Immutable session-file snapshot published by the status I/O executor (F8c).
+     *  [forDistro] records which hydrant the per-distro fields (node) were read for,
+     *  so a mid-tick hydrant switch never renders the previous distro's state. */
+    private data class SessionFilesSnapshot(
+        val node: JSONObject?,
+        val activeSession: JSONObject?,
+        val phase: String,
+        val allLiveNodes: Map<String, JSONObject>,
+        val forDistro: String = ""
+    )
+
+    private val statusIoExecutor = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
+        Thread(r, "entropic-status-io").apply { isDaemon = true }
+    }
+    @Volatile private var sessionFiles = SessionFilesSnapshot(null, null, "", emptyMap())
+
     private val refreshTask = object : Runnable {
         override fun run() {
             refreshStatus()
@@ -751,6 +771,9 @@ class DesktopActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         SystemsQuickSwitcher.dismiss()
+        // F7: release the self-heal dialog's window before the activity goes away.
+        runCatching { activeSelfHealDialog?.dismiss() }
+        activeSelfHealDialog = null
         uiHandler.removeCallbacksAndMessages(null)
         if (stateReceiverRegistered) {
             runCatching { unregisterReceiver(sessionStateReceiver) }
@@ -772,6 +795,7 @@ class DesktopActivity : AppCompatActivity() {
             runCatching { unbindService(sessionConnection) }
             serviceBound = false
         }
+        statusIoExecutor.shutdownNow()
         super.onDestroy()
     }
 
@@ -1039,9 +1063,12 @@ class DesktopActivity : AppCompatActivity() {
             onBackspaceCount = { count -> repeat(count) { pulseEvdev(X11KeyTranslator.EVDEV_BACKSPACE) } },
             onImeKeyEvent = { ev -> forwardKeyEventToX11(ev) }
         )
-        desktopSurfaceHost.addView(imeSink, FrameLayout.LayoutParams(1, 1))
-
+        // F1: the IME sink must live OUTSIDE desktopSurfaceHost — mountDisplaySurface() calls
+        // removeAllViews() on that host for every remount (mode switch, safe reboot, hydrant
+        // switch), which would permanently detach the once-added sink and kill Linux text
+        // input for the activity's lifetime. Same 1x1 LayoutParams, sibling container.
         val rootFrame = desktopSurfaceHost.parent as? FrameLayout ?: return
+        rootFrame.addView(imeSink, FrameLayout.LayoutParams(1, 1))
         val d = resources.displayMetrics.density
 
         // Translucent Paused / Shutting-down overlay with 1-tap Resume & Shutdown
@@ -1464,13 +1491,30 @@ class DesktopActivity : AppCompatActivity() {
     }.getOrNull()
 
     private fun refreshStatus() {
+        // F8c: the 1 Hz tick no longer reads the session JSON files on the main thread — the
+        // status I/O executor publishes an immutable snapshot that the UI renders from.
+        statusIoExecutor.execute {
+            // Resolve the target at execution time so a mid-flight hydrant switch is picked
+            // up by the very next published snapshot.
+            val nowId = distroId
+            sessionFiles = SessionFilesSnapshot(
+                node = readNodeJson(nowId),
+                activeSession = readActiveSessionJson(),
+                phase = EntropicContracts.readSessionPhase(this@DesktopActivity),
+                allLiveNodes = readAllLiveNodes(),
+                forDistro = nowId
+            )
+        }
         val def = catalog.findById(distroId)
         val cfg = prefs.getDistroConfig(distroId, def?.defaultDe ?: DesktopFlavor.XFCE)
-        val nodeState = readNodeJson(distroId)
-        val activeState = readActiveSessionJson()?.takeIf { it.optString("distro_id") == distroId }
+        val files = sessionFiles
+        // F8c (rev 3): gate the node JSON on the snapshot's distro — a hydrant switch
+        // mid-tick must never render the previous distro's node state for one pulse.
+        val nodeState = files.node?.takeIf { files.forDistro == distroId }
+        val activeState = files.activeSession?.takeIf { it.optString("distro_id") == distroId }
         val phase = nodeState?.optString("phase")?.takeIf { it.isNotBlank() }
             ?: activeState?.optString("session_phase")?.takeIf { it.isNotBlank() }
-            ?: EntropicContracts.readSessionPhase(this)
+            ?: if (files.phase.isNotBlank()) files.phase else EntropicContracts.readSessionPhase(this)
         if (phase != currentPhase && (phase == EntropicSessionService.PHASE_PAUSED || phase == EntropicSessionService.PHASE_RUNNING || phase == EntropicSessionService.PHASE_STOPPING)) {
             applyPhaseUi(phase)
         }
@@ -1676,11 +1720,22 @@ class DesktopActivity : AppCompatActivity() {
 
     private fun refreshHudNodeChips() {
         val strip = hudNodesStrip ?: return
-        strip.removeAllViews()
         val d = resources.displayMetrics.density
-        val liveMap = readAllLiveNodes()
+        val liveMap = sessionFiles.allLiveNodes
         val ordered = liveMap.values.sortedByDescending { it.optString("distro_id") == distroId }
         val shown = ordered.take(2)
+        val extraCount = (liveMap.size - shown.size).coerceAtLeast(0)
+        // F18: diff-based strip — the 1 Hz tick only rebuilds the chips when the live set,
+        // phases, or overflow count actually changed, instead of removeAllViews() every second.
+        val signature = buildString {
+            shown.forEach { n ->
+                append(n.optString("distro_id")).append('|').append(n.optString("phase")).append(';')
+            }
+            append('#').append(extraCount).append('@').append(distroId)
+        }
+        if (signature == lastHudChipsSignature && strip.childCount > 0) return
+        lastHudChipsSignature = signature
+        strip.removeAllViews()
         shown.forEach { node ->
             val id = node.optString("distro_id")
             val def = catalog.findById(id)
@@ -1688,7 +1743,7 @@ class DesktopActivity : AppCompatActivity() {
                 ?: node.optString("distro_name", id)
             val shortName = fullName.substringBefore(" ").take(9)
             val isActive = (id == distroId && node.optString("phase") != EntropicSessionService.PHASE_PAUSED)
-            val fill = if (isActive) "#191B1E" else "#191B1E"
+            val fill = "#191B1E"
             val stroke = if (isActive) "#E05A2B" else "#D4A14A"
             val txt = if (isActive) "#E05A2B" else "#D4A14A"
             strip.addView(Button(this).apply {
@@ -1713,7 +1768,6 @@ class DesktopActivity : AppCompatActivity() {
                 }
             })
         }
-        val extraCount = (liveMap.size - shown.size).coerceAtLeast(0)
         val plusBtn = Button(this).apply {
             text = if (extraCount > 0) "+$extraCount" else "+"
             textSize = 11f
@@ -1740,7 +1794,13 @@ class DesktopActivity : AppCompatActivity() {
         btnHudConsole.background = flatHudDrawable("#191B1E", "#2A2D32", 2)
         btnHudShutdown.background = flatHudDrawable("#0A0B0C", "#C94A4A", 2)
 
-        fun makeHudBtn(label: String, colorHex: String, strokeHex: String = "#2A2D32", onClick: () -> Unit): Button = Button(this).apply {
+        fun makeHudBtn(
+            label: String,
+            colorHex: String,
+            strokeHex: String = "#2A2D32",
+            onMenu: (() -> Unit)? = null,
+            onClick: () -> Unit
+        ): Button = Button(this).apply {
             text = label
             textSize = 11f
             isAllCaps = false
@@ -1749,7 +1809,19 @@ class DesktopActivity : AppCompatActivity() {
             setTextColor(Color.parseColor(colorHex))
             val idleBg = flatHudDrawable("#191B1E", strokeHex, 2)
             val hoverBg = flatHudDrawable("#22252A", "#E05A2B", 2)
-            EntropicUiCompanion.attachDesktopHover(this, idleBg, hoverBg)
+            if (onMenu != null) {
+                // F17: compose the hover background swap INTO the adaptive menu trigger's hover
+                // listener; attaching a second setOnHoverListener afterwards would clobber its
+                // mouse-hover stroke tint (the previous bug on the Pad/Touch + Clip buttons).
+                setAdaptiveMenuTrigger(onMenu) { v, event ->
+                    when (event.actionMasked) {
+                        MotionEvent.ACTION_HOVER_ENTER -> v.background = hoverBg
+                        MotionEvent.ACTION_HOVER_EXIT -> v.background = idleBg
+                    }
+                }
+            } else {
+                EntropicUiCompanion.attachDesktopHover(this, idleBg, hoverBg)
+            }
             setPadding((10 * d).toInt(), 0, (10 * d).toInt(), 0)
             setOnClickListener { onClick() }
         }
@@ -1770,15 +1842,11 @@ class DesktopActivity : AppCompatActivity() {
         btnHudKb = kbBtn
 
         val inLabel = if (interaction.touchMode == TouchControlMode.TRACKPAD) "Pad" else "Touch"
-        val inBtn = makeHudBtn(inLabel, "#E05A2B") { togglePrimaryTouchMode() }.apply {
-            setAdaptiveMenuTrigger { openInteractionDialog() }
-        }
+        val inBtn = makeHudBtn(inLabel, "#E05A2B", onMenu = { openInteractionDialog() }) { togglePrimaryTouchMode() }
         desktopHudPrimaryRow.addView(inBtn, hudLp())
         btnHudInput = inBtn
 
-        val clipBtn = makeHudBtn("Clip ⇄", "#7DA678") { toggleHud(forceHide = true); smartSyncClipboard() }.apply {
-            setAdaptiveMenuTrigger { openClipboardDialog() }
-        }
+        val clipBtn = makeHudBtn("Clip ⇄", "#7DA678", onMenu = { openClipboardDialog() }) { toggleHud(forceHide = true); smartSyncClipboard() }
         desktopHudPrimaryRow.addView(clipBtn, hudLp())
 
         val pauseBtn = makeHudBtn("Suspend", "#D4A14A", "#D4A14A") {
@@ -2178,9 +2246,16 @@ class DesktopActivity : AppCompatActivity() {
     private fun cycleCameraLens() {
         val hasPerm = ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
         if (!hasPerm) {
+            // F12: remember the tap so the grant callback performs the pending cycle in the
+            // same interaction instead of leaving the user to tap the camera button twice.
+            pendingCameraCycleAfterGrant = true
             ActivityCompat.requestPermissions(this, arrayOf(Manifest.permission.CAMERA), 9104)
             return
         }
+        applyCameraLensCycle()
+    }
+
+    private fun applyCameraLensCycle() {
         val nextLens = when (interaction.cameraLens) {
             "front" -> "back"
             "back" -> "off"
@@ -2204,7 +2279,10 @@ class DesktopActivity : AppCompatActivity() {
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
         if (requestCode == 9104 && grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
-            applyCameraLens(interaction.cameraLens)
+            // F12: finish the camera cycle the tap was asking for instead of re-applying the
+            // current lens (which forced a second tap after every fresh grant).
+            if (pendingCameraCycleAfterGrant) applyCameraLensCycle() else applyCameraLens(interaction.cameraLens)
         }
+        pendingCameraCycleAfterGrant = false
     }
 }

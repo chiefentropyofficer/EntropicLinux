@@ -46,6 +46,7 @@ import com.entropic.linux.data.PrefsStore
 import com.entropic.linux.runtime.ContainerSupervisor
 import com.entropic.linux.runtime.DeviceCaps
 import com.entropic.linux.runtime.SynthProcGenerator
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
@@ -253,6 +254,10 @@ object AdapterBuilderDialog {
             val shellBuf = StringBuilder()
 
             buildJob = activity.lifecycleScope.launch {
+                // F5: solveAndBuild shells out, reads files, and parses JSON stores — any
+                // throw here used to trap the user in this non-cancelable modal with a
+                // permanently disabled button. Cancellation (dialog dismissed) is rethrown.
+                try {
                 val outcome: AdapterBuildOutcome = compiler.solveAndBuild(
                     distro = distro,
                     cfg = cfg,
@@ -397,6 +402,24 @@ object AdapterBuilderDialog {
                     tvScoreBreakdown.text = outcome.summary
                     posBtn.text = "Close"
                     posBtn.isEnabled = true
+                }
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (t: Throwable) {
+                    // F5: an exception must never trap the user in the non-cancelable modal.
+                    if (activity.isFinishing || activity.isDestroyed || !dlg.isShowing) return@launch
+                    fullLogText = "Build failed: ${t.message ?: t.javaClass.simpleName}"
+                    badgeTv.text = "Failed"
+                    badgeTv.setTextColor(Color.WHITE)
+                    badgeTv.background = pill(activity, "#C94A4A", "#C94A4A", 2)
+                    scorePanel.visibility = View.VISIBLE
+                    tvScoreHeadline.setTextColor(Color.parseColor("#C94A4A"))
+                    tvScoreHeadline.text = "Build Error"
+                    pbScore.progress = 0
+                    tvScoreBreakdown.text = t.stackTraceToString().take(1500)
+                    posBtn.text = "Close"
+                    posBtn.isEnabled = true
+                    dlg.setCancelable(true)
                 }
             }
         }
