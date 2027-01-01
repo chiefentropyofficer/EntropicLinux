@@ -489,20 +489,18 @@ object SystemsQuickSwitcher {
         }
     }
 
-    private companion object {
-        @Volatile
-        private var cachedCaps: DeviceCaps? = null
-        @Volatile
-        private var cachedCapsAtMs = 0L
+    @Volatile
+    private var cachedCaps: DeviceCaps? = null
+    @Volatile
+    private var cachedCapsAtMs = 0L
 
-        private fun cachedGateCaps(activity: android.app.Activity): DeviceCaps {
-            val now = android.os.SystemClock.elapsedRealtime()
-            val c = cachedCaps
-            if (c != null && now - cachedCapsAtMs < 3_000L) return c
-            val fresh = HardwareProbe(activity).probe()
-            cachedCaps = fresh
-            cachedCapsAtMs = now
-            return fresh
-        }
+    private fun cachedGateCaps(activity: android.app.Activity): DeviceCaps {
+        val now = android.os.SystemClock.elapsedRealtime()
+        val c = cachedCaps
+        if (c != null && now - cachedCapsAtMs < 3_000L) return c
+        val fresh = HardwareProbe(activity).probe()
+        cachedCaps = fresh
+        cachedCapsAtMs = now
+        return fresh
     }
 }

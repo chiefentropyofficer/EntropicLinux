@@ -521,7 +521,8 @@ class RegistryResolver(
             for (i in 0 until arr.length()) {
                 val rel = arr.optJSONObject(i) ?: continue
                 if (rel.optBoolean("draft", false)) continue
-                val tag = rel.optString("tag_name").ifBlank { continue }
+                val tag = rel.optString("tag_name")
+                if (tag.isBlank()) continue
                 val channel = classifyChannel(tag)
                 val assets = rel.optJSONArray("assets") ?: continue
                 val sumsUrls = mutableListOf<String>()

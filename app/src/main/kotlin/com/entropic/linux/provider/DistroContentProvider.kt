@@ -93,7 +93,7 @@ class DistroContentProvider : ContentProvider() {
                     if (isRunning) 1 else 0,
                     phase,
                     cfg.guiTier.wireValue,
-                    EntropicContracts.displaySlotFor(this, def.id),
+                    EntropicContracts.displaySlotFor(ctx, def.id),
                     adapterScore,
                     cfg.customLabel,
                     customIconUri,

@@ -183,6 +183,7 @@ class DesktopActivity : AppCompatActivity() {
             cachedIconStamp = stamp
         }
         return bmp ?: drawableToBitmap(fallbackRes)
+            ?: android.graphics.Bitmap.createBitmap(1, 1, android.graphics.Bitmap.Config.ARGB_8888)
     }
 
     private fun decodeCappedBitmap(file: File, maxDim: Int): android.graphics.Bitmap? {

@@ -51,8 +51,14 @@ data class SlotBuildUpdate(
  */
 internal fun benchWatchdog(proc: Process, budgetMs: Long): Thread =
     Thread({
-        runCatching { Thread.sleep(budgetMs) }
-        runCatching { com.entropic.linux.runtime.HostProcessTree.killTreeForcibly(proc) }
+        // R9: interrupt() must CANCEL the watchdog, not accelerate the kill. The old
+        // unconditional killTreeForcibly fired the instant the ready-read interrupted the
+        // sleep, SIGKILLing the worker tree the solver still needs for K1..K5 probes
+        // (every live-probed build then failed with "worker pipe broken").
+        val timedOut = runCatching { Thread.sleep(budgetMs) }.isSuccess
+        if (timedOut) {
+            runCatching { com.entropic.linux.runtime.HostProcessTree.killTreeForcibly(proc) }
+        }
     }, "entropic-bench-watchdog").apply {
         isDaemon = true
         start()

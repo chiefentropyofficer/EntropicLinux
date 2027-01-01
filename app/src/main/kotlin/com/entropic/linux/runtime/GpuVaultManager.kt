@@ -156,9 +156,9 @@ class GpuVaultManager(
             val cur = stack.removeLast()
             val st = runCatching { Os.lstat(cur.absolutePath) }.getOrNull() ?: continue
             if (android.system.OsConstants.S_ISLNK(st.st_mode)) continue
-            if ((st.st_mode and 0o222) != 0) {
+            if ((st.st_mode and 0x92) != 0) {
                 // Strip exactly the write bits (mode & ~0o222 == mode & 0o555 inside 0o777).
-                runCatching { Os.chmod(cur.absolutePath, (st.st_mode and 0o777) and 0o555) }
+                runCatching { Os.chmod(cur.absolutePath, (st.st_mode and 0x1FF) and 0x16D) }
             }
             if (android.system.OsConstants.S_ISDIR(st.st_mode)) {
                 cur.listFiles()?.forEach { stack.addLast(it) }

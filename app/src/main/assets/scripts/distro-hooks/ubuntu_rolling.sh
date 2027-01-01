@@ -462,6 +462,7 @@ EOF
     # prepare step was silently skipped. Devuan demonstrates the intended contract:
     # export the Wayland session identity and return early instead of running the
     # X11-shell overrides.
+entropic_distro_prepare() {
     if [ "${ENTROPIC_DISPLAY_DRIVER:-}" = "wayland_dmabuf" ] || [ "${ENTROPIC_DISPLAY_DRIVER:-}" = "wayland_shm" ]; then
         export XDG_SESSION_TYPE="wayland"
         export XDG_CURRENT_DESKTOP="DATUM"
@@ -471,7 +472,6 @@ EOF
         printf '[ENTROPIC:HOOK:ubuntu_rolling] DATUM Wayland split ready (skipped X11-shell overrides)\n'
         return 0
     fi
-entropic_distro_prepare() {
     export XDG_SESSION_TYPE="x11"
     export XDG_CURRENT_DESKTOP="MATE"
     export DESKTOP_SESSION="mate"
