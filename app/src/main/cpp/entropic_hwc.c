@@ -47,6 +47,30 @@
 #define FMT_BGRX8888        1u
 #define FMT_RGBX8888        2u
 
+/* R7-2: the DMABUF lane's pkt->format carries a raw DRM fourcc (the D8 contract: wl-presentd
+ * reports the committed wl_buffer's fourcc, presentd relays the EDMA fourcc), while the SHM and
+ * HELLO lanes carry the internal FMT_* enum above. The r6 "minor" fix passed pkt->format
+ * straight into neon_copy_tile_swizzle, whose src_format parameter is in the FMT_* domain —
+ * a raw fourcc never equals 1 or 2, so every dmabuf NEON-fallback frame took the
+ * identity-copy branch and displayed R/B-swapped on exactly the weak devices the
+ * mmap+NEON fallback exists for (Vulkan driver lacking VK_EXT_external_memory_dma_buf).
+ * Translate once, at the only raw-fourcc consumer: little-endian DRM XRGB8888/ARGB8888
+ * buffers are laid out B,G,R,X in memory and need the swizzle (FMT_BGRX8888 — the pre-r6
+ * hardcoded value was correct for these two); XBGR/ABGR are already R,G,B,X (identity,
+ * FMT_RGBX8888); anything unknown keeps the conservative pre-r6 swizzle. */
+static uint32_t hwc_drm_fourcc_to_fmt(uint32_t fourcc) {
+    switch (fourcc) {
+        case 0x34325258u: /* DRM_FORMAT_XRGB8888 */
+        case 0x34325241u: /* DRM_FORMAT_ARGB8888 */
+            return FMT_BGRX8888;
+        case 0x34324258u: /* DRM_FORMAT_XBGR8888 */
+        case 0x34324241u: /* DRM_FORMAT_ABGR8888 */
+            return FMT_RGBX8888;
+        default:
+            return FMT_BGRX8888;
+    }
+}
+
 #define MODE_SHM_DIRECT     1u
 #define MODE_DMABUF_GPU     2u
 
@@ -2114,8 +2138,10 @@ static void handle_dmabuf_frame_commit(EntropicHwcCtx *ctx, const PresentPacket 
                 (const uint8_t *)dma_map,
                 stride,
                 full_dmg.tiles[0],
-                pkt->format); /* R6 minor: honor the packet's real fourcc — RGBX frames
-                                 got R/B-swapped through the hardcoded FMT_BGRX8888 */
+                hwc_drm_fourcc_to_fmt(pkt->format)); /* R7-2: pkt->format here is a raw DRM
+                                 fourcc (D8), not the FMT_* enum the swizzle takes — the r6
+                                 version compared the domains directly, so XRGB/ARGB dmabuf
+                                 fallback frames went R/B-swapped on no-VK-dmabuf devices */
             int32_t uf = -1;
             AHardwareBuffer_unlock(ahb, &uf);
             atomic_store_explicit(&ctx->transport_mode, (int)MODE_DMABUF_GPU, memory_order_relaxed);
