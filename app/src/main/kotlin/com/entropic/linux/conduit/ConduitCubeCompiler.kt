@@ -164,7 +164,12 @@ class ConduitCubeCompiler(
             abiKey = distro.mesaAbiKey,
             caps = caps,
             ladderResolver = supervisor.ladderResolver,
-            distroId = distro.id
+            distroId = distro.id,
+            // R7-23 (R6-17's family): this path is exercised against LIVE sessions
+            // (self-heal / forensics run it while the desktop node is up) — without
+            // preserveLiveState the generated proc set re-zeroes vram_ledger.shm and
+            // wipes cube_glovebox.shm fault quarantines mid-session.
+            preserveLiveState = EntropicContracts.isDistroLive(context, distro.id)
         )
 
         val compileAndProbeCmd = buildString {
@@ -272,7 +277,10 @@ class ConduitCubeCompiler(
             abiKey = distro.mesaAbiKey,
             caps = caps,
             ladderResolver = supervisor.ladderResolver,
-            distroId = distro.id
+            distroId = distro.id,
+            // R7-23: the UI adapter-builder path can run while this distro's desktop
+            // session is live — keep the live VRAM ledger and glovebox quarantines.
+            preserveLiveState = EntropicContracts.isDistroLive(context, distro.id)
         )
 
         // Spin up persistent fork()-isolated bench worker + ephemeral Xvfb :89 for real K5 WSI pixel proof
@@ -320,10 +328,16 @@ class ConduitCubeCompiler(
         // Wait for {"type":"ready"...} or {"type":"no_compiler"}
         var ready = false
         var noCompilerOffline = false
-        val readyDeadline = SystemClock.elapsedRealtime() + 25_000L
+        // R7-3: this ready loop waits for the SAME on-device gcc of the bench worker that
+        // probeSiliconOnly budgets 120 s for ("generous: includes on-device gcc of the bench
+        // source"). The old 25 s deadline + 30 s watchdog killed the tree mid-compile on
+        // the low-RAM devices this app targets — a first compile > 30 s permanently fell
+        // back to the Tier-P1 static solver (no live micro-kernel probes). Match the probe
+        // path's budget; the kill behavior itself stays.
+        val readyDeadline = SystemClock.elapsedRealtime() + 115_000L
         // R6-11: real watchdog — the deadline above cannot fire while readLine() blocks on
         // a silent (SIGSTOPped / wedged pre-alarm) worker.
-        val readyWd = benchWatchdog(proc, 30_000L)
+        val readyWd = benchWatchdog(proc, 120_000L)
         log("[PHASE 2] Starting persistent fork()+execv() micro-kernel worker & Xvfb :89...")
         while (SystemClock.elapsedRealtime() < readyDeadline) {
             val line = runCatching { reader.readLine() }.getOrNull() ?: break

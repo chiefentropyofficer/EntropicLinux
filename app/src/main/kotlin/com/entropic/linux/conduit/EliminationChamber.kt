@@ -399,7 +399,11 @@ class EliminationChamberRunner(
                 abiKey = distro.mesaAbiKey,
                 caps = caps,
                 ladderResolver = supervisor.ladderResolver,
-                distroId = distro.id
+                distroId = distro.id,
+                // R7-23: the chamber can run while the distro's desktop session is live
+                // (forensics calls it on the live node) — preserve the live VRAM ledger
+                // and glovebox quarantines instead of re-zeroing them mid-session.
+                preserveLiveState = EntropicContracts.isDistroLive(context, distro.id)
             )
             val script = buildChamberScript(
                 testTurnip = hasKgslVault && caps.kgslRw && !turnipAlreadyVerified,
@@ -430,7 +434,10 @@ class EliminationChamberRunner(
             if (proc != null) {
                 // R6-11: real watchdog — the useLines drain below blocks until EOF, so a
                 // silent-but-alive (SIGSTOPped / wedged) child hung the chamber forever.
-                val wd = benchWatchdog(proc, 20_000L)
+                // R7-3: the chamber script also performs the on-device gcc of its test
+                // sources (same class as the solver ready loop, which gets 120 s) — the
+                // old 20 s budget killed slow-but-silent first-compiles mid-flight.
+                val wd = benchWatchdog(proc, 120_000L)
                 runCatching {
                     proc.inputStream.bufferedReader().useLines { lines ->
                         lines.forEach { raw ->

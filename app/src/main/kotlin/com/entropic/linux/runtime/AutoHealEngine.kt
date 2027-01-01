@@ -415,7 +415,13 @@ class AutoHealEngine(
                 abiKey = distro.mesaAbiKey,
                 caps = caps,
                 ladderResolver = supervisor.ladderResolver,
-                launchModeOverride = setup.launchMode
+                launchModeOverride = setup.launchMode,
+                // R7-27: without distroId the generated proc set lands in the SHARED
+                // runtime dir (the R6-17 caller family) and clobbers shared-dir state
+                // concurrently consumed by OFFLINE flows (floor-init's display.env on a
+                // mid-deploy distro). All LIVE sessions read node-isolated dirs, so this
+                // is cross-flow, not cross-live-session — but write to the node dir anyway.
+                distroId = distro.id
             )
         }.onFailure { err ->
             prefs.updateDistroConfig(distro.id, distro.defaultDe) {
