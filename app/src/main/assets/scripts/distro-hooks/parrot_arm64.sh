@@ -42,7 +42,10 @@ EOFPP
             if apt-get -o Dpkg::Options::=--force-unsafe-io install -y --no-install-recommends \
                 parrot-archive-keyring parrot-desktop-mate parrot-themes parrot-wallpapers 2>/dev/null; then
                 _parrot_converted=1
-                for _t in Parrot parrot; do
+                # Theme dirs actually installed by the Parrot stack (verified against the
+                # live arm64 index: echo-themes ships Echo/Echo-hdpi/Echo-xhdpi; parrot-themes
+                # ships ARK-Dark/ARK-Light/... — no 'Parrot'/'parrot' theme dir exists).
+                for _t in Echo Echo-hdpi ARK-Dark; do
                     [ -d "/usr/share/themes/$_t" ] && _gtk_theme="$_t" && break
                 done
                 for _i in Ara ara; do

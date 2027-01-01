@@ -188,15 +188,21 @@ open class DistroLaunchTrampolineActivity : Activity() {
     }
 
     /**
-     * True when [pkg] is the device's default Home (launching Activity for ACTION_MAIN/HOME).
+     * True when [pkg] may legitimately have tapped a Home icon.
      *
-     * Uses only PUBLIC SDK surface: `RoleManager.getRoleHolders()` is a @SystemApi gated by
-     * MANAGE_ROLE_HOLDERS — an ordinary app's call throws SecurityException (and the
-     * constant is not on the public android.jar at all), which fail-opened the gate and
-     * could break compilation. resolveActivity() returns the system-resolved default home
-     * activity (the user's chosen launcher) — the strongest public-API signal available.
-     * Null (no default resolved, e.g. fresh device with several launchers and no choice
-     * made) fails open to match the legacy edge-case behavior.
+     * Layered, public-SDK-only:
+     *  1. `resolveActivity(ACTION_MAIN/HOME, MATCH_DEFAULT_ONLY)` gives the set default
+     *     launcher — a strict match. (RoleManager.getRoleHolders() is a @SystemApi gated by
+     *     MANAGE_ROLE_HOLDERS — an ordinary app's call throws SecurityException and the
+     *     constant is not on the public android.jar at all, which fail-opened the gate.)
+     *  2. When NO default is resolvable — null, or the framework ResolverActivity
+     *     (package "android": multiple launchers installed, user has not chosen one; AOSP
+     *     resolveIntent returns the resolver rather than null in that state) — fall back to
+     *     the legacy best-effort check (referrer merely declares a HOME activity). This
+     *     keeps genuine drawer-alias taps working on multi-launcher devices; the spoofable
+     *     fallback applies ONLY in the no-default state, where any installed app could
+     *     equally become the launcher by user choice anyway.
+     *  3. A different real default being set → strict reject.
      */
     private fun isHomeRoleHolder(pkg: String): Boolean = runCatching {
         val home = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME)
@@ -207,7 +213,23 @@ open class DistroLaunchTrampolineActivity : Activity() {
             packageManager.resolveActivity(home, PackageManager.MATCH_DEFAULT_ONLY)
         }
         val defaultHome = resolved?.activityInfo?.packageName
-        defaultHome == null || defaultHome == pkg
+        when (defaultHome) {
+            pkg -> true
+            null, "android" -> pkgDeclaresHomeActivity(pkg)
+            else -> false
+        }
+    }.getOrDefault(true)
+
+    /** Legacy best-effort: the referrer package resolves a HOME-category activity. */
+    private fun pkgDeclaresHomeActivity(pkg: String): Boolean = runCatching {
+        val home = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME)
+        val resolvers = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            packageManager.queryIntentActivities(home, PackageManager.ResolveInfoFlags.of(0))
+        } else {
+            @Suppress("DEPRECATION")
+            packageManager.queryIntentActivities(home, 0)
+        }
+        resolvers.any { it.activityInfo?.packageName == pkg }
     }.getOrDefault(true)
 
     private fun uidBelongsToPackage(uid: Int, expectedPackage: String): Boolean = runCatching {
