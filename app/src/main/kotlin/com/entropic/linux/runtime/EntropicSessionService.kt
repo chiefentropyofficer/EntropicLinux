@@ -336,7 +336,7 @@ class EntropicSessionService : Service() {
         val requestedMode = modeOverride ?: LaunchMode.DESKTOP
         val nowMs = System.currentTimeMillis()
 
-        synchronized(valveLock) {
+        val staleNode: DistroNode? = synchronized(valveLock) {
             // 1. Suspend outgoing hydrant cleanly so Android hardware hoses are freed
             val outgoingId = attachedDistroId
             if (!outgoingId.isNullOrBlank() && outgoingId != distroId) {
@@ -403,37 +403,72 @@ class EntropicSessionService : Service() {
                 return
             }
 
-            // 3. Cold hydrant boot: cancel any lingering shutdown/dead instance of this distro
-            if (existing != null) {
-                existing.shutdownJob?.cancel()
-                existing.shutdownJob = null
-                existing.shutdownRequested.set(false)
-                teardownNodeProcessOnly(existing)
+            // 3. Cold hydrant boot: cancel any lingering shutdown/dead instance of this distro.
+            // R8-5: the node is DETACHED from `nodes` here (under the lock); its process
+            // teardown (up to 600ms of destroy-wait plus the R7-29 kill re-sweeps and /proc
+            // walks) is deferred to the IO scope below — running it under valveLock inside
+            // onStartCommand blocked the :session MAIN thread, the R6-8/D1 ANR class in
+            // the cold-boot lane R6-8 did not cover.
+            val stale = nodes[distroId]
+            if (stale != null) {
+                stale.shutdownJob?.cancel()
+                stale.shutdownJob = null
+                stale.shutdownRequested.set(false)
                 nodes.remove(distroId)
             }
+            stale
+        }
 
-            // RAM + Android Phantom Process (32-child cap) admission guard
-            enforceResourceAdmissionGuardLocked(distroId)
+        // R8-5: the cold boot continues on the IO scope. Ordering is preserved exactly as
+        // the old synchronous flow: stale teardown completes BEFORE the new node is
+        // created and launched (launchHydrantNode's scrubHydrantLocks runs under the same
+        // lock hold, after the teardown). A racing second START during the teardown window
+        // is arbitrated by the nodes[distroId] re-check below (and the spawn-time stale
+        // checks in the session job remain the final arbiter for any narrower window).
+        serviceScope.launch {
+            if (staleNode != null) {
+                teardownNodeProcessOnly(staleNode)
+            }
+            var guardEvent: AdmissionGuardEvent? = null
+            synchronized(valveLock) {
+                if (nodes[distroId] != null) return@launch
+                // RAM + Android Phantom Process (32-child cap) admission guard
+                guardEvent = enforceResourceAdmissionGuardLocked(distroId)
 
-            val node = DistroNode(
-                distroId = distroId,
-                displayLabel = resolveDisplayLabel(distroId),
-                runtimeDir = EntropicContracts.nodeRuntimeDir(this, distroId),
-                shmDir = EntropicContracts.nodeShmDir(this, distroId),
-                displayNum = EntropicContracts.displaySlotFor(this, distroId),
-                phase = PHASE_BOOTING,
-                launchMode = requestedMode,
-                lastActiveMs = nowMs,
-                lastAttachReqMs = nowMs,
-                suspendPending = false
-            )
-            nodes[distroId] = node
-            attachedDistroId = distroId
-            writeGlobalPhase(PHASE_BOOTING)
-            writeAllStateFiles()
-            bootForeground(distroId, "Starting ${node.displayLabel}...")
-            broadcastState(PHASE_BOOTING, distroId)
-            launchHydrantNode(node, safeGraphics, forceProot, modeOverride)
+                val node = DistroNode(
+                    distroId = distroId,
+                    displayLabel = resolveDisplayLabel(distroId),
+                    runtimeDir = EntropicContracts.nodeRuntimeDir(this@EntropicSessionService, distroId),
+                    shmDir = EntropicContracts.nodeShmDir(this@EntropicSessionService, distroId),
+                    displayNum = EntropicContracts.displaySlotFor(this@EntropicSessionService, distroId),
+                    phase = PHASE_BOOTING,
+                    launchMode = requestedMode,
+                    lastActiveMs = nowMs,
+                    lastAttachReqMs = nowMs,
+                    suspendPending = false
+                )
+                nodes[distroId] = node
+                attachedDistroId = distroId
+                writeGlobalPhase(PHASE_BOOTING)
+                writeAllStateFiles()
+                bootForeground(distroId, "Starting ${node.displayLabel}...")
+                broadcastState(PHASE_BOOTING, distroId)
+                launchHydrantNode(node, safeGraphics, forceProot, modeOverride)
+            }
+            // R8-9: the admission guard's self-heal broadcast is emitted OUTSIDE valveLock —
+            // it previously fired while the lock (and, pre-R8-5, the MAIN thread) was held,
+            // extending every START lane's lock hold.
+            guardEvent?.let { ev ->
+                broadcastSelfHealEvent(
+                    distroId = ev.distroId,
+                    severity = "warning",
+                    title = "Memory & Process Guard Active",
+                    message = ev.message,
+                    actionTaken = ev.actionTaken,
+                    logTail = ev.logTail,
+                    exitCode = 0
+                )
+            }
         }
     }
 
@@ -595,7 +630,16 @@ class EntropicSessionService : Service() {
     private fun isPhantomProcessMonitorDisabled(): Boolean =
         PhantomProcessGate.isUnlocked(this, prefs)
 
-    private fun enforceResourceAdmissionGuardLocked(incomingDistroId: String) {
+    /** R8-9: the admission guard's self-heal payload — returned to the caller (openValveAndAttach),
+     *  which emits the broadcast AFTER valveLock is released instead of while holding it. */
+    private data class AdmissionGuardEvent(
+        val distroId: String,
+        val message: String,
+        val actionTaken: String,
+        val logTail: String
+    )
+
+    private fun enforceResourceAdmissionGuardLocked(incomingDistroId: String): AdmissionGuardEvent? {
         val am = getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
         val memInfo = ActivityManager.MemoryInfo()
         am?.getMemoryInfo(memInfo)
@@ -606,12 +650,12 @@ class EntropicSessionService : Service() {
 
         val lowRam = availMb < MIN_AVAIL_RAM_MB
         val hitProcCap = childCount >= childCap
-        if (!lowRam && !hitProcCap) return
+        if (!lowRam && !hitProcCap) return null
 
         val lruSuspended = nodes.values
             .filter { it.distroId != incomingDistroId && it.phase == PHASE_PAUSED && !it.shutdownRequested.get() }
             .minByOrNull { it.lastActiveMs }
-            ?: return
+            ?: return null
 
         val reason = if (lowRam) {
             "low free RAM (${availMb}MB)"
@@ -619,16 +663,13 @@ class EntropicSessionService : Service() {
             "Android 32-child cap ($childCount/$childCap) — enable 'Disable child process restrictions' in Developer Options for 3+ concurrent distros"
         }
         logLine("[VALVE:GUARD] FreeRAM=${availMb}MB ChildProcs=$childCount/$childCap (phantomDisabled=$phantomDisabled) — gracefully saving & closing oldest suspended hydrant '${lruSuspended.distroId}' ($reason).")
-        broadcastSelfHealEvent(
+        shutdownNode(lruSuspended.distroId)
+        return AdmissionGuardEvent(
             distroId = incomingDistroId,
-            severity = "warning",
-            title = "Memory & Process Guard Active",
             message = "Saved & closed oldest suspended system (${lruSuspended.displayLabel}) to protect your active desktop from Android LMKD / Phantom Process kills ($reason).",
             actionTaken = "Continuing launch of your selected desktop cleanly.",
-            logTail = "FreeRAM=${availMb}MB | ChildProcs=$childCount/$childCap | phantomMonitorDisabled=$phantomDisabled",
-            exitCode = 0
+            logTail = "FreeRAM=${availMb}MB | ChildProcs=$childCount/$childCap | phantomMonitorDisabled=$phantomDisabled"
         )
-        shutdownNode(lruSuspended.distroId)
     }
 
     private fun shutdownNode(distroId: String) {
@@ -1681,16 +1722,14 @@ class EntropicSessionService : Service() {
                 runCatching { openReqFile.delete() }
                 if (targetPkg.isNotBlank()) {
                     logLine("[NOTIFY] Guest '${node.distroId}' requested opening Android package '$targetPkg'.")
-                    runCatching {
-                        val launchIntent = packageManager.getLaunchIntentForPackage(targetPkg)
-                        if (launchIntent != null) {
-                            launchIntent.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
-                            startActivity(launchIntent)
-                        } else {
-                            logLine("[NOTIFY] No launch intent found for '$targetPkg'.")
-                        }
-                    }.onFailure { err ->
-                        logLine("[NOTIFY] Failed to launch '$targetPkg': ${err.message}")
+                    // R8-3: this loop runs in the background :session service — a bare
+                    // startActivity here is a background-activity launch that Android 10+
+                    // silently drops whenever no Entropic activity is visible (the same
+                    // restriction HostRadioBridge's proxy exists for). Proxy the launch to
+                    // the foreground :display process over the ACTION_OPEN_HOST_SETTINGS
+                    // channel instead; report honestly when no display is up to launch it.
+                    if (!HostRadioBridge.proxyOpenAndroidApp(this, targetPkg)) {
+                        logLine("[NOTIFY] Cannot open '$targetPkg' from background — no foreground Entropic display (Android background-activity restriction). Open the desktop first, then retry.")
                     }
                 }
             }
