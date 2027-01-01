@@ -1094,7 +1094,12 @@ class LandingActivity : AppCompatActivity() {
         // F3: honor the distro's configured launch mode (Browser / Remote Link) instead of
         // forcing Full Desktop — the service and DesktopActivity disagreed on the lane.
         // PrefsStore already falls back to DESKTOP when the mode is unset.
-        val targetMode = prefs.getDistroConfig(def.id, def.defaultDe).launchMode
+        // R7-7: if this distro already has a LIVE node (e.g. a Safe-2D DESKTOP node on a
+        // browser-mode distro), stamp the NODE's actual mode instead — the cfg-derived
+        // override cold-boots it. No live node -> the cfg mode stands.
+        val targetMode = EntropicContracts.liveNodeLaunchModeWire(this, def.id)
+            ?.let { LaunchMode.fromWire(it) }
+            ?: prefs.getDistroConfig(def.id, def.defaultDe).launchMode
         // Seed BOOTING atomically before starting DesktopActivity so :display never races against a stale STOPPED phase
         EntropicContracts.writeTextAtomic(
             File(EntropicContracts.entropicRuntimeDir(this), EntropicContracts.FILE_SESSION_PHASE),

@@ -328,6 +328,48 @@ ctl.!default {
         }.getOrDefault(false)
 
     /** Returns true only if the specific [distroId] hydrant is currently booting, running, or suspended. */
+    /**
+     * R7-7: the launch-mode WIRE VALUE of this distro's live (non-STOPPED) node, or null.
+     *
+     * "Open Window" / quick-switcher / "Launch" lanes that stamp a cfg-derived
+     * EXTRA_LAUNCH_MODE can cold-boot a live node that happens to be running in a
+     * different mode (e.g. a Safe-2D DESKTOP node on a browser-mode distro after a
+     * crash-tombstone heal): the service only hot-attaches when the override matches the
+     * existing node's mode, so the live node is torn down and re-booted. Forwarding the
+     * node's ACTUAL mode from nodes_state.json makes every such lane hot-attach instead.
+     */
+    fun liveNodeLaunchModeWire(context: Context, distroId: String): String? {
+        val rtDir = entropicRuntimeDir(context)
+        val nodesFile = File(rtDir, FILE_NODES_STATE)
+        if (nodesFile.isFile) {
+            runCatching {
+                val root = org.json.JSONObject(nodesFile.readText())
+                val arr = root.optJSONArray("nodes") ?: return@runCatching null
+                for (i in 0 until arr.length()) {
+                    val obj = arr.optJSONObject(i) ?: continue
+                    if (obj.optString("distro_id") == distroId) {
+                        val ph = obj.optString("phase", "STOPPED").uppercase()
+                        if (ph != "STOPPED") {
+                            val m = obj.optString("launch_mode")
+                            return@runCatching m.takeIf { it.isNotBlank() }
+                        }
+                    }
+                }
+                null
+            }.getOrNull()?.let { return it }
+        }
+        val activeFile = File(rtDir, "active_session.json")
+        if (activeFile.isFile) {
+            return runCatching {
+                val obj = org.json.JSONObject(activeFile.readText())
+                if (obj.optString("distro_id") == distroId &&
+                    obj.optString("session_phase", "STOPPED").uppercase() != "STOPPED"
+                ) obj.optString("launch_mode").takeIf { it.isNotBlank() } else null
+            }.getOrNull()
+        }
+        return null
+    }
+
     fun isDistroLive(context: Context, distroId: String): Boolean {
         if (!isSessionLive(context)) return false
         val rtDir = entropicRuntimeDir(context)

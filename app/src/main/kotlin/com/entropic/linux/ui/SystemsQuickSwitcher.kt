@@ -267,8 +267,16 @@ object SystemsQuickSwitcher {
                         })
                     }
                     row.addView(makeMiniBtn(activity, "Stop", DatumTokens.WELL, DatumTokens.STOP, DatumTokens.STOP) {
+                        // R7-13: this ~30dp mini Stop sits directly next to Open/Launch — a
+                        // fat-finger killed a RUNNING node's unsaved guest work in one tap.
+                        // Confirm before the teardown (same as uninstall/reset/restore).
                         dismiss()
-                        onStop(def.id)
+                        androidx.appcompat.app.AlertDialog.Builder(activity)
+                            .setTitle("Shut Down Linux")
+                            .setMessage("Shutting down syncs the guest filesystem and closes the session — any unsaved work inside Linux is lost. Continue?")
+                            .setPositiveButton("Shut Down") { _, _ -> onStop(def.id) }
+                            .setNegativeButton("Cancel", null)
+                            .show()
                     }.apply {
                         layoutParams = LinearLayout.LayoutParams(
                             ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT

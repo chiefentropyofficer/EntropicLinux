@@ -116,6 +116,11 @@ class DesktopActivity : AppCompatActivity() {
     private var hardwareWebView: WebView? = null
     private var activeWebUrl: String = ""
     private var webProbeRunning: Boolean = false
+    // R7-15: when neither ttyd nor code-server ever answers, the boot overlay used to
+    // say "Probing..." forever — the actionable hint lived only in the guest session log
+    // a web user cannot see. After ~10 s of failed probes we surface the install hint.
+    private var webProbeNoEndpointSinceMs = 0L
+    @Volatile private var webProbeHintText: String? = null
     private var activeLaunchMode: LaunchMode = LaunchMode.DESKTOP
     private var displayManager: DisplayManager? = null
     private var displayListenerRegistered: Boolean = false
@@ -217,7 +222,11 @@ class DesktopActivity : AppCompatActivity() {
         val activeSession: JSONObject?,
         val phase: String,
         val allLiveNodes: Map<String, JSONObject>,
-        val forDistro: String = ""
+        val forDistro: String = "",
+        // R7-11: the boot-overlay tail lines, read on the status I/O executor instead of
+        // two 64 KB blocking tail reads on the UI thread at every 1 Hz tick.
+        val hwcTraceLast: String? = null,
+        val presLast: String? = null
     )
 
     private val statusIoExecutor = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
@@ -326,7 +335,18 @@ class DesktopActivity : AppCompatActivity() {
             ?.takeIf { it.isNotBlank() }
             ?: prefs.getGlobalSettings().activeDistroId
         activeLaunchMode = resolveLaunchMode(intent)
-        pendingSafeGraphics = intent.getBooleanExtra(EntropicContracts.EXTRA_SAFE_GRAPHICS, false)
+        // R7-6: after UI-process death Android recreates this activity WITH THE ORIGINAL
+        // LAUNCH INTENT. Re-deriving safe-graphics from it re-issues ACTION_START_SESSION
+        // with SAFE=true — and a safe=true START can never hot-attach (the service guard
+        // contains !safeGraphics), so the LIVE Safe-2D node gets torn down and cold-booted,
+        // destroying unsaved guest work merely for backgrounding and returning via Recents.
+        // On recreation we therefore do NOT re-derive the extra: the running node keeps its
+        // own graphics mode, and a bare START hot-attaches to it.
+        pendingSafeGraphics = if (savedInstanceState != null) {
+            false
+        } else {
+            intent.getBooleanExtra(EntropicContracts.EXTRA_SAFE_GRAPHICS, false)
+        }
 
         updateTaskDescription()
 
@@ -630,7 +650,14 @@ class DesktopActivity : AppCompatActivity() {
         ContextCompat.startForegroundService(this, Intent(this, EntropicSessionService::class.java).apply {
             action = EntropicContracts.ACTION_START_SESSION
             putExtra(EntropicContracts.EXTRA_DISTRO_ID, distroId)
-            putExtra(EntropicSessionService.EXTRA_LAUNCH_MODE, activeLaunchMode.wireValue)
+            // R7-7: when opened WITHOUT an explicit mode extra (the "Open Window" /
+            // quick-switcher lanes), activeLaunchMode is cfg-derived — stamping it
+            // cold-boots a live node running in a different mode (the service only
+            // hot-attaches on a mode match). Stamp the LIVE node's actual mode instead;
+            // with no live node the cfg-derived mode stands.
+            val modeToStamp = EntropicContracts.liveNodeLaunchModeWire(this@DesktopActivity, distroId)
+                ?.let { LaunchMode.fromWire(it) } ?: activeLaunchMode
+            putExtra(EntropicSessionService.EXTRA_LAUNCH_MODE, modeToStamp.wireValue)
             if (pendingSafeGraphics) putExtra(EntropicContracts.EXTRA_SAFE_GRAPHICS, true)
         })
         pendingSafeGraphics = false
@@ -1109,6 +1136,8 @@ class DesktopActivity : AppCompatActivity() {
                     }
                 }
                 if (chosenPort > 0) {
+                    webProbeNoEndpointSinceMs = 0L
+                    webProbeHintText = null
                     val token = readBrowserSessionToken()
                     if (token.isNullOrBlank()) return@Thread
                     if (chosenPort == 8080) {
@@ -1122,6 +1151,33 @@ class DesktopActivity : AppCompatActivity() {
                                 hardwareWebView?.loadUrl(url)
                             }
                         }
+                    }
+                } else {
+                    // R7-15: no endpoint answered. Retry (bounded to a 10 s window) and
+                    // then swap the eternal "Probing..." overlay for the install hint —
+                    // the guest contract's actionable line previously went only to the
+                    // session log, which a Browser-mode user never sees.
+                    val now = android.os.SystemClock.elapsedRealtime()
+                    if (webProbeNoEndpointSinceMs == 0L) webProbeNoEndpointSinceMs = now
+                    if (now - webProbeNoEndpointSinceMs >= 10_000L) {
+                        uiHandler.post {
+                            if (activeLaunchMode == LaunchMode.HEADLESS_WEB && activeWebUrl.isBlank()) {
+                                webProbeHintText = buildString {
+                                    appendLine("Neither code-server (:8080) nor ttyd (:7681) answered yet.")
+                                    appendLine("This distro has no web terminal installed.")
+                                    appendLine("Install one inside Linux (SSH/terminal session), then reopen this window:")
+                                    appendLine("  Debian/Ubuntu: sudo apt install ttyd")
+                                    appendLine("  Arch: sudo pacman -S ttyd   •   Void: xbps-install ttyd")
+                                    appendLine("The probe retries automatically whenever you reopen or switch here.")
+                                }.trimEnd()
+                            }
+                        }
+                    } else {
+                        uiHandler.postDelayed({
+                            if (activeLaunchMode == LaunchMode.HEADLESS_WEB && activeWebUrl.isBlank()) {
+                                probeLocalWebEndpoints()
+                            }
+                        }, 2_000L)
                     }
                 }
             } finally {
@@ -1191,7 +1247,7 @@ class DesktopActivity : AppCompatActivity() {
                 EntropicUiCompanion.openEntropicUiDesktop(this)
             }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { marginEnd = (12 * d).toInt() })
         }
-        pBtns.addView(makeOverlayBtn("Shutdown", "#191B1E", "#C94A4A") { sendGracefulShutdown() })
+        pBtns.addView(makeOverlayBtn("Shutdown", "#191B1E", "#C94A4A") { confirmShutdown("Shut Down Linux") { sendGracefulShutdown() } })
         pOverlay.addView(pTitle)
         pOverlay.addView(pDetail)
         pOverlay.addView(pBtns)
@@ -1296,6 +1352,20 @@ class DesktopActivity : AppCompatActivity() {
             putExtra(EntropicContracts.EXTRA_DISTRO_ID, distroId)
         })
         scheduleValveRefreshPulses()
+    }
+
+    // R7-13: shutdown loses unsaved guest work, but every lane that stopped a node was a
+    // single tap (HUD button, paused-overlay button, quick-switcher mini-Stop next to
+    // Open, node-switcher "Stop All Nodes"). Uninstall/reset/restore all gate behind
+    // confirmations — shutdown now does too, for any live node.
+    private fun confirmShutdown(title: String, onConfirmed: () -> Unit) {
+        if (isFinishing || isDestroyed) return
+        AlertDialog.Builder(this)
+            .setTitle(title)
+            .setMessage("Shutting down syncs the guest filesystem and closes the session — any unsaved work inside Linux is lost. Continue?")
+            .setPositiveButton("Shut Down") { _, _ -> onConfirmed() }
+            .setNegativeButton("Cancel", null)
+            .show().also { trackDialog(it) }
     }
 
     private fun sendGracefulShutdown() {
@@ -1577,12 +1647,28 @@ class DesktopActivity : AppCompatActivity() {
             // Resolve the target at execution time so a mid-flight hydrant switch is picked
             // up by the very next published snapshot.
             val nowId = distroId
+            // R7-11: the boot-overlay tail lines (hwc-trace + presentd logs, two 64 KB
+            // blocking tail reads) are part of this snapshot now instead of running on the
+            // UI thread at every tick while the overlay animates.
+            val wlNow = isWaylandSelected(nowId)
+            val hydrantRt = EntropicContracts.nodeRuntimeDir(this@DesktopActivity, nowId)
+            val rtDirNow = if (hydrantRt.listFiles()?.isNotEmpty() == true) hydrantRt
+                else EntropicContracts.entropicRuntimeDir(this@DesktopActivity)
+            val hwcTraceLast = readLastNonBlankLine(File(rtDirNow, "hwc-trace.log"))
+            val presLast = runCatching {
+                val primaryLog = if (wlNow) File(rtDirNow, "wl-presentd.log") else File(rtDirNow, "presentd.log")
+                val fallbackLog = File(rtDirNow, "presentd.log")
+                val chosen = if (primaryLog.isFile) primaryLog else fallbackLog
+                readLastNonBlankLine(chosen)
+            }.getOrNull()
             sessionFiles = SessionFilesSnapshot(
                 node = readNodeJson(nowId),
                 activeSession = readActiveSessionJson(),
                 phase = EntropicContracts.readSessionPhase(this@DesktopActivity),
                 allLiveNodes = readAllLiveNodes(),
-                forDistro = nowId
+                forDistro = nowId,
+                hwcTraceLast = hwcTraceLast,
+                presLast = presLast
             )
         }
         val def = catalog.findById(distroId)
@@ -1626,8 +1712,14 @@ class DesktopActivity : AppCompatActivity() {
             probeLocalWebEndpoints()
             tvHudDistro.text = "$name • Hardware WebView • ${if (activeWebUrl.isNotBlank()) activeWebUrl.removePrefix("http://") else "Probing..."}"
             if (!liveFramesReceived && currentPhase != EntropicSessionService.PHASE_PAUSED && currentPhase != EntropicSessionService.PHASE_STOPPING) {
-                tvFallbackTitle.text = "$name Hardware WebView Starting..."
-                tvFallbackDetail.text = buildString {
+                // R7-15: once the probe has failed for ~10 s, show the install hint instead
+                // of the eternal "Probing..." text.
+                tvFallbackTitle.text = if (webProbeHintText != null) {
+                    "$name Hardware WebView — No Web Terminal Yet"
+                } else {
+                    "$name Hardware WebView Starting..."
+                }
+                tvFallbackDetail.text = webProbeHintText ?: buildString {
                     appendLine("Zero-X11 Browser Floor (Chromium Skia/Vulkan WebView)")
                     appendLine("Probing http://127.0.0.1:8080 (code-server) and :7681 (ttyd)...")
                     appendLine("Tap the top-right bezel notch for toolbar.")
@@ -1657,16 +1749,11 @@ class DesktopActivity : AppCompatActivity() {
         val dispTag = EntropicContracts.nodeDisplayString(distroId)
         tvHudDistro.text = "$name ($dispTag) • $renderer • ${st.transportBadge()} ${st.refreshHz}Hz"
         if (!liveFramesReceived && currentPhase != EntropicSessionService.PHASE_PAUSED && currentPhase != EntropicSessionService.PHASE_STOPPING) {
-            val hydrantRt = EntropicContracts.nodeRuntimeDir(this, distroId)
-            val rtDir = if (hydrantRt.listFiles()?.isNotEmpty() == true) hydrantRt else EntropicContracts.entropicRuntimeDir(this)
-            val hwcLast = readLastNonBlankLine(File(rtDir, "hwc-trace.log"))
+            // R7-11: tail lines come from the statusIoExecutor snapshot (files), not from
+            // two 64 KB blocking tail reads on the UI thread at every 1 Hz tick.
+            val hwcLast = files.hwcTraceLast
             val isWl = displayBridge.isWaylandActive()
-            val presLast = runCatching {
-                val primaryLog = if (isWl) File(rtDir, "wl-presentd.log") else File(rtDir, "presentd.log")
-                val fallbackLog = File(rtDir, "presentd.log")
-                val chosen = if (primaryLog.isFile) primaryLog else fallbackLog
-                readLastNonBlankLine(chosen)
-            }.getOrNull()
+            val presLast = files.presLast
             tvFallbackTitle.text = "$name Direct HWC Display Starting..."
             tvFallbackDetail.text = buildString {
                 appendLine("Hydrant: $distroId (${if (isWl) "wayland-0" else dispTag}) • Graphics: $renderer")
@@ -1687,7 +1774,10 @@ class DesktopActivity : AppCompatActivity() {
             cfg.isDeployed && EntropicContracts.isDistroFilesystemReady(this, def.id)
         }
         if (installed.isEmpty()) return
-        val liveMap = readAllLiveNodes()
+        // R7-10: this one-shot readAllLiveNodes() ran on the Main thread — the 1 Hz
+        // statusIoExecutor snapshot (F8c) already publishes the identical map; render from
+        // it (<= 1 s stale) instead of re-reading nodes_state.json at click time.
+        val liveMap = sessionFiles.allLiveNodes
         val labels = installed.map { def ->
             val cfg = prefs.getDistroConfig(def.id, def.defaultDe)
             val name = cfg.customLabel.ifBlank { def.displayName }
@@ -1717,20 +1807,26 @@ class DesktopActivity : AppCompatActivity() {
             .setNegativeButton("Close", null)
         if (liveMap.size > 1) {
             builder.setNeutralButton("Stop All Nodes") { _, _ ->
-                shuttingDownThisDistro = true
-                userExplicitlyPaused = false
-                applyPhaseUi(EntropicSessionService.PHASE_STOPPING)
-                if (serviceBound) {
-                    runCatching { unbindService(sessionConnection) }
-                    serviceBound = false
+                // R7-13: destructive, single-tap, and un-confirmable — same guard as the
+                // other shutdown lanes.
+                confirmShutdown("Stop All Linux Nodes") {
+                    shuttingDownThisDistro = true
+                    userExplicitlyPaused = false
+                    applyPhaseUi(EntropicSessionService.PHASE_STOPPING)
+                    if (serviceBound) {
+                        runCatching { unbindService(sessionConnection) }
+                        serviceBound = false
+                    }
+                    startService(Intent(this, EntropicSessionService::class.java).apply {
+                        action = EntropicContracts.ACTION_SHUTDOWN_ALL
+                    })
+                    uiHandler.postDelayed({ if (isTaskRoot) finishAndRemoveTask() else finish() }, 450L)
                 }
-                startService(Intent(this, EntropicSessionService::class.java).apply {
-                    action = EntropicContracts.ACTION_SHUTDOWN_ALL
-                })
-                uiHandler.postDelayed({ if (isTaskRoot) finishAndRemoveTask() else finish() }, 450L)
             }
         }
-        builder.show()
+        // R7-8: this was the only untracked dialog in the file — a destroy-while-open
+        // (shutdown triggered from Landing/notification) leaked its window.
+        builder.show().also { trackDialog(it) }
     }
 
     private fun switchToHydrantInPlace(targetDistroId: String) {
@@ -1990,7 +2086,8 @@ class DesktopActivity : AppCompatActivity() {
             toggleHud()
         }
         tvHudDistro.setOnClickListener { anchor ->
-            val liveMap = readAllLiveNodes()
+            // R7-10: one-shot Main-thread read -> the F8c statusIoExecutor snapshot.
+            val liveMap = sessionFiles.allLiveNodes
             val liveSnaps = liveMap.values.mapNotNull { o ->
                 val id = o.optString("distro_id").orEmpty()
                 if (id.isBlank()) null else LiveHydrantSnapshot(
@@ -2042,13 +2139,15 @@ class DesktopActivity : AppCompatActivity() {
                 },
                 onStop = { targetId ->
                     if (targetId == distroId) {
-                        sendGracefulShutdown()
+                        confirmShutdown("Shut Down Linux") { sendGracefulShutdown() }
                     } else {
-                        runCatching {
-                            startService(Intent(this, EntropicSessionService::class.java).apply {
-                                action = EntropicContracts.ACTION_GRACEFUL_SHUTDOWN
-                                putExtra(EntropicContracts.EXTRA_DISTRO_ID, targetId)
-                            })
+                        confirmShutdown("Shut Down ${targetId.replace('_', ' ')}") {
+                            runCatching {
+                                startService(Intent(this, EntropicSessionService::class.java).apply {
+                                    action = EntropicContracts.ACTION_GRACEFUL_SHUTDOWN
+                                    putExtra(EntropicContracts.EXTRA_DISTRO_ID, targetId)
+                                })
+                            }
                         }
                     }
                 },
@@ -2099,7 +2198,7 @@ class DesktopActivity : AppCompatActivity() {
             })
         }
         btnHudConsole.setOnClickListener { openManager() }
-        btnHudShutdown.setOnClickListener { sendGracefulShutdown() }
+        btnHudShutdown.setOnClickListener { confirmShutdown("Shut Down Linux") { sendGracefulShutdown() } }
         applyHudSpineClearance()
         toggleHud(forceHide = true)
     }

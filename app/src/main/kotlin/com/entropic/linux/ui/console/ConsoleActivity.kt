@@ -104,6 +104,9 @@ class ConsoleActivity : AppCompatActivity() {
     private lateinit var btnStopActiveSession: MaterialButton
     private var btnPauseActiveSession: MaterialButton? = null
     private var topQuickControlsHost: LinearLayout? = null
+    // R7-11 (F18): last rendered systems-chip signature — see renderTopQuickControls.
+    private var lastSysChipInstalled = -1
+    private var lastSysChipLive = -1
     private var sessionReceiverRegistered = false
     private var activeConsoleAlert: AlertDialog? = null
     private val sessionStateReceiver = object : BroadcastReceiver() {
@@ -120,6 +123,12 @@ class ConsoleActivity : AppCompatActivity() {
             lifecycleScope.launch(kotlinx.coroutines.Dispatchers.IO) {
                 DistroStateHub.refreshNow(this@ConsoleActivity)
             }
+            // R7-9: this receiver fired refreshAllUi() unconditionally — recreating the
+            // Settings EditTexts empty and dropping IME focus mid-typing (the 1.5 s poll
+            // path guards exactly this at observeLive; the broadcast and config-change
+            // paths must guard too, or a partially typed registry URL / archive path is
+            // lost whenever any session-state/self-heal event lands).
+            if (activeTab == NavTab.SETTINGS && currentFocus is EditText) return
             refreshAllUi()
         }
     }
@@ -526,7 +535,69 @@ class ConsoleActivity : AppCompatActivity() {
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
         applyOrientationChrome()
+        // R7-9: same guard as the poll/receiver paths — a rotation mid-typing must not
+        // rebuild the Settings pane and wipe the focused EditText.
+        if (activeTab == NavTab.SETTINGS && currentFocus is EditText) return
         refreshAllUi()
+    }
+
+    // R7-14: a UI-process death (LMKD killing the :manager/:display process while the
+    // :session FGS stays alive) previously dropped activeTab, catalogFilter, the expanded
+    // Settings sections, expanded permission cards, and showTechDetails on the floor; the
+    // user returned via Recents to a fully-reset Console. Save/restore them all.
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putString("savedTab", activeTab.name)
+        outState.putBoolean("savedShowTechDetails", showTechDetails)
+        outState.putStringArrayList("savedSettingsSections", ArrayList(expandedSettingsSections))
+        outState.putStringArrayList("savedPermissionIds", ArrayList(expandedPermissionIds.map { it.name }))
+        outState.putString("savedInstallFilter", catalogFilter.installFilter.name)
+        outState.putString("savedInitFilter", catalogFilter.initFilter.name)
+        outState.putString("savedGuiFilter", catalogFilter.guiFilter.name)
+        outState.putString("savedFamilyFilter", catalogFilter.familyFilter.name)
+        outState.putString("savedStabilityFilter", catalogFilter.stabilityFilter.name)
+        outState.putBoolean("savedWaylandOnly", catalogFilter.waylandOnly)
+        outState.putString("savedSortMode", catalogFilter.sortMode.name)
+    }
+
+    override fun onRestoreInstanceState(savedInstanceState: Bundle) {
+        super.onRestoreInstanceState(savedInstanceState)
+        savedInstanceState.getString("savedTab")?.let { name ->
+            NavTab.entries.firstOrNull { it.name == name }?.let { activeTab = it }
+        }
+        showTechDetails = savedInstanceState.getBoolean("savedShowTechDetails", showTechDetails)
+        savedInstanceState.getStringArrayList("savedSettingsSections")?.let { list ->
+            expandedSettingsSections.clear()
+            expandedSettingsSections.addAll(list)
+        }
+        savedInstanceState.getStringArrayList("savedPermissionIds")?.let { list ->
+            val ids = list.mapNotNull { name ->
+                com.entropic.linux.deploy.PermissionGateId.entries.firstOrNull { it.name == name }
+            }
+            expandedPermissionIds.clear()
+            expandedPermissionIds.addAll(ids)
+        }
+        catalogFilter = com.entropic.linux.data.DistroCatalogFilterState(
+            installFilter = savedInstanceState.getString("savedInstallFilter")
+                ?.let { n -> com.entropic.linux.data.InstallFilter.entries.firstOrNull { it.name == n } }
+                ?: catalogFilter.installFilter,
+            initFilter = savedInstanceState.getString("savedInitFilter")
+                ?.let { n -> com.entropic.linux.data.InitFilter.entries.firstOrNull { it.name == n } }
+                ?: catalogFilter.initFilter,
+            guiFilter = savedInstanceState.getString("savedGuiFilter")
+                ?.let { n -> com.entropic.linux.data.GuiFilter.entries.firstOrNull { it.name == n } }
+                ?: catalogFilter.guiFilter,
+            familyFilter = savedInstanceState.getString("savedFamilyFilter")
+                ?.let { n -> com.entropic.linux.data.FamilyFilter.entries.firstOrNull { it.name == n } }
+                ?: catalogFilter.familyFilter,
+            stabilityFilter = savedInstanceState.getString("savedStabilityFilter")
+                ?.let { n -> com.entropic.linux.data.StabilityFilter.entries.firstOrNull { it.name == n } }
+                ?: catalogFilter.stabilityFilter,
+            waylandOnly = savedInstanceState.getBoolean("savedWaylandOnly", catalogFilter.waylandOnly),
+            sortMode = savedInstanceState.getString("savedSortMode")
+                ?.let { n -> com.entropic.linux.data.CatalogSortMode.entries.firstOrNull { it.name == n } }
+                ?: catalogFilter.sortMode
+        )
     }
 
     // Tracked dialogs: a backgrounded-then-destroyed activity leaked every open
@@ -839,7 +910,6 @@ class ConsoleActivity : AppCompatActivity() {
 
     private fun renderTopQuickControls() {
         val host = topQuickControlsHost ?: return
-        host.removeAllViews()
         val snap = latestSnapshot
         val installedCount = if (snap.revision > 0L) {
             snap.installedIds.size
@@ -852,13 +922,20 @@ class ConsoleActivity : AppCompatActivity() {
         val liveCount = snap.liveHydrants.count {
             it.phase != EntropicSessionService.PHASE_STOPPED && it.phase != EntropicSessionService.PHASE_PAUSED
         }
+        // R7-11 (F18): the systems chip was rebuilt on every 1.5 s tick without a diff.
+        // Its visible state is exactly (installedCount, liveCount) — rebuild only when
+        // that pair changes; the dropdown payload is read fresh at click time below.
+        if (lastSysChipInstalled == installedCount && lastSysChipLive == liveCount) return
+        lastSysChipInstalled = installedCount
+        lastSysChipLive = liveCount
+        host.removeAllViews()
         val sysChip = SystemsQuickSwitcher.createSystemsChip(this, installedCount, liveCount) { anchor ->
             SystemsQuickSwitcher.showDropdown(
                 activity = this,
                 anchor = anchor,
                 catalog = catalog,
                 prefs = prefs,
-                liveHydrants = snap.liveHydrants,
+                liveHydrants = latestSnapshot.liveHydrants,
                 currentDistroId = globalSettingsCached().activeDistroId,
                 onLaunch = { id, safe2d ->
                     catalog.findById(id)?.let { def ->
@@ -1951,6 +2028,11 @@ class ConsoleActivity : AppCompatActivity() {
         }
         // Register in activeConsoleAlert (same single-alert slot as every other modal here) so
         // the heal popup cannot stack invisibly below the adapter-setup/crash-tombstone dialogs.
+        // R7-12: showVerboseSystemPopup dismisses the slot's previous occupant first (:1759);
+        // this site only ASSIGNED, so a heal popup triggered while the crash tombstone was
+        // still open (self-heal broadcast, "Check & Fix") stacked on top of it and dismissing
+        // the heal popup revealed the stale tombstone underneath. Dismiss before occupying.
+        runCatching { activeConsoleAlert?.dismiss() }
         activeConsoleAlert = builder.show()
     }
 
@@ -1983,19 +2065,26 @@ class ConsoleActivity : AppCompatActivity() {
             File(EntropicContracts.entropicRuntimeDir(this), EntropicContracts.FILE_SESSION_PHASE),
             "${EntropicSessionService.PHASE_BOOTING}\n"
         )
+        // R7-7: when this distro already has a LIVE node, stamp ITS actual mode, not the
+        // cfg-derived one this lane was opened with. The service only hot-attaches when the
+        // mode override matches the existing node — a cfg-derived override on a live node
+        // running in another mode (e.g. a Safe-2D DESKTOP node on a browser-mode distro)
+        // tore the node down and cold-booted it. No live node -> the caller's mode stands.
+        val effectiveMode = EntropicContracts.liveNodeLaunchModeWire(this, def.id)
+            ?.let { LaunchMode.fromWire(it) } ?: mode
         val svcIntent = Intent(this, EntropicSessionService::class.java).apply {
             action = EntropicContracts.ACTION_START_SESSION
             putExtra(EntropicContracts.EXTRA_DISTRO_ID, def.id)
             putExtra(EntropicContracts.EXTRA_SAFE_GRAPHICS, safeGraphics)
             putExtra(EntropicContracts.EXTRA_FORCE_PROOT, forceProot)
-            putExtra(EntropicSessionService.EXTRA_LAUNCH_MODE, mode.wireValue)
+            putExtra(EntropicSessionService.EXTRA_LAUNCH_MODE, effectiveMode.wireValue)
         }
         ContextCompat.startForegroundService(this, svcIntent)
 
         val desktopIntent = Intent(this, DesktopActivity::class.java).apply {
             putExtra(EntropicContracts.EXTRA_DISTRO_ID, def.id)
             putExtra(EntropicContracts.EXTRA_SAFE_GRAPHICS, safeGraphics)
-            putExtra(EntropicSessionService.EXTRA_LAUNCH_MODE, mode.wireValue)
+            putExtra(EntropicSessionService.EXTRA_LAUNCH_MODE, effectiveMode.wireValue)
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
         }
         startActivity(desktopIntent)
@@ -3261,6 +3350,10 @@ class ConsoleActivity : AppCompatActivity() {
         // Register in activeConsoleAlert so maybePromptFirstLaunchAdapterSetup() and every other
         // single-alert guard see it: previously this dialog stacked invisibly below the
         // adapter-setup popup and dismissing one revealed the other with stale state.
+        // R7-12: take over the slot the same way showVerboseSystemPopup does — dismiss the
+        // previous occupant before assigning, so the tombstone can never land on top of a
+        // live heal popup (or vice versa).
+        runCatching { activeConsoleAlert?.dismiss() }
         activeConsoleAlert = AlertDialog.Builder(this)
             .setTitle("Linux Closed Unexpectedly")
             .setMessage("The last desktop session stopped early (code $code). Run System Check to find and fix the issue automatically, or open in Safe Mode.")
@@ -3688,6 +3781,17 @@ class ConsoleActivity : AppCompatActivity() {
         }
     }
 
+    /** R7-13: one confirmation before any shutdown lane loses a live/paused node's state. */
+    private fun confirmShutdownFromConsole(title: String, onConfirmed: () -> Unit) {
+        if (isFinishing || isDestroyed) return
+        AlertDialog.Builder(this)
+            .setTitle(title)
+            .setMessage("Shutting down syncs the guest filesystem and closes the session — any unsaved work inside Linux is lost. Continue?")
+            .setPositiveButton("Shut Down") { _, _ -> onConfirmed() }
+            .setNegativeButton("Cancel", null)
+            .show().also { trackDialog(it) }
+    }
+
     private fun sendGracefulShutdownFromConsole(targetDistroId: String? = null, stopAll: Boolean = false) {
         startService(Intent(this, EntropicSessionService::class.java).apply {
             action = if (stopAll) EntropicContracts.ACTION_SHUTDOWN_ALL else EntropicContracts.ACTION_GRACEFUL_SHUTDOWN
@@ -3704,21 +3808,24 @@ class ConsoleActivity : AppCompatActivity() {
     }
 
     private fun addLiveSessionBar(container: LinearLayout) {
+        // R7-10 (F8c): this bar ran two whole-file reads + JSONObject parses on the MAIN
+        // thread every 1.5 s tick (ACTIVE_STATE_FILE + FILE_NODES_STATE). The 1.5 s
+        // DistroStateHub poll already carries the same data off the IO dispatcher in
+        // latestSnapshot.liveHydrants — render from that. The one-shot refreshNow below
+        // only fires before the first poll lands (same pattern as renderDistrosPane).
         if (!EntropicContracts.isSessionLive(this)) return
-        val rtDir = EntropicContracts.entropicRuntimeDir(this)
-        val nodesFile = File(rtDir, EntropicContracts.FILE_NODES_STATE)
-        val stateFile = File(rtDir, EntropicSessionService.ACTIVE_STATE_FILE)
-        val stateObj = if (stateFile.isFile) runCatching { org.json.JSONObject(stateFile.readText()) }.getOrNull() else null
-        val phase = stateObj?.optString("session_phase")?.takeIf { it.isNotBlank() } ?: EntropicContracts.readSessionPhase(this)
+        val hydrants = (latestSnapshot.takeIf { it.revision > 0L } ?: DistroStateHub.refreshNow(this)).liveHydrants
+        if (hydrants.isEmpty()) return
+        val activeHydrant = hydrants.firstOrNull { it.distroId == globalSettingsCached().activeDistroId }
+            ?: hydrants.first()
+        val phase = activeHydrant.phase
         if (phase == EntropicSessionService.PHASE_STOPPED) return
-        val distroId = stateObj?.optString("distro_id").orEmpty().ifBlank { globalSettingsCached().activeDistroId }
+        val distroId = activeHydrant.distroId
         val def = catalog.findById(distroId)
         val cfg = def?.let { prefs.getDistroConfig(it.id, it.defaultDe) }
-        val label = cfg?.customLabel?.ifBlank { def.displayName } ?: stateObj?.optString("distro_name").orEmpty().ifBlank { distroId }
+        val label = cfg?.customLabel?.ifBlank { def.displayName } ?: activeHydrant.distroName.ifBlank { distroId }
         val isPaused = (phase == EntropicSessionService.PHASE_PAUSED)
-        val nodeCount = if (nodesFile.isFile) {
-            runCatching { org.json.JSONObject(nodesFile.readText()).optJSONArray("nodes")?.length() ?: 1 }.getOrDefault(1)
-        } else 1
+        val nodeCount = hydrants.size
 
         val bar = makeCardLayout()
         val extraNodes = if (nodeCount > 1) " • $nodeCount hydrants live" else ""
@@ -3732,14 +3839,26 @@ class ConsoleActivity : AppCompatActivity() {
             makeActionButton("Open Window", BtnTone.PRIMARY) {
                 startActivity(Intent(this, DesktopActivity::class.java).apply {
                     putExtra(EntropicContracts.EXTRA_DISTRO_ID, distroId)
+                    // R7-7: forward the LIVE node's actual mode — without it DesktopActivity
+                    // derives the cfg mode and its service re-issue cold-boots a live node
+                    // that happens to run in a different mode.
+                    EntropicContracts.liveNodeLaunchModeWire(this@ConsoleActivity, distroId)
+                        ?.let { putExtra(EntropicSessionService.EXTRA_LAUNCH_MODE, it) }
                     addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
                 })
             },
             makeActionButton(if (isPaused) "Continue" else "Suspend", BtnTone.TONAL) { togglePauseFromConsole(distroId) },
-            makeActionButton("Stop", BtnTone.DANGER) { sendGracefulShutdownFromConsole(distroId) }
+            // R7-13: shutdown loses unsaved guest work — it was a single tap here (the
+            // worst case being a fat-finger on the button row); gate it behind the same
+            // kind of confirmation uninstall/reset use.
+            makeActionButton("Stop", BtnTone.DANGER) {
+                confirmShutdownFromConsole("Shut Down Linux") { sendGracefulShutdownFromConsole(distroId) }
+            }
         )
         if (nodeCount > 1) {
-            buttons += makeActionButton("Stop All", BtnTone.DANGER) { sendGracefulShutdownFromConsole(stopAll = true) }
+            buttons += makeActionButton("Stop All", BtnTone.DANGER) {
+                confirmShutdownFromConsole("Stop All Linux Nodes") { sendGracefulShutdownFromConsole(stopAll = true) }
+            }
         }
         bar.addView(makeScrollableButtonRow(buttons))
         container.addView(bar)
