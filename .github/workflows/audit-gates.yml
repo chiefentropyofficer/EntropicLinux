@@ -1,0 +1,57 @@
+# EntropicLinux continuous audit gates.
+#
+# R7-1 recommendation: "add a CI workflow that runs a debug assemble so this class of
+# break can never merge silently again" — the Kotlin compile hole that let DistroIconCustomizer
+# ship un-compilable for two fix rounds.
+#
+# This repository intentionally ships no Gradle build (the app module is described by
+# app/module.toml and assembled by the owner's local toolchain; there is no committed
+# wrapper, no build.gradle, and no committed Android SDK key material), so a literal
+# `assembleDebug` cannot run here. The workflow instead runs every gate that is hermetic
+# on a stock ubuntu runner:
+#
+#   1. tools/audit-gates/run_gates.sh — all regression gates, now including
+#      test_kotlin_lifecycle_gate.py (K-LIFECYCLE), the lint that FAILS on exactly the
+#      R7-1 class: a LifecycleOwner-only API (lifecycleScope / lifecycle) called on a
+#      receiver declared as a framework Activity/Context/Application/Service. That is the
+#      specific "unresolved reference" that made the module un-compilable.
+#   2. datum/compile_datum.py --check — the R6-10 determinism gate (byte-identical
+#      re-generation of the overlay).
+#   3. sh -n on every shipped shell script — a syntax floor for the guest scripts.
+#
+# If a Gradle build is ever committed, replace job 3 with `gradle assembleDebug`.
+
+name: audit-gates
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  gates:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Audit regression gates (C units, shell contracts, catalog parity, Kotlin lifecycle lint)
+        run: tools/audit-gates/run_gates.sh "$GITHUB_WORKSPACE"
+
+      - name: Datum overlay determinism (byte-identical regeneration)
+        run: python3 -I datum/compile_datum.py --check
+
+      - name: Shell syntax floor (sh -n on every shipped script)
+        run: |
+          fails=0
+          for f in $(find app/src/main/assets/scripts -name '*.sh' -type f); do
+            if ! sh -n "$f"; then
+              echo "SYNTAX-FAIL: $f"
+              fails=$((fails + 1))
+            fi
+          done
+          [ "$fails" -eq 0 ] || exit 1
+          echo "sh -n OK on all shipped scripts"

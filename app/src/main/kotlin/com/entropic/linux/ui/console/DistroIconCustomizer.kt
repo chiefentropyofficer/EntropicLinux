@@ -18,7 +18,6 @@ import androidx.appcompat.app.AlertDialog
 import com.entropic.linux.data.DistroDefinition
 import com.entropic.linux.data.PrefsStore
 import com.entropic.linux.deploy.AliasManager
-import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -305,7 +304,10 @@ object DistroIconCustomizer {
             val label = nameInput.text.toString().trim().ifBlank { def.displayName }
             // PNG encode + prefs write (fsync + cross-process lock) + provider notify move
             // off the click thread; the label return stays synchronous.
-            activity.lifecycleScope.launch(Dispatchers.IO) {
+            // R7-1: `show` receives a plain framework Activity, which is not a LifecycleOwner —
+            // `activity.lifecycleScope` does not resolve and the module does not compile.
+            // Use the caller-supplied scope (the same one runOnlineSearch uses) instead.
+            scope.launch(Dispatchers.IO) {
                 if (resetToDefault) {
                     runCatching { iconFile.delete() }
                 } else {
@@ -364,15 +366,19 @@ object DistroIconCustomizer {
         // R6-23: a destroyed activity must release this non-cancelable modal (the identical
         // pattern AdapterBuilderDialog uses) — otherwise it leaks its window (WindowLeaked)
         // and stays trapped on a dead activity.
+        // R7-1: `show` receives a plain framework Activity — resolve the LifecycleOwner via a
+        // safe cast (both current callers pass an AppCompatActivity, which is one); a plain
+        // Activity simply skips the auto-dismiss instead of failing to compile.
         runCatching {
+            val lifecycleOwner = activity as? androidx.lifecycle.LifecycleOwner ?: return@runCatching
             val destroyObserver = androidx.lifecycle.LifecycleEventObserver { _, event ->
                 if (event == androidx.lifecycle.Lifecycle.Event.ON_DESTROY) {
                     runCatching { dialog.dismiss() }
                 }
             }
-            activity.lifecycle.addObserver(destroyObserver)
+            lifecycleOwner.lifecycle.addObserver(destroyObserver)
             dialog.setOnDismissListener {
-                runCatching { activity.lifecycle.removeObserver(destroyObserver) }
+                runCatching { lifecycleOwner.lifecycle.removeObserver(destroyObserver) }
             }
         }
 
