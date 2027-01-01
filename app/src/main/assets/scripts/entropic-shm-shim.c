@@ -12,6 +12,7 @@
 #include <sys/mman.h>
 #include <sys/shm.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <sys/types.h>
 #include <time.h>
 #include <unistd.h>
@@ -308,6 +309,14 @@ int shmget(key_t key, size_t size, int shmflg) {
         return -1;
     }
 
+    /* Native SysV shmget returns EINVAL when CREATing a segment of size 0 (below
+     * SHMMIN): keep that contract instead of silently fabricating a 4096-byte segment. */
+    if (size == 0 && (shmflg & IPC_CREAT)) {
+        flock(g_reg_fd, LOCK_UN);
+        pthread_mutex_unlock(&g_local_mtx);
+        errno = EINVAL;
+        return -1;
+    }
     if (size == 0) size = 4096u;
     size_t alloc_sz = align_page(size);
 
@@ -351,6 +360,22 @@ int shmget(key_t key, size_t size, int shmflg) {
         reg->next_id = BASE_SHMID;
     }
     int shmid = reg->next_id++;
+
+    /* tmpfs extends lazily: open()+ftruncate() succeed even when the filesystem has no
+     * pages left, and the FIRST WRITE TOUCH then SIGBUSes the caller (real SysV would
+     * have failed shmget with ENOMEM and let MIT-SHM/X11/Chromium degrade gracefully).
+     * Pre-check free space with statvfs and refuse creation up front instead. */
+    struct statvfs sv;
+    const char *arena_dir = getenv("ENTROPIC_SHM_ARENA_DIR");
+    if (statvfs(arena_dir ? arena_dir : "/dev/shm", &sv) == 0) {
+        uint64_t free_bytes = (uint64_t)sv.f_bavail * (uint64_t)sv.f_bsize;
+        if (free_bytes < (uint64_t)alloc_sz + (64u * 1024u)) {
+            flock(g_reg_fd, LOCK_UN);
+            pthread_mutex_unlock(&g_local_mtx);
+            errno = ENOMEM;
+            return -1;
+        }
+    }
 
     char path[128];
     seg_path(shmid, path, sizeof(path));

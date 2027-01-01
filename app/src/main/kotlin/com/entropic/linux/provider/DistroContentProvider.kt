@@ -93,7 +93,7 @@ class DistroContentProvider : ContentProvider() {
                     if (isRunning) 1 else 0,
                     phase,
                     cfg.guiTier.wireValue,
-                    EntropicContracts.nodeDisplayNum(def.id),
+                    EntropicContracts.displaySlotFor(this, def.id),
                     adapterScore,
                     cfg.customLabel,
                     customIconUri,
@@ -171,7 +171,10 @@ class DistroContentProvider : ContentProvider() {
                     }
                 }
             }
-            return out
+            // A corrupt/truncated nodes_state.json must fall through to the
+            // active_session.json fallback instead of reporting every distro STOPPED
+            // while the container actually runs.
+            if (out.isNotEmpty()) return out
         }
         val activeFile = File(rtDir, EntropicSessionService.ACTIVE_STATE_FILE)
         if (activeFile.isFile) {

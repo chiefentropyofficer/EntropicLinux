@@ -201,7 +201,10 @@ class EntropicSessionService : Service() {
                         abiKey = def?.mesaAbiKey.orEmpty(),
                         caps = caps,
                         ladderResolver = supervisor.ladderResolver,
-                        distroId = id
+                        distroId = id,
+                        // The node is live during an in-place display update — do not
+                        // re-zero its VRAM ledger or glovebox fault quarantines.
+                        preserveLiveState = (node != null)
                     )
                     logLine("[SESSION] Updated display settings for $id (${cfg.displayWidth}x${cfg.displayHeight} @ ${cfg.displayDpi}dpi, restart=$restartNow)")
                     if (restartNow && node != null) {
@@ -250,7 +253,12 @@ class EntropicSessionService : Service() {
                 return START_STICKY
             }
             null -> {
-                // OS restarted :session via START_STICKY after OOM kill — never cold-boot a ghost desktop in background.
+                // OS restarted :session via START_STICKY after an OOM kill — never cold-boot a
+                // ghost desktop in background. The previous instance's guest process tree
+                // SURVIVED its death (children of a killed process are reparented, not killed),
+                // so before declaring the world STOPPED, sweep every recorded guest pid and any
+                // same-UID non-app orphan, then scrub their hydrant locks.
+                sweepOrphanedGuestTreesOnRestart()
                 if (nodes.isEmpty()) {
                     writeGlobalPhase(PHASE_STOPPED)
                     clearActiveSessionState()
@@ -370,7 +378,7 @@ class EntropicSessionService : Service() {
                 displayLabel = resolveDisplayLabel(distroId),
                 runtimeDir = EntropicContracts.nodeRuntimeDir(this, distroId),
                 shmDir = EntropicContracts.nodeShmDir(this, distroId),
-                displayNum = EntropicContracts.nodeDisplayNum(distroId),
+                displayNum = EntropicContracts.displaySlotFor(this, distroId),
                 phase = PHASE_BOOTING,
                 launchMode = requestedMode,
                 lastActiveMs = nowMs,
@@ -512,7 +520,10 @@ class EntropicSessionService : Service() {
             saved.remove(prootPid)
         }
         for (pid in saved) {
-            sendPosixSignal(pid, OsConstants.SIGCONT)
+            // A hydrant can stay PAUSED for hours: a frozen guest pid that died while
+            // suspended may have been recycled to an unrelated Android process — verify
+            // ownership (our UID, not one of our own app processes) before SIGCONT.
+            if (isLikelyGuestPid(pid)) sendPosixSignal(pid, OsConstants.SIGCONT)
         }
         node.pausedPids = emptySet()
     }
@@ -620,7 +631,11 @@ class EntropicSessionService : Service() {
                 if (prootPid != null && prootPid > 1 && prootPid != myPid) {
                     sendPosixSignal(prootPid, OsConstants.SIGCONT)
                 }
-                previouslyPaused.forEach { pid -> sendPosixSignal(pid, OsConstants.SIGCONT) }
+                // Identity-checked resume: only wake pids that still belong to this app's
+                // guest tree (recycled pids of unrelated processes must never be signaled).
+                previouslyPaused.filter { isLikelyGuestPid(it) }.forEach { pid ->
+                    sendPosixSignal(pid, OsConstants.SIGCONT)
+                }
                 node.pausedPids = emptySet()
                 delay(80L)
             }
@@ -694,10 +709,22 @@ class EntropicSessionService : Service() {
                     supervisor.ladderResolver.stopVirglDaemon()
                     finalizeServiceStoppedLocked()
                 } else {
-                    // Other suspended hydrants remain alive — stay in low-power suspended state
-                    releaseWakeLock()
+                    // Other hydrants remain. Only stand down to the low-power suspended state
+                    // when NONE of them is actively running — the attached desktop (e.g. while
+                    // a background suspended sibling is being removed) must keep its wake lock
+                    // and its RUNNING global phase; dropping either mid-session corrupts the
+                    // UI/provider view of a live desktop.
+                    val liveNode = nodes.values.firstOrNull {
+                        it.phase == PHASE_RUNNING || it.phase == PHASE_BOOTING
+                    }
+                    if (liveNode != null) {
+                        acquireWakeLock()
+                        writeGlobalPhase(liveNode.phase)
+                    } else {
+                        releaseWakeLock()
+                        writeGlobalPhase(PHASE_PAUSED)
+                    }
                     val fallbackId = nodes.keys.first()
-                    writeGlobalPhase(PHASE_PAUSED)
                     writeAllStateFiles()
                     updateNotification(fallbackId, buildCurrentNotifText())
                     broadcastState(PHASE_STOPPED, distroId)
@@ -932,17 +959,11 @@ class EntropicSessionService : Service() {
 
                 var abortedBeforeSpawn = false
                 synchronized(valveLock) {
+                    // Guard only against a stale/superseded launch here — the RUNNING phase is
+                    // written AFTER the spawn actually succeeds, so a spawn failure can never
+                    // leave a phantom RUNNING phase (or a RUNNING broadcast) behind.
                     if (node.token.get() != myToken || node.shutdownRequested.get() || nodes[def.id] !== node) {
                         abortedBeforeSpawn = true
-                    } else if (!node.suspendPending) {
-                        node.phase = PHASE_RUNNING
-                        node.lastActiveMs = System.currentTimeMillis()
-                        if (attachedDistroId == def.id) {
-                            writeGlobalPhase(PHASE_RUNNING)
-                            writeAllStateFiles()
-                            updateNotification(def.id, buildCurrentNotifText())
-                            broadcastState(PHASE_RUNNING, def.id)
-                        }
                     }
                 }
                 if (abortedBeforeSpawn) break
@@ -981,7 +1002,15 @@ class EntropicSessionService : Service() {
                                 updateNotification(notifDistro, buildCurrentNotifText())
                                 broadcastState(computeGlobalPhase(), notifDistro)
                             } else {
+                                // The guest process now demonstrably exists: transition to
+                                // RUNNING here (not before the spawn), then plug the hoses.
+                                node.phase = PHASE_RUNNING
+                                node.lastActiveMs = System.currentTimeMillis()
                                 plugHosesLocked(node)
+                                writeGlobalPhase(PHASE_RUNNING)
+                                writeAllStateFiles()
+                                updateNotification(def.id, buildCurrentNotifText())
+                                broadcastState(PHASE_RUNNING, def.id)
                             }
                         }
                     }
@@ -1342,9 +1371,19 @@ class EntropicSessionService : Service() {
             if (nodes.isEmpty()) {
                 finalizeServiceStoppedLocked()
             } else {
-                releaseWakeLock()
+                // Same rule as shutdownNode: a crash-removal of one node must not pause the
+                // world while another hydrant is still attached and actively running.
+                val liveNode = nodes.values.firstOrNull {
+                    it.phase == PHASE_RUNNING || it.phase == PHASE_BOOTING
+                }
+                if (liveNode != null) {
+                    acquireWakeLock()
+                    writeGlobalPhase(liveNode.phase)
+                } else {
+                    releaseWakeLock()
+                    writeGlobalPhase(PHASE_PAUSED)
+                }
                 val remainingId = nodes.keys.first()
-                writeGlobalPhase(PHASE_PAUSED)
                 writeAllStateFiles()
                 updateNotification(remainingId, buildCurrentNotifText())
                 broadcastState(PHASE_STOPPED, node.distroId)
@@ -1728,7 +1767,7 @@ class EntropicSessionService : Service() {
         val tmp = EntropicContracts.nodeTmpDir(this, distroId)
         val rt = EntropicContracts.nodeRuntimeDir(this, distroId)
         val shm = EntropicContracts.nodeShmDir(this, distroId)
-        val dispNum = EntropicContracts.nodeDisplayNum(distroId)
+        val dispNum = EntropicContracts.displaySlotFor(this, distroId)
         runCatching { File(tmp, ".X$dispNum-lock").delete() }
         runCatching { File(File(tmp, ".X11-unix"), "X$dispNum").delete() }
         runCatching { File(rt, EntropicContracts.FILE_SESSION_PIDS).delete() }
@@ -1973,8 +2012,91 @@ class EntropicSessionService : Service() {
             while (p.isAlive && System.currentTimeMillis() < deadline) {
                 try { Thread.sleep(50L) } catch (_: InterruptedException) { Thread.currentThread().interrupt(); break }
             }
-            if (p.isAlive) runCatching { p.destroyForcibly() }
+            if (p.isAlive) {
+                // SIGKILL of the wrapper alone leaves the guest tree (Xvfb, dbus, WMs, apps)
+                // reparented and running headless forever — always take the whole tree down.
+                killProcessTreeForcibly(p, node.runtimeDir)
+            } else {
+                // Wrapper exited on SIGTERM, but guest children that outlived the tracer are
+                // reparented orphans now: sweep everything the node recorded.
+                sweepOrphanedGuestProcesses(node.runtimeDir)
+            }
         }
+    }
+
+    /**
+     * Guest leaf processes (Xvfb, dbus-daemon, presentd, WMs, user apps) survive the death
+     * of their PRoot wrapper because the kernel reparents them instead of killing them.
+     * Kill anything the node recorded in session.pids — each pid is identity-checked first
+     * (same app UID and not one of our own app processes) so a recycled PID is never
+     * signaled.
+     */
+    private fun sweepOrphanedGuestProcesses(runtimeDir: File) {
+        val candidates = readGuestPidFile(runtimeDir)
+        for (pid in candidates) {
+            if (isLikelyGuestPid(pid)) {
+                if (sendPosixSignal(pid, OsConstants.SIGKILL)) {
+                    logLine("[SESSION] Swept orphaned guest pid $pid after wrapper teardown.")
+                }
+            }
+        }
+    }
+
+    /**
+     * OOM-kill reconciliation for the STICKY restart path: the previous :session instance's
+     * whole guest tree survived its death (reparented orphans still owned by our UID). Sweep
+     * every pid recorded in any node's session.pids plus any same-UID non-app process, then
+     * scrub the stale hydrant locks so the next cold boot does not collide with ghost X
+     * sockets on the same DISPLAY slot.
+     */
+    private fun sweepOrphanedGuestTreesOnRestart() {
+        if (nodes.isNotEmpty()) return
+        val myUid = android.os.Process.myUid()
+        val myPid = android.os.Process.myPid()
+        val candidates = LinkedHashSet<Int>()
+        val nodeDirs = runCatching {
+            File(filesDir, "nodes").listFiles { f -> f.isDirectory }?.toList()
+        }.getOrNull().orEmpty()
+        for (d in nodeDirs) {
+            val runtimeDir = File(File(d, "tmp"), EntropicContracts.REL_ENTROPIC_TMP)
+            candidates.addAll(readGuestPidFile(runtimeDir))
+        }
+        runCatching {
+            File("/proc").listFiles()?.forEach { entry ->
+                val name = entry.name
+                if (name.isEmpty() || !name.all { it.isDigit() }) return@forEach
+                val pid = name.toIntOrNull() ?: return@forEach
+                if (pid > 1 && pid != myPid) {
+                    // Any non-app process running under OUR uid is a guest orphan (Xvfb, dbus,
+                    // presentd, guest apps) — app processes (:session/:display/main) are named
+                    // after the package and excluded by isLikelyGuestPid itself.
+                    if (isLikelyGuestPid(pid)) candidates += pid
+                }
+            }
+        }
+        var swept = 0
+        for (pid in candidates) {
+            if (isLikelyGuestPid(pid) && sendPosixSignal(pid, OsConstants.SIGKILL)) swept++
+        }
+        for (d in nodeDirs) {
+            scrubHydrantLocks(d.name)
+        }
+        if (swept > 0) {
+            logLine("[SESSION] OOM-restart reconciliation: swept $swept orphaned guest process(es) left by the previous instance.")
+        }
+    }
+
+    /** Ownership check for a pid before signaling it: our UID, not one of our app processes. */
+    private fun isLikelyGuestPid(pid: Int): Boolean {
+        if (pid <= 1 || pid == android.os.Process.myPid()) return false
+        return runCatching {
+            val st = Os.stat("/proc/$pid")
+            if (st.st_uid != android.os.Process.myUid()) return@runCatching false
+            val cmd = File("/proc/$pid/cmdline").readText().replace('\u0000', ' ').trim()
+            // App processes (main, :session, :display, sandboxed) run under the package
+            // name as their cmdline nice-name; guest processes never do.
+            cmd.isNotEmpty() && !cmd.startsWith(packageName)
+        }.getOrDefault(false)
     }
 
     override fun onDestroy() {

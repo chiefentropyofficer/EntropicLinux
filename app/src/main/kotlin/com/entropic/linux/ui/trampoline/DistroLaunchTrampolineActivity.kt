@@ -164,14 +164,17 @@ open class DistroLaunchTrampolineActivity : Activity() {
     private fun isLauncherReferrer(): Boolean {
         // Best-effort launcher caller check for the exported entry points that cannot be
         // token-gated (drawer aliases / metaData resolution). The referrer is set by the system
-        // for genuine icon taps and names the launching app; a HOME-category match means it came
-        // from a launcher, not from an arbitrary third-party app firing an explicit intent.
-        // Hardened one notch: when the caller's package identity IS knowable
-        // (Activity.getCallingPackage(), e.g. startActivityForResult-style calls) and it
-        // disagrees with the referrer host, the referrer was crafted via REFERRER_NAME extras —
-        // reject. Launchers use plain startActivity (no calling package), so genuine icon taps
-        // and the null-referrer legacy edge case still pass. This remains a filter for naive
-        // blind-starts, not a security boundary — the token-gated ACTION_VIEW path above is the
+        // for genuine icon taps and names the launching app.
+        //
+        // Two hardenings over the old HOME-category-resolver match (any app could pass it by
+        // merely DECLARING a HOME-category activity):
+        //  1. Crafted referrers are rejected outright: Activity.getReferrer() honors the
+        //     EXTRA_REFERRER_NAME intent extra, which the system never sets for a Home icon
+        //     tap — only a foreign app spoofing a launcher's referrer sets it.
+        //  2. A surviving referrer package must actually HOLD the system Home role
+        //     (the user's default launcher), not just resolve a HOME intent.
+        // The null-referrer legacy edge case still passes. This remains a filter for naive
+        // blind-starts, not a security boundary — the token-gated ACTION_VIEW path is the
         // hardened one.
         val ref = referrer ?: return true
         // Activity.getReferrer() already returns a Uri whose host is the calling package.
@@ -179,17 +182,27 @@ open class DistroLaunchTrampolineActivity : Activity() {
         if (pkg == packageName) return true
         val caller = callingPackage
         if (caller != null && caller != pkg) return false
-        return runCatching {
-            val home = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME)
-            val resolvers = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                packageManager.queryIntentActivities(home, PackageManager.ResolveInfoFlags.of(0))
-            } else {
-                @Suppress("DEPRECATION")
-                packageManager.queryIntentActivities(home, 0)
-            }
-            resolvers.any { it.activityInfo?.packageName == pkg }
-        }.getOrDefault(true)
+        val craftedReferrerExtra = intent.getStringExtra(Intent.EXTRA_REFERRER_NAME)
+        if (!craftedReferrerExtra.isNullOrBlank()) return false
+        return isHomeRoleHolder(pkg)
     }
+
+    /** True when [pkg] is the device's Home-role holder (default launcher). */
+    private fun isHomeRoleHolder(pkg: String): Boolean = runCatching {
+        val rm = getSystemService(android.app.role.RoleManager::class.java)
+            ?: // RoleManager unavailable: keep the old best-effort HOME-resolver match.
+            return@runCatching runCatching {
+                val home = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME)
+                val resolvers = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    packageManager.queryIntentActivities(home, PackageManager.ResolveInfoFlags.of(0))
+                } else {
+                    @Suppress("DEPRECATION")
+                    packageManager.queryIntentActivities(home, 0)
+                }
+                resolvers.any { it.activityInfo?.packageName == pkg }
+            }.getOrDefault(true)
+        rm.getRoleHolders(android.app.role.RoleManager.ROLE_HOME).contains(pkg)
+    }.getOrDefault(true)
 
     private fun uidBelongsToPackage(uid: Int, expectedPackage: String): Boolean = runCatching {
         packageManager.getPackagesForUid(uid)?.contains(expectedPackage) == true

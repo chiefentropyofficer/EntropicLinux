@@ -1034,7 +1034,14 @@ class RootfsManager(
                 (name.endsWith(".part") || name.endsWith(".etag")) &&
                 name != partFile.name &&
                 name != etagFile.name
-            if (isStaleLegacy || isStalePart) {
+            // A concurrent download of this same asset under a different build key (a
+            // registry re-resolution) writes its own live .part — deleting "stale" files
+            // by name alone killed it mid-write. Only purge part files whose last write
+            // is older than the in-flight threshold.
+            val staleAgeOk = runCatching {
+                (System.currentTimeMillis() - File(parent, name).lastModified()) > 10L * 60L * 1000L
+            }.getOrDefault(true)
+            if ((isStaleLegacy || isStalePart) && staleAgeOk) {
                 runCatching { File(parent, name).delete() }
             }
         }

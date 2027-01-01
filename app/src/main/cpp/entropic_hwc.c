@@ -1424,7 +1424,24 @@ static bool vk_blit_dmabuf_to_slot_locked(
 
     bool ok = (v->QueueSubmit(v->queue, 1, &si, v->fence) == VK_SUCCESS);
     if (ok) {
-        if (v->has_sync_fd && v->GetFenceFdKHR) {
+        /* Wait for the blit to complete BEFORE exporting the SYNC_FD (VUID for
+         * vkGetFenceFdKHR with SYNC_FD requires the fence to be signaled). Waiting
+         * first also removes the old stall: the fence's payload was moved out by the
+         * export, so the post-export WaitForFences could only ever run the full 32ms
+         * timeout — capping this present path at ~31 fps. A frame blit normally
+         * completes in well under a millisecond, so this bounded wait is cheap and the
+         * exported sync fd is already complete for the buffer consumer. */
+        VkResult waited = v->WaitForFences(v->device, 1, &v->fence, VK_TRUE, 32000000ull);
+        if (waited != VK_SUCCESS) {
+            /* Pathological GPU hang fallback: give the fence a final grace window so the
+             * next ResetFences cannot be applied to a still-pending fence (UB), but never
+             * block this thread unbounded. */
+            waited = v->WaitForFences(v->device, 1, &v->fence, VK_TRUE, 128000000ull);
+            if (waited != VK_SUCCESS) {
+                ALOGW("vk_blit: fence did not signal within 160ms; skipping sync_fd export");
+            }
+        }
+        if (v->has_sync_fd && v->GetFenceFdKHR && waited == VK_SUCCESS) {
             VkFenceGetFdInfoKHR fg;
             memset(&fg, 0, sizeof(fg));
             fg.sType = VK_STRUCTURE_TYPE_FENCE_GET_FD_INFO_KHR;
@@ -1432,10 +1449,12 @@ static bool vk_blit_dmabuf_to_slot_locked(
             fg.handleType = VK_EXTERNAL_FENCE_HANDLE_TYPE_SYNC_FD_BIT;
             int sfd = -1;
             if (v->GetFenceFdKHR(v->device, &fg, &sfd) == VK_SUCCESS && sfd >= 0) {
+                /* Export moves the payload out: the fence is left unsignaled and is
+                 * reusable by the next commit's ResetFences without a reset race. A
+                 * signaled fence may legitimately export fd == -1 (no wait needed). */
                 *out_acquire_fence_fd = sfd;
             }
         }
-        v->WaitForFences(v->device, 1, &v->fence, VK_TRUE, 32000000ull);
     }
 
     v->DestroyImage(v->device, src_img, NULL);

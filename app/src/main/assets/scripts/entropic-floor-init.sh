@@ -44,6 +44,16 @@ IS_CHIMERA=0
 if [ "$DISTRO_ID" = "chimera_arm64" ] || grep -qi 'chimera' /etc/os-release 2>/dev/null; then
     IS_CHIMERA=1
 fi
+# Base-image truthfulness: a chimera_arm64 DISTRO_ID on a rootfs whose /etc/os-release is
+# NOT Chimera means a foreign fallback base was deployed (the retired alpine:edge
+# substitution path) — every downstream Chimera package name would be wrong, both apk
+# fallback chains would fail silently, and the deploy would still report success while
+# being permanently unbootable. Abort loudly instead.
+if [ "$DISTRO_ID" = "chimera_arm64" ] && ! grep -qi 'chimera' /etc/os-release 2>/dev/null; then
+    log_warn "FATAL: chimera_arm64 deploy on a non-Chimera base image (os-release mismatch) — aborting."
+    printf '[FLOOR-INIT:FATAL] chimera_arm64 base image mismatch\n' >&2
+    exit 1
+fi
 
 log_stage "1/5" "Normalizing ${PKG_MGR} floor (musl=${IS_MUSL}, init=${INIT_SYS}) and neutralizing PID-1 traps (${DISTRO_ID})"
 
@@ -104,7 +114,16 @@ Package: snapd
 Pin: release a=*
 Pin-Priority: -10
 EOF
-        apt-get update -y
+        # Transient mirror outages aborted stage 1/5 under set -e and wasted multi-GB
+        # downloads; every other package branch here has fallback chains. Retry the index
+        # refresh a few times and continue regardless — the bulk install surfaces real
+        # repository failures with dpkg's own error.
+        _apt_update_ok=0
+        for _try in 1 2 3; do
+            if apt-get update -y 2>/dev/null; then _apt_update_ok=1; break; fi
+            sleep 5
+        done
+        [ "$_apt_update_ok" = "1" ] || log_warn "apt-get update failed after 3 attempts; continuing to bulk install (repo errors will surface via dpkg)"
         apt-get -o Dpkg::Options::=--force-unsafe-io install -y --no-install-recommends \
             ca-certificates sudo locales dbus-x11 x11-utils x11-xserver-utils mesa-utils vainfo vulkan-tools \
             alsa-utils fontconfig fonts-dejavu-core fonts-liberation curl procps util-linux openssh-client \

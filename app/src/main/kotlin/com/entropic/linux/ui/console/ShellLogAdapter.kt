@@ -23,22 +23,25 @@ data class ShellLogLine(
 
 class ShellLogAdapter : RecyclerView.Adapter<ShellLogAdapter.LogVH>() {
 
-    private val allLines = ArrayList<ShellLogLine>(1024)
-    private val visibleLines = ArrayList<ShellLogLine>(1024)
+    // ArrayDeque: the head-evict at the 5000-line cap was an O(n) ArrayList shift PER
+    // appended line — a 30k-line deploy stream paid 30k x 5000 element moves plus a
+    // RecyclerView notify each, all on the UI thread exactly while the user watches.
+    private val allLines = ArrayDeque<ShellLogLine>(1024)
+    private val visibleLines = ArrayDeque<ShellLogLine>(1024)
     private var filter: LogFilter = LogFilter.ALL
 
     fun appendLine(raw: String) {
         val line = ShellLogLine(raw, classify(raw))
         if (allLines.size >= MAX_LINES) {
-            allLines.removeAt(0)
+            allLines.removeFirst()
         }
-        allLines.add(line)
+        allLines.addLast(line)
         if (matchesFilter(line)) {
             if (visibleLines.size >= MAX_LINES) {
-                visibleLines.removeAt(0)
+                visibleLines.removeFirst()
                 notifyItemRemoved(0)
             }
-            visibleLines.add(line)
+            visibleLines.addLast(line)
             notifyItemInserted(visibleLines.lastIndex)
         }
     }

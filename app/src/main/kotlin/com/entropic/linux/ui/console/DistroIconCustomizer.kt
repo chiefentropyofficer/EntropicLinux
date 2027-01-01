@@ -18,6 +18,7 @@ import androidx.appcompat.app.AlertDialog
 import com.entropic.linux.data.DistroDefinition
 import com.entropic.linux.data.PrefsStore
 import com.entropic.linux.deploy.AliasManager
+import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -302,24 +303,30 @@ object DistroIconCustomizer {
 
         fun persistSelection(): String {
             val label = nameInput.text.toString().trim().ifBlank { def.displayName }
-            if (resetToDefault) {
-                runCatching { iconFile.delete() }
-            } else {
-                val saveBmp = selectedBitmap
-                if (saveBmp != null) {
-                    runCatching {
-                        iconFile.parentFile?.mkdirs()
-                        FileOutputStream(iconFile).use { fos ->
-                            saveBmp.compress(Bitmap.CompressFormat.PNG, 100, fos)
+            // PNG encode + prefs write (fsync + cross-process lock) + provider notify move
+            // off the click thread; the label return stays synchronous.
+            activity.lifecycleScope.launch(Dispatchers.IO) {
+                if (resetToDefault) {
+                    runCatching { iconFile.delete() }
+                } else {
+                    val saveBmp = selectedBitmap
+                    if (saveBmp != null) {
+                        runCatching {
+                            iconFile.parentFile?.mkdirs()
+                            FileOutputStream(iconFile).use { fos ->
+                                saveBmp.compress(Bitmap.CompressFormat.PNG, 100, fos)
+                            }
                         }
                     }
                 }
+                prefs.updateDistroConfig(def.id, def.defaultDe) {
+                    it.copy(customLabel = label, customIconUrl = selectedUrl)
+                }
+                withContext(Dispatchers.Main) {
+                    com.entropic.linux.runtime.EntropicUiCompanion.notifyProviderChanged(activity)
+                    onUpdated()
+                }
             }
-            prefs.updateDistroConfig(def.id, def.defaultDe) {
-                it.copy(customLabel = label, customIconUrl = selectedUrl)
-            }
-            com.entropic.linux.runtime.EntropicUiCompanion.notifyProviderChanged(activity)
-            onUpdated()
             return label
         }
 

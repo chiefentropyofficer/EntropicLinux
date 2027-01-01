@@ -33,6 +33,13 @@ class XlorieBridge(private val context: Context) {
                 return super.onTransact(code, data, reply, flags)
             }
             data.enforceInterface(INTERFACE_DESC)
+            // CODE_SET_SURFACE is deliberately unimplemented (surface ownership lives in
+            // :display's native engine): answer it with an explicit failure instead of a
+            // success no-op so a caller can never mistake a silent drop for a real set.
+            if (code == CODE_SET_SURFACE) {
+                reply?.writeException(IllegalStateException("CODE_SET_SURFACE is not implemented by this host"))
+                return true
+            }
             reply?.writeNoException()
             if (code == CODE_PING) reply?.writeInt(if (hostPrepared) 1 else 0)
             if (code == CODE_GET_X_CONN) reply?.writeInt(0)
@@ -50,7 +57,7 @@ class XlorieBridge(private val context: Context) {
         runCatching { Os.chmod(runtimeDir.absolutePath, 0x3FF) }
         runCatching { Os.chmod(devShmDir.absolutePath, 0x3FF) }
 
-        val dispNum = EntropicContracts.nodeDisplayNum(distroId)
+        val dispNum = EntropicContracts.displaySlotFor(context, distroId)
         File(nodeTmp, ".X$dispNum-lock").delete()
         File(x11Unix, "X$dispNum").delete()
         File(runtimeDir, SOCKET_FILE_NAME).delete()
@@ -75,7 +82,7 @@ class XlorieBridge(private val context: Context) {
     fun cleanupHydrant(distroId: String, onLog: (String) -> Unit = {}) {
         val nodeTmp = EntropicContracts.nodeTmpDir(context, distroId)
         val runtimeDir = EntropicContracts.nodeRuntimeDir(context, distroId)
-        val dispNum = EntropicContracts.nodeDisplayNum(distroId)
+        val dispNum = EntropicContracts.displaySlotFor(context, distroId)
         runCatching { File(nodeTmp, ".X$dispNum-lock").delete() }
         runCatching { File(File(nodeTmp, ".X11-unix"), "X$dispNum").delete() }
         runCatching { File(runtimeDir, SOCKET_FILE_NAME).delete() }

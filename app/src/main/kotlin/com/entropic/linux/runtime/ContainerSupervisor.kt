@@ -65,17 +65,26 @@ class ContainerSupervisor(private val context: Context) {
     val xlorieLib: File get() = hwcLib
     val virglServerBin: File get() = File(nativeDir, "libvirglserver.so")
 
+    companion object {
+        @Volatile
+        private var processWideUprootRole: UprootBinaryRole? = null
+    }
+
     val hardwareProbe: HardwareProbe = HardwareProbe(context)
     val vaultManager: GpuVaultManager = GpuVaultManager(context, bsdtarBin)
     val datumOverlayManager: com.entropic.linux.deploy.DatumOverlayManager =
         com.entropic.linux.deploy.DatumOverlayManager(context, bsdtarBin)
     val ladderResolver: GpuLadderResolver = GpuLadderResolver(context, prootBin, prootLoaderBin, vaultManager)
 
+    // Process-wide cache: ConsoleActivity prefetches this on a background coroutine at
+    // onCreate, so the Settings pane render never has to fork+wait (up to 1.5s on the UI
+    // thread) for the `uproot --help` probe on first open.
     @Volatile
     private var cachedUprootRole: UprootBinaryRole? = null
 
     fun detectUprootRole(): UprootBinaryRole {
         cachedUprootRole?.let { return it }
+        processWideUprootRole?.let { return it }
         if (!uprootBin.isFile || !uprootBin.canExecute()) {
             return UprootBinaryRole.ABSENT.also { cachedUprootRole = it }
         }
@@ -97,6 +106,7 @@ class ContainerSupervisor(private val context: Context) {
             }
         }.getOrDefault(UprootBinaryRole.ABSENT)
         cachedUprootRole = role
+        processWideUprootRole = role
         return role
     }
 
@@ -219,7 +229,7 @@ class ContainerSupervisor(private val context: Context) {
         val attachToHydrant = EntropicContracts.isDistroLive(context, distroId) &&
             (liveX11Sock.exists() || liveWlSock.exists())
         val effectiveEnv = if (attachToHydrant) {
-            val dispNum = EntropicContracts.nodeDisplayNum(distroId)
+            val dispNum = EntropicContracts.displaySlotFor(context, distroId)
             val merged = LinkedHashMap<String, String>(extraEnv)
             merged.putIfAbsent("XDG_RUNTIME_DIR", "/tmp/entropic")
             if (liveWlSock.exists()) {
@@ -256,10 +266,12 @@ class ContainerSupervisor(private val context: Context) {
 
         val proc = pb.start()
         // Bounded watchdog: a hung guest command (package-manager lock, stalled network) must
-        // never block the caller's coroutine forever — hard-kill the process after timeoutMs.
+        // never block the caller's coroutine forever — hard-kill the WHOLE TREE after
+        // timeoutMs. Killing only the wrapper leaves the guest children (e.g. dpkg holding
+        // /var/lib/dpkg/lock) reparented and running, poisoning every later install.
         val watchdog = Thread({
             runCatching { Thread.sleep(timeoutMs) }
-            runCatching { if (proc.isAlive) proc.destroyForcibly() }
+            runCatching { if (proc.isAlive) HostProcessTree.killTreeForcibly(proc) }
         }, "entropic-cmd-watchdog").apply { isDaemon = true }
         watchdog.start()
         val tail = ArrayDeque<String>(80)
@@ -399,7 +411,7 @@ class ContainerSupervisor(private val context: Context) {
             runCatching { webAuthFile.delete() }
         }
 
-        val dispNum = EntropicContracts.nodeDisplayNum(distroId)
+        val dispNum = EntropicContracts.displaySlotFor(context, distroId)
         val effectivePipe = if (safeGraphics) GpuPipe.SOFTWARE else activePipe
         val env = mapOf(
             "ENTROPIC_DISTRO_ID" to distroId,

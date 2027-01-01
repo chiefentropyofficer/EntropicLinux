@@ -33,7 +33,8 @@ class SynthProcGenerator(private val context: Context) {
         caps: DeviceCaps? = null,
         ladderResolver: GpuLadderResolver? = null,
         launchModeOverride: LaunchMode? = null,
-        distroId: String? = null
+        distroId: String? = null,
+        preserveLiveState: Boolean = false
     ): SynthMountFiles {
         val runtimeDir = if (!distroId.isNullOrBlank()) {
             EntropicContracts.nodeRuntimeDir(context, distroId)
@@ -73,7 +74,12 @@ class SynthProcGenerator(private val context: Context) {
             writeText(buildSyntheticProcMemInfo(vramPlan.splitSystemRamMb, effectiveCaps))
         }
         val displayEnvFile = File(runtimeDir, EntropicContracts.FILE_DISPLAY_ENV).apply {
-            writeText(buildDisplayEnv(config, forceSoftware, effectivePipe, abiKey, effectiveCaps, ladderResolver, launchModeOverride, distroId))
+            writeText(
+                buildDisplayEnv(
+                    config, forceSoftware, effectivePipe, abiKey, effectiveCaps,
+                    ladderResolver, launchModeOverride, distroId, preserveLiveState
+                )
+            )
         }
 
         return SynthMountFiles(
@@ -94,7 +100,8 @@ class SynthProcGenerator(private val context: Context) {
         caps: DeviceCaps? = null,
         ladderResolver: GpuLadderResolver? = null,
         launchModeOverride: LaunchMode? = null,
-        distroId: String? = null
+        distroId: String? = null,
+        preserveLiveState: Boolean = false
     ): File {
         val effectiveCaps = caps ?: HardwareProbe(context).probe()
         val runtimeDir = if (!distroId.isNullOrBlank()) {
@@ -104,7 +111,10 @@ class SynthProcGenerator(private val context: Context) {
         }
         val displayEnvFile = File(runtimeDir, EntropicContracts.FILE_DISPLAY_ENV)
         displayEnvFile.writeText(
-            buildDisplayEnv(config, safeGraphicsOverride, activePipe, abiKey, effectiveCaps, ladderResolver, launchModeOverride, distroId)
+            buildDisplayEnv(
+                config, safeGraphicsOverride, activePipe, abiKey, effectiveCaps,
+                ladderResolver, launchModeOverride, distroId, preserveLiveState
+            )
         )
         return displayEnvFile
     }
@@ -214,7 +224,8 @@ class SynthProcGenerator(private val context: Context) {
         caps: DeviceCaps,
         ladderResolver: GpuLadderResolver?,
         launchModeOverride: LaunchMode?,
-        distroId: String? = null
+        distroId: String? = null,
+        preserveLiveState: Boolean = false
     ): String {
         val resolvedDriver = if (config.displayDriver != com.entropic.linux.data.DisplayDriver.AUTO) {
             config.displayDriver
@@ -231,7 +242,7 @@ class SynthProcGenerator(private val context: Context) {
             else -> config.launchMode
         }
         val (w, h, dpi) = resolveEffectiveDisplayGeometry(config, effectivePipe)
-        val dispNum = if (!distroId.isNullOrBlank()) EntropicContracts.nodeDisplayNum(distroId) else 0
+        val dispNum = if (!distroId.isNullOrBlank()) EntropicContracts.displaySlotFor(context, distroId) else 0
         val dispStr = ":$dispNum"
 
         val qtScale = when {
@@ -287,7 +298,13 @@ class SynthProcGenerator(private val context: Context) {
         } else {
             EntropicContracts.entropicRuntimeDir(context)
         }
-        writeVramLedgerInit(File(runtimeDir, "vram_ledger.shm"), vramPlan.resolvedVramMb)
+        // When regenerating state for a hydrant that is (or may be) live, never re-zero the
+        // VRAM ledger the running guest is atomically maintaining (zeroing it mid-session
+        // makes the VK VRAM layer re-advertise the full budget) and never wipe quarantined
+        // glovebox fault entries (they would re-enable faulty GPU pipelines).
+        if (!(preserveLiveState && File(runtimeDir, "vram_ledger.shm").isFile)) {
+            writeVramLedgerInit(File(runtimeDir, "vram_ledger.shm"), vramPlan.resolvedVramMb)
+        }
         val gbFile = File(runtimeDir, EntropicContracts.FILE_GLOVEBOX_SHM)
         if (sealedAdapter != null) {
             // Preserve live runtime-trapped Vulkan fault quarantines across session restarts
@@ -314,10 +331,20 @@ class SynthProcGenerator(private val context: Context) {
                 writeMesaDrirc(File(runtimeDir, "driconf/00-entropic.conf"), vramPlan.resolvedVramMb)
             }
         } else {
+            // No sealed adapter: preserve live fault quarantines instead of wiping them —
+            // a heal/diagnostics run against a live hydrant must not re-enable faulty
+            // GPU pipelines the runtime had already trapped.
+            val liveFaultEntries = if (preserveLiveState) {
+                com.entropic.linux.conduit.GloveboxIo.readShm(gbFile)?.entries
+                    ?.filter { it.faultCount > 0 && it.commName.isNotBlank() }
+                    .orEmpty()
+            } else {
+                emptyList()
+            }
             com.entropic.linux.conduit.GloveboxIo.writeShm(
                 gbFile,
                 0,
-                emptyList()
+                liveFaultEntries
             )
             if (forceSoftware) {
                 runCatching { File(runtimeDir, "driconf/00-entropic.conf").delete() }

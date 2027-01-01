@@ -61,5 +61,7 @@ entropic_distro_watchdog() {
 }
 
 entropic_datum_deps() {
-    xbps-install -Sy alsa-utils dbus libwayland xorg-server-xwayland 2>/dev/null || true
+    # 'wayland' (not 'libwayland') is Void's Wayland client-library package: one wrong name
+    # aborts the ENTIRE xbps transaction, taking alsa-utils/dbus/xwayland down with it.
+    xbps-install -Sy alsa-utils dbus wayland xorg-server-xwayland 2>/dev/null || true
 }

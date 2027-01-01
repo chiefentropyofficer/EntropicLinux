@@ -212,13 +212,20 @@ class SystemDiagnosticsRunner(
 
         val caps = supervisor.hardwareProbe.probe()
         val cfg = prefs.getDistroConfig(distro.id, distro.defaultDe)
+        // Scope the generated runtime files to THIS distro's node dir (the old shared
+        // entropicRuntimeDir clobbered the wrong display.env/ledger), and preserve live
+        // state when the hydrant is currently up so a system check never zeroes a running
+        // VRAM ledger or wipes glovebox fault quarantines.
+        val distroLive = EntropicContracts.isDistroLive(context, distro.id)
         val synth = SynthProcGenerator(context).generateAll(
             config = cfg,
             safeGraphicsOverride = (cfg.gpuPipe == GpuPipe.SOFTWARE),
             activePipe = cfg.latchedPipe ?: cfg.gpuPipe,
             abiKey = distro.mesaAbiKey,
             caps = caps,
-            ladderResolver = supervisor.ladderResolver
+            ladderResolver = supervisor.ladderResolver,
+            distroId = distro.id,
+            preserveLiveState = distroLive
         )
         val rootfsDir = when {
             EntropicContracts.isDistroFilesystemReady(context, distro.id) ->
@@ -965,8 +972,12 @@ class SystemDiagnosticsRunner(
         }, "entropic-diag-reader").apply { isDaemon = true; start() }
 
         val done = proc.waitFor(timeoutMs, TimeUnit.MILLISECONDS)
-        if (!done) runCatching { proc.destroyForcibly() }
-        runCatching { reader.join(300L) }
+        if (!done) runCatching { HostProcessTree.killTreeForcibly(proc) }
+        // The process has exited (or was killed): EOF is delivered to the pipe, so the
+        // reader thread finishes promptly. Join it with a generous bound — a 300ms join
+        // could time out mid-flush and silently drop the final output lines, flipping
+        // verdicts like DNS_OK / RW:/dev/shm=OK to false negatives.
+        runCatching { reader.join(2_000L) }
         val snapshot = synchronized(lines) { lines.toList() }
         val code = if (done) proc.exitValue() else -9
         return ExecOut(code, !done, snapshot, System.currentTimeMillis() - t0)

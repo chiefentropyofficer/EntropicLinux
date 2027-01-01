@@ -118,7 +118,7 @@ class RegistryResolver(
                 localPath = config.localMesaPath,
                 directUrl = distro.directMesaUrl,
                 directSha256 = distro.directMesaSha256,
-                targetTag = config.mesaPinnedTag.ifBlank { registry.mesaPinnedTag },
+                targetTag = effectiveMesaPin(config.mesaPinnedTag, registry.mesaPinnedTag),
                 channel = CHANNEL_KGSL,
                 releases = allReleases,
                 onLog = onLog
@@ -177,7 +177,10 @@ class RegistryResolver(
                 return@runCatching null
             }
             val releases = fetchAllDriverReleasesSync()
-            val pin = if (channel == CHANNEL_KGSL) config.mesaPinnedTag.ifBlank { "latest" } else "latest"
+            // Registry pin applies here too (loaded fresh; the bundled/remote fallback is
+            // the same source the deploy path uses).
+            val registryPin = loadRegistryPin()
+            val pin = if (channel == CHANNEL_KGSL) effectiveMesaPin(config.mesaPinnedTag, registryPin) else "latest"
             val hit = matchReleaseForAbi(releases, channel, distro.mesaAbiKey, pin)
             if (hit != null) {
                 onLog("[RESOLVER] Matched $channel vault: ${hit.tag} (${hit.assetName}, sha256=${hit.sha256?.take(12) ?: "missing"})")
@@ -260,7 +263,14 @@ class RegistryResolver(
                     onLog("[RESOLVER] Locked Chimera ARM64 rootfs -> ${resolved.urlOrPath} (sha256=${resolved.sha256?.take(12)})")
                     return resolved
                 }
-                onLog("[RESOLVER:WARN] Chimera verified index unreachable; falling back to LXC product '${distro.lxcProductKey}'.")
+                onLog("[RESOLVER:WARN] Chimera verified index unreachable; failing the deploy instead of substituting a foreign base image.")
+                // The old behavior fell through to the LXC product key ('alpine:edge') with
+                // ENTROPIC_DISTRO_ID still 'chimera_arm64': floor-init then applied Chimera
+                // package names (xserver-xorg-xvfb, musl-devel, ...) to an Alpine rootfs,
+                // every stage silently failed, yet profile.conf was written and the deploy
+                // reported success — a permanently unbootable distro. Fail the deploy loudly
+                // instead; the user retries when the upstream is reachable.
+                error("Chimera Linux verified rootfs index unreachable — deploy aborted (retry when online). No substitute base image is valid for chimera_arm64.")
             } else {
                 require(distro.directRootfsUrl.startsWith("https://", ignoreCase = true)) {
                     "Direct rootfs URL must use https://"
@@ -406,6 +416,24 @@ class RegistryResolver(
         }
     }
 
+    /**
+     * Resolves the effective vault pin: an explicit user pin wins; "latest" (or blank) is
+     * treated as NO user pin so the registry-level mesa_pinned_tag can finally take effect
+     * (config.mesaPinnedTag defaults to the non-blank literal "latest", which previously
+     * made the registry pin dead code on every resolution path).
+     */
+    private fun effectiveMesaPin(userPin: String, registryPin: String): String {
+        val u = userPin.trim()
+        if (u.isNotEmpty() && !u.equals("latest", ignoreCase = true)) return u
+        val r = registryPin.trim()
+        if (r.isNotEmpty() && !r.equals("latest", ignoreCase = true)) return r
+        return "latest"
+    }
+
+    /** The registry-level pin for vault-only resolution (DistroCatalog caches the parse). */
+    private fun loadRegistryPin(): String =
+        runCatching { catalog.loadRegistry().mesaPinnedTag }.getOrDefault("latest")
+
     private fun matchReleaseForAbi(
         releases: List<MesaReleaseInfo>,
         channel: String,
@@ -439,15 +467,45 @@ class RegistryResolver(
     }
 
     private fun fetchAllDriverReleasesSync(): List<MesaReleaseInfo> {
-        val req = Request.Builder()
-            .url("$MESA_RELEASES_API?per_page=30")
-            .header("User-Agent", USER_AGENT)
-            .header("Accept", "application/vnd.github+json")
-            .build()
+        // Paginate: a single ?per_page=30 page silently hides every release older than
+        // the newest 30 — a pinned mesa tag outside that window would be reported as
+        // "not found" even though it exists upstream. Follow the GitHub Link rel="next"
+        // header page by page (bounded at 10 pages / 300 releases).
+        val all = mutableListOf<MesaReleaseInfo>()
+        var nextUrl: String? = "$MESA_RELEASES_API?per_page=30&page=1"
+        var pages = 0
+        while (nextUrl != null && pages < 10) {
+            val req = Request.Builder()
+                .url(nextUrl)
+                .header("User-Agent", USER_AGENT)
+                .header("Accept", "application/vnd.github+json")
+                .build()
+            http.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) error("GitHub Releases API returned HTTP ${resp.code}")
+                all += parseReleasePageSync(resp.body?.string() ?: "[]")
+                nextUrl = parseLinkNext(resp.headers("Link"))
+            }
+            pages++
+        }
+        return all
+    }
 
-        http.newCall(req).execute().use { resp ->
-            if (!resp.isSuccessful) error("GitHub Releases API returned HTTP ${resp.code}")
-            val raw = resp.body?.string() ?: "[]"
+    /** Extracts the rel="next" URL from a GitHub Link header list, if present. */
+    private fun parseLinkNext(linkHeaderValues: List<String>): String? {
+        val joined = linkHeaderValues.joinToString(", ")
+        if (joined.isBlank()) return null
+        for (part in joined.split(",")) {
+            val seg = part.trim()
+            if (seg.contains("""rel="next"""") || seg.contains("rel=next")) {
+                val m = Regex("""<([^>]+)>""").find(seg) ?: continue
+                return m.groupValues[1].takeIf { it.startsWith("https://", ignoreCase = true) }
+            }
+        }
+        return null
+    }
+
+    private fun parseReleasePageSync(raw: String): List<MesaReleaseInfo> {
+        return run {
             val arr = JSONArray(raw)
             val matches = mutableListOf<MesaReleaseInfo>()
 
@@ -495,9 +553,10 @@ class RegistryResolver(
                     }
                 }
             }
-            return matches
+            matches
         }
     }
+
 
     private fun parseGitHubDigest(raw: String?): String? {
         if (raw.isNullOrBlank()) return null

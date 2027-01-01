@@ -144,17 +144,27 @@ EOF
 
 if [ "$PKG_MGR" = "apt" ]; then
     log_stage "1/5" "Refreshing APT package indexes (${DISTRO_ID})"
-    apt-get update -y
+    # Transient mirror outages aborted the whole 5-stage suite (and the EXIT trap reported
+    # a full failure after stage 1) — retry, then continue: later stages surface real
+    # repository errors with their own apt output.
+    _suite_apt_ok=0
+    for _try in 1 2 3; do
+        if apt-get update -y 2>/dev/null; then _suite_apt_ok=1; break; fi
+        sleep 5
+    done
+    [ "$_suite_apt_ok" = "1" ] || log_warn "apt-get update failed after 3 attempts; continuing (repo errors will surface per stage)"
 
     log_stage "2/5" "Installing best-in-class Terminal & Dev CLI (Tilix, tmux, btop, Neovim, Geany, Git)"
     case "$DISTRO_ID" in
         debian_trixie|debian_testing)
             apt_try tilix tmux htop btop ripgrep fd-find git neovim geany mc unzip p7zip-full python3-pip build-essential \
-                || apt_try qterminal tmux htop git neovim geany unzip build-essential
+                || apt_try qterminal tmux htop git neovim geany unzip build-essential \
+                || true
             ;;
         *)
             apt_try tilix tmux htop btop ripgrep fd-find git neovim geany mc unzip p7zip-full python3-pip build-essential \
-                || apt_try terminator tmux htop git neovim geany unzip build-essential
+                || apt_try terminator tmux htop git neovim geany unzip build-essential \
+                || true
             ;;
     esac
     apt-get clean 2>/dev/null || true

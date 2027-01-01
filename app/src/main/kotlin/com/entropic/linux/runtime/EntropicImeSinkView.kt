@@ -38,17 +38,57 @@ class EntropicImeSinkView(
             EditorInfo.IME_FLAG_NO_EXTRACT_UI or
             EditorInfo.IME_ACTION_NONE
         return object : BaseInputConnection(this, false) {
+            // Composing-region state: a composing IME re-sends the WHOLE growing region on
+            // every update ("h","he","hel",...). Forwarding those as commits duplicated the
+            // text ("hhehelhellhello"). Track the composing prefix and only emit the DELTA,
+            // deleting backwards when the region shrinks or is replaced, and emitting the
+            // final text once on commitText — the guest sees exactly the typed characters.
+            private var composing: String = ""
+
+            private fun clearComposingViaBackspaces(keepCount: Int) {
+                if (composing.length > keepCount) {
+                    val backspaces = composing.length - keepCount
+                    if (backspaces > 0) onBackspaceCount(backspaces)
+                }
+                composing = if (keepCount > 0) composing.take(keepCount) else ""
+            }
+
             override fun commitText(text: CharSequence?, newCursorPosition: Int): Boolean {
+                // A commit finalizes any pending composition first (IMEs call this without
+                // a preceding finishComposingText when picking a suggestion/emoji).
+                if (composing.isNotEmpty()) clearComposingViaBackspaces(0)
                 if (!text.isNullOrEmpty()) onCommitString(text.toString())
                 return true
             }
 
             override fun setComposingText(text: CharSequence?, newCursorPosition: Int): Boolean {
-                if (!text.isNullOrEmpty()) onCommitString(text.toString())
+                val next = text?.toString().orEmpty()
+                val prev = composing
+                when {
+                    next.length >= prev.length && next.startsWith(prev) -> {
+                        // Region grew (or was re-sent identically): emit only the new suffix.
+                        if (next.length > prev.length) onCommitString(next.substring(prev.length))
+                    }
+                    prev.startsWith(next) -> {
+                        // Region shrank from the tail: delete the removed suffix.
+                        if (prev.length > next.length) onBackspaceCount(prev.length - next.length)
+                    }
+                    else -> {
+                        // Region was rewritten in place: delete it fully and re-emit.
+                        if (prev.isNotEmpty()) onBackspaceCount(prev.length)
+                        if (next.isNotEmpty()) onCommitString(next)
+                    }
+                }
+                composing = next
                 return true
             }
 
             override fun deleteSurroundingText(beforeLength: Int, afterLength: Int): Boolean {
+                // IMEs call this to end a composition; consume the composing region first
+                // (its glyphs were never really emitted as a whole), then honor the explicit
+                // deletion counts. afterLength deletes forward — only beforeLength maps to
+                // backspaces in this terminal-style sink.
+                if (composing.isNotEmpty()) composing = ""
                 if (beforeLength > 0) onBackspaceCount(beforeLength)
                 return true
             }

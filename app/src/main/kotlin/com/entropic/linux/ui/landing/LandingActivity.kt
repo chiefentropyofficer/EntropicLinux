@@ -321,7 +321,7 @@ class LandingActivity : AppCompatActivity() {
                         }
                     }
                     .setNegativeButton("Close", null)
-                    .show()
+                    .show().also { trackDialog(it) }
                 }
             }
         }
@@ -459,8 +459,47 @@ class LandingActivity : AppCompatActivity() {
         }.getOrDefault(emptyList())
     }
 
+    // 1.5s launchpad poll caches: every tick used to run a FRESH HardwareProbe (sysfs +
+    // node access tests) plus a native-display profile query, re-probe inside
+    // findInstalledDistrosNeedingAdapter, re-parse adapter/blueprint JSON per installed
+    // distro (2x each), and re-decode each custom icon PNG — all on the UI thread.
+    private var landingCapsCache: com.entropic.linux.runtime.DeviceCaps? = null
+    private var landingCapsAtMs = 0L
+    private var natProfileCache: String? = null
+    private var needsAdapterCache: List<com.entropic.linux.data.DistroDefinition> = emptyList()
+    private var needsAdapterAtMs = 0L
+    private val landingIconCache = HashMap<String, Pair<Long, android.graphics.Bitmap?>>()
+
+    private fun landingCaps(): com.entropic.linux.runtime.DeviceCaps {
+        val now = android.os.SystemClock.elapsedRealtime()
+        val cached = landingCapsCache
+        if (cached != null && now - landingCapsAtMs < 5_000L) return cached
+        val fresh = hardwareProbe.probe()
+        landingCapsCache = fresh
+        landingCapsAtMs = now
+        return fresh
+    }
+
+    private fun landingNatProfile(): String {
+        val cached = natProfileCache
+        if (cached != null) return cached
+        val prof = hardwareProbe.queryNativeDisplayProfile()
+        val txt = "${prof.safeWidth}×${prof.safeHeight}"
+        natProfileCache = txt
+        return txt
+    }
+
+    private fun landingIcon(customIcon: java.io.File): android.graphics.Bitmap? {
+        if (!customIcon.isFile) return null
+        val stamp = runCatching { customIcon.lastModified() * 31L + customIcon.length() }.getOrDefault(0L)
+        landingIconCache[customIcon.absolutePath]?.let { (s, b) -> if (s == stamp) return b }
+        val bmp = runCatching { BitmapFactory.decodeFile(customIcon.absolutePath) }.getOrNull()
+        landingIconCache[customIcon.absolutePath] = stamp to bmp
+        return bmp
+    }
+
     private fun renderLaunchpad() {
-        val caps = hardwareProbe.probe()
+        val caps = landingCaps()
         val gpuTag = when { caps.kgslRw -> "Adreno GPU"; caps.maliRw -> "Mali GPU"; else -> "2D Mode" }
         val snap = latestSnapshot
         val sessionLive = if (snap.revision > 0L) snap.sessionLive else EntropicContracts.isSessionLive(this)
@@ -503,8 +542,7 @@ class LandingActivity : AppCompatActivity() {
             else -> "Running"
         }
         val capTag = if (isPhantomCapUnlocked()) "Cap:96" else "Cap:24"
-        val natProf = hardwareProbe.queryNativeDisplayProfile()
-        tvTelemetry.text = "$stateWord • $gpuTag • ${natProf.safeWidth}×${natProf.safeHeight} • $capTag • ${readTempC()}"
+        tvTelemetry.text = "$stateWord • $gpuTag • ${landingNatProfile()} • $capTag • ${readTempC()}"
 
         renderHeaderQuickControls(snap, liveHydrants)
         applyDesktopStagePadding()
@@ -793,7 +831,7 @@ class LandingActivity : AppCompatActivity() {
         .setTitle(label)
         .setItems(items.map { it.first }.toTypedArray()) { _, which -> items[which].second() }
         .setNegativeButton("Close", null)
-        .show()
+        .show().also { trackDialog(it) }
     }
 
     private fun buildDistroTile(def: DistroDefinition, hydrant: LiveHydrantInfo?): LinearLayout {
@@ -840,7 +878,7 @@ class LandingActivity : AppCompatActivity() {
         }
         topRow.addView(ImageView(this).apply {
                 val customIcon = AliasManager.customIconFile(context, def.id)
-                val bmp = if (customIcon.isFile) runCatching { BitmapFactory.decodeFile(customIcon.absolutePath) }.getOrNull() else null
+                val bmp = if (customIcon.isFile) landingIcon(customIcon) else null
                 if (bmp != null) setImageBitmap(bmp) else setImageResource(def.iconResId)
                 scaleType = ImageView.ScaleType.FIT_CENTER
                 layoutParams = LinearLayout.LayoutParams(dp(30), dp(30)).apply { marginEnd = dp(8) }
@@ -1058,9 +1096,15 @@ class LandingActivity : AppCompatActivity() {
 
     private fun findInstalledDistrosNeedingAdapter(): List<DistroDefinition> {
         if (latestSnapshot.hasMasterBlueprint) return emptyList()
-        val caps = hardwareProbe.probe()
+        val now = android.os.SystemClock.elapsedRealtime()
+        if (now - needsAdapterAtMs < 3_000L) return needsAdapterCache
+        val caps = landingCaps()
         val hwSig = ConduitAdapterStore.computeHardwareSignature(caps)
-        if (ConduitAdapterStore.hasValidBlueprint(this, hwSig)) return emptyList()
+        if (ConduitAdapterStore.hasValidBlueprint(this, hwSig)) {
+            needsAdapterCache = emptyList()
+            needsAdapterAtMs = now
+            return emptyList()
+        }
         val installed = catalog.allDistros().filter { def ->
             val cfg = prefs.getDistroConfig(def.id, def.defaultDe)
             (cfg.isDeployed && EntropicContracts.isDistroFilesystemReady(this, def.id)) ||
@@ -1086,7 +1130,10 @@ class LandingActivity : AppCompatActivity() {
             }
             return emptyList()
         }
-        return installed.filter { ConduitAdapterStore.needsBuild(this, it.id) }
+        val result = installed.filter { ConduitAdapterStore.needsBuild(this, it.id) }
+        needsAdapterCache = result
+        needsAdapterAtMs = now
+        return result
     }
 
     private fun buildAdapterSetupBanner(unbuilt: List<DistroDefinition>): LinearLayout {
@@ -1143,7 +1190,7 @@ class LandingActivity : AppCompatActivity() {
             openAdapterBuilderInConsole(target.id, "advanced")
         }
         .setNegativeButton("Later", null)
-        .show()
+        .show().also { trackDialog(it) }
     }
 
     private fun openAdapterBuilderInConsole(distroId: String, mode: String) {
@@ -1208,5 +1255,26 @@ class LandingActivity : AppCompatActivity() {
         private var firstLaunchAdapterPromptShown: Boolean = false
         @Volatile
         private var blueprintPromotionStarted: Boolean = false
+    }
+
+    // Tracked dialogs: any backgrounded-then-destroyed activity leaked every open
+    // AlertDialog window (and posted runnables could .show() on a finishing activity ->
+    // BadTokenException). Dismiss-all happens in onDestroy.
+    private val trackedDialogs = java.util.concurrent.CopyOnWriteArrayList<android.app.Dialog>()
+
+    private fun trackDialog(d: android.app.Dialog) {
+        trackedDialogs.add(d)
+        d.setOnDismissListener { trackedDialogs.remove(d) }
+    }
+
+    private fun dismissAllTrackedDialogs() {
+        while (trackedDialogs.isNotEmpty()) {
+            runCatching { trackedDialogs.removeAt(0).dismiss() }
+        }
+    }
+
+    override fun onDestroy() {
+        dismissAllTrackedDialogs()
+        super.onDestroy()
     }
 }
