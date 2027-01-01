@@ -208,9 +208,19 @@ class DatumOverlayManager(
             // Never delete a sibling install's live in-flight staging directory: a
             // concurrent ensureInstalled (GUI tier switch racing session start) prunes
             // everything not in {active, previous} — including the other thread's
-            // .staging.<pid>.<tid> extraction dir, making it fail spuriously.
+            // .staging.<pid>.<tid> extraction dir, making it fail spuriously. A staging
+            // dir is protected only while FRESH: one abandoned by a crashed install
+            // (no bytes written for 30+ minutes) is a permanent guest-side leak, so it
+            // IS reclaimed once aged out.
             if (entry.name !in keepNames && !entry.name.contains(".staging")) {
                 EntropicContracts.deleteTreeSafely(entry, context.filesDir)
+            } else if (entry.name !in keepNames && entry.name.contains(".staging")) {
+                val stale = runCatching {
+                    (System.currentTimeMillis() - entry.lastModified()) > 30L * 60L * 1000L
+                }.getOrDefault(false)
+                if (stale) {
+                    EntropicContracts.deleteTreeSafely(entry, context.filesDir)
+                }
             }
         }
     }

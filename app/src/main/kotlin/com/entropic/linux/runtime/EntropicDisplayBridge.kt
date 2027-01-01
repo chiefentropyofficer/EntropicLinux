@@ -231,11 +231,11 @@ class EntropicDisplayBridge(private val context: Context) {
     }
 
     // 256KB clipboard file writes ran on the UI thread (every window-focus gain) — the
-    // file half of the bridge now runs on its own daemon IO thread, keeping write->notify
-    // ordering; the native input notification stays on the caller's thread.
-    private val clipboardIoExecutor = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
-        Thread(r, "entropic-clip-io").apply { isDaemon = true }
-    }
+    // file half of the bridge now runs on a shared daemon IO thread, keeping write->notify
+    // ordering; the native input notification stays on the caller's thread. Companion-
+    // scoped: the bridge is recreated per DesktopActivity recreation, and an instance
+    // executor leaked one idle daemon thread each time.
+    private val clipboardIoExecutor = clipIoExecutor
 
     fun pushClipboardToLinux(text: String) {
         if (text.isEmpty()) return
@@ -314,6 +314,15 @@ class EntropicDisplayBridge(private val context: Context) {
 
     companion object {
         const val CTRL_MAGIC = 0x454E5432
+
+        // Process-wide single clipboard IO thread: the bridge is recreated per
+        // DesktopActivity recreation, and an instance-level executor leaked one idle
+        // daemon thread each time.
+        private val clipIoExecutor by lazy {
+            java.util.concurrent.Executors.newSingleThreadExecutor { r ->
+                Thread(r, "entropic-clip-io").apply { isDaemon = true }
+            }
+        }
 
         fun describeDisplayStack(context: Context, rootfsDir: File?, distroId: String? = null): DisplayStackReport {
             val details = mutableListOf<String>()

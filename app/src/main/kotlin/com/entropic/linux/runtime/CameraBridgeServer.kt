@@ -322,9 +322,26 @@ class CameraBridgeServer(private val context: Context) {
                     }
                 }
                 override fun onDisconnected(camera: CameraDevice) {
+                    synchronized(camLock) {
+                        // A STALE open's error/disconnect must not tear down the newer
+                        // request: its closeCameraHardware() bumped openReqSeq and made the
+                        // newest open's onOpened fail its sequence check — leaving the
+                        // camera dead for the whole session. Only teardown for the CURRENT
+                        // open; stale callbacks just log.
+                        if (myOpenSeq != openReqSeq) {
+                            logger?.invoke("[CAM:WARN] Stale async open disconnected; ignoring.")
+                            return
+                        }
+                    }
                     closeCameraHardware()
                 }
                 override fun onError(camera: CameraDevice, error: Int) {
+                    synchronized(camLock) {
+                        if (myOpenSeq != openReqSeq) {
+                            logger?.invoke("[CAM:WARN] Stale async open errored ($error); ignoring.")
+                            return
+                        }
+                    }
                     writeStatus(STATUS_ERROR)
                     logger?.invoke("[CAM:ERR] Camera2 device error=$error")
                     closeCameraHardware()

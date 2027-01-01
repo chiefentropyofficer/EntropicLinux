@@ -466,6 +466,7 @@ class LandingActivity : AppCompatActivity() {
     private var landingCapsCache: com.entropic.linux.runtime.DeviceCaps? = null
     private var landingCapsAtMs = 0L
     private var natProfileCache: String? = null
+    private var natProfileAtMs = 0L
     private var needsAdapterCache: List<com.entropic.linux.data.DistroDefinition> = emptyList()
     private var needsAdapterAtMs = 0L
     private val landingIconCache = HashMap<String, Pair<Long, android.graphics.Bitmap?>>()
@@ -481,11 +482,13 @@ class LandingActivity : AppCompatActivity() {
     }
 
     private fun landingNatProfile(): String {
+        val now = android.os.SystemClock.elapsedRealtime()
         val cached = natProfileCache
-        if (cached != null) return cached
+        if (cached != null && now - natProfileAtMs < 5_000L) return cached
         val prof = hardwareProbe.queryNativeDisplayProfile()
         val txt = "${prof.safeWidth}×${prof.safeHeight}"
         natProfileCache = txt
+        natProfileAtMs = now
         return txt
     }
 

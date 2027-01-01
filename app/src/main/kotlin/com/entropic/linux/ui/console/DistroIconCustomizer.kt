@@ -301,7 +301,7 @@ object DistroIconCustomizer {
 
         val scroll = ScrollView(activity).apply { addView(root) }
 
-        fun persistSelection(): String {
+        fun persistSelection(onPersisted: () -> Unit = {}): String {
             val label = nameInput.text.toString().trim().ifBlank { def.displayName }
             // PNG encode + prefs write (fsync + cross-process lock) + provider notify move
             // off the click thread; the label return stays synchronous.
@@ -325,6 +325,10 @@ object DistroIconCustomizer {
                 withContext(Dispatchers.Main) {
                     com.entropic.linux.runtime.EntropicUiCompanion.notifyProviderChanged(activity)
                     onUpdated()
+                    // Confirm only once the write actually persisted — the old flow toasted
+                    // "Saved" synchronously and could silently lose everything if the
+                    // activity was destroyed before the coroutine dispatched.
+                    onPersisted()
                 }
             }
             return label
@@ -344,8 +348,9 @@ object DistroIconCustomizer {
                 }
             }
             .setNeutralButton("Save Only") { _, _ ->
-                persistSelection()
-                Toast.makeText(activity, "Saved custom icon & name.", Toast.LENGTH_SHORT).show()
+                persistSelection {
+                    Toast.makeText(activity, "Saved custom icon & name.", Toast.LENGTH_SHORT).show()
+                }
             }
             .setNegativeButton("Cancel", null)
             .show()

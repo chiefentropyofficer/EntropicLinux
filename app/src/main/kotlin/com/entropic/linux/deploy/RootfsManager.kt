@@ -1150,8 +1150,15 @@ class RootfsManager(
                 for (raw in lines) {
                     val entry = raw.trim()
                     if (entry.isEmpty()) continue
-                    val norm = entry.removePrefix("./").trimStart('/')
-                    if (norm.startsWith("/") || norm.split('/').any { it == ".." }) {
+                    // Absolute / dot-dot members must be flagged on the ORIGINAL entry:
+                    // the old form trimmed leading slashes FIRST, so norm.startsWith("/")
+                    // could never fire and absolute-path members slipped past the guard.
+                    // A bare "./" member is normal in rootfs tarballs and must NOT be flagged.
+                    val stripped = entry.removePrefix("./")
+                    val norm = stripped.trimStart('/')
+                    if (entry.startsWith("/") || stripped.startsWith("/") ||
+                        norm.split('/').any { it == ".." }
+                    ) {
                         offending = entry
                         break
                     }

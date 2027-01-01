@@ -45,20 +45,19 @@ class SynthProcGenerator(private val context: Context) {
         val effectiveCaps = caps ?: HardwareProbe(context).probe()
         val cpuCount = effectiveCaps.totalCpuCount.coerceAtLeast(1)
 
-        val statFile = File(synthDir, "stat").apply {
-            writeText(buildSyntheticProcStat(cpuCount))
-        }
-        val loadAvgFile = File(synthDir, "loadavg").apply {
-            writeText("0.15 0.12 0.10 1/256 1024\n")
-        }
+        // All bind-mounted runtime files are written atomically (tmp + rename): a
+        // mid-session regeneration of a LIVE hydrant must never expose a truncated
+        // /proc/stat, /proc/meminfo or /etc/resolv.conf to the running guest.
+        val statFile = File(synthDir, "stat")
+        EntropicContracts.writeTextAtomic(statFile, buildSyntheticProcStat(cpuCount))
+        val loadAvgFile = File(synthDir, "loadavg")
+        EntropicContracts.writeTextAtomic(loadAvgFile, "0.15 0.12 0.10 1/256 1024\n")
         val uptimeSec = SystemClock.elapsedRealtime() / 1000.0
         val idleSec = uptimeSec * cpuCount * 0.75
-        val uptimeFile = File(synthDir, "uptime").apply {
-            writeText(String.format(java.util.Locale.US, "%.2f %.2f\n", uptimeSec, idleSec))
-        }
-        val resolvFile = File(runtimeDir, "resolv.conf").apply {
-            writeText(buildLiveResolvConf())
-        }
+        val uptimeFile = File(synthDir, "uptime")
+        EntropicContracts.writeTextAtomic(uptimeFile, String.format(java.util.Locale.US, "%.2f %.2f\n", uptimeSec, idleSec))
+        val resolvFile = File(runtimeDir, "resolv.conf")
+        EntropicContracts.writeTextAtomic(resolvFile, buildLiveResolvConf())
         val resolvedDriver = if (config.displayDriver != com.entropic.linux.data.DisplayDriver.AUTO) {
             config.displayDriver
         } else {
@@ -70,17 +69,16 @@ class SynthProcGenerator(private val context: Context) {
         val effectivePipe = if (forceSoftware) GpuPipe.SOFTWARE else activePipe
         val distroDef = distroId?.let { runCatching { com.entropic.linux.data.DistroCatalog(context).findById(it) }.getOrNull() }
         val vramPlan = VramBudgetPolicy.resolvePlan(effectiveCaps, distroDef, config, effectivePipe, resolvedDriver)
-        val memInfoFile = File(synthDir, "meminfo").apply {
-            writeText(buildSyntheticProcMemInfo(vramPlan.splitSystemRamMb, effectiveCaps))
-        }
-        val displayEnvFile = File(runtimeDir, EntropicContracts.FILE_DISPLAY_ENV).apply {
-            writeText(
-                buildDisplayEnv(
-                    config, forceSoftware, effectivePipe, abiKey, effectiveCaps,
-                    ladderResolver, launchModeOverride, distroId, preserveLiveState
-                )
+        val memInfoFile = File(synthDir, "meminfo")
+        EntropicContracts.writeTextAtomic(memInfoFile, buildSyntheticProcMemInfo(vramPlan.splitSystemRamMb, effectiveCaps))
+        val displayEnvFile = File(runtimeDir, EntropicContracts.FILE_DISPLAY_ENV)
+        EntropicContracts.writeTextAtomic(
+            displayEnvFile,
+            buildDisplayEnv(
+                config, forceSoftware, effectivePipe, abiKey, effectiveCaps,
+                ladderResolver, launchModeOverride, distroId, preserveLiveState
             )
-        }
+        )
 
         return SynthMountFiles(
             procStat = statFile,
@@ -110,7 +108,8 @@ class SynthProcGenerator(private val context: Context) {
             EntropicContracts.entropicRuntimeDir(context)
         }
         val displayEnvFile = File(runtimeDir, EntropicContracts.FILE_DISPLAY_ENV)
-        displayEnvFile.writeText(
+        EntropicContracts.writeTextAtomic(
+            displayEnvFile,
             buildDisplayEnv(
                 config, safeGraphicsOverride, activePipe, abiKey, effectiveCaps,
                 ladderResolver, launchModeOverride, distroId, preserveLiveState

@@ -714,9 +714,15 @@ class EntropicSessionService : Service() {
                     // a background suspended sibling is being removed) must keep its wake lock
                     // and its RUNNING global phase; dropping either mid-session corrupts the
                     // UI/provider view of a live desktop.
-                    val liveNode = nodes.values.firstOrNull {
-                        it.phase == PHASE_RUNNING || it.phase == PHASE_BOOTING
-                    }
+                    // Only a genuinely-live node keeps the wake lock and global phase:
+                    // RUNNING always counts; BOOTING counts only while its sessionJob is
+                    // actually active (a node whose job died silently — e.g. an IOException
+                    // escaping the coroutine — must not pin BOOTING + a partial wake lock
+                    // forever; the pre-fix code's unconditional PAUSED write was right).
+                    val liveNode = nodes.values.firstOrNull { it.phase == PHASE_RUNNING }
+                        ?: nodes.values.firstOrNull {
+                            it.phase == PHASE_BOOTING && it.sessionJob?.isActive == true
+                        }
                     if (liveNode != null) {
                         acquireWakeLock()
                         writeGlobalPhase(liveNode.phase)
@@ -1371,11 +1377,12 @@ class EntropicSessionService : Service() {
             if (nodes.isEmpty()) {
                 finalizeServiceStoppedLocked()
             } else {
-                // Same rule as shutdownNode: a crash-removal of one node must not pause the
-                // world while another hydrant is still attached and actively running.
-                val liveNode = nodes.values.firstOrNull {
-                    it.phase == PHASE_RUNNING || it.phase == PHASE_BOOTING
-                }
+                // Same rule as shutdownNode: only genuinely-live nodes (RUNNING, or
+                // BOOTING with an active sessionJob) keep the wake lock and global phase.
+                val liveNode = nodes.values.firstOrNull { it.phase == PHASE_RUNNING }
+                    ?: nodes.values.firstOrNull {
+                        it.phase == PHASE_BOOTING && it.sessionJob?.isActive == true
+                    }
                 if (liveNode != null) {
                     acquireWakeLock()
                     writeGlobalPhase(liveNode.phase)
@@ -2034,7 +2041,10 @@ class EntropicSessionService : Service() {
     private fun sweepOrphanedGuestProcesses(runtimeDir: File) {
         val candidates = readGuestPidFile(runtimeDir)
         for (pid in candidates) {
-            if (isLikelyGuestPid(pid)) {
+            // Same managed-vs-orphan discriminator as the restart sweep: a recorded pid
+            // that died and was recycled into a sibling distro's live tree (or any live
+            // supervised child) must never be killed; only init-reparented true orphans go.
+            if (isLikelyGuestPid(pid) && !isDescendantOfOurApp(pid)) {
                 if (sendPosixSignal(pid, OsConstants.SIGKILL)) {
                     logLine("[SESSION] Swept orphaned guest pid $pid after wrapper teardown.")
                 }
@@ -2051,7 +2061,6 @@ class EntropicSessionService : Service() {
      */
     private fun sweepOrphanedGuestTreesOnRestart() {
         if (nodes.isNotEmpty()) return
-        val myUid = android.os.Process.myUid()
         val myPid = android.os.Process.myPid()
         val candidates = LinkedHashSet<Int>()
         val nodeDirs = runCatching {
@@ -2067,23 +2076,66 @@ class EntropicSessionService : Service() {
                 if (name.isEmpty() || !name.all { it.isDigit() }) return@forEach
                 val pid = name.toIntOrNull() ?: return@forEach
                 if (pid > 1 && pid != myPid) {
-                    // Any non-app process running under OUR uid is a guest orphan (Xvfb, dbus,
-                    // presentd, guest apps) — app processes (:session/:display/main) are named
-                    // after the package and excluded by isLikelyGuestPid itself.
                     if (isLikelyGuestPid(pid)) candidates += pid
                 }
             }
         }
         var swept = 0
         for (pid in candidates) {
-            if (isLikelyGuestPid(pid) && sendPosixSignal(pid, OsConstants.SIGKILL)) swept++
+            // Managed-vs-orphan discriminator: a process still DESCENDS from one of our
+            // live package-named processes (main process running an in-flight deploy's
+            // proot+dpkg, :display, or a sibling distro's proot under :session) — it is
+            // being managed RIGHT NOW and must never be swept. A TRUE orphan (its proot
+            // wrapper died) has been reparented to init: the whole PPid chain contains
+            // no live package-named process, so only those are killed.
+            if (isLikelyGuestPid(pid) && !isDescendantOfOurApp(pid) &&
+                sendPosixSignal(pid, OsConstants.SIGKILL)
+            ) swept++
         }
         for (d in nodeDirs) {
-            scrubHydrantLocks(d.name)
+            // Only scrub node dirs that HAD a session.pids file: a never-run distro has
+            // no locks to scrub, and a distro mid-deploy from the main process is having
+            // its node runtime files (display.env/ledger/driconf) written right now —
+            // deleting those under the writer corrupts the deploy.
+            val runtimeDir = File(File(d, "tmp"), EntropicContracts.REL_ENTROPIC_TMP)
+            if (File(runtimeDir, EntropicContracts.FILE_SESSION_PIDS).isFile) {
+                scrubHydrantLocks(d.name)
+            }
         }
         if (swept > 0) {
             logLine("[SESSION] OOM-restart reconciliation: swept $swept orphaned guest process(es) left by the previous instance.")
         }
+    }
+
+    /**
+     * True when [pid]'s PPid ancestor chain (up to init) contains any live process of ours
+     * whose cmdline starts with the package name (main/:session/:display/...). Such a
+     * process is being supervised by a live component (in-flight deploy command, sibling
+     * distro's tree) — NOT an orphan to sweep.
+     */
+    private fun isDescendantOfOurApp(pid: Int): Boolean {
+        var cur = pid
+        var hops = 0
+        while (cur > 1 && hops < 128) {
+            val ppid = runCatching {
+                File("/proc/$cur/status").readLines()
+                    .firstOrNull { it.startsWith("PPid:") }
+                    ?.substringAfter("PPid:")
+                    ?.trim()
+                    ?.toIntOrNull()
+            }.getOrNull() ?: return false
+            if (ppid != null && ppid > 1) {
+                val cmd = runCatching {
+                    File("/proc/$ppid/cmdline").readText().replace('\u0000', ' ').trim()
+                }.getOrNull().orEmpty()
+                if (cmd.startsWith(packageName)) return true
+                cur = ppid
+            } else {
+                return false
+            }
+            hops++
+        }
+        return false
     }
 
     /** Ownership check for a pid before signaling it: our UID, not one of our app processes. */

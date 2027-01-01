@@ -771,15 +771,20 @@ class ConsoleActivity : AppCompatActivity() {
         btnClearLog.setOnClickListener { shellAdapter.clear() }
 
         btnExportLog.setOnClickListener {
+            // dumpPlainText() iterates the Main-confined adapter: snapshot it ON MAIN
+            // (iterating it on IO raced appendShellLine -> ConcurrentModificationException),
+            // then only the file write happens on IO.
+            val text = shellAdapter.dumpPlainText()
             lifecycleScope.launch(kotlinx.coroutines.Dispatchers.IO) {
                 val targetDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
                 val file = File(targetDir, "entropic-log-${System.currentTimeMillis()}.txt")
-                val text = shellAdapter.dumpPlainText()
-                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
-                    runCatching {
-                        file.writeText(text)
+                runCatching {
+                    file.writeText(text)
+                    kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
                         Toast.makeText(this@ConsoleActivity, "Saved to Downloads/${file.name}", Toast.LENGTH_LONG).show()
-                    }.onFailure { err ->
+                    }
+                }.onFailure { err ->
+                    kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
                         Toast.makeText(this@ConsoleActivity, "Could not save log: ${err.message}", Toast.LENGTH_LONG).show()
                     }
                 }
@@ -802,10 +807,12 @@ class ConsoleActivity : AppCompatActivity() {
             if (!logFile.isFile) {
                 appendShellLine("[INFO] No desktop session has run yet.")
             } else {
-                appendShellLine("--- Recent Session Log ---")
                 lifecycleScope.launch(kotlinx.coroutines.Dispatchers.IO) {
                     val tail = readLogTail(logFile, 120)
                     kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
+                        // Header + tail land together: the old split (header sync, tail
+                        // async) let live deploy lines interleave between them.
+                        appendShellLine("--- Recent Session Log ---")
                         tail.forEach { appendShellLine(it) }
                         appendShellLine("--- End Session Log ---")
                     }
@@ -918,7 +925,9 @@ class ConsoleActivity : AppCompatActivity() {
     @Suppress("UNCHECKED_CAST")
     private fun <T> cachedByFileStamp(key: String, file: File?, loader: () -> T): T {
         val stamp = if (file != null && file.isFile) {
-            runCatching { file.lastModified() * 31L + file.length() }.getOrDefault(0L)
+            // (mtime, length) packed as one long: the previous mtime*31+length arithmetic
+            // could alias distinct states (same-ms write with equal length, or 1ms+31B).
+            runCatching { (file.lastModified() shl 32) or (file.length() and 0xFFFFFFFFL) }.getOrDefault(0L)
         } else 0L
         val cached = renderFileStampCache[key]
         if (cached != null && cached.first == stamp) return cached.second as T
@@ -1585,13 +1594,19 @@ class ConsoleActivity : AppCompatActivity() {
             .show().also { trackDialog(it) }
     }
 
+    private var storageAuditInFlight = false
+
     private fun checkStorageAndDeploy(def: DistroDefinition, caps: DeviceCaps, tier: com.entropic.linux.data.GuiTier) {
         // The audit walks the whole cache/distros tree recursively and can delete gigabytes
         // in the reclaim path — it must never run on the click thread (multi-second freeze
         // / ANR exactly while the user waits mid-install). Audit off-main, then decide.
+        if (storageAuditInFlight) return // double-tap guard: one audit per click cycle
+        storageAuditInFlight = true
         lifecycleScope.launch(kotlinx.coroutines.Dispatchers.IO) {
             val audit = com.entropic.linux.runtime.StorageGate.audit(this@ConsoleActivity, caps, def, tier)
             kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
+                storageAuditInFlight = false
+                if (isFinishing || isDestroyed) return@withContext
                 if (!audit.isSufficientNow && audit.reclaimableBytes > 32L * 1024L * 1024L) {
                     showStorageDeficitDialog(def, tier, audit, caps)
                     return@withContext
@@ -1649,7 +1664,7 @@ class ConsoleActivity : AppCompatActivity() {
                 .onFailure { runCatching { startActivity(Intent(android.provider.Settings.ACTION_SETTINGS)) } }
         }
         b.setNegativeButton("Cancel", null)
-        b.show()
+        b.show().also { trackDialog(it) }
     }
 
     private fun showFatFallbackDialog(
@@ -1677,7 +1692,7 @@ class ConsoleActivity : AppCompatActivity() {
                 .onFailure { runCatching { startActivity(Intent(android.provider.Settings.ACTION_SETTINGS)) } }
         }
         b.setNegativeButton("Cancel", null)
-        b.show()
+        b.show().also { trackDialog(it) }
     }
 
 
@@ -2318,11 +2333,13 @@ class ConsoleActivity : AppCompatActivity() {
         lifecycleScope.launch(kotlinx.coroutines.Dispatchers.IO) {
             val dlDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
             val dst = File(dlDir, "entropic-report-${System.currentTimeMillis()}.txt")
-            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
-                runCatching {
-                    src.copyTo(dst, overwrite = true)
+            runCatching {
+                src.copyTo(dst, overwrite = true)
+                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
                     Toast.makeText(this@ConsoleActivity, "Saved to Downloads/${dst.name}", Toast.LENGTH_LONG).show()
-                }.onFailure { err ->
+                }
+            }.onFailure { err ->
+                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
                     Toast.makeText(this@ConsoleActivity, "Could not save report: ${err.message}", Toast.LENGTH_LONG).show()
                 }
             }
@@ -2798,18 +2815,23 @@ class ConsoleActivity : AppCompatActivity() {
                 // leave the click thread.
                 lifecycleScope.launch(kotlinx.coroutines.Dispatchers.IO) {
                     val restored = ConduitAdapterStore.rollbackToPrevious(this@ConsoleActivity, activeDef.id)
+                    if (restored != null) {
+                        // The runtime compile, vault fingerprint scan and prefs writes are
+                        // ALL background work — they previously ran on Main, the exact
+                        // multi-second freeze this button's fix claimed to remove.
+                        val compiler = ConduitCubeCompiler(this@ConsoleActivity, supervisor, synthGenerator)
+                        compiler.compileAdapterIntoRuntime(restored, EntropicContracts.nodeRuntimeDir(this@ConsoleActivity, activeDef.id))
+                        val fp = hardwareProbe.computeFingerprint(activeDef.mesaAbiKey, supervisor.vaultManager)
+                        prefs.latchResolvedPipe(activeDef.id, restored.resolvedGpuPipe, restored.verifiedRenderer, fp, activeDef.defaultDe)
+                        prefs.updateDistroConfig(activeDef.id, activeDef.defaultDe) {
+                            it.copy(
+                                latchedDisplayDriver = restored.resolvedDisplayDriver,
+                                displayDriverSummary = "Rolled back: ${restored.scorecard.percentage}% (${restored.verifiedRenderer.take(28)})"
+                            )
+                        }
+                    }
                     kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
                         if (restored != null) {
-                            val compiler = ConduitCubeCompiler(this@ConsoleActivity, supervisor, synthGenerator)
-                            compiler.compileAdapterIntoRuntime(restored, EntropicContracts.nodeRuntimeDir(this@ConsoleActivity, activeDef.id))
-                            val fp = hardwareProbe.computeFingerprint(activeDef.mesaAbiKey, supervisor.vaultManager)
-                            prefs.latchResolvedPipe(activeDef.id, restored.resolvedGpuPipe, restored.verifiedRenderer, fp, activeDef.defaultDe)
-                            prefs.updateDistroConfig(activeDef.id, activeDef.defaultDe) {
-                                it.copy(
-                                    latchedDisplayDriver = restored.resolvedDisplayDriver,
-                                    displayDriverSummary = "Rolled back: ${restored.scorecard.percentage}% (${restored.verifiedRenderer.take(28)})"
-                                )
-                            }
                             Toast.makeText(this@ConsoleActivity, "Restored previous Primary Adapter (${restored.scorecard.percentage}%).", Toast.LENGTH_LONG).show()
                             refreshAllUi()
                         } else {
@@ -2928,7 +2950,9 @@ class ConsoleActivity : AppCompatActivity() {
                     cfg = activeCfg.copy(displayDriver = DisplayDriver.AUTO),
                     caps = caps,
                     effectivePipe = activeCfg.latchedPipe ?: activeCfg.gpuPipe,
-                    onLog = { }
+                    // The probe runs on IO: route its per-driver diagnostics back to the
+                    // shell log on Main (the adapter is Main-confined).
+                    onLog = { line -> runOnUiThread { appendShellLine(line) } }
                 )
                 kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
                     prefs.updateDistroConfig(activeDef.id, activeDef.defaultDe) {
@@ -3918,11 +3942,13 @@ class ConsoleActivity : AppCompatActivity() {
                     readLogTail(sessionLog, 60).forEach { appendLine(it) }
                 }
             }
-            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
-                runCatching {
-                    out.writeText(text)
+            runCatching {
+                out.writeText(text)
+                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
                     Toast.makeText(this@ConsoleActivity, "Saved Downloads/${out.name}", Toast.LENGTH_LONG).show()
-                }.onFailure {
+                }
+            }.onFailure {
+                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
                     val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
                     runCatching { cm?.setPrimaryClip(ClipData.newPlainText("Entropic Snapshot", text)) }
                     Toast.makeText(this@ConsoleActivity, "Copied snapshot to clipboard.", Toast.LENGTH_SHORT).show()
