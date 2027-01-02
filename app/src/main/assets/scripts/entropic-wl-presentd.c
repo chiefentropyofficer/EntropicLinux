@@ -6219,8 +6219,31 @@ static void wl_dispatch(Comp *g, int ci, uint32_t obj_id, uint16_t op, const uin
                 if (op == 0) { /* destroy */
                     bool was_mapped = s->mapped;
                     bool was_active = (g->active_win_ci == ci && g->active_win_si == si);
+                    /* R15 (audit F-36): the role objects (xdg_surface, toplevel,
+                     * popup, deco, layer_surface, subsurface) all carry aux == si.
+                     * Leaving them in the table after the surface slot frees lets a
+                     * recycled slot inherit ghost roles — a late set_title/destroy on
+                     * a stale toplevel id mutated or unmapped the NEW surface, and
+                     * ghost subsurface children composited onto whatever now owns
+                     * the slot. Sweep the table for every role object bound to this
+                     * slot and drop it along with the surface's role fields. */
+                    for (int oi = 0; oi < WL_MAX_OBJECTS; oi++) {
+                        if (c->objs[oi].kind == OBJ_NONE || c->objs[oi].aux != si) continue;
+                        if (c->objs[oi].kind == OBJ_XDG_SURFACE || c->objs[oi].kind == OBJ_XDG_TOPLEVEL ||
+                            c->objs[oi].kind == OBJ_XDG_POPUP || c->objs[oi].kind == OBJ_XDG_DECO ||
+                            c->objs[oi].kind == OBJ_LAYER_SURFACE || c->objs[oi].kind == OBJ_SUBSURFACE) {
+                            /* wl_del_obj clears the slot (kind/id/aux) and emits
+                             * wl_display.delete_id for client-minted ids — exactly
+                             * the retirement both sides need. Safe to call while
+                             * iterating: it only touches entry oi (ids are unique
+                             * among live objects). */
+                            wl_del_obj(g, ci, c->objs[oi].id);
+                        }
+                    }
                     s->in_use = false; s->mapped = false;
                     s->pending_buf_idx = -1; s->committed_buf_idx = -1;
+                    s->xdg_surf_id = 0; s->xdg_toplevel_id = 0; s->xdg_popup_id = 0;
+                    s->xdg_deco_id = 0; s->layer_surf_id = 0; s->subsurf_id = 0;
                     if (g->drag_mode != DRAG_NONE && g->drag_ci == ci && g->drag_si == si) {
                         g->drag_mode = DRAG_NONE;
                     }
