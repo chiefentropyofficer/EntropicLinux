@@ -134,6 +134,7 @@ typedef struct {
     int ws;
     int snap;
     char title[96];
+    bool has_delete; /* R14 (audit GX-10): client listed WM_DELETE_WINDOW in WM_PROTOCOLS */
 } ClientWin;
 
 typedef enum {
@@ -326,6 +327,10 @@ typedef struct {
     int app_press;
     bool list_mode;
     int32_t rs_rx, rs_ry, rs_x, rs_y, rs_w, rs_h;
+    /* R14 (audit GX-10): ICCCM close handshake — interned at startup; 0 = interning
+     * failed and every close falls back to KillClient (the pre-R14 behavior). */
+    uint32_t atom_wm_protocols;
+    uint32_t atom_wm_delete;
 } ShellState;
 
 static void update_dock_visibility(ShellState *st);
@@ -903,6 +908,168 @@ static bool x_query_wm_name(XConn *x, uint32_t wid, char *out, size_t out_cap) {
         x->ev_len += part_tail_len;
     }
     return got_name;
+}
+
+/* R14 (audit GX-10): InternAtom with the same wire discipline as x_query_wm_name
+ * (events buffered to ev_buf, 32-byte reply, no payload). Returns 0 on failure —
+ * callers treat 0 as "feature unavailable" and fall back gracefully. */
+static uint32_t x_intern_atom(XConn *x, const char *name) {
+    if (!x || !name || !name[0]) return 0;
+    size_t nlen = strlen(name);
+    size_t nwords = (nlen + 3u) / 4u;
+    if (nwords > 8u) return 0;
+    uint32_t req[2 + 8];
+    memset(req, 0, sizeof(req));
+    req[0] = 16u | ((uint32_t)(2u + nwords) << 16); /* InternAtom */
+    req[1] = (uint32_t)nlen << 16;                   /* only-if-exists = 0 */
+    memcpy((uint8_t *)req + 8, name, nlen);
+    if (x_evbuf_has_partial(x)) return 0; /* W1: retry on a later aligned iteration */
+    if (!x_send_req(x, req, 4u + (uint32_t)nwords * 4u)) return 0;
+    uint8_t saved_evs[128 * 32];
+    size_t saved_len = 0;
+    uint8_t part_tail[64];
+    size_t part_tail_len = 0;
+    uint32_t atom = 0;
+    for (int iter = 0; iter < 16; iter++) {
+        struct pollfd pfd = { .fd = x->fd, .events = POLLIN };
+        if (poll(&pfd, 1, 80) <= 0) break;
+        uint8_t pkt[32];
+        size_t got = 0;
+        if (!read_all_poll(x->fd, pkt, 32, 250, &got)) {
+            if (got > 0 && part_tail_len + got <= sizeof(part_tail)) {
+                memcpy(part_tail + part_tail_len, pkt, got);
+                part_tail_len += got;
+            }
+            break;
+        }
+        if (pkt[0] == 1u && u32(pkt + 4) == 0u) { /* Reply (no extra payload) */
+            atom = u32(pkt + 24);
+            break;
+        } else if (pkt[0] == 0u) { /* Error */
+            break;
+        } else { /* Event — buffer it (32 or more bytes; read_all_poll got exactly 32) */
+            if (saved_len + 32 <= sizeof(saved_evs)) {
+                memcpy(saved_evs + saved_len, pkt, 32);
+                saved_len += 32;
+            }
+        }
+    }
+    if (saved_len > 0 && x->ev_len + saved_len <= sizeof(x->ev_buf)) {
+        memcpy(x->ev_buf + x->ev_len, saved_evs, saved_len);
+        x->ev_len += saved_len;
+    }
+    if (part_tail_len > 0 && x->ev_len + part_tail_len <= sizeof(x->ev_buf)) {
+        memcpy(x->ev_buf + x->ev_len, part_tail, part_tail_len);
+        x->ev_len += part_tail_len;
+    }
+    return atom;
+}
+
+/* R14 (audit GX-10): does the window list `wanted` in its WM_PROTOCOLS property? */
+static bool x_query_wm_protocols_has(XConn *x, uint32_t wid, uint32_t protocols_atom, uint32_t wanted) {
+    if (!x || protocols_atom == 0u || wanted == 0u) return false;
+    if (x_evbuf_has_partial(x)) return false; /* W1: retry later; caller falls back safely */
+    uint32_t req[6];
+    req[0] = 20u | (6u << 16); /* GetProperty, delete=0 */
+    req[1] = wid;
+    req[2] = protocols_atom;
+    req[3] = 4u;  /* ATOM */
+    req[4] = 0u;  /* long offset */
+    req[5] = 16u; /* long length (64 bytes / up to 16 protocols) */
+    if (!x_send_req(x, req, sizeof(req))) return false;
+    uint8_t saved_evs[128 * 32];
+    size_t saved_len = 0;
+    uint8_t part_tail[96];
+    size_t part_tail_len = 0;
+    bool found = false;
+    for (int iter = 0; iter < 64; iter++) {
+        struct pollfd pfd = { .fd = x->fd, .events = POLLIN };
+        if (poll(&pfd, 1, 80) <= 0) break;
+        uint8_t pkt[32];
+        size_t got = 0;
+        if (!read_all_poll(x->fd, pkt, 32, 250, &got)) {
+            if (got > 0 && part_tail_len + got <= sizeof(part_tail)) {
+                memcpy(part_tail + part_tail_len, pkt, got);
+                part_tail_len += got;
+            }
+            break;
+        }
+        if (pkt[0] == 1u) { /* Reply */
+            uint32_t extra_words = u32(pkt + 4);
+            uint32_t val_len = u32(pkt + 16); /* in 32-bit units for format 32 */
+            size_t extra_bytes = (size_t)extra_words * 4u;
+            uint8_t *extra = extra_bytes ? (uint8_t *)malloc(extra_bytes) : NULL;
+            if (extra_bytes && extra) {
+                size_t egot = 0;
+                if (read_all_poll(x->fd, extra, extra_bytes, 250, &egot)) {
+                    size_t n = val_len < extra_bytes ? val_len : extra_bytes;
+                    for (size_t i = 0; i + 4u <= n; i += 4u) {
+                        if (u32(extra + i) == wanted) { found = true; break; }
+                    }
+                } else if (part_tail_len + 32u + egot <= sizeof(part_tail)) {
+                    memcpy(part_tail + part_tail_len, pkt, 32u);
+                    part_tail_len += 32u;
+                    memcpy(part_tail + part_tail_len, extra, egot);
+                    part_tail_len += egot;
+                }
+            } else if (extra_bytes > 0 && part_tail_len + 32u <= sizeof(part_tail)) {
+                memcpy(part_tail + part_tail_len, pkt, 32u);
+                part_tail_len += 32u;
+            }
+            free(extra);
+            break;
+        } else if (pkt[0] == 0u) { /* Error (property unset is BadAtom/BadWindow-free: no property -> type=0 reply) */
+            break;
+        } else {
+            if (saved_len + 32 <= sizeof(saved_evs)) {
+                memcpy(saved_evs + saved_len, pkt, 32);
+                saved_len += 32;
+            }
+        }
+    }
+    if (saved_len > 0 && x->ev_len + saved_len <= sizeof(x->ev_buf)) {
+        memcpy(x->ev_buf + x->ev_len, saved_evs, saved_len);
+        x->ev_len += saved_len;
+    }
+    if (part_tail_len > 0 && x->ev_len + part_tail_len <= sizeof(x->ev_buf)) {
+        memcpy(x->ev_buf + x->ev_len, part_tail, part_tail_len);
+        x->ev_len += part_tail_len;
+    }
+    return found;
+}
+
+/* R14 (audit GX-10): titlebar close = ICCCM WM_DELETE_WINDOW handshake when the
+ * client supports it (SendEvent ClientMessage); KillClient only as the fallback.
+ * The old unconditional KillClient tore down the client's whole X connection —
+ * for a multi-window app (Firefox, IDEs) one titlebar x closed EVERY window and
+ * killed the process with unsaved work. */
+static void request_close_client(ShellState *st, ClientWin *cw) {
+    if (!cw) return;
+    if (cw->has_delete && st->atom_wm_protocols != 0u && st->atom_wm_delete != 0u) {
+        uint32_t req[11];
+        memset(req, 0, sizeof(req));
+        req[0] = 25u | (11u << 16); /* SendEvent, 11 words */
+        req[1] = cw->wid;           /* destination */
+        req[2] = 0u;                /* propagate = false */
+        req[3] = 0u;                /* event-mask = 0 (delivered regardless) */
+        uint8_t ev[32];
+        memset(ev, 0, sizeof(ev));
+        ev[0] = 33u;                       /* ClientMessage */
+        ev[1] = 32u;                       /* format 32 */
+        uint32_t wput = cw->wid;
+        ev[4] = (uint8_t)(wput & 0xFFu); ev[5] = (uint8_t)((wput >> 8) & 0xFFu);
+        ev[6] = (uint8_t)((wput >> 16) & 0xFFu); ev[7] = (uint8_t)((wput >> 24) & 0xFFu);
+        uint32_t mput = st->atom_wm_protocols;
+        ev[8] = (uint8_t)(mput & 0xFFu); ev[9] = (uint8_t)((mput >> 8) & 0xFFu);
+        ev[10] = (uint8_t)((mput >> 16) & 0xFFu); ev[11] = (uint8_t)((mput >> 24) & 0xFFu);
+        uint32_t dput = st->atom_wm_delete;
+        ev[12] = (uint8_t)(dput & 0xFFu); ev[13] = (uint8_t)((dput >> 8) & 0xFFu);
+        ev[14] = (uint8_t)((dput >> 16) & 0xFFu); ev[15] = (uint8_t)((dput >> 24) & 0xFFu);
+        memcpy(req + 4, ev, sizeof(ev));
+        if (x_send_req(&st->x, req, sizeof(req))) return;
+        /* send failed (connection dying) — fall through to the hard path */
+    }
+    x_kill_client(&st->x, cw->wid);
 }
 
 static void x_put_image_chunked(XConn *x, uint32_t wid, const uint32_t *px, int32_t w, int32_t h) {
@@ -1881,10 +2048,20 @@ static void dbus_pump(ShellState *st) {
     if (st->dbus_skip > 0 && n > 0) {
         size_t eaten = st->dbus_skip < (size_t)n ? st->dbus_skip : (size_t)n;
         st->dbus_skip -= eaten;
+        /* R14 (audit F-6/CD-2/GX-3): the discarded span sits at the FRONT of dbuf —
+         * dbuf_n was zeroed when the skip was armed, so this read landed at offset 0
+         * and the valid tail of the read (if any) is [eaten, n). Compact on EVERY
+         * pump, not just the completing one: the old code early-returned with the
+         * residue still in dbuf, so a skip spanning several 4KB reads (any payload
+         * over ~4KB — the multi-MB image-data class R10-7 was written for)
+         * accumulated stale bytes, the completing memmove then moved from the wrong
+         * base, a garbage dbus_skip was armed from junk, and every subsequent
+         * notification was silently discarded until restart. Proven by two
+         * independent simulations of the verbatim production logic. */
+        memmove(st->dbuf, st->dbuf + eaten, (size_t)n - eaten);
+        st->dbuf_n = (size_t)n - eaten;
+        n = (ssize_t)st->dbuf_n;
         if (st->dbus_skip > 0) return; /* rest of the oversized message still in flight */
-        n = (ssize_t)((size_t)n - eaten);
-        memmove(st->dbuf, st->dbuf + eaten, (size_t)n);
-        st->dbuf_n = (size_t)n;
     }
     while (st->dbuf_n >= 16) {
         const uint8_t *m = st->dbuf;
@@ -3475,6 +3652,8 @@ static void add_or_update_win(ShellState *st, uint32_t wid, int32_t wx, int32_t 
         memset(cw, 0, sizeof(*cw));
         cw->wid = wid;
         snprintf(cw->title, sizeof(cw->title), "App %u", wid & 0xFFu);
+        /* R14 (audit GX-10): does this client honor WM_DELETE_WINDOW? */
+        cw->has_delete = x_query_wm_protocols_has(&st->x, wid, st->atom_wm_protocols, st->atom_wm_delete);
     }
     if (cw->frame_wid == 0) {
         cw->x = wx; cw->y = wy; cw->w = ww; cw->h = wh;
@@ -3678,7 +3857,7 @@ static void handle_button_press(ShellState *st, uint32_t wid, int16_t ex, int16_
         if (ey >= 0 && ey < st->frame_border) edges |= 4;
         bool in_btn = (ey >= 0 && ey < th && ex >= fw - btn_w * 3 && ex < fw - g);
         if (in_btn) {
-            if (ex >= fw - btn_w) x_kill_client(&st->x, cw->wid);
+            if (ex >= fw - btn_w) request_close_client(st, cw); /* R14 (audit GX-10) */
             else if (ex >= fw - btn_w * 2) toggle_client_maximize(st, cw);
             else {
                 cw->minimized = true;
@@ -4121,6 +4300,10 @@ int main(int argc, char **argv) {
     st.sheet_w = st.sheet_base_w;
 
     /* Flat Band 2 ground field & WM root subscription */
+    /* R14 (audit GX-10): intern the ICCCM close-handshake atoms right after connect.
+     * Failure leaves them 0 and every close falls back to KillClient (pre-R14). */
+    st.atom_wm_protocols = x_intern_atom(&st.x, "WM_PROTOCOLS");
+    st.atom_wm_delete = x_intern_atom(&st.x, "WM_DELETE_WINDOW");
     st.x.wm_owner = true;
     uint32_t root_vals[2] = {
         st.pal->ground,

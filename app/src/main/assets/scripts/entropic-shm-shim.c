@@ -284,15 +284,24 @@ int shmget(key_t key, size_t size, int shmflg) {
     flock(g_reg_fd, LOCK_EX);
 
     ShmSlot *existing = find_by_key(reg, key);
-    if (existing == NULL && (shmflg & IPC_CREAT) && (shmflg & IPC_EXCL) && key != IPC_PRIVATE) {
+    if (existing == NULL && key != IPC_PRIVATE && (shmflg & IPC_CREAT)) {
         /* R6 minor: kernel parity — an attached-but-IPC_RMID'd segment still occupies
-         * its key until the last detacher releases it; CREAT|EXCL must fail EEXIST. */
+         * its key until the last detacher releases it; CREAT|EXCL must fail EEXIST.
+         * R14 (audit GX-12): and plain CREAT (without EXCL) must return the EXISTING
+         * (marked) id — the old code fell through and created a SECOND live segment
+         * under the same key, breaking single-key single-segment semantics. */
         for (int i = 0; i < MAX_SEGS; i++) {
             if (reg->slots[i].in_use && reg->slots[i].marked_rmid && reg->slots[i].key == (int32_t)key) {
+                if (shmflg & IPC_EXCL) {
+                    flock(g_reg_fd, LOCK_UN);
+                    pthread_mutex_unlock(&g_local_mtx);
+                    errno = EEXIST;
+                    return -1;
+                }
+                int mid = reg->slots[i].shmid;
                 flock(g_reg_fd, LOCK_UN);
                 pthread_mutex_unlock(&g_local_mtx);
-                errno = EEXIST;
-                return -1;
+                return mid;
             }
         }
     }
@@ -385,8 +394,11 @@ int shmget(key_t key, size_t size, int shmflg) {
      * have failed shmget with ENOMEM and let MIT-SHM/X11/Chromium degrade gracefully).
      * Pre-check free space with statvfs and refuse creation up front instead. */
     struct statvfs sv;
-    const char *arena_dir = getenv("ENTROPIC_SHM_ARENA_DIR");
-    if (statvfs(arena_dir ? arena_dir : "/dev/shm", &sv) == 0) {
+    /* R14 (audit GX-11): ENTROPIC_SHM_ARENA_DIR was read HERE but never set by any
+     * producer — and segment files go to the hardcoded /dev/shm paths, so a future
+     * setter would audit a different filesystem than the one receiving segments.
+     * Audit exactly where the files land. */
+    if (statvfs("/dev/shm", &sv) == 0) {
         uint64_t free_bytes = (uint64_t)sv.f_bavail * (uint64_t)sv.f_bsize;
         if (free_bytes < (uint64_t)alloc_sz + (64u * 1024u)) {
             flock(g_reg_fd, LOCK_UN);
@@ -641,18 +653,41 @@ int shmctl(int shmid, int cmd, struct shmid_ds *buf) {
             inf->shm_tot = used;
             inf->shm_rss = used;
         }
-        int ret = (cmd == IPC_INFO) ? (int)MAX_SEGS : 0;
+        /* R14 (audit M-40): per shmctl(2), a successful IPC_INFO or SHM_INFO returns
+         * "the index of the highest used entry" — ipcs iterates 0..return-value to
+         * enumerate segments. The r13 version returned a constant MAX_SEGS for IPC_INFO
+         * (ipcs then walked empty slots) and 0 for SHM_INFO (ipcs listed NOTHING),
+         * defeating the fix's own stated purpose. Both now return the real high index. */
+        int hi = 0;
+        for (int i = 0; i < MAX_SEGS; i++) {
+            if (reg->slots[i].in_use && (i + 1) > hi) hi = i + 1;
+        }
         flock(g_reg_fd, LOCK_UN);
         pthread_mutex_unlock(&g_local_mtx);
-        return ret;
+        return hi;
     }
 
-    ShmSlot *slot = find_by_id(reg, shmid);
-    if (!slot) {
-        flock(g_reg_fd, LOCK_UN);
-        pthread_mutex_unlock(&g_local_mtx);
-        errno = EINVAL;
-        return -1;
+    ShmSlot *slot;
+    if (cmd == SHM_STAT) {
+        /* R14 (audit GX-12): the kernel's SHM_STAT takes an INDEX into the id table
+         * (how ipcs enumerates: iterate 0..SHM_INFO's return), not an id value; the
+         * shim's find_by_id never matched, so ipcs-style enumeration listed nothing.
+         * IPC_STAT keeps id semantics (a real shmid). */
+        if (shmid < 0 || shmid >= MAX_SEGS || !reg->slots[shmid].in_use) {
+            flock(g_reg_fd, LOCK_UN);
+            pthread_mutex_unlock(&g_local_mtx);
+            errno = EINVAL;
+            return -1;
+        }
+        slot = &reg->slots[shmid];
+    } else {
+        slot = find_by_id(reg, shmid);
+        if (!slot) {
+            flock(g_reg_fd, LOCK_UN);
+            pthread_mutex_unlock(&g_local_mtx);
+            errno = EINVAL;
+            return -1;
+        }
     }
 
     int rc = 0;
@@ -693,10 +728,15 @@ int shmctl(int shmid, int cmd, struct shmid_ds *buf) {
             break;
         }
         case IPC_SET: {
-            if (buf) {
-                slot->mode = (uint32_t)(buf->shm_perm.mode & 0777) | 0666u;
-                slot->ctime_sec = (int64_t)time(NULL);
+            /* R14 (audit GX-12): kernel returns EFAULT for a NULL buffer — the shim
+             * silently succeeded, hiding caller bugs. */
+            if (!buf) {
+                rc = -1;
+                errno = EFAULT;
+                break;
             }
+            slot->mode = (uint32_t)(buf->shm_perm.mode & 0777) | 0666u;
+            slot->ctime_sec = (int64_t)time(NULL);
             break;
         }
         case SHM_LOCK:
@@ -704,7 +744,11 @@ int shmctl(int shmid, int cmd, struct shmid_ds *buf) {
             rc = 0;
             break;
         default:
-            rc = 0;
+            /* R14 (audit GX-12): unknown commands (incl. SHM_STAT_ANY) returned 0 with
+             * the caller's buffer untouched — reported success with garbage data. The
+             * kernel returns EINVAL. */
+            rc = -1;
+            errno = EINVAL;
             break;
     }
 
@@ -776,12 +820,25 @@ static void *entropic_balloon_thread(void *arg) {
     return NULL;
 }
 
+static struct sigaction g_sigurg_prev;
+static volatile int g_sigurg_chain = 0; /* R14 (audit GX-5) */
+
 static void entropic_sigrt_handler(int sig) {
     (void)sig;
     if (g_balloon_pipe[1] >= 0) {
         char b = 1;
         ssize_t w = write(g_balloon_pipe[1], &b, 1);
         (void)w;
+    }
+    if (g_sigurg_chain) {
+        /* R14 (audit GX-5): forward to the disposition that was installed before the
+         * shim (e.g. the Go runtime's preemption handler). */
+        struct sigaction *sa = &g_sigurg_prev;
+        if (sa->sa_flags & SA_SIGINFO) {
+            sa->sa_sigaction(sig, NULL, NULL);
+        } else if (sa->sa_handler != NULL && sa->sa_handler != SIG_DFL && sa->sa_handler != SIG_IGN) {
+            sa->sa_handler(sig);
+        }
     }
 }
 
@@ -805,7 +862,20 @@ static void entropic_init_balloon_worker(void) {
         memset(&sa, 0, sizeof(sa));
         sa.sa_handler = entropic_sigrt_handler;
         sa.sa_flags = SA_RESTART;
-        sigaction(SIGURG, &sa, NULL);
+        /* R14 (audit GX-5): save the previous SIGURG disposition and forward to it
+         * after posting the wake byte. Go >=1.14 uses SIGURG for async goroutine
+         * preemption: overwriting the runtime's handler (sigaction with NULL old)
+         * stalled GC in tight loops of any cgo-linked Go app in the guest. A saved
+         * SA_SIGINFO handler is forwarded with (sig, info, ctx) reconstructed as a
+         * plain call — Go's runtime handler reads only the signal number on Linux. */
+        struct sigaction old_sa;
+        memset(&old_sa, 0, sizeof(old_sa));
+        sigaction(SIGURG, &sa, &old_sa);
+        if ((old_sa.sa_handler != NULL && old_sa.sa_handler != SIG_DFL && old_sa.sa_handler != SIG_IGN) ||
+            (old_sa.sa_flags & SA_SIGINFO)) {
+            g_sigurg_prev = old_sa;
+            g_sigurg_chain = 1;
+        }
     } else {
         shim_raw_close(g_balloon_pipe[0]);
         shim_raw_close(g_balloon_pipe[1]);
@@ -989,7 +1059,17 @@ static int shim_find_or_claim_pid_slot(ShimVramLedger *l) {
     if (!l) return -1;
     int32_t me = (int32_t)getpid();
     for (int i = 0; i < EVR_MAX_PIDS; i++) {
-        if (atomic_load_explicit(&l->pids[i].pid, memory_order_relaxed) == me) return i;
+        if (atomic_load_explicit(&l->pids[i].pid, memory_order_relaxed) == me) {
+            /* R14 (audit GX-6): a pid recycled into THIS process inherits the dead
+             * owner's vk_bytes/raw_bytes, and the reaper only cleans slots whose pid
+             * scans dead — a live claimant makes the stale bytes permanent and
+             * over-counts the guest into premature strict-mode OOM. Zero them on
+             * claim (only the very first allocation call of this process reaches
+             * here, so no live accounting is lost). */
+            atomic_store_explicit(&l->pids[i].vk_bytes, 0ull, memory_order_relaxed);
+            atomic_store_explicit(&l->pids[i].raw_bytes, 0ull, memory_order_relaxed);
+            return i;
+        }
     }
     for (int i = 0; i < EVR_MAX_PIDS; i++) {
         int32_t expected = 0;

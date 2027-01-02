@@ -76,17 +76,23 @@ typedef struct {
     int q_len;
     uint64_t last_seq;
     uint64_t last_rearm_ms; /* R7-28: cooldown for the mid-stream CMD_START re-arm */
+    /* R14 (audit F-13): session generation. close() memsets the slot and a later
+     * open() of the same fd number re-inits it — in_use alone cannot tell a
+     * "still my session" re-check from a "closed and reopened as someone else"
+     * one. Every generation is unique, so a stale ioctl fails closed. */
+    uint32_t session_gen;
 } VirtualVideoFd;
 
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 static _Atomic int g_vfd_active = 0;
+static uint32_t g_session_gen = 0; /* only mutated under g_lock */
 /* R10-34: apps that raise RLIMIT_NOFILE past 1024 (Chromium, Electron) could get a
  * camera fd numbered >= MAX_VFDS — init_vfd silently refused to register it and every
  * ioctl then passed through to the raw bind-mounted file (ENOTTY): the camera was
  * "unsupported" with no diagnostic anywhere. The table is now sized once at library
- * load from the process's soft fd limit (clamped to 64K entries; calloc'd pages are
- * lazily mapped, so the physical cost is only the touched slots). Pointer and cap are
- * immutable after the constructor, so the lock-free is_vfd() hot path stays race-free. */
+ * load from the process's fd limit (clamped; calloc'd pages are lazily mapped, so the
+ * physical cost is only the touched slots). Pointer and cap are immutable after the
+ * constructor, so the lock-free is_vfd() hot path stays race-free. */
 static VirtualVideoFd *g_vfds = NULL;
 static int g_vfds_cap = 0;
 static VirtualVideoFd g_vfds_static[MAX_VFDS]; /* fallback if calloc fails */
@@ -95,8 +101,15 @@ __attribute__((constructor))
 static void vfd_table_init(void) {
     struct rlimit rl;
     long cap = MAX_VFDS;
-    if (getrlimit(RLIMIT_NOFILE, &rl) == 0 && rl.rlim_cur > (rlim_t)MAX_VFDS) {
-        cap = (rl.rlim_cur > (rlim_t)65536) ? 65536 : (long)rl.rlim_cur;
+    /* R14 (audit F-14): size from the HARD limit, not the soft one. Apps raise the
+     * soft limit early in main() — after this constructor already ran — so an
+     * rlim_cur snapshot froze the cap at 1024 and every fd >= 1024 (the
+     * Chromium/Electron class this very comment promises to cover) silently fell
+     * back to the raw file again. The kernel never hands out an fd >= the hard
+     * limit, so rlim_max bounds every fd number this process can ever obtain. */
+    if (getrlimit(RLIMIT_NOFILE, &rl) == 0 && rl.rlim_max > (rlim_t)MAX_VFDS) {
+        cap = (rl.rlim_max == RLIM_INFINITY || rl.rlim_max > (rlim_t)65536)
+                  ? 65536 : (long)rl.rlim_max;
     }
     VirtualVideoFd *t = calloc((size_t)cap, sizeof(VirtualVideoFd));
     if (t != NULL) {
@@ -127,6 +140,7 @@ static int (*real_fstat)(int, struct stat *) = NULL;
 static int (*real_fstatat)(int, const char *, struct stat *, int) = NULL;
 static int (*real_dup)(int) = NULL;
 static int (*real_dup2)(int, int) = NULL;
+static int (*real_fcntl)(int, int, ...) = NULL; /* R14 (audit M-33): F_DUPFD* interpose */
 
 static pthread_once_t g_syms_once = PTHREAD_ONCE_INIT;
 
@@ -197,6 +211,7 @@ static void resolve_syms_once(void) {
     real_fstatat  = dlsym(RTLD_NEXT, "fstatat");
     real_dup      = dlsym(RTLD_NEXT, "dup");
     real_dup2     = dlsym(RTLD_NEXT, "dup2");
+    real_fcntl    = dlsym(RTLD_NEXT, "fcntl");
 }
 
 static void resolve_syms(void) {
@@ -287,6 +302,7 @@ static void init_vfd(int fd, int flags) {
     int was_in_use = v->in_use;
     memset(v, 0, sizeof(*v));
     v->in_use = 1;
+    v->session_gen = ++g_session_gen; /* R14 (audit F-13): unique per init */
     if (!was_in_use) {
         atomic_fetch_add_explicit(&g_vfd_active, 1, memory_order_relaxed);
     }
@@ -470,6 +486,46 @@ int dup2(int oldfd, int newfd) {
         pthread_mutex_unlock(&g_lock);
     }
     return nfd;
+}
+
+/* R14 (audit M-33): F_DUPFD / F_DUPFD_CLOEXEC are a standard libc dup idiom (daemons,
+ * some frameworks) the shim did not interpose — the new fd came back unregistered:
+ * every ioctl passed through to the bind-mounted file (ENOTTY) and close() skipped
+ * slot cleanup, leaking the ctrl socket and ring mapping. Only the dup cmds are
+ * intercepted; everything else forwards verbatim. */
+int fcntl(int fd, int cmd, ...) {
+    resolve_syms();
+    long arg = 0;
+    /* Only consume the variadic argument for cmds that take one — reading a
+     * vararg the caller never passed is garbage (harmless for no-arg cmds, but
+     * do not tempt fate). */
+#ifdef F_GETLEASE
+    int takes_arg = (cmd != F_GETFD && cmd != F_GETFL && cmd != F_GETOWN &&
+                     cmd != F_GETSIG && cmd != F_GETLEASE);
+#else
+    int takes_arg = (cmd != F_GETFD && cmd != F_GETFL && cmd != F_GETOWN &&
+                     cmd != F_GETSIG);
+#endif
+#ifdef F_GETPIPE_SZ
+    if (cmd == F_GETPIPE_SZ) takes_arg = 0;
+#endif
+    if (takes_arg) {
+        va_list ap; va_start(ap, cmd); arg = va_arg(ap, long); va_end(ap);
+    }
+    if ((cmd == F_DUPFD
+#ifdef F_DUPFD_CLOEXEC
+         || cmd == F_DUPFD_CLOEXEC
+#endif
+         ) && is_vfd(fd)) {
+        int nfd = real_fcntl(fd, cmd, (int)arg);
+        if (nfd >= 0) {
+            pthread_mutex_lock(&g_lock);
+            init_vfd(nfd, g_vfds[fd].nonblock ? O_NONBLOCK : 0);
+            pthread_mutex_unlock(&g_lock);
+        }
+        return nfd;
+    }
+    return real_fcntl(fd, cmd, arg);
 }
 
 static void *vfd_mmap(void *addr, size_t length, int prot, int flags, int fd, int64_t offset) {
@@ -953,10 +1009,28 @@ static int vfd_ioctl_locked(VirtualVideoFd *v, unsigned long req, void *arg) {
         }
         case VIDIOC_ENUM_FRAMESIZES: {
             struct v4l2_frmsizeenum *fs = (struct v4l2_frmsizeenum *)arg;
-            if (fs->pixel_format != V4L2_PIX_FMT_YUYV || fs->index > 1) { errno = EINVAL; return -1; }
+            if (fs->pixel_format != V4L2_PIX_FMT_YUYV) { errno = EINVAL; return -1; }
+            /* R14 (audit M-31): S_FMT (R7-24) answers the geometry the ring ACTUALLY
+             * delivers — the sensor's nearest supported size (e.g. 640x360) — but this
+             * enumeration only ever advertised 640x480/1280x720, so well-behaved
+             * clients (GStreamer v4l2src, Chromium) that validate the S_FMT result
+             * against the enumerated set saw an unadvertised size and refused to
+             * negotiate a stream that actually works. Advertise the live ring
+             * geometry as one more discrete size. */
+            uint32_t rw = 0, rh = 0;
+            remap_ring_if_needed(v);
+            if (v->ring_map) {
+                CamRingHeader *h = (CamRingHeader *)v->ring_map;
+                if (h->magic == CAM_RING_MAGIC && h->width >= 320u && h->height >= 240u) {
+                    rw = h->width; rh = h->height;
+                }
+            }
+            int extra = (rw != 0u && rw != 640u && rw != 1280u) ? 1 : 0;
+            if (fs->index > (uint32_t)(1 + extra)) { errno = EINVAL; return -1; }
             fs->type = V4L2_FRMSIZE_TYPE_DISCRETE;
-            fs->discrete.width = (fs->index == 0) ? 640u : 1280u;
-            fs->discrete.height = (fs->index == 0) ? 480u : 720u;
+            if (fs->index == 0) { fs->discrete.width = 640u; fs->discrete.height = 480u; }
+            else if (fs->index == 1) { fs->discrete.width = 1280u; fs->discrete.height = 720u; }
+            else { fs->discrete.width = rw; fs->discrete.height = rh; }
             return 0;
         }
         case VIDIOC_ENUM_FRAMEINTERVALS: {
@@ -1064,6 +1138,13 @@ static int vfd_ioctl_locked(VirtualVideoFd *v, unsigned long req, void *arg) {
         case VIDIOC_QBUF: {
             struct v4l2_buffer *b = (struct v4l2_buffer *)arg;
             if (b->index >= v->buf_count || v->q_len >= MAX_BUFS) { errno = EINVAL; return -1; }
+            /* R14 (audit M-32): the kernel rejects re-queueing a buffer that is
+             * already queued (the same index would be dequeued twice); the shim
+             * silently accepted it, masking app bugs as duplicated frames. */
+            for (int i = 0; i < v->q_len; i++) {
+                int qi = (v->q_head + i) % MAX_BUFS;
+                if (v->queue[qi] == (int)b->index) { errno = EINVAL; return -1; }
+            }
             v->queue[v->q_tail] = (int)b->index;
             v->q_tail = (v->q_tail + 1) % MAX_BUFS;
             v->q_len++;
@@ -1072,20 +1153,38 @@ static int vfd_ioctl_locked(VirtualVideoFd *v, unsigned long req, void *arg) {
         }
         case VIDIOC_STREAMON: {
             v->streaming = 1;
-            /* R10-38: send_ctrl (socket send, possibly a bounded connect) and the
-             * 60ms settle sleep ran under g_lock — a wedged host froze the whole
-             * process event loop for the duration. Drop the lock for the
-             * network+sleep window: the slot is fixed-size memory, a concurrent
-             * close() at worst zeroes it (the re-check below fails closed EBADF,
-             * and a stale ctrl_fd send fails EBADF harmlessly). */
+            /* R10-38/R14 (audit F-1/F-13): the network send + settle sleep must not
+             * run under g_lock (a wedged host froze the whole process loop), but the
+             * r13 version had two defects: (a) the !in_use re-check path unlocked
+             * g_lock and returned, while the ioctl() caller ALSO unlocks — a plain
+             * double-unlock of a normal mutex (UB; glibc silently releases whatever
+             * thread holds it), collapsing mutual exclusion process-wide; and (b)
+             * it touched the shared vfd slot while unlocked: a racing close()
+             * memsets the slot mid-send, send_ctrl re-reads ctrl_fd as 0 and can
+             * real_close(0) / steal a recycled fd / store a fresh socket into a
+             * reopened slot.
+             *
+             * This version never touches the slot while unlocked. It dups the ctrl
+             * socket under the lock (a dup shares the same connection, so the
+             * host's active-client accounting is unaffected — closing the dup is
+             * refcount-only), builds the message from the consistent snapshot,
+             * then re-validates in_use AND the session generation after
+             * re-locking. On failure it returns with the lock STILL HELD so the
+             * caller's single unlock stays balanced. */
+            if (v->ctrl_fd < 0) v->ctrl_fd = connect_ctrl_sock();
+            int cfd = (v->ctrl_fd >= 0) ? real_dup(v->ctrl_fd) : -1;
+            uint32_t gen = v->session_gen;
+            CamCtrlMsg m = { CMD_START, v->width, v->height, 0u };
             pthread_mutex_unlock(&g_lock);
-            send_ctrl(v, CMD_START);
+            if (cfd >= 0) {
+                (void)send(cfd, &m, sizeof(m), MSG_NOSIGNAL);
+                real_close(cfd);
+            }
             usleep(60000);
             pthread_mutex_lock(&g_lock);
-            if (!v->in_use) {
-                pthread_mutex_unlock(&g_lock);
-                errno = EBADF;
-                return -1;
+            if (!v->in_use || v->session_gen != gen) {
+                errno = EBADF; /* slot closed — or closed and REOPENED as a new session */
+                return -1;    /* g_lock stays held: caller unlocks exactly once */
             }
             remap_ring_if_needed(v);
             return 0;
@@ -1093,12 +1192,18 @@ static int vfd_ioctl_locked(VirtualVideoFd *v, unsigned long req, void *arg) {
         case VIDIOC_STREAMOFF: {
             v->streaming = 0;
             v->q_head = v->q_tail = v->q_len = 0;
-            /* R10-38: same lock-drop as STREAMON — never block the process loop. */
+            /* R10-38/R14: same dup-under-lock + generation re-check as STREAMON. */
+            if (v->ctrl_fd < 0) v->ctrl_fd = connect_ctrl_sock();
+            int cfd = (v->ctrl_fd >= 0) ? real_dup(v->ctrl_fd) : -1;
+            uint32_t gen = v->session_gen;
+            CamCtrlMsg m = { CMD_STOP, v->width, v->height, 0u };
             pthread_mutex_unlock(&g_lock);
-            send_ctrl(v, CMD_STOP);
+            if (cfd >= 0) {
+                (void)send(cfd, &m, sizeof(m), MSG_NOSIGNAL);
+                real_close(cfd);
+            }
             pthread_mutex_lock(&g_lock);
-            if (!v->in_use) {
-                pthread_mutex_unlock(&g_lock);
+            if (!v->in_use || v->session_gen != gen) {
                 errno = EBADF;
                 return -1;
             }
@@ -1120,7 +1225,7 @@ static int vfd_ioctl_locked(VirtualVideoFd *v, unsigned long req, void *arg) {
                 b->index = (uint32_t)idx;
                 b->type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
                 b->bytesused = 0;
-                b->flags = V4L2_BUF_FLAG_DONE;
+                b->flags = V4L2_BUF_FLAG_DONE | V4L2_BUF_FLAG_TIMESTAMP_MONOTONIC; /* R14 (audit M-32) */
                 b->field = V4L2_FIELD_NONE;
                 b->timestamp.tv_sec = ts.tv_sec;
                 b->timestamp.tv_usec = ts.tv_nsec / 1000L;
@@ -1147,7 +1252,11 @@ static int vfd_ioctl_locked(VirtualVideoFd *v, unsigned long req, void *arg) {
             b->index = (uint32_t)idx;
             b->type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
             b->bytesused = got;
-            b->flags = V4L2_BUF_FLAG_MAPPED | V4L2_BUF_FLAG_DONE;
+            b->flags = V4L2_BUF_FLAG_MAPPED | V4L2_BUF_FLAG_DONE |
+                       V4L2_BUF_FLAG_TIMESTAMP_MONOTONIC; /* R14 (audit M-32): DQBUF stamps
+                                                             * CLOCK_MONOTONIC but never set the
+                                                             * matching flag — GStreamer checks it
+                                                             * to interpret timestamps. */
             b->field = V4L2_FIELD_NONE;
             b->timestamp.tv_sec = ts.tv_sec;
             b->timestamp.tv_usec = ts.tv_nsec / 1000L;

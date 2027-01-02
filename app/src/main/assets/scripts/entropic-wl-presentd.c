@@ -371,6 +371,7 @@ typedef struct {
     int      fd;
     int32_t  offset;
     int32_t  stride;
+    uint32_t mod_hi, mod_lo; /* R14 (audit F-3/CW-2): kept so create-time validation can reject non-LINEAR */
 } WlDmabufParams;
 
 typedef struct {
@@ -388,6 +389,7 @@ typedef struct {
     uint32_t obj_id;
     uint32_t xdg_surf_id;
     uint32_t xdg_toplevel_id;
+    uint32_t xdg_acked_serial; /* R14 (audit CW-3): last ack_configure serial (was untracked) */
     uint32_t xdg_popup_id;
     uint32_t xdg_deco_id;
     uint32_t layer_surf_id;
@@ -712,6 +714,7 @@ typedef struct {
     /* Cursor sprite tracking */
     bool      cursor_is_default;
     uint32_t  cursor_seq;
+    uint32_t  cursor_sent_seq; /* R14 (CW-12): last shape seq actually shipped to the host */
 
     /* Two-way clipboard cache */
     char      host_clip[CLIP_MAX_BYTES];
@@ -1458,7 +1461,14 @@ static int send_hwc_packet(int hwc_fd, const PresentPacket *pkt, const int *fds,
         if (errno == EINTR) continue;
         if (errno == EAGAIN || errno == EWOULDBLOCK) {
             struct pollfd pfd = { .fd = hwc_fd, .events = POLLOUT };
-            if (poll(&pfd, 1, 250) <= 0) return -1;
+            /* R14 (audit F-2/CW-1): a poll() TIMEOUT does not clear errno — it stays
+             * EAGAIN, and the caller deliberately keeps the connection on EAGAIN, so the
+             * partial 96-byte frame stays orphaned mid-stream: every later packet splices
+             * onto the tail and the host's fixed-size framing desyncs PERMANENTLY (the
+             * exact R10-4 failure class this flush exists to prevent). A timeout is
+             * fatal-for-the-connection: surface a non-EAGAIN errno so the caller closes
+             * and the next loop iteration reconnects with clean framing. */
+            if (poll(&pfd, 1, 250) <= 0) { errno = ETIMEDOUT; return -1; }
             continue;
         }
         return -1;
@@ -1472,7 +1482,14 @@ static int send_hwc_packet(int hwc_fd, const PresentPacket *pkt, const int *fds,
                 if (errno == EINTR) continue;
                 if (errno == EAGAIN || errno == EWOULDBLOCK) {
                     struct pollfd pfd = { .fd = hwc_fd, .events = POLLOUT };
-                    if (poll(&pfd, 1, 250) <= 0) return -1;
+                    /* R14 (audit F-2/CW-1): a poll() TIMEOUT does not clear errno — it stays
+                     * EAGAIN, and the caller deliberately keeps the connection on EAGAIN, so the
+                     * partial 96-byte frame stays orphaned mid-stream: every later packet splices
+                     * onto the tail and the host's fixed-size framing desyncs PERMANENTLY (the
+                     * exact R10-4 failure class this flush exists to prevent). A timeout is
+                     * fatal-for-the-connection: surface a non-EAGAIN errno so the caller closes
+                     * and the next loop iteration reconnects with clean framing. */
+                    if (poll(&pfd, 1, 250) <= 0) { errno = ETIMEDOUT; return -1; }
                     continue;
                 }
                 return -1;
@@ -1496,9 +1513,33 @@ static void write_state_hdr_snapshot(Comp *g) {
 
 /* ==================== HARDWARE DPU CURSOR SPRITE (cursor_sc) ==================== */
 /* Crisp 20x20 arrow derived from active DATUM palette tokens (zero raw color literals) */
+static void ship_cursor_shape_packet(Comp *g) {
+    /* R14 (CW-12): single chokepoint for shape packets; records the shipped seq so
+     * per-motion callers over shell chrome stop re-rendering AND re-shipping an
+     * unchanged sprite (cursor_seq bumped + 96-byte packet on every event). */
+    if (!g->ctrl_map || g->hwc_fd < 0) return;
+    CtrlHeader *hdr = (CtrlHeader *)g->ctrl_map;
+    if (hdr->cursor_seq == g->cursor_sent_seq) return; /* host already has this shape */
+    PresentPacket pkt;
+    memset(&pkt, 0, sizeof(pkt));
+    pkt.type = PKT_CURSOR_SHAPE;
+    pkt.seq = hdr->cursor_seq;
+    if (send_hwc_packet(g->hwc_fd, &pkt, NULL, 0) == 0) {
+        g->cursor_sent_seq = hdr->cursor_seq;
+    }
+}
+
 static void load_default_cursor_sprite(Comp *g, bool notify_hwc) {
     if (!g->ctrl_map) return;
-    if (g->cursor_is_default && !notify_hwc) return;
+    if (g->cursor_is_default) {
+        /* R14 (CW-12): sprite already rendered — ship only when the host has not
+         * seen this seq (fresh reconnect / first use); per-motion re-renders are
+         * gone. A theme flip re-renders via the not-default path only when a
+         * custom cursor was active; the default sprite's palette is re-derived
+         * on the next explicit reload after is_paper changes. */
+        if (notify_hwc) ship_cursor_shape_packet(g);
+        return;
+    }
     static const char *k_arrow[20] = {
         "X...................",
         "XX..................",
@@ -1552,13 +1593,7 @@ static void load_default_cursor_sprite(Comp *g, bool notify_hwc) {
     hdr->cursor_visible = 1u;
     hdr->cursor_seq = ++g->cursor_seq;
     g->cursor_is_default = true;
-    if (notify_hwc && g->hwc_fd >= 0) {
-        PresentPacket pkt;
-        memset(&pkt, 0, sizeof(pkt));
-        pkt.type = PKT_CURSOR_SHAPE;
-        pkt.seq = hdr->cursor_seq;
-        send_hwc_packet(g->hwc_fd, &pkt, NULL, 0);
-    }
+    if (notify_hwc) ship_cursor_shape_packet(g);
 }
 
 /* ==================== R7: REGISTERED-RANGE SIGBUS RECOVERY ====================
@@ -1590,7 +1625,7 @@ typedef struct {
     int live;
 } R7Range;
 
-static R7Range g_r7_ranges[WL_MAX_CLIENTS * WL_MAX_POOLS + WL_MAX_SURFACES];
+static R7Range g_r7_ranges[WL_MAX_CLIENTS * WL_MAX_POOLS + WL_MAX_SURFACES + 64]; /* R14 (CW-9): +64 headroom over the exact worst-case load (a full table silently skipped registration and re-enabled the pre-R7 whole-compositor SIGBUS) */
 static sigjmp_buf g_r7_jmp[R7_GUARD_MAX_DEPTH];
 static volatile sig_atomic_t g_r7_depth = 0;
 static volatile sig_atomic_t g_r7_hit_ci = -1;
@@ -1777,13 +1812,7 @@ static void upload_wl_cursor_surface(Comp *g, WlClient *c, int surf_idx, int32_t
     hdr->cursor_seq = ++g->cursor_seq;
     g->cursor_is_default = false;
 
-    if (g->hwc_fd >= 0) {
-        PresentPacket pkt;
-        memset(&pkt, 0, sizeof(pkt));
-        pkt.type = PKT_CURSOR_SHAPE;
-        pkt.seq = hdr->cursor_seq;
-        send_hwc_packet(g->hwc_fd, &pkt, NULL, 0);
-    }
+    ship_cursor_shape_packet(g); /* R14 (CW-12): shared ship path + seq tracking */
 }
 
 /* ==================== APPLICATION LAUNCHER (.desktop PARSER) & PLANK PINS ==================== */
@@ -3045,6 +3074,7 @@ static void launch_or_focus_app(Comp *g, int app_idx) {
 
 static void datum_toggle_theme(Comp *g) {
     g->is_paper = !g->is_paper;
+    g->cursor_is_default = false; /* R14 (CW-12): force the default sprite to re-render in the new palette */
     load_default_cursor_sprite(g, true);
     const char *theme = g->is_paper ? "paper" : "graphite";
     char cmd[256];
@@ -5723,6 +5753,31 @@ static void read_wl_str(const uint32_t *args, size_t nwords, char *out, size_t c
     out[cp] = '\0';
 }
 
+/* R14 (audit F-3/CW-2): the wl_shm lane rigorously validates client geometry
+ * (offset+stride*height vs pool size, stride>=width*4, format whitelist) but the
+ * zwp_linux_dmabuf lane copied client numbers into WlBuffer with ZERO checks and the
+ * direct-scanout path forwarded pkt.stride raw to the more-privileged Android host,
+ * whose no-VK fallback mmaps stride*height unvalidated (audit F-3/CD-1: a tiny memfd
+ * claiming 2560x1440/stride 10240 SIGBUSes the whole app process). Reject here, at the
+ * compositor's trust boundary: only XRGB8888/ARGB8888, LINEAR modifier (the only one
+ * advertised), positive bounded geometry, stride >= width*4, and the full plane span
+ * inside the dma-buf's real size. */
+static bool dmabuf_plane_span_ok(int fd, const WlDmabufParams *pp,
+                                 uint32_t width, uint32_t height, uint32_t format) {
+    if (fd < 0 || !pp) return false;
+    if (pp->mod_hi != 0u || pp->mod_lo != 0u) return false; /* LINEAR only */
+    if (format != DRM_FORMAT_XRGB8888 && format != DRM_FORMAT_ARGB8888) return false;
+    if (width == 0u || height == 0u || width > 8192u || height > 8192u) return false;
+    uint64_t stride = (uint64_t)(pp->stride < 0 ? -1 : pp->stride);
+    if (stride < (uint64_t)width * 4u) return false;   /* 32bpp row */
+    uint64_t off = (uint64_t)(pp->offset < 0 ? -1 : pp->offset);
+    struct stat st;
+    if (fstat(fd, &st) != 0) return false;
+    if (st.st_size <= 0) return false;
+    if (off + stride * (uint64_t)height > (uint64_t)st.st_size) return false;
+    return true;
+}
+
 static void wl_dispatch(Comp *g, int ci, uint32_t obj_id, uint16_t op, const uint32_t *args, size_t nwords) {
     WlClient *c = &g->clients[ci];
     WlObj *o = wl_find_obj(c, obj_id);
@@ -5946,6 +6001,18 @@ static void wl_dispatch(Comp *g, int ci, uint32_t obj_id, uint16_t op, const uin
             } else if (op == 1) { /* destroy */
                 if (o->aux >= 0 && o->aux < WL_MAX_POOLS) {
                     WlShmPool *p = &c->pools[o->aux];
+                    /* R14 (audit CW-4): buffers hold a pool reference — the destroy
+                     * path munmap'd the pool and freed the SLOT without touching the
+                     * buffers still pointing at it, so the next create_pool reused
+                     * the slot and a stale buffer validated against (and blitted
+                     * from) a DIFFERENT client pool. Orphan those buffers so every
+                     * later use fails closed instead of reading the wrong pool. */
+                    for (int i = 0; i < WL_MAX_BUFFERS; i++) {
+                        if (c->buffers[i].in_use && !c->buffers[i].is_dmabuf &&
+                            c->buffers[i].pool_idx == o->aux) {
+                            c->buffers[i].pool_idx = -1;
+                        }
+                    }
                     if (p->base && p->size > 0) {
                         r7_range_del(p->base, p->size); /* R7 */
                         munmap(p->base, p->size);
@@ -6010,6 +6077,11 @@ static void wl_dispatch(Comp *g, int ci, uint32_t obj_id, uint16_t op, const uin
                 int fd = wl_pop_fd(c); /* A2: pop even on truncated payloads — this request always carries an fd */
                 if (nwords >= 5) {
                     if (o->aux >= 0 && o->aux < WL_MAX_DMABUF_P && args[0] == 0) {
+                        /* R14 (audit F-3/CW-2): only DRM_FORMAT_MOD_LINEAR/0 is advertised;
+                         * remember the modifier so create() can refuse a non-linear buffer
+                         * instead of importing it as linear (skewed scanout). */
+                        c->dmabuf_params[o->aux].mod_hi = args[3];
+                        c->dmabuf_params[o->aux].mod_lo = args[4];
                         if (c->dmabuf_params[o->aux].fd >= 0) close(c->dmabuf_params[o->aux].fd);
                         c->dmabuf_params[o->aux].fd = fd;
                         c->dmabuf_params[o->aux].offset = (int32_t)args[1];
@@ -6021,7 +6093,9 @@ static void wl_dispatch(Comp *g, int ci, uint32_t obj_id, uint16_t op, const uin
             } else if (op == 2 && nwords >= 4) { /* create */
                 int bidx = -1;
                 for (int i = 0; i < WL_MAX_BUFFERS; i++) if (!c->buffers[i].in_use) { bidx = i; break; }
-                if (bidx >= 0 && o->aux >= 0 && o->aux < WL_MAX_DMABUF_P && c->dmabuf_params[o->aux].fd >= 0) {
+                if (bidx >= 0 && o->aux >= 0 && o->aux < WL_MAX_DMABUF_P && c->dmabuf_params[o->aux].fd >= 0 &&
+                    dmabuf_plane_span_ok(c->dmabuf_params[o->aux].fd, &c->dmabuf_params[o->aux],
+                                         args[0], args[1], args[2])) { /* R14 (audit F-3/CW-2) */
                     uint32_t nid = 0xFF000000u + (++c->next_srv_id);
                     WlBuffer *b = &c->buffers[bidx];
                     memset(b, 0, sizeof(*b));
@@ -6038,12 +6112,20 @@ static void wl_dispatch(Comp *g, int ci, uint32_t obj_id, uint16_t op, const uin
                         wl_send_msg(g, ci, obj_id, 1 /* failed */, NULL, 0, -1);
                     }
                 } else {
+                    /* R14 (audit F-3/CW-2): rejected geometry or no slot — release the
+                     * params fd instead of leaking it behind a "failed" reply. */
+                    if (o->aux >= 0 && o->aux < WL_MAX_DMABUF_P && c->dmabuf_params[o->aux].fd >= 0) {
+                        close(c->dmabuf_params[o->aux].fd);
+                        c->dmabuf_params[o->aux].fd = -1;
+                    }
                     wl_send_msg(g, ci, obj_id, 1 /* failed */, NULL, 0, -1);
                 }
             } else if (op == 3 && nwords >= 5) { /* create_immed */
                 int bidx = -1;
                 for (int i = 0; i < WL_MAX_BUFFERS; i++) if (!c->buffers[i].in_use) { bidx = i; break; }
-                if (bidx >= 0 && o->aux >= 0 && o->aux < WL_MAX_DMABUF_P && c->dmabuf_params[o->aux].fd >= 0) {
+                if (bidx >= 0 && o->aux >= 0 && o->aux < WL_MAX_DMABUF_P && c->dmabuf_params[o->aux].fd >= 0 &&
+                    dmabuf_plane_span_ok(c->dmabuf_params[o->aux].fd, &c->dmabuf_params[o->aux],
+                                         args[1], args[2], args[3])) { /* R14 (audit F-3/CW-2) */
                     WlBuffer *b = &c->buffers[bidx];
                     memset(b, 0, sizeof(*b));
                     b->in_use = true; b->obj_id = args[0]; b->is_dmabuf = true; b->pool_idx = -1;
@@ -6309,7 +6391,15 @@ static void wl_dispatch(Comp *g, int ci, uint32_t obj_id, uint16_t op, const uin
                 wl_send_msg(g, ci, args[0], 0 /* xdg_popup::configure */, pp, 4, -1);
                 uint32_t sp[1] = { ++c->next_serial };
                 wl_send_msg(g, ci, obj_id, 0 /* xdg_surface::configure */, sp, 1, -1);
-            } else if (op == 3 && nwords >= 4 && o->aux >= 0 && o->aux < WL_MAX_SURFACES) { /* set_window_geometry */
+            } else if (op == 3 && nwords >= 1 && o->aux >= 0 && o->aux < WL_MAX_SURFACES) {
+                /* R14 (audit CW-3): the opcode table was off by one — op 3 is
+                 * ack_configure(serial), set_window_geometry is op 4, and there was
+                 * no ack handler at all (configure serials sent at get_popup/toplevel
+                 * were never acknowledged). Track the acked serial; commit-before-ack
+                 * stays tolerated (this shell's documented leniency) but the wire map
+                 * is now correct. */
+                c->surfaces[o->aux].xdg_acked_serial = args[0];
+            } else if (op == 4 && nwords >= 4 && o->aux >= 0 && o->aux < WL_MAX_SURFACES) { /* set_window_geometry */
                 c->surfaces[o->aux].geom_x = (int32_t)args[0];
                 c->surfaces[o->aux].geom_y = (int32_t)args[1];
                 c->surfaces[o->aux].geom_w = (int32_t)args[2];
@@ -6547,7 +6637,15 @@ static void wl_dispatch(Comp *g, int ci, uint32_t obj_id, uint16_t op, const uin
             if (op == 1 && nwords >= 2) { /* set_selection(source, serial) */
                 c->data_src_id = args[0];
                 g->sel_ci = (args[0] != 0) ? ci : -1;
-            } else if (op == 2) wl_del_obj(g, ci, obj_id);
+            } else if (op == 2) { /* destroy */
+                /* R14 (audit CW-5): same fix pattern as wl_seat.release (R10-12) —
+                 * destroying the data device left c->data_dev_id dangling, so the
+                 * next host->guest clipboard copy emitted data_offer/selection
+                 * events to a destroyed object id and libwayland killed the client
+                 * connection. */
+                if (c->data_dev_id == obj_id) c->data_dev_id = 0;
+                wl_del_obj(g, ci, obj_id);
+            }
             break;
 
         case OBJ_DATA_SOURCE:
@@ -6892,8 +6990,16 @@ int main(int argc, char **argv) {
         return rc;
     }
 
-    signal(SIGINT, on_sig);
-    signal(SIGTERM, on_sig);
+    /* R14 (audit CW-10): signal() implies SA_RESTART — a SIGTERM/SIGINT arriving
+     * during the (up to 60s) idle poll restarted it, so shutdown lagged arbitrarily.
+     * Install WITHOUT SA_RESTART: poll returns EINTR and the loop observes the flag. */
+    {
+        struct sigaction sa_term;
+        memset(&sa_term, 0, sizeof(sa_term));
+        sa_term.sa_handler = on_sig;
+        sigaction(SIGINT, &sa_term, NULL);
+        sigaction(SIGTERM, &sa_term, NULL);
+    }
     signal(SIGPIPE, SIG_IGN);
     signal(SIGCHLD, SIG_IGN);
 
@@ -7004,6 +7110,7 @@ int main(int argc, char **argv) {
                 g->hwc_gen++; /* R6-15: invalidate revents snapshotted for the OLD connection */
                 g->hwc_rx_len = 0;
                 g->ack_seq = g->frame_seq;
+                g->cursor_sent_seq = 0u; /* R14 (CW-12): new host connection has no shape yet */
 
                 PresentPacket hello;
                 memset(&hello, 0, sizeof(hello));
@@ -7102,6 +7209,14 @@ int main(int argc, char **argv) {
                 ssize_t n = recvmsg(c->fd, &msg, MSG_CMSG_CLOEXEC | MSG_DONTWAIT);
                 if (n <= 0) {
                     if (n == 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) wl_close_client(g, ci);
+                } else if (msg.msg_flags & MSG_CTRUNC) {
+                    /* R14 (audit CW-6): the ancillary buffer holds 8 fds; a client
+                     * sending more got the surplus silently closed by the kernel and
+                     * the survivors then paired with the WRONG subsequent requests
+                     * (stale fd popped for a later create_pool etc.). The message
+                     * framing is untrustworthy from here — close the connection
+                     * (fails closed; the kernel already closed the truncated fds). */
+                    wl_close_client(g, ci);
                 } else {
                     c->rx_len += (size_t)n;
                     for (struct cmsghdr *cm = CMSG_FIRSTHDR(&msg); cm; cm = CMSG_NXTHDR(&msg, cm)) {

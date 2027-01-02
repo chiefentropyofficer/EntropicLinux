@@ -343,7 +343,14 @@ static int vk_find_or_claim_pid_slot(EntropicVramLedger *l) {
     if (!l) return -1;
     int32_t me = (int32_t)getpid();
     for (int i = 0; i < EVR_MAX_PIDS; i++) {
-        if (atomic_load_explicit(&l->pids[i].pid, memory_order_relaxed) == me) return i;
+        if (atomic_load_explicit(&l->pids[i].pid, memory_order_relaxed) == me) {
+            /* R14 (audit GX-6): zero a recycled pid's stale counters on claim — the
+             * reaper only cleans slots whose pid scans dead, so a live claimant made
+             * the dead owner's bytes permanent (premature strict-mode OOM). */
+            atomic_store_explicit(&l->pids[i].vk_bytes, 0ull, memory_order_relaxed);
+            atomic_store_explicit(&l->pids[i].raw_bytes, 0ull, memory_order_relaxed);
+            return i;
+        }
     }
     for (int i = 0; i < EVR_MAX_PIDS; i++) {
         int32_t expected = 0;

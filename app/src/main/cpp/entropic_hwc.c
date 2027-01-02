@@ -1998,7 +1998,9 @@ static void apply_desktop_slot_tx_locked(
 
 static void handle_shm_frame_commit(EntropicHwcCtx *ctx, const PresentPacket *pkt) {
     if (atomic_load_explicit(&ctx->paused, memory_order_acquire)) return;
-    if (!ctx->fb_map || pkt->width == 0 || pkt->height == 0 || pkt->stride < pkt->width * 4u) return;
+    if (!ctx->fb_map || pkt->width == 0 || pkt->height == 0 ||
+        (uint64_t)pkt->stride < (uint64_t)pkt->width * 4u) return; /* CD-6: 64-bit compare —
+        pkt->width*4u wraps u32 for width >= 2^30 and let any stride through */
     size_t needed = ctx->fb_pixel_off + (size_t)pkt->stride * (size_t)pkt->height;
     if (needed > ctx->fb_map_len) {
         if (pkt->seq <= 3ull) {
@@ -2134,8 +2136,33 @@ static void handle_dmabuf_frame_commit(EntropicHwcCtx *ctx, const PresentPacket 
         return;
     }
 
-    /* Fallback if OEM Vulkan driver lacks VK_EXT_external_memory_dma_buf: direct DMA-BUF mmap + NEON */
-    uint32_t stride = (pkt->stride >= pkt->width * 4u) ? pkt->stride : (pkt->width * 4u);
+    /* Fallback if OEM Vulkan driver lacks VK_EXT_external_memory_dma_buf: direct DMA-BUF mmap + NEON.
+     * R14 (audit F-3/CD-1): the packet's geometry/stride is GUEST-ATTACKER-CONTROLLED
+     * (the display socket is 0666 in the guest namespace) and this fallback previously
+     * mapped stride*height with NO size check — mmap happily maps past EOF and the NEON
+     * copy touching those pages raises SIGBUS, killing the whole Android app (every
+     * activity, the session service, all running distros). The X11 relay fstat-checks
+     * (presentd D18); now the host does too — and never trusts a stride or geometry
+     * that does not fit inside the object it was handed. */
+    if (pkt->width == 0u || pkt->height == 0u || pkt->width > 8192u || pkt->height > 8192u) {
+        pthread_mutex_unlock(&ctx->surf_mtx);
+        close(dmabuf_fd);
+        return;
+    }
+    uint64_t min_stride = (uint64_t)pkt->width * 4u;
+    if ((uint64_t)pkt->stride < min_stride || (uint64_t)pkt->stride > (uint64_t)pkt->width * 4u * 64u) {
+        pthread_mutex_unlock(&ctx->surf_mtx);
+        close(dmabuf_fd);
+        return; /* CD-6: stride also guards the u32 wrap of width*4 in the old check */
+    }
+    struct stat dma_st;
+    if (fstat(dmabuf_fd, &dma_st) != 0 || dma_st.st_size <= 0 ||
+        (uint64_t)dma_st.st_size < (uint64_t)pkt->stride * (uint64_t)pkt->height) {
+        pthread_mutex_unlock(&ctx->surf_mtx);
+        close(dmabuf_fd);
+        return;
+    }
+    uint32_t stride = pkt->stride;
     size_t map_sz = (size_t)stride * (size_t)pkt->height;
     void *dma_map = mmap(NULL, map_sz, PROT_READ, MAP_SHARED, dmabuf_fd, 0);
     if (dma_map != MAP_FAILED) {
@@ -2208,6 +2235,16 @@ static int recv_packet_and_fds(int sock_fd, PresentPacket *out_pkt, int out_fds[
         if (n < 0) {
             if (errno == EINTR) continue;
             if (got == 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return -2;
+            if (got > 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                /* R14 (audit CD-3): the accepted socket is O_NONBLOCK, so a legally
+                 * fragmented 96-byte packet (presentd's short sendmsg + poll before
+                 * the tail) can hit EAGAIN mid-frame; the old code returned -1 =
+                 * PEER_DROP and tore the connection down mid-frame. Wait (bounded)
+                 * for the tail instead — a timeout still falls through as a real drop. */
+                struct pollfd pfd = { .fd = sock_fd, .events = POLLIN };
+                if (poll(&pfd, 1, 250) > 0) continue;
+                return -1;
+            }
             return -1;
         }
         if (got == 0) {
@@ -2429,6 +2466,21 @@ static void *hwc_worker_loop(void *arg) {
         struct sockaddr_un addr;
         memset(&addr, 0, sizeof(addr));
         addr.sun_family = AF_UNIX;
+        if (strlen(ctx->sock_path) >= sizeof(addr.sun_path)) {
+            /* R14 (audit CD-4): strncpy would silently truncate an over-long path and
+             * connect to a nonexistent socket forever (presentd rejects with
+             * ENAMETOOLONG on its side). Log once, close, and retry-wait — the path is
+             * re-derived per valve switch, so a shorter path recovers automatically. */
+            static bool s_pathwarn = false;
+            if (!s_pathwarn) {
+                s_pathwarn = true;
+                hwc_trace(ctx, "SOCK_PATH_TOO_LONG len=%zu (cannot connect; will retry)",
+                          strlen(ctx->sock_path));
+            }
+            close(fd);
+            usleep(200000);
+            continue;
+        }
         strncpy(addr.sun_path, ctx->sock_path, sizeof(addr.sun_path) - 1);
 
         /* R10-6: connect() on a BLOCKING socket could never be interrupted by the
