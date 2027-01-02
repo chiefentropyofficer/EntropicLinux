@@ -752,6 +752,7 @@ object AdapterBuilderDialog {
                 )
             }
         }
+        attachDestroyDismiss(activity, dlg)
         com.entropic.linux.ui.datum.DatumAnchors.anchorDialogBelowSpine(dlg, activity, widthMode = 2)
         dlg.show()
     }
@@ -826,7 +827,24 @@ object AdapterBuilderDialog {
                 cands.forEach { banned.remove(it.id) }
                 onChanged()
             }
-            .show()
+            .create()
+        attachDestroyDismiss(activity, subDlg ?: return)
+        subDlg?.show()
+    }
+
+    /**
+     * R9-18: the workbench dialog and its two sub-dialogs lacked the ON_DESTROY dismissal
+     * every sibling in this file has — destroy-while-open leaked the window and pinned the
+     * dead AppCompatActivity (the R6-23/R7-8 defect class fixed for every other dialog).
+     */
+    private fun attachDestroyDismiss(activity: AppCompatActivity, dialog: android.app.Dialog) {
+        val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
+            if (event == androidx.lifecycle.Lifecycle.Event.ON_DESTROY) {
+                runCatching { dialog.dismiss() }
+            }
+        }
+        runCatching { activity.lifecycle.addObserver(observer) }
+        dialog.setOnDismissListener { runCatching { activity.lifecycle.removeObserver(observer) } }
     }
 
     private fun openAddGloveboxRuleDialog(
@@ -851,7 +869,7 @@ object AdapterBuilderDialog {
         val cbSyncRead = CheckBox(activity).apply { text = "SYNC_READBACK — Bypass PBO readback" }
         listOf(cbSysmem, cbNoUbwc, cbUbwcHint, cbNoGlThread, cbSyncRead).forEach { box.addView(it) }
 
-        AlertDialog.Builder(activity)
+        val gDlg = AlertDialog.Builder(activity)
             .setTitle("Add Glovebox Quarantine Rule")
             .setView(box)
             .setPositiveButton("Add Rule") { _, _ ->
@@ -866,7 +884,9 @@ object AdapterBuilderDialog {
                 if (mask != 0) onAdd(GloveboxEntryRecord(name, mask))
             }
             .setNegativeButton("Cancel", null)
-            .show()
+            .create()
+        attachDestroyDismiss(activity, gDlg)
+        gDlg.show()
     }
 
     private fun pill(context: Context, fillHex: String, strokeHex: String, radiusDp: Int): GradientDrawable {

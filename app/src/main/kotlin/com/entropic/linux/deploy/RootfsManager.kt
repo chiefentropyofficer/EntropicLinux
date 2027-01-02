@@ -1085,7 +1085,7 @@ class RootfsManager(
 
             val reqBuilder = Request.Builder()
                 .url(url)
-                .header("User-Agent", "EntropicLinux/1.1 (Android; arm64-v8a)")
+                .header("User-Agent", "EntropicLinux/1.0.0 (Android; arm64-v8a)")
             if (existingBytes > 0L) {
                 reqBuilder.header("Range", "bytes=$existingBytes-")
                 if (savedValidator != null) {

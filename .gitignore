@@ -9,3 +9,4 @@ local.properties
 .DS_Store
 __pycache__/
 native/build-*/
+core

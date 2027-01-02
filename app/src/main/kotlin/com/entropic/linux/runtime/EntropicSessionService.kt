@@ -194,6 +194,17 @@ class EntropicSessionService : Service() {
                 val active = attachedDistroId
                 if (!active.isNullOrBlank()) {
                     bootForeground(active, buildCurrentNotifText())
+                } else {
+                    // R9-10: the caller uses startForegroundService(), which obligates a
+                    // startForeground() call within the system deadline even when no
+                    // session is attached yet (LMKD-killed :session while :display stays
+                    // alive and the user toggles the camera lens). Skipping it crashed the
+                    // freshly restarted :session with ForegroundServiceDidNotStartInTime —
+                    // taking every running distro down with it. Promote to a standby
+                    // notification instead; the next real START attaches a session node.
+                    val standbyId = intent.getStringExtra(EntropicContracts.EXTRA_DISTRO_ID).orEmpty()
+                        .ifBlank { "session" }
+                    bootForeground(standbyId, "Session standby — camera lens updated")
                 }
                 cameraBridge.setPreferredLens(lens, ::logLine)
                 return START_STICKY
@@ -2033,7 +2044,14 @@ class EntropicSessionService : Service() {
                 if (pid != null && pid > 1) out += pid
             }
         }
-        return out
+        // R9-11: the pid file accumulates pids of guest processes that already exited;
+        // a recycled pid can belong to an unrelated same-UID Android process. Every
+        // consumer of this set sends a signal (SIGSTOP/SIGTERM/SIGCONT/SIGKILL), so the
+        // identity screen the wake path already applied downstream is enforced HERE —
+        // one guard for the freeze, graceful-stop and forcible-kill paths alike. Live
+        // guest processes pass it (our UID, non-app cmdline); dead pids and pids
+        // recycled into our own app processes do not.
+        return out.filterTo(LinkedHashSet()) { isLikelyGuestPid(it) }
     }
 
     private fun collectDescendantPids(rootPid: Int?, excludeDefunct: Boolean = false): Set<Int> {

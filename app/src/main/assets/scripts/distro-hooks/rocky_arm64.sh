@@ -5,6 +5,27 @@ distro_post_deploy_beautify() {
     entropic_datum_deps
 }
 
+_entropic_install_rocky_wrappers() {
+    # R9-28: same scoped-Cairo XFCE shell wrappers the fedora/arch/opensuse hooks
+    # install — Rocky 9 runs the identical Xvfb lane with the same GTK3 shell
+    # binaries and hits the same GLX/GSK abort class without them.
+    mkdir -p /usr/local/bin 2>/dev/null || true
+    for _bin in xfwm4 xfce4-panel xfdesktop xfce4-session; do
+        if [ -x "/usr/bin/${_bin}" ] && [ ! -f "/usr/local/bin/${_bin}" ]; then
+            cat << EOF > "/usr/local/bin/${_bin}"
+#!/bin/sh
+export GDK_BACKEND=x11
+export GDK_GL=disable
+export GSK_RENDERER=cairo
+export LIBGL_ALWAYS_SOFTWARE=1
+export NO_AT_BRIDGE=1
+exec /usr/bin/${_bin} "\$@"
+EOF
+            chmod 0755 "/usr/local/bin/${_bin}"
+        fi
+    done
+}
+
 entropic_distro_prepare() {
     entropic_datum_deps
     export XDG_SESSION_TYPE="x11"
@@ -14,6 +35,7 @@ entropic_distro_prepare() {
     export LIBGL_DRI3_DISABLE=1
 
     systemd-tmpfiles 2>/dev/null || true
+    _entropic_install_rocky_wrappers
     _xfconf_dir="${HOME}/.config/xfce4/xfconf/xfce-perchannel-xml"
     mkdir -p "$_xfconf_dir"
     if [ ! -f "${_xfconf_dir}/xfwm4.xml" ]; then

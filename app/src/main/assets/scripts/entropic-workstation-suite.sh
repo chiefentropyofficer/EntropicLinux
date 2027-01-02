@@ -131,7 +131,7 @@ install_mozilla_firefox_apt_ubuntu() {
     printf '[WORKSUITE] Configuring official Mozilla non-Snap APT repository (Pin-Priority 1000)...\n'
     apt_try wget gpg ca-certificates || true
     mkdir -p /etc/apt/keyrings
-    if wget -q https://packages.mozilla.org/apt/repo-signing-key.gpg -O /etc/apt/keyrings/packages.mozilla.org.asc; then
+    if wget -q --max-time 25 https://packages.mozilla.org/apt/repo-signing-key.gpg -O /etc/apt/keyrings/packages.mozilla.org.asc; then
         printf 'deb [signed-by=/etc/apt/keyrings/packages.mozilla.org.asc] https://packages.mozilla.org/apt mozilla main\n' \
             > /etc/apt/sources.list.d/mozilla.list
         cat << 'EOF' > /etc/apt/preferences.d/mozilla
@@ -336,6 +336,9 @@ elif [ "$PKG_MGR" = "dnf" ]; then
     dnf install -y --setopt=install_weak_deps=False evince gimp || true
 
 elif [ "$PKG_MGR" = "zypper" ]; then
+    # R9-25: PRoot rpm-commit stability pin — every other zypper site in the tree
+    # (floor-init x3, fatgui-apply x2, both opensuse hooks) exports this.
+    export ZYPP_SINGLE_RPMTRANS=0
     log_stage "1/5" "Refreshing openSUSE Zypper repositories (${DISTRO_ID})"
     zypper --non-interactive refresh || true
 

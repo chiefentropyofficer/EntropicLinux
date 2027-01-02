@@ -15,15 +15,20 @@ cat << 'EOF' > /usr/local/bin/systemctl
 UNIT_DIR="/run/systemd/entropic-units"
 mkdir -p /run/systemd/system "$UNIT_DIR" 2>/dev/null || true
 
-# Strip leading flags (--no-pager, --now, --quiet, --system, --user, -q, etc.)
+# Strip flags ANYWHERE in the argument list (--no-pager, --quiet, --system, --user, -q, ...).
+# R9-26: real scriptlets overwhelmingly use verb-then-flag form ("systemctl enable
+# --now foo"), which the old leading-only loop broke at the verb, leaving --now in the
+# unit list and NOW_FLAG unset — the unit was linked but never started.
 NOW_FLAG=0
-while [ $# -gt 0 ]; do
-    case "$1" in
-        --now) NOW_FLAG=1; shift ;;
-        --*=*|-q|-l|-a|--no-pager|--no-block|--no-reload|--quiet|--system|--user|--full|--plain|--no-legend|--force) shift ;;
-        *) break ;;
+_args=""
+for _a in "$@"; do
+    case "$_a" in
+        --now) NOW_FLAG=1 ;;
+        --*=*|-q|-l|-a|--no-pager|--no-block|--no-reload|--quiet|--system|--user|--full|--plain|--no-legend|--force) ;;
+        *) _args="$_args${_args:+ }$_a" ;;
     esac
 done
+set -- $_args
 
 CMD="${1:-status}"
 shift 2>/dev/null || true

@@ -271,12 +271,27 @@ object SystemsQuickSwitcher {
                         // fat-finger killed a RUNNING node's unsaved guest work in one tap.
                         // Confirm before the teardown (same as uninstall/reset/restore).
                         dismiss()
-                        androidx.appcompat.app.AlertDialog.Builder(activity)
+                        // R9-19: this was the only untracked modal in the switcher — a destroy
+                        // while open leaked the window on the dead host activity. The host's
+                        // trackDialog is activity-private, so mirror the destroy-dismiss via a
+                        // safe LifecycleOwner cast (plain Activity is NOT a LifecycleOwner —
+                        // the R7-1 gate class).
+                        val stopDlg = androidx.appcompat.app.AlertDialog.Builder(activity)
                             .setTitle("Shut Down Linux")
                             .setMessage("Shutting down syncs the guest filesystem and closes the session — any unsaved work inside Linux is lost. Continue?")
                             .setPositiveButton("Shut Down") { _, _ -> onStop(def.id) }
                             .setNegativeButton("Cancel", null)
-                            .show()
+                            .create()
+                        (activity as? androidx.lifecycle.LifecycleOwner)?.lifecycle?.let { lc ->
+                            val obs = androidx.lifecycle.LifecycleEventObserver { _, e ->
+                                if (e == androidx.lifecycle.Lifecycle.Event.ON_DESTROY) {
+                                    runCatching { stopDlg.dismiss() }
+                                }
+                            }
+                            runCatching { lc.addObserver(obs) }
+                            stopDlg.setOnDismissListener { runCatching { lc.removeObserver(obs) } }
+                        }
+                        stopDlg.show()
                     }.apply {
                         layoutParams = LinearLayout.LayoutParams(
                             ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT

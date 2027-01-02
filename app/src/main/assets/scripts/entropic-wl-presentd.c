@@ -1446,8 +1446,42 @@ static int send_hwc_packet(int hwc_fd, const PresentPacket *pkt, const int *fds,
         cm->cmsg_len   = CMSG_LEN(sizeof(int) * (size_t)fd_count);
         memcpy(CMSG_DATA(cm), fds, sizeof(int) * (size_t)fd_count);
     }
-    ssize_t n = sendmsg(hwc_fd, &msg, MSG_NOSIGNAL);
-    return (n == (ssize_t)sizeof(*pkt)) ? 0 : -1;
+    /* R10-4: the HWC socket is SOCK_NONBLOCK — a near-full host backlog yields SHORT
+     * sendmsg counts, and the old code dropped the tail (the host's exact-96-byte
+     * framing then desynced permanently). Flush the remainder with plain send(); the
+     * SCM_RIGHTS fds already transferred with the first fragment and must never be
+     * re-sent. EINTR/EAGAIN are waited on. */
+    ssize_t n;
+    for (;;) {
+        n = sendmsg(hwc_fd, &msg, MSG_NOSIGNAL);
+        if (n >= 0) break;
+        if (errno == EINTR) continue;
+        if (errno == EAGAIN || errno == EWOULDBLOCK) {
+            struct pollfd pfd = { .fd = hwc_fd, .events = POLLOUT };
+            if (poll(&pfd, 1, 250) <= 0) return -1;
+            continue;
+        }
+        return -1;
+    }
+    if (n < (ssize_t)sizeof(*pkt)) {
+        const char *rest = (const char *)pkt + n;
+        size_t left = sizeof(*pkt) - (size_t)n;
+        while (left > 0) {
+            ssize_t m = send(hwc_fd, rest, left, MSG_NOSIGNAL);
+            if (m < 0) {
+                if (errno == EINTR) continue;
+                if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                    struct pollfd pfd = { .fd = hwc_fd, .events = POLLOUT };
+                    if (poll(&pfd, 1, 250) <= 0) return -1;
+                    continue;
+                }
+                return -1;
+            }
+            rest += m;
+            left -= (size_t)m;
+        }
+    }
+    return 0;
 }
 
 static void write_state_hdr_snapshot(Comp *g) {
@@ -5434,6 +5468,7 @@ static void handle_hwc_input(Comp *g, const InputMsg *m) {
 
     if (m->type == IN_KEY_EVENT) {
         uint32_t evdev = (m->a >= 8) ? (uint32_t)(m->a - 8) : (uint32_t)m->a;
+        uint32_t keymap_kc = (uint32_t)m->a; /* R10-2: keymap-space keycode as received — clients resolve against the served xkb keymap (minimum 8); the -8 kernel code is only for the shortcut tables below. */
         bool down = (m->b != 0);
         uint32_t old_dep = g->kbd_mods, old_lck = g->kbd_mods_locked;
         uint32_t bit = 0u;
@@ -5585,7 +5620,7 @@ static void handle_hwc_input(Comp *g, const InputMsg *m) {
             wl_send_msg(g, kci, c->keyboard_id, 4 /* modifiers */, mp, 5, -1);
             c->kbd_entered = true;
         }
-        uint32_t kp[4] = { ++c->next_serial, ts, evdev, down ? 1u : 0u };
+        uint32_t kp[4] = { ++c->next_serial, ts, keymap_kc, down ? 1u : 0u };
         wl_send_msg(g, kci, c->keyboard_id, 3 /* key */, kp, 4, -1);
         if (mods_changed) {
             uint32_t mp[5] = { ++c->next_serial, g->kbd_mods, 0u, g->kbd_mods_locked, 0u };
@@ -6301,29 +6336,29 @@ static void wl_dispatch(Comp *g, int ci, uint32_t obj_id, uint16_t op, const uin
                         g->drag_start_px = g->ptr_x; g->drag_start_py = g->ptr_y;
                         g->drag_orig_w = s->w; g->drag_orig_h = s->h;
                     }
-                } else if (op == 9) { /* set_maximized: fills strictly from spine to bottom edge */
+                } else if (op == 7) { /* R10-2: set_maximized is opcode 7 (not 9) — fills from spine to bottom edge */
                     s->saved_x = s->x; s->saved_y = s->y; s->saved_w = s->w; s->saved_h = s->h;
                     s->is_maximized = true;
                     s->snap_mode = SNAP_MAX;
                     s->x = m.field_x;
                     s->y = m.field_y + (s->has_ssd ? m.titlebar_h : 0);
                     wl_configure_toplevel(g, ci, si, m.field_w, m.field_y + m.field_h - s->y);
-                } else if (op == 10) { /* unset_maximized */
+                } else if (op == 8) { /* R10-2: unset_maximized is opcode 8 */
                     s->is_maximized = false;
                     s->snap_mode = SNAP_NONE;
                     s->x = s->saved_x; s->y = s->saved_y;
                     wl_configure_toplevel(g, ci, si, s->saved_w > 200 ? s->saved_w : 960, s->saved_h > 150 ? s->saved_h : 540);
-                } else if (op == 11) { /* set_fullscreen: spine never covered in DATUM shell */
+                } else if (op == 9) { /* R10-2: set_fullscreen is opcode 9 — spine never covered in DATUM shell */
                     s->saved_x = s->x; s->saved_y = s->y; s->saved_w = s->w; s->saved_h = s->h;
                     s->is_fullscreen = true;
                     s->x = m.field_x;
                     s->y = m.field_y;
                     wl_configure_toplevel(g, ci, si, m.field_w, m.field_h);
-                } else if (op == 12) { /* unset_fullscreen */
+                } else if (op == 10) { /* R10-2: unset_fullscreen is opcode 10 */
                     s->is_fullscreen = false;
                     s->x = s->saved_x; s->y = s->saved_y;
                     wl_configure_toplevel(g, ci, si, s->saved_w > 200 ? s->saved_w : 960, s->saved_h > 150 ? s->saved_h : 540);
-                } else if (op == 13) { /* set_minimized */
+                } else if (op == 11) { /* R10-2: set_minimized is opcode 11 */
                     s->is_minimized = true;
                     mark_dirty_full(g);
                 }
@@ -6464,7 +6499,7 @@ static void wl_dispatch(Comp *g, int ci, uint32_t obj_id, uint16_t op, const uin
                     else s->y = m.spine_bottom;
                 }
                 else if (op == 2 && nwords >= 1) { s->layer_excl = (int32_t)args[0]; }
-                else if (op == 7) {
+                else if (op == 5) { /* R10-2: zwlr_layer_surface_v1.destroy is opcode 5 (opcode 7 does not exist) */
                     s->layer_surf_id = 0;
                     s->mapped = false;
                     wl_del_obj(g, ci, obj_id);
@@ -6497,7 +6532,13 @@ static void wl_dispatch(Comp *g, int ci, uint32_t obj_id, uint16_t op, const uin
             break;
 
         case OBJ_DATA_OFFER:
-            if (op == 1) { /* receive(mime, fd) */
+            /* R10-2: wl_data_offer requests are receive=0, destroy=1, set_actions=2 —
+             * the old op==1/op==2 labels were shifted by one: real receive(0) was
+             * ignored (its SCM_RIGHTS fd stayed queued and derailed later fd pops —
+             * create_pool then consumed the stale pipe fd and fail-closed *killed* the
+             * client), destroy was dispatched as receive, and set_actions destroyed the
+             * offer outright. */
+            if (op == 0) { /* receive(mime, fd) */
                 int rfd = wl_pop_fd(c);
                 if (rfd >= 0) {
                     if (g->host_clip_len > 0) {
@@ -6506,7 +6547,8 @@ static void wl_dispatch(Comp *g, int ci, uint32_t obj_id, uint16_t op, const uin
                     }
                     close(rfd);
                 }
-            } else if (op == 2) wl_del_obj(g, ci, obj_id);
+            } else if (op == 1) wl_del_obj(g, ci, obj_id);
+            /* op == 2 set_actions: accepted, no state to track. */
             break;
 
         case OBJ_XDG_POPUP:
@@ -7033,7 +7075,7 @@ int main(int argc, char **argv) {
                 msg.msg_controllen = sizeof(cbuf);
                 ssize_t n = recvmsg(c->fd, &msg, MSG_CMSG_CLOEXEC | MSG_DONTWAIT);
                 if (n <= 0) {
-                    if (n == 0 || (errno != EAGAIN && errno != EWOULDBLOCK)) wl_close_client(g, ci);
+                    if (n == 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) wl_close_client(g, ci);
                 } else {
                     c->rx_len += (size_t)n;
                     for (struct cmsghdr *cm = CMSG_FIRSTHDR(&msg); cm; cm = CMSG_NXTHDR(&msg, cm)) {

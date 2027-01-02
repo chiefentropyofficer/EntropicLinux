@@ -386,7 +386,7 @@ object DistroIconCustomizer {
     }
 
     private fun fetchBitmap(url: String): Bitmap? = runCatching {
-        val req = Request.Builder().url(url).header("User-Agent", "EntropicLinux/1.1").build()
+        val req = Request.Builder().url(url).header("User-Agent", "EntropicLinux/1.0.0 (Android; arm64-v8a)").build()
         http.newCall(req).execute().use { resp ->
             if (!resp.isSuccessful) return@use null
             val bytes = resp.body?.bytes() ?: return@use null

@@ -298,8 +298,45 @@ static int send_packet_with_fds(int client_fd, const PresentPacket *pkt, const i
         memcpy(CMSG_DATA(cmsg), fds, sizeof(int) * (size_t)fd_count);
     }
 
-    ssize_t n = sendmsg(client_fd, &msg, MSG_NOSIGNAL);
-    return (n == (ssize_t)sizeof(*pkt)) ? 0 : -1;
+    /* R10-1: AF_UNIX SOCK_STREAM sendmsg can return a SHORT count when the host's
+     * receive backlog is nearly full. The old code returned -1 on a short send and
+     * the caller inspected errno — unspecified after a successful (short) sendmsg,
+     * so a stale EAGAIN left the client open with a half-written packet and the
+     * host's exact-96-byte framing desynced permanently. Retriable errors are now
+     * waited on; after a short send the remaining bytes are flushed with plain
+     * send() — the SCM_RIGHTS fds already transferred with the first fragment and
+     * must never be re-sent (a duplicate set would leak descriptors on the host). */
+    ssize_t n;
+    for (;;) {
+        n = sendmsg(client_fd, &msg, MSG_NOSIGNAL);
+        if (n >= 0) break;
+        if (errno == EINTR) continue;
+        if (errno == EAGAIN || errno == EWOULDBLOCK) {
+            struct pollfd pfd = { .fd = client_fd, .events = POLLOUT };
+            if (poll(&pfd, 1, 250) <= 0) return -1;
+            continue;
+        }
+        return -1;
+    }
+    if (n < (ssize_t)sizeof(*pkt)) {
+        const char *rest = (const char *)pkt + n;
+        size_t left = sizeof(*pkt) - (size_t)n;
+        while (left > 0) {
+            ssize_t m = send(client_fd, rest, left, MSG_NOSIGNAL);
+            if (m < 0) {
+                if (errno == EINTR) continue;
+                if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                    struct pollfd pfd = { .fd = client_fd, .events = POLLOUT };
+                    if (poll(&pfd, 1, 250) <= 0) return -1;
+                    continue;
+                }
+                return -1;
+            }
+            rest += m;
+            left -= (size_t)m;
+        }
+    }
+    return 0;
 }
 
 static int recv_dmabuf_packet(int fd, DmabufClientMsg *out_hdr, int out_fds[2], int *out_fd_count) {
@@ -602,6 +639,18 @@ static void clip_handle_notify(Display *dpy, ClipboardState *cs, const XSelectio
     }
 }
 
+/* R10-3: Xlib's default IO-error handler exit(1)'s the process — an X-server
+ * restart/crash mid-session permanently killed the presenter AND bypassed the
+ * cleanup path (dead socket, stale STATE_HDR), despite the design comment below.
+ * Install an IO handler that flips the same stop flag the signal path uses so the
+ * main loop exits through its normal cleanup path; no X calls happen afterwards. */
+static int x_io_error_handler(Display *d) {
+    (void)d;
+    tlog("ERR X11 connection lost (IO error) — stopping presenter for clean exit");
+    g_running = 0;
+    return 0;
+}
+
 /* Transient protocol errors (BadWindow/BadDrawable from vanished popups etc.) must never kill the presenter. */
 static int x_nonfatal_error_handler(Display *d, XErrorEvent *ev) {
     char msg[96];
@@ -650,6 +699,7 @@ int main(int argc, char **argv) {
     }
 
     XSetErrorHandler(x_nonfatal_error_handler);
+    XSetIOErrorHandler(x_io_error_handler);
     tlog("STEP1 XOpenDisplay(%s)...", disp_name);
     Display *dpy = NULL;
     for (int i = 0; i < 80 && g_running; i++) {

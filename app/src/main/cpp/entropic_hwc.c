@@ -581,6 +581,13 @@ static bool tx_token_orphan_surface(HwcCallbackShared *s, ASurfaceControl *dying
     for (TxCompleteToken *t = s->inflight_tx; t != NULL; t = t->next) {
         if (t->desktop_sc == dying_sc && t->orphan_deadline_ns == 0ull) {
             t->orphan_deadline_ns = now_ns + TX_ORPHAN_GRACE_NS;
+            /* R10-5: NULL the handle the moment the surface is being torn down —
+             * a completion callback arriving inside the grace window (the NORMAL
+             * ~1-vsync case, not the presumed-lost case) claims its token and
+             * dereferences tok->desktop_sc; leaving the raw pointer there passed
+             * the freed wrapper into ASurfaceTransactionStats_getPreviousReleaseFenceFd
+             * (use-after-free read). NULL skips the fence query cleanly. */
+            t->desktop_sc = NULL;
             any = true;
         }
     }
@@ -1817,18 +1824,21 @@ static void release_surface_locked(EntropicHwcCtx *ctx) {
     }
     if (ctx->desktop_sc) {
         ASurfaceControl *dying_sc = ctx->desktop_sc;
-        ASurfaceControl_release(ctx->desktop_sc);
         ctx->desktop_sc = NULL;
         /* N9: SurfaceFlinger may never deliver the completion callbacks for
          * a released surface — mark its in-flight tokens orphaned so the
          * sweep can reclaim them, and wake the worker so it re-arms its
-         * poll with the bounded sweep timeout. */
+         * poll with the bounded sweep timeout.
+         * R10-5: orphan-mark (which NULLs every token's desktop_sc) must run
+         * BEFORE ASurfaceControl_release — between release() and the marking
+         * a concurrently-claiming callback could still deref the wrapper. */
         if (tx_token_orphan_surface(ctx->cb_shared, dying_sc, hwc_now_ns()) &&
             ctx->wake_efd >= 0) {
             uint64_t one = 1ull;
             ssize_t w = write(ctx->wake_efd, &one, sizeof(one));
             (void)w;
         }
+        ASurfaceControl_release(dying_sc);
     }
     if (ctx->root_sc) {
         ASurfaceControl_release(ctx->root_sc);
@@ -2411,7 +2421,7 @@ static void *hwc_worker_loop(void *arg) {
             hwc_trace(ctx, "VALVE_SWITCH sock=%s shm=%s", ctx->sock_path, ctx->shm_dir);
         }
 
-        int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
         if (fd < 0) {
             usleep(200000);
             continue;
@@ -2421,7 +2431,46 @@ static void *hwc_worker_loop(void *arg) {
         addr.sun_family = AF_UNIX;
         strncpy(addr.sun_path, ctx->sock_path, sizeof(addr.sun_path) - 1);
 
-        if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+        /* R10-6: connect() on a BLOCKING socket could never be interrupted by the
+         * destroy path's wake_efd + pthread_join — a full accept backlog on the
+         * guest listener wedged the worker inside connect() forever and deadlocked
+         * every subsequent attach/resize/moveCursor call (handleLock held by stop).
+         * Non-blocking connect: EINPROGRESS is polled together with wake_efd so
+         * destroy interrupts it, and SO_ERROR decides the outcome. */
+        int crc = connect(fd, (struct sockaddr *)&addr, sizeof(addr));
+        if (crc != 0 && errno == EINPROGRESS) {
+            struct pollfd cps[2] = {
+                { fd, POLLOUT, 0 },
+                { ctx->wake_efd, POLLIN, 0 },
+            };
+            int cpr = poll(cps, 2, 250);
+            if (cpr > 0 && (cps[0].revents & POLLOUT)) {
+                int soerr = 0;
+                socklen_t sol = sizeof(soerr);
+                if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &soerr, &sol) == 0) {
+                    errno = soerr;
+                    crc = (soerr == 0) ? 0 : -1;
+                }
+            } else {
+                /* Timeout, wake-up (destroy/valve switch), or error: drop the
+                 * attempt; the loop top re-checks running/switch_requested. */
+                close(fd);
+                if (cps[1].revents & POLLIN) {
+                    uint64_t v = 0;
+                    ssize_t r = read(ctx->wake_efd, &v, sizeof(v));
+                    (void)r;
+                } else {
+                    struct pollfd wp = { ctx->wake_efd, POLLIN, 0 };
+                    if (poll(&wp, 1, 150) > 0 && (wp.revents & POLLIN)) {
+                        uint64_t v = 0;
+                        ssize_t r = read(ctx->wake_efd, &v, sizeof(v));
+                        (void)r;
+                    }
+                }
+                continue;
+            }
+        }
+        if (crc != 0) {
             int ce = errno;
             close(fd);
             if (ce != ctx->last_conn_errno) {
@@ -2454,8 +2503,7 @@ static void *hwc_worker_loop(void *arg) {
         pthread_mutex_unlock(&ctx->surf_mtx);
         atomic_store_explicit(&ctx->latest_seq, 0ull, memory_order_release);
 
-        int fl = fcntl(fd, F_GETFL, 0);
-        if (fl >= 0) fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+        /* R10-6: fd is already O_NONBLOCK from creation. */
 
         pthread_mutex_lock(&ctx->io_mtx);
         ctx->sock_fd = fd;
