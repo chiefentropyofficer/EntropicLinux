@@ -1244,7 +1244,14 @@ int main(int argc, char **argv) {
         if (idx_dma_srv >= 0 && (pfds[idx_dma_srv].revents & POLLIN)) {
             int dfd = accept4(dma_srv_fd, NULL, NULL, SOCK_NONBLOCK | SOCK_CLOEXEC);
             if (dfd >= 0) {
-                if (dma_client_fd >= 0) close(dma_client_fd);
+                /* R15 (audit F-44): a new relay client preempting the old one must also
+                 * drop the old client's partial stash — a half-received 32-byte msg plus
+                 * its ≤2 stashed fds would otherwise complete with the NEW client's
+                 * bytes and forward the OLD client's fds into the new client's commit. */
+                if (dma_client_fd >= 0) {
+                    close(dma_client_fd);
+                    dmx_stash_reset();
+                }
                 dma_client_fd = dfd;
             }
         }
