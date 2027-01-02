@@ -78,6 +78,9 @@
  * mapping (CJK, emoji, accented Latin). The host writes the unmapped run here and
  * sends IN_TYPE_TEXT; presentd types it via XKB direct-Unicode keysyms. */
 #define TYPE_TEXT_IN_PATH   "/tmp/entropic/typetext.in"
+/* R15 (audit F-48): private take-name for consume-by-rename — see
+ * type_text_from_android(). */
+#define TYPE_TEXT_TAKE_PATH "/tmp/entropic/typetext.take"
 #define TYPE_TEXT_MAX       4096u
 #define IN_TYPE_TEXT        9u
 #define CLIP_OUT_PATH       "/tmp/entropic/clipboard.out"
@@ -618,14 +621,21 @@ static void type_unicode_codepoint(Display *dpy, uint32_t cp, KeyCode spare_kc) 
 }
 
 static void type_text_from_android(Display *dpy, int has_xtest) {
-    int fd = open(TYPE_TEXT_IN_PATH, O_RDONLY | O_CLOEXEC);
+    /* R15 (audit F-48): consume-by-rename. The old flow (open/read the shared path,
+     * then unlink it) lost a batch whenever the host's tmp+rename replaced the file
+     * between our read and our unlink — the fresh batch was unlinked unread. Rename
+     * FIRST: we atomically take exclusive ownership of whatever is at the path, and
+     * any host write that lands afterwards creates a brand-new file for the next
+     * poke. The take-file is unlinked below, so nothing accumulates. */
+    if (rename(TYPE_TEXT_IN_PATH, TYPE_TEXT_TAKE_PATH) != 0) return; /* nothing to type */
+    int fd = open(TYPE_TEXT_TAKE_PATH, O_RDONLY | O_CLOEXEC);
     if (fd < 0) return;
     struct stat st;
-    if (fstat(fd, &st) != 0 || st.st_size <= 0) { close(fd); return; }
+    if (fstat(fd, &st) != 0 || st.st_size <= 0) { close(fd); unlink(TYPE_TEXT_TAKE_PATH); return; }
     size_t want = (size_t)st.st_size;
     if (want > TYPE_TEXT_MAX) want = TYPE_TEXT_MAX;
     char *buf = (char *)malloc(want + 1u);
-    if (!buf) { close(fd); return; }
+    if (!buf) { close(fd); unlink(TYPE_TEXT_TAKE_PATH); return; }
     size_t got = 0;
     while (got < want) {
         ssize_t r = read(fd, buf + got, want - got);
@@ -633,7 +643,7 @@ static void type_text_from_android(Display *dpy, int has_xtest) {
         got += (size_t)r;
     }
     close(fd);
-    unlink(TYPE_TEXT_IN_PATH); /* consume: one poke types exactly one batch */
+    unlink(TYPE_TEXT_TAKE_PATH); /* consume: one poke types exactly one batch */
     buf[got] = '\0';
     if (got == 0) { free(buf); return; }
     if (!has_xtest) { free(buf); return; } /* consumed anyway so it cannot pile up */
