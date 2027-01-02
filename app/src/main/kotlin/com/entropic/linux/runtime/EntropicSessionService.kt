@@ -922,7 +922,14 @@ class EntropicSessionService : Service() {
                 File(node.runtimeDir, "desktop.pid").readText().trim().toIntOrNull()
             }.getOrNull()
             val appPids = allDescendants.filter { it != myPid && it !in infraPids }.toMutableSet()
-            if (desktopPid != null && desktopPid > 1 && desktopPid != myPid) appPids.add(desktopPid)
+            // R15 (audit F-5): desktop.pid is file-derived like session.pids — the F-8
+            // hydrant screen applies here too (a recycled pid belonging to a SIBLING
+            // hydrant's live tree must never receive this node's Phase-1 TERM).
+            if (desktopPid != null && desktopPid > 1 && desktopPid != myPid &&
+                isLikelyHydrantGuestPid(desktopPid, node)
+            ) {
+                appPids.add(desktopPid)
+            }
             if (appPids.isNotEmpty()) {
                 for (pid in appPids) sendPosixSignal(pid, OsConstants.SIGTERM)
                 val appDeadline = System.currentTimeMillis() + 750L
