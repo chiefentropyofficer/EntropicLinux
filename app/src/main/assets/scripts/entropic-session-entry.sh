@@ -511,7 +511,24 @@ if [ "${ENTROPIC_DISPLAY_DRIVER:-}" = "wayland_dmabuf" ] || [ "${ENTROPIC_DISPLA
         [ -f /tmp/entropic/entropic-theme-sync.sh ] && _wl_sync_bin="/tmp/entropic/entropic-theme-sync.sh"
         [ -z "$_wl_sync_bin" ] && [ -f /opt/entropic/datum/bin/entropic-theme-sync.sh ] && _wl_sync_bin="/opt/entropic/datum/bin/entropic-theme-sync.sh"
         if [ -n "$_wl_sync_bin" ]; then
-            sh "$_wl_sync_bin" --home "$HOME" --tier "${ENTROPIC_GUI_TIER:-entropic}" --de "$DE_FLAVOR" || true
+            # R15 (audit F-7): F-15's hook-ownership override was wired into the X11 lane
+            # only — this call passed no override, so theme-sync's own detector applied,
+            # and it has no Echo/Ara/ARK-Dark entries: a Wayland-driver Parrot session
+            # re-clobbered the hook's conversion back to Arc-Dark/Papirus EVERY session.
+            # Forward the hook-exported identity with the same existence guards the X11
+            # lane uses (theme/icon names and the css path carry no spaces, so the
+            # deliberate word-splitting of $_wl_sync_flags is safe).
+            _wl_sync_flags=""
+            if [ -n "${ENTROPIC_DISTRO_THEME:-}" ] && [ -d "/usr/share/themes/${ENTROPIC_DISTRO_THEME}" ]; then
+                _wl_sync_flags="$_wl_sync_flags --gtk-theme ${ENTROPIC_DISTRO_THEME}"
+            fi
+            if [ -n "${ENTROPIC_DISTRO_ICONS:-}" ] && [ -d "/usr/share/icons/${ENTROPIC_DISTRO_ICONS}" ]; then
+                _wl_sync_flags="$_wl_sync_flags --icon-theme ${ENTROPIC_DISTRO_ICONS}"
+            fi
+            if [ -n "${ENTROPIC_EXTRA_GTK3_CSS:-}" ] && [ -f "${ENTROPIC_EXTRA_GTK3_CSS}" ]; then
+                _wl_sync_flags="$_wl_sync_flags --extra-gtk3-css ${ENTROPIC_EXTRA_GTK3_CSS}"
+            fi
+            sh "$_wl_sync_bin" --home "$HOME" --tier "${ENTROPIC_GUI_TIER:-entropic}" --de "$DE_FLAVOR" $_wl_sync_flags || true
         fi
 
         # Arm Bi-Directional Glovebox + UMA VRAM + V4L2 shims for all apps launched from Wayland shell
