@@ -569,7 +569,11 @@ static int find_spare_keycode(Display *dpy, KeyCode *out) {
     XDisplayKeycodes(dpy, &min_kc, &max_kc);
     if (max_kc <= min_kc) return 0;
     KeySym *map = XGetKeyboardMapping(dpy, (KeyCode)min_kc, max_kc - min_kc + 1, &syms_per);
-    if (!map || syms_per <= 0) { if (map) XFreeKeymap(map); return 0; }
+    /* R15 (audit F-41): XFreeKeymap() does not exist in Xlib (only XFreeModifiermap
+     * does; libX11 exports no such symbol) — the r14 build of this file failed at
+     * link with an undefined reference, so the IN_TYPE_TEXT typetext feature could
+     * not have shipped. XGetKeyboardMapping's result is freed with XFree(3). */
+    if (!map || syms_per <= 0) { if (map) XFree(map); return 0; }
     int found = 0;
     for (int kc = min_kc; kc <= max_kc && !found; kc++) {
         KeySym *row = map + (size_t)(kc - min_kc) * (size_t)syms_per;
@@ -579,7 +583,7 @@ static int find_spare_keycode(Display *dpy, KeyCode *out) {
         }
         if (all_none) { *out = (KeyCode)kc; found = 1; }
     }
-    XFreeKeymap(map);
+    XFree(map);
     return found;
 }
 
