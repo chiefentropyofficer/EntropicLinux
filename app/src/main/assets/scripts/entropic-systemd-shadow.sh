@@ -104,11 +104,19 @@ start_unit() {
     # inactive, stop killed nothing, the daemon lingered past session teardown). Snapshot
     # live pids, launch, give a forking wrapper ~1s to exit, adopt the NEW pids; a
     # still-alive wrapper (Type=simple/foreground) keeps its own pid as before.
+    # R15 (audit F-2): the adopt-scan took every numeric entry new to /proc — under
+    # PRoot that is the HOST /proc (sibling hydrants' trees and same-UID Android churn
+    # included), so unrelated processes were adopted into the pidfile and later TERMed
+    # by stop/teardown. The wrapper now stamps a unique environment marker inherited by
+    # the daemon family; adoption accepts only new pids whose environ carries it (fails
+    # closed — unreadable environ is never adopted; env-sanitizing daemons stay
+    # unadopted, the safe pre-M-28 behavior for them).
+    svc_mark="ENTROPIC_SVC_MARK_$(printf '%s' "$k" | tr -cd 'A-Za-z0-9')_$$"
     pre_pids="$(ls /proc 2>/dev/null | grep -E '^[0-9]+$' || true)"
     if [ -n "$run_user" ] && [ "$run_user" != "root" ] && id "$run_user" >/dev/null 2>&1; then
-        su -s /bin/sh "$run_user" -c "$cmd_line" >>"$logf" 2>&1 &
+        su -s /bin/sh "$run_user" -c "export $svc_mark=1; $cmd_line" >>"$logf" 2>&1 &
     else
-        /bin/sh -c "$cmd_line" >>"$logf" 2>&1 &
+        /bin/sh -c "export $svc_mark=1; $cmd_line" >>"$logf" 2>&1 &
     fi
     wpid="$!"
     i=0
@@ -125,6 +133,7 @@ start_unit() {
             [ "$np" = "$wpid" ] && continue
             printf '%s\n' "$pre_pids" 2>/dev/null | grep -qx "$np" && continue
             entropic_proc_alive "$np" || continue
+            grep -aq "${svc_mark}=" "/proc/$np/environ" 2>/dev/null || continue
             adopted="$adopted$np "
         done
     fi
