@@ -91,7 +91,9 @@ import com.entropic.linux.runtime.InteractionStore
 import com.entropic.linux.runtime.TouchControlMode
 import com.entropic.linux.ui.desktop.DesktopActivity
 import com.google.android.material.button.MaterialButton
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.Locale
 
@@ -2360,28 +2362,35 @@ class ConsoleActivity : AppCompatActivity() {
             // writes throw loudly on ENOSPC/EACCES, and an unguarded throw here previously
             // crashed the UI process from a shell-command box tap on a full disk.
             val result = runCatching {
-                val caps = hardwareProbe.probe()
-                val pipe = cfg.latchedPipe ?: cfg.gpuPipe
-                val synth = synthGenerator.generateAll(
-                    config = cfg,
-                    safeGraphicsOverride = (pipe == GpuPipe.SOFTWARE),
-                    activePipe = pipe,
-                    abiKey = def.mesaAbiKey,
-                    caps = caps,
-                    ladderResolver = supervisor.ladderResolver
-                )
-                supervisor.runHeadlessCommand(
-                    distroId = def.id,
-                    rootfsDir = rootfs,
-                    engine = RuntimeEngine.PROOT,
-                    synth = synth,
-                    extraEnv = emptyMap(),
-                    command = listOf("/bin/sh", "-c", "[ -f /etc/profile.d/entropic-hw.sh ] && . /etc/profile.d/entropic-hw.sh; $commandLine"),
-                    workDir = "/root",
-                    activePipe = pipe,
-                    abiKey = def.mesaAbiKey,
-                    prootNoSeccomp = cfg.prootNoSeccomp
-                ) { line -> runOnUiThread { appendShellLine(line) } }
+                // R15 (audit F-27): probe() (ActivityManager/StatFs/sysfs reads) and
+                // generateAll() (multiple atomic runtime-file writes) are disk+system IO —
+                // this one-shot click path ran them on the Main dispatcher; the F8a/R6-19
+                // convention moves exactly this class onto IO. runHeadlessCommand is
+                // already suspend + Dispatchers.IO internally.
+                withContext(Dispatchers.IO) {
+                    val caps = hardwareProbe.probe()
+                    val pipe = cfg.latchedPipe ?: cfg.gpuPipe
+                    val synth = synthGenerator.generateAll(
+                        config = cfg,
+                        safeGraphicsOverride = (pipe == GpuPipe.SOFTWARE),
+                        activePipe = pipe,
+                        abiKey = def.mesaAbiKey,
+                        caps = caps,
+                        ladderResolver = supervisor.ladderResolver
+                    )
+                    supervisor.runHeadlessCommand(
+                        distroId = def.id,
+                        rootfsDir = rootfs,
+                        engine = RuntimeEngine.PROOT,
+                        synth = synth,
+                        extraEnv = emptyMap(),
+                        command = listOf("/bin/sh", "-c", "[ -f /etc/profile.d/entropic-hw.sh ] && . /etc/profile.d/entropic-hw.sh; $commandLine"),
+                        workDir = "/root",
+                        activePipe = pipe,
+                        abiKey = def.mesaAbiKey,
+                        prootNoSeccomp = cfg.prootNoSeccomp
+                    ) { line -> runOnUiThread { appendShellLine(line) } }
+                }
             }.getOrElse { err ->
                 if (err is kotlinx.coroutines.CancellationException) throw err /* R9-20 */
                 appendShellLine("[ERR] ${err.message}")

@@ -206,6 +206,12 @@ class DesktopActivity : AppCompatActivity() {
      *  made the "2D" launch boot the normal GPU mode and crash again. */
     private var pendingSafeGraphics: Boolean = false
     private var pendingAttachUntilMs: Long = 0L
+    /* R15 (audit F-26): 'Flip View Only (Keep Apps)' rotates the view WITHOUT touching
+     * cfg.displayOrientation — the 1 Hz refreshStatus then rewrote the HUD button label
+     * from cfg (saying 'Land' while the screen sat portrait) and the next resume
+     * re-locked the view back. The transient records the view-only flip so the label
+     * tracks what the user actually sees; cleared whenever the cfg lock is (re)applied. */
+    private var transientOrientation: String? = null
     private var lastStartDispatchMs: Long = 0L
     private var lastStartDispatchDistro: String = ""
     private var activeSelfHealDialog: AlertDialog? = null
@@ -1789,7 +1795,9 @@ class DesktopActivity : AppCompatActivity() {
         val name = displayDistroName()
         btnHudDpiCycle.text = "DPI: ${cfg.displayDpi}"
         btnHudRes?.text = "${cfg.displayWidth}×${cfg.displayHeight}"
-        btnHudOrient?.text = if (cfg.displayOrientation == "portrait") "Port" else "Land"
+        // R15 (audit F-26): a view-only flip does not touch cfg — the label must track
+        // what the user actually sees, not what the config says.
+        btnHudOrient?.text = if ((transientOrientation ?: cfg.displayOrientation) == "portrait") "Port" else "Land"
         refreshHudNodeChips()
 
         if (activeLaunchMode == LaunchMode.HEADLESS_WEB) {
@@ -2023,7 +2031,12 @@ class DesktopActivity : AppCompatActivity() {
             val fullName = def?.let { prefs.getDistroConfig(it.id, it.defaultDe).customLabel.ifBlank { it.displayName } }
                 ?: node.optString("distro_name", id)
             val shortName = fullName.substringBefore(" ").take(9)
-            val isActive = (id == distroId && node.optString("phase") != EntropicSessionService.PHASE_PAUSED)
+            // R15 (audit F-25): '!= PAUSED' styled a STOPPING node as ● active while it
+            // spun down; aligned with UI-6's switcher test (RUNNING), with BOOTING still
+            // counting as active for the current distro.
+            val nodePhase = node.optString("phase")
+            val isActive = (id == distroId &&
+                (nodePhase == EntropicSessionService.PHASE_RUNNING || nodePhase == EntropicSessionService.PHASE_BOOTING))
             val fill = "#191B1E"
             val stroke = if (isActive) "#E05A2B" else "#D4A14A"
             val txt = if (isActive) "#E05A2B" else "#D4A14A"
@@ -2434,6 +2447,7 @@ class DesktopActivity : AppCompatActivity() {
     private fun applyOrientationLockFromPrefs() {
         val def = catalog.findById(distroId)
         val cfg = prefs.getDistroConfig(distroId, def?.defaultDe ?: DesktopFlavor.XFCE)
+        transientOrientation = null /* R15 (audit F-26): the cfg lock is re-applied — the label follows cfg again */
         val target = if (cfg.displayOrientation == "portrait") {
             ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
         } else {
@@ -2480,6 +2494,7 @@ class DesktopActivity : AppCompatActivity() {
                 } else {
                     ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
                 }
+                transientOrientation = nextOrient /* R15 (audit F-26): keep the 1 Hz label in sync with the flipped view */
                 btnHudOrient?.text = if (nextOrient == "portrait") "Port" else "Land"
                 toggleHud(forceHide = true)
             }
