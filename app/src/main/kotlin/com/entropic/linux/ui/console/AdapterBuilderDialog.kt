@@ -52,6 +52,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.util.Locale
+import com.entropic.linux.ui.datum.DatumTokens
 
 /**
  * Interactive Hardware Conduit Adapter Builder UI:
@@ -83,7 +84,7 @@ object AdapterBuilderDialog {
 
         val root = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
-            setBackgroundColor(Color.parseColor("#111214"))
+            setBackgroundColor(Color.parseColor(DatumTokens.HEX_GROUND))
             setPadding(dp(14), dp(12), dp(14), dp(12))
         }
 
@@ -101,20 +102,20 @@ object AdapterBuilderDialog {
             text = "Adapter builder"
             textSize = 13f
             setTypeface(null, Typeface.BOLD)
-            setTextColor(Color.parseColor("#E05A2B"))
+            setTextColor(Color.parseColor(DatumTokens.HEX_SIGNAL))
         })
         titleCol.addView(TextView(activity).apply {
             text = "${distro.displayName} • ${buildMode.replaceFirstChar { it.uppercase(Locale.US) }}"
             textSize = 11.5f
-            setTextColor(Color.parseColor("#9E9C94"))
+            setTextColor(Color.parseColor(DatumTokens.HEX_INK_SECONDARY))
         })
         hdrRow.addView(titleCol)
         val badgeTv = TextView(activity).apply {
             text = "Probing"
             textSize = 10.5f
             setTypeface(null, Typeface.BOLD)
-            setTextColor(Color.parseColor("#111214"))
-            background = pill(activity, "#E05A2B", "#E05A2B", 2)
+            setTextColor(Color.parseColor(DatumTokens.HEX_GROUND))
+            background = pill(activity, DatumTokens.HEX_SIGNAL, DatumTokens.HEX_SIGNAL, 2)
             setPadding(dp(8), dp(3), dp(8), dp(3))
         }
         hdrRow.addView(badgeTv)
@@ -123,19 +124,19 @@ object AdapterBuilderDialog {
         // Live 320x180 GPU GFX Test Display Panel
         val gfxCard = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
-            background = pill(activity, "#0A0B0C", "#22252A", 2)
+            background = pill(activity, DatumTokens.HEX_WELL, DatumTokens.HEX_PLATE_HOVER, 2)
             setPadding(dp(6), dp(6), dp(6), dp(6))
         }
         val ivGfx = ImageView(activity).apply {
             scaleType = ImageView.ScaleType.FIT_CENTER
-            setBackgroundColor(Color.parseColor("#0A0B0C"))
+            setBackgroundColor(Color.parseColor(DatumTokens.HEX_WELL))
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(136))
         }
         val tvGfxMeta = TextView(activity).apply {
             text = "Waiting for live GPU micro-kernel frame (320×180)..."
             textSize = 10.5f
             typeface = Typeface.MONOSPACE
-            setTextColor(Color.parseColor("#ECEAE4"))
+            setTextColor(Color.parseColor(DatumTokens.HEX_INK))
             setPadding(dp(4), dp(4), dp(4), 0)
         }
         gfxCard.addView(ivGfx)
@@ -160,8 +161,8 @@ object AdapterBuilderDialog {
                 textSize = 10f
                 setTypeface(null, Typeface.BOLD)
                 gravity = Gravity.CENTER
-                setTextColor(Color.parseColor("#9E9C94"))
-                background = pill(activity, "#191B1E", "#2A2D32", 2)
+                setTextColor(Color.parseColor(DatumTokens.HEX_INK_SECONDARY))
+                background = pill(activity, DatumTokens.HEX_PLATE, DatumTokens.HEX_RULE, 2)
                 setPadding(dp(7), dp(4), dp(7), dp(4))
                 layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
                     marginEnd = dp(4)
@@ -179,7 +180,7 @@ object AdapterBuilderDialog {
 
         // Live Constructor Shell Console
         val shellScroll = ScrollView(activity).apply {
-            background = pill(activity, "#0A0B0C", "#22252A", 2)
+            background = pill(activity, DatumTokens.HEX_WELL, DatumTokens.HEX_PLATE_HOVER, 2)
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(132)).apply {
                 bottomMargin = dp(8)
             }
@@ -187,7 +188,7 @@ object AdapterBuilderDialog {
         val tvShell = TextView(activity).apply {
             textSize = 10f
             typeface = Typeface.MONOSPACE
-            setTextColor(Color.parseColor("#ECEAE4"))
+            setTextColor(Color.parseColor(DatumTokens.HEX_INK))
             setPadding(dp(8), dp(6), dp(8), dp(6))
             text = "[INIT] Preparing reductionist hardware probe...\n"
         }
@@ -197,14 +198,14 @@ object AdapterBuilderDialog {
         // Outcome Evaluation Scorecard (hidden until completion)
         val scorePanel = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
-            background = pill(activity, "#111214", "#2A2D32", 2)
+            background = pill(activity, DatumTokens.HEX_GROUND, DatumTokens.HEX_RULE, 2)
             setPadding(dp(10), dp(8), dp(10), dp(8))
             visibility = View.GONE
         }
         val tvScoreHeadline = TextView(activity).apply {
             textSize = 14f
             setTypeface(null, Typeface.BOLD)
-            setTextColor(Color.parseColor("#7DA678"))
+            setTextColor(Color.parseColor(DatumTokens.HEX_PROVEN))
         }
         val pbScore = ProgressBar(activity, null, android.R.attr.progressBarStyleHorizontal).apply {
             max = 100
@@ -216,7 +217,7 @@ object AdapterBuilderDialog {
         val tvScoreBreakdown = TextView(activity).apply {
             textSize = 10.5f
             typeface = Typeface.MONOSPACE
-            setTextColor(Color.parseColor("#ECEAE4"))
+            setTextColor(Color.parseColor(DatumTokens.HEX_INK))
         }
         scorePanel.addView(tvScoreHeadline)
         scorePanel.addView(pbScore)
@@ -282,28 +283,28 @@ object AdapterBuilderDialog {
                                 when (upd.state) {
                                     "testing" -> {
                                         pillView.text = "${upd.slot.shortTag}…"
-                                        pillView.setTextColor(Color.parseColor("#E05A2B"))
-                                        pillView.background = pill(activity, "#191B1E", "#E05A2B", 2)
+                                        pillView.setTextColor(Color.parseColor(DatumTokens.HEX_SIGNAL))
+                                        pillView.background = pill(activity, DatumTokens.HEX_PLATE, DatumTokens.HEX_SIGNAL, 2)
                                     }
                                     "passed" -> {
                                         pillView.text = "${upd.slot.shortTag} ✓"
-                                        pillView.setTextColor(Color.parseColor("#7DA678"))
-                                        pillView.background = pill(activity, "#191B1E", "#7DA678", 2)
+                                        pillView.setTextColor(Color.parseColor(DatumTokens.HEX_PROVEN))
+                                        pillView.background = pill(activity, DatumTokens.HEX_PLATE, DatumTokens.HEX_PROVEN, 2)
                                     }
                                     "quarantined" -> {
                                         pillView.text = "${upd.slot.shortTag} ⛨"
-                                        pillView.setTextColor(Color.parseColor("#D4A14A"))
-                                        pillView.background = pill(activity, "#191B1E", "#D4A14A", 2)
+                                        pillView.setTextColor(Color.parseColor(DatumTokens.HEX_CAUTION))
+                                        pillView.background = pill(activity, DatumTokens.HEX_PLATE, DatumTokens.HEX_CAUTION, 2)
                                     }
                                     "backtrack" -> {
                                         pillView.text = "${upd.slot.shortTag} ↺"
-                                        pillView.setTextColor(Color.parseColor("#D4A14A"))
-                                        pillView.background = pill(activity, "#191B1E", "#D4A14A", 2)
+                                        pillView.setTextColor(Color.parseColor(DatumTokens.HEX_CAUTION))
+                                        pillView.background = pill(activity, DatumTokens.HEX_PLATE, DatumTokens.HEX_CAUTION, 2)
                                     }
                                     else -> {
                                         pillView.text = "${upd.slot.shortTag} ✕"
-                                        pillView.setTextColor(Color.parseColor("#C94A4A"))
-                                        pillView.background = pill(activity, "#0A0B0C", "#C94A4A", 2)
+                                        pillView.setTextColor(Color.parseColor(DatumTokens.HEX_STOP))
+                                        pillView.background = pill(activity, DatumTokens.HEX_WELL, DatumTokens.HEX_STOP, 2)
                                     }
                                 }
                             }
@@ -313,7 +314,7 @@ object AdapterBuilderDialog {
                                 if (activity.isFinishing || activity.isDestroyed || !dlg.isShowing) return@runOnUiThread
                                 ivGfx.setImageBitmap(frame.bitmap)
                                 val tag = if (frame.passed) "PASS" else "FAIL"
-                                tvGfxMeta.setTextColor(Color.parseColor(if (frame.passed) "#7DA678" else "#C94A4A"))
+                                tvGfxMeta.setTextColor(Color.parseColor(if (frame.passed) DatumTokens.HEX_PROVEN else DatumTokens.HEX_STOP))
                                 tvGfxMeta.text = "${frame.kernelId} • ${frame.renderer.take(36)} • ${frame.latencyMs}ms • CRC ${frame.crcHex} • $tag"
                             }
                         }
@@ -337,7 +338,7 @@ object AdapterBuilderDialog {
                     }
                     // Phase 3: Automatically run Post-Adapter Elimination Chamber to verify surviving pipes/drivers/native-res
                     badgeTv.text = "Chamber"
-                    badgeTv.background = pill(activity, "#D4A14A", "#D4A14A", 2)
+                    badgeTv.background = pill(activity, DatumTokens.HEX_CAUTION, DatumTokens.HEX_CAUTION, 2)
                     val chamberReport: EliminationChamberReport? = runCatching {
                         val runner = EliminationChamberRunner(activity, supervisor, synthGenerator)
                         runner.runChamber(
@@ -369,9 +370,9 @@ object AdapterBuilderDialog {
                     }
 
                     badgeTv.text = "Sealed ${ad.scorecard.percentage}%"
-                    badgeTv.background = pill(activity, "#7DA678", "#7DA678", 2)
+                    badgeTv.background = pill(activity, DatumTokens.HEX_PROVEN, DatumTokens.HEX_PROVEN, 2)
                     scorePanel.visibility = View.VISIBLE
-                    tvScoreHeadline.setTextColor(Color.parseColor(if (ad.scorecard.percentage >= 75) "#7DA678" else "#D4A14A"))
+                    tvScoreHeadline.setTextColor(Color.parseColor(if (ad.scorecard.percentage >= 75) DatumTokens.HEX_PROVEN else DatumTokens.HEX_CAUTION))
                     tvScoreHeadline.text = "Score: ${ad.scorecard.actualTotal} / ${ad.scorecard.potentialTotal} (${ad.scorecard.percentage}% of Silicon Potential)"
                     pbScore.progress = ad.scorecard.percentage
                     tvScoreBreakdown.text = buildString {
@@ -394,9 +395,9 @@ object AdapterBuilderDialog {
                 } else {
                     badgeTv.text = "Failed"
                     badgeTv.setTextColor(Color.WHITE)
-                    badgeTv.background = pill(activity, "#C94A4A", "#C94A4A", 2)
+                    badgeTv.background = pill(activity, DatumTokens.HEX_STOP, DatumTokens.HEX_STOP, 2)
                     scorePanel.visibility = View.VISIBLE
-                    tvScoreHeadline.setTextColor(Color.parseColor("#C94A4A"))
+                    tvScoreHeadline.setTextColor(Color.parseColor(DatumTokens.HEX_STOP))
                     tvScoreHeadline.text = "Build Unsuccessful — Prior Primary Preserved"
                     pbScore.progress = 0
                     tvScoreBreakdown.text = outcome.summary
@@ -411,9 +412,9 @@ object AdapterBuilderDialog {
                     fullLogText = "Build failed: ${t.message ?: t.javaClass.simpleName}"
                     badgeTv.text = "Failed"
                     badgeTv.setTextColor(Color.WHITE)
-                    badgeTv.background = pill(activity, "#C94A4A", "#C94A4A", 2)
+                    badgeTv.background = pill(activity, DatumTokens.HEX_STOP, DatumTokens.HEX_STOP, 2)
                     scorePanel.visibility = View.VISIBLE
-                    tvScoreHeadline.setTextColor(Color.parseColor("#C94A4A"))
+                    tvScoreHeadline.setTextColor(Color.parseColor(DatumTokens.HEX_STOP))
                     tvScoreHeadline.text = "Build Error"
                     pbScore.progress = 0
                     tvScoreBreakdown.text = t.stackTraceToString().take(1500)
@@ -523,7 +524,7 @@ object AdapterBuilderDialog {
 
         val root = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
-            setBackgroundColor(Color.parseColor("#111214"))
+            setBackgroundColor(Color.parseColor(DatumTokens.HEX_GROUND))
             setPadding(dp(14), dp(12), dp(14), dp(12))
         }
 
@@ -531,14 +532,14 @@ object AdapterBuilderDialog {
             text = "Advanced workbench"
             textSize = 13.5f
             setTypeface(null, Typeface.BOLD)
-            setTextColor(Color.parseColor("#E05A2B"))
+            setTextColor(Color.parseColor(DatumTokens.HEX_SIGNAL))
         })
         root.addView(TextView(activity).apply {
             text = vec.compactSummary() + "\nARM64 HWCAP=${vec.arm64HwcapHex} • L1d=${vec.l1dKb}KB L2=${vec.l2Kb}KB L3=${vec.l3Kb}KB • VK=${vec.vkApiHex}"
             textSize = 10.5f
             typeface = Typeface.MONOSPACE
-            setTextColor(Color.parseColor("#9E9C94"))
-            background = pill(activity, "#191B1E", "#2A2D32", 2)
+            setTextColor(Color.parseColor(DatumTokens.HEX_INK_SECONDARY))
+            background = pill(activity, DatumTokens.HEX_PLATE, DatumTokens.HEX_RULE, 2)
             setPadding(dp(8), dp(6), dp(8), dp(6))
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
                 topMargin = dp(6)
@@ -564,7 +565,7 @@ object AdapterBuilderDialog {
             text = "Bi-Directional Glovebox Quarantine (Per-Executable)"
             textSize = 12f
             setTypeface(null, Typeface.BOLD)
-            setTextColor(Color.parseColor("#D4A14A"))
+            setTextColor(Color.parseColor(DatumTokens.HEX_CAUTION))
             setPadding(0, dp(10), 0, dp(4))
         })
         val gloveboxHost = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
@@ -598,13 +599,13 @@ object AdapterBuilderDialog {
             }
             if (explicitErrors.isEmpty()) {
                 tvConflict.text = "✓ Constructors aligned — Auto-Builder will test & verify pixels"
-                tvConflict.setTextColor(Color.parseColor("#7DA678"))
-                tvConflict.background = pill(activity, "#191B1E", "#7DA678", 2)
+                tvConflict.setTextColor(Color.parseColor(DatumTokens.HEX_PROVEN))
+                tvConflict.background = pill(activity, DatumTokens.HEX_PLATE, DatumTokens.HEX_PROVEN, 2)
                 buildBtnRef?.isEnabled = true
             } else {
                 tvConflict.text = "✕ " + explicitErrors.joinToString("\n✕ ")
-                tvConflict.setTextColor(Color.parseColor("#C94A4A"))
-                tvConflict.background = pill(activity, "#0A0B0C", "#C94A4A", 2)
+                tvConflict.setTextColor(Color.parseColor(DatumTokens.HEX_STOP))
+                tvConflict.background = pill(activity, DatumTokens.HEX_WELL, DatumTokens.HEX_STOP, 2)
                 buildBtnRef?.isEnabled = false
             }
         }
@@ -625,7 +626,7 @@ object AdapterBuilderDialog {
                 val row = LinearLayout(activity).apply {
                     orientation = LinearLayout.HORIZONTAL
                     gravity = Gravity.CENTER_VERTICAL
-                    background = pill(activity, "#191B1E", "#2A2D32", 2)
+                    background = pill(activity, DatumTokens.HEX_PLATE, DatumTokens.HEX_RULE, 2)
                     setPadding(dp(10), dp(7), dp(8), dp(7))
                     layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
                         bottomMargin = dp(5)
@@ -639,12 +640,12 @@ object AdapterBuilderDialog {
                     text = "[${slot.index}] ${slot.label}"
                     textSize = 11.5f
                     setTypeface(null, Typeface.BOLD)
-                    setTextColor(Color.parseColor("#ECEAE4"))
+                    setTextColor(Color.parseColor(DatumTokens.HEX_INK))
                 })
                 info.addView(TextView(activity).apply {
                     text = currentLabel
                     textSize = 10.5f
-                    setTextColor(Color.parseColor(if (pinId != null) "#E05A2B" else "#9E9C94"))
+                    setTextColor(Color.parseColor(if (pinId != null) DatumTokens.HEX_SIGNAL else DatumTokens.HEX_INK_SECONDARY))
                 })
                 row.addView(info)
 
@@ -654,8 +655,8 @@ object AdapterBuilderDialog {
                     textSize = 11f
                     minWidth = 0
                     minimumWidth = 0
-                    setTextColor(Color.parseColor("#E05A2B"))
-                    background = pill(activity, "#22252A", "#474C54", 2)
+                    setTextColor(Color.parseColor(DatumTokens.HEX_SIGNAL))
+                    background = pill(activity, DatumTokens.HEX_PLATE_HOVER, DatumTokens.HEX_RULE_ACTIVE, 2)
                     setPadding(dp(10), dp(4), dp(10), dp(4))
                     setOnClickListener {
                         openSlotEditor(activity, slot, cands, pinned, banned) {
@@ -675,7 +676,7 @@ object AdapterBuilderDialog {
                 val row = LinearLayout(activity).apply {
                     orientation = LinearLayout.HORIZONTAL
                     gravity = Gravity.CENTER_VERTICAL
-                    background = pill(activity, "#191B1E", "#474C54", 2)
+                    background = pill(activity, DatumTokens.HEX_PLATE, DatumTokens.HEX_RULE_ACTIVE, 2)
                     setPadding(dp(8), dp(5), dp(8), dp(5))
                     layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
                         bottomMargin = dp(4)
@@ -686,15 +687,15 @@ object AdapterBuilderDialog {
                     text = "⛨ ${entry.commName} → ${GloveboxBits.describeMask(entry.policyMask)}$faultTag"
                     textSize = 10.5f
                     typeface = Typeface.MONOSPACE
-                    setTextColor(Color.parseColor("#D4A14A"))
+                    setTextColor(Color.parseColor(DatumTokens.HEX_CAUTION))
                     layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
                 })
                 row.addView(Button(activity).apply {
                     text = "✕"
                     textSize = 10.5f
                     minWidth = 0; minimumWidth = 0
-                    setTextColor(Color.parseColor("#C94A4A"))
-                    background = pill(activity, "#0A0B0C", "#C94A4A", 2)
+                    setTextColor(Color.parseColor(DatumTokens.HEX_STOP))
+                    background = pill(activity, DatumTokens.HEX_WELL, DatumTokens.HEX_STOP, 2)
                     setPadding(dp(8), dp(2), dp(8), dp(2))
                     setOnClickListener {
                         customGlovebox.removeAt(idx)
@@ -707,8 +708,8 @@ object AdapterBuilderDialog {
                 text = "+ Add Scoped Glovebox Rule"
                 isAllCaps = false
                 textSize = 11f
-                setTextColor(Color.parseColor("#D4A14A"))
-                background = pill(activity, "#191B1E", "#474C54", 2)
+                setTextColor(Color.parseColor(DatumTokens.HEX_CAUTION))
+                background = pill(activity, DatumTokens.HEX_PLATE, DatumTokens.HEX_RULE_ACTIVE, 2)
                 setOnClickListener {
                     openAddGloveboxRuleDialog(activity) { rule ->
                         customGlovebox.removeAll { it.commName == rule.commName }
@@ -774,7 +775,7 @@ object AdapterBuilderDialog {
         box.addView(TextView(activity).apply {
             text = "Uncheck constructors to remove them from the Auto-Builder pool, or tap Pin to force a specific constructor."
             textSize = 11.5f
-            setTextColor(Color.parseColor("#9E9C94"))
+            setTextColor(Color.parseColor(DatumTokens.HEX_INK_SECONDARY))
             setPadding(0, 0, 0, dp(8))
         })
 

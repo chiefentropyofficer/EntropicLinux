@@ -305,14 +305,14 @@ class LandingActivity : AppCompatActivity() {
     private fun buildShell() {
         rootLayout = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setBackgroundColor(Color.parseColor("#111214"))
+            setBackgroundColor(Color.parseColor(DatumTokens.HEX_GROUND))
         }
 
         // Band 1: Fixed-height flush edge-to-edge DATUM Top Spine (40dp)
         val header = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setBackgroundColor(Color.parseColor("#111214"))
+            setBackgroundColor(Color.parseColor(DatumTokens.HEX_GROUND))
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(40))
         }
         headerQuickHost = LinearLayout(this).apply {
@@ -328,7 +328,7 @@ class LandingActivity : AppCompatActivity() {
                 layoutParams = LinearLayout.LayoutParams(0, 1, 1f)
         })
         header.addView(View(this).apply {
-                setBackgroundColor(Color.parseColor("#2A2D32"))
+                setBackgroundColor(Color.parseColor(DatumTokens.HEX_RULE))
         }, LinearLayout.LayoutParams(dp(1).coerceAtLeast(1), ViewGroup.LayoutParams.MATCH_PARENT))
         tvTelemetry = TextView(this).apply {
             textSize = 11f
@@ -337,7 +337,7 @@ class LandingActivity : AppCompatActivity() {
             gravity = Gravity.CENTER_VERTICAL
             setPadding(dp(14), 0, dp(14), 0)
             // Neutral ink_secondary when idle (never vermilion signal inflation)
-            setTextColor(Color.parseColor("#9E9C94"))
+            setTextColor(Color.parseColor(DatumTokens.HEX_INK_SECONDARY))
             setOnClickListener {
                 if (isPhantomCapUnlocked()) {
                     Toast.makeText(this@LandingActivity, "Child process restrictions disabled (96-process cap active)", Toast.LENGTH_SHORT).show()
@@ -365,7 +365,7 @@ class LandingActivity : AppCompatActivity() {
         ))
         rootLayout.addView(header)
         rootLayout.addView(View(this).apply {
-                setBackgroundColor(Color.parseColor("#2A2D32"))
+                setBackgroundColor(Color.parseColor(DatumTokens.HEX_RULE))
                 layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(1).coerceAtLeast(1))
         })
 
@@ -373,7 +373,7 @@ class LandingActivity : AppCompatActivity() {
         sessionBarHost = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.TOP
-            setBackgroundColor(Color.parseColor("#191B1E"))
+            setBackgroundColor(Color.parseColor(DatumTokens.HEX_PLATE))
         }
 
         bodyHost = LinearLayout(this).apply {
@@ -398,13 +398,13 @@ class LandingActivity : AppCompatActivity() {
             if (isWideStage) {
                 addView(bodyScroll, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 2f))
                 addView(View(this@LandingActivity).apply {
-                    setBackgroundColor(Color.parseColor("#2A2D32"))
+                    setBackgroundColor(Color.parseColor(DatumTokens.HEX_RULE))
                 }, LinearLayout.LayoutParams(dp(1).coerceAtLeast(1), ViewGroup.LayoutParams.MATCH_PARENT))
                 addView(sessionScroll, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f))
             } else {
                 addView(sessionScroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
                 addView(View(this@LandingActivity).apply {
-                    setBackgroundColor(Color.parseColor("#2A2D32"))
+                    setBackgroundColor(Color.parseColor(DatumTokens.HEX_RULE))
                 }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(1).coerceAtLeast(1)))
                 addView(bodyScroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
             }
@@ -415,7 +415,7 @@ class LandingActivity : AppCompatActivity() {
         utilityBarHost = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setBackgroundColor(Color.parseColor("#191B1E"))
+            setBackgroundColor(Color.parseColor(DatumTokens.HEX_PLATE))
             addView(buildFlatUtilityBar())
         }
         rootLayout.addView(utilityBarHost, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(56)))
@@ -619,7 +619,7 @@ class LandingActivity : AppCompatActivity() {
         val card = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            background = cardDrawable("#191B1E", if (isPaused) "#D4A14A" else "#E05A2B", 2)
+            background = cardDrawable(DatumTokens.HEX_PLATE, if (isPaused) DatumTokens.HEX_CAUTION else DatumTokens.HEX_SIGNAL, 2)
             setPadding(dp(16), dp(12), dp(14), dp(12))
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
                 bottomMargin = dp(8)
@@ -635,7 +635,7 @@ class LandingActivity : AppCompatActivity() {
                 text = "$badge  •  ${primary.distroName} (${primary.display})"
                 textSize = 12.5f
                 setTypeface(null, Typeface.BOLD)
-                setTextColor(Color.parseColor(if (isPaused) "#D4A14A" else "#E05A2B"))
+                setTextColor(Color.parseColor(if (isPaused) DatumTokens.HEX_CAUTION else DatumTokens.HEX_SIGNAL))
         })
         val totalPids = liveHydrants.sumOf { it.pidCount }
         val totalMb = liveHydrants.sumOf { it.rssMb }
@@ -645,18 +645,18 @@ class LandingActivity : AppCompatActivity() {
                 text = "$resTag$rendPart$statsPart" + if (liveHydrants.size > 1) " • ${liveHydrants.size} nodes active" else ""
                 textSize = 11f
                 typeface = Typeface.MONOSPACE
-                setTextColor(Color.parseColor("#9E9C94"))
+                setTextColor(Color.parseColor(DatumTokens.HEX_INK_SECONDARY))
                 setPadding(0, dp(3), 0, 0)
         })
         card.addView(infoCol)
 
         if (def != null) {
-            card.addView(miniBtn(if (isPaused) "Resume" else "Open Display", "#E05A2B", "#0A0B0C") {
+            card.addView(miniBtn(if (isPaused) "Resume" else "Open Display", DatumTokens.HEX_SIGNAL, DatumTokens.HEX_WELL) {
                     launchDistroDirect(def)
             })
         }
         if (!isPaused) {
-            card.addView(miniBtn("Suspend", "#191B1E", "#D4A14A") {
+            card.addView(miniBtn("Suspend", DatumTokens.HEX_PLATE, DatumTokens.HEX_CAUTION) {
                     startService(Intent(this, EntropicSessionService::class.java).apply {
                             action = EntropicContracts.ACTION_SUSPEND_NODE
                             putExtra(EntropicContracts.EXTRA_DISTRO_ID, primary.distroId)
@@ -668,7 +668,7 @@ class LandingActivity : AppCompatActivity() {
                     }
             })
         }
-        card.addView(miniBtn(if (liveHydrants.size > 1) "Stop All" else "Stop", "#0A0B0C", "#C94A4A") {
+        card.addView(miniBtn(if (liveHydrants.size > 1) "Stop All" else "Stop", DatumTokens.HEX_WELL, DatumTokens.HEX_STOP) {
                 /* R15 (audit F-21): confirmed before dispatch */
                 confirmStopSafely(if (liveHydrants.size > 1) "Shut Down All Systems" else "Shut Down Linux") {
                     startService(Intent(this@LandingActivity, EntropicSessionService::class.java).apply {
@@ -737,7 +737,7 @@ class LandingActivity : AppCompatActivity() {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
-        listOf("#E05A2B", "#D4A14A", "#7DA678").forEachIndexed { idx, hex ->
+        listOf(DatumTokens.HEX_SIGNAL, DatumTokens.HEX_CAUTION, DatumTokens.HEX_PROVEN).forEachIndexed { idx, hex ->
             legend.addView(View(this).apply {
                     background = GradientDrawable().apply {
                         shape = GradientDrawable.RECTANGLE
@@ -762,18 +762,18 @@ class LandingActivity : AppCompatActivity() {
             val emptyCard = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
                 gravity = Gravity.CENTER
-                background = cardDrawable("#191B1E", "#2A2D32", 2)
+                background = cardDrawable(DatumTokens.HEX_PLATE, DatumTokens.HEX_RULE, 2)
                 setPadding(dp(20), dp(22), dp(20), dp(22))
                 layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
                 setOnClickListener { openConsole("DISTROS") }
             }
             emptyCard.addView(TextView(this).apply {
                     text = "No Linux System Installed"
-                    textSize = 14.5f; setTypeface(null, Typeface.BOLD); setTextColor(Color.parseColor("#ECEAE4")); gravity = Gravity.CENTER
+                    textSize = 14.5f; setTypeface(null, Typeface.BOLD); setTextColor(Color.parseColor(DatumTokens.HEX_INK)); gravity = Gravity.CENTER
             })
             emptyCard.addView(TextView(this).apply {
                     text = "Tap to open Systems and deploy Devuan, Debian, Ubuntu, or Kali."
-                    textSize = 12f; setTextColor(Color.parseColor("#9E9C94")); gravity = Gravity.CENTER; setPadding(0, dp(4), 0, 0)
+                    textSize = 12f; setTextColor(Color.parseColor(DatumTokens.HEX_INK_SECONDARY)); gravity = Gravity.CENTER; setPadding(0, dp(4), 0, 0)
             })
             section.addView(emptyCard)
             return section
@@ -928,16 +928,16 @@ class LandingActivity : AppCompatActivity() {
         val isStopping = hydrant?.phase == EntropicSessionService.PHASE_STOPPING
         val isRunning = hydrant != null && !isPaused && !isStopping
         val railColor = when {
-            isUninstalling -> "#D4A14A"
-            isStopping -> "#D4A14A"
-            isRunning -> "#E05A2B"
-            isPaused -> "#D4A14A"
-            else -> "#2A2D32"
+            isUninstalling -> DatumTokens.HEX_CAUTION
+            isStopping -> DatumTokens.HEX_CAUTION
+            isRunning -> DatumTokens.HEX_SIGNAL
+            isPaused -> DatumTokens.HEX_CAUTION
+            else -> DatumTokens.HEX_RULE
         }
 
         val outer = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            background = cardDrawable("#191B1E", railColor, 2)
+            background = cardDrawable(DatumTokens.HEX_PLATE, railColor, 2)
             if (isUninstalling) alpha = 0.65f
             setOnClickListener { if (!isUninstalling) handleDistroTileTap(def) }
             // F17: named arg — the trigger now takes an optional second hover hook, so the
@@ -976,7 +976,7 @@ class LandingActivity : AppCompatActivity() {
                 text = label
                 textSize = 13f
                 setTypeface(null, Typeface.BOLD)
-                setTextColor(Color.parseColor("#ECEAE4"))
+                setTextColor(Color.parseColor(DatumTokens.HEX_INK))
                 maxLines = 1
         })
         val savedAdapter = cachedByFileStamp(
@@ -1003,9 +1003,9 @@ class LandingActivity : AppCompatActivity() {
                 textSize = 10f
                 typeface = Typeface.MONOSPACE
                 setTextColor(Color.parseColor(when {
-                            isUninstalling || isStopping || isPaused -> "#D4A14A"
-                            isRunning -> "#E05A2B"
-                            else -> "#9E9C94"
+                            isUninstalling || isStopping || isPaused -> DatumTokens.HEX_CAUTION
+                            isRunning -> DatumTokens.HEX_SIGNAL
+                            else -> DatumTokens.HEX_INK_SECONDARY
                 }))
                 maxLines = 1
         })
@@ -1014,7 +1014,7 @@ class LandingActivity : AppCompatActivity() {
                 text = "⋮"
                 textSize = 16f
                 setTypeface(null, Typeface.BOLD)
-                setTextColor(Color.parseColor("#9E9C94"))
+                setTextColor(Color.parseColor(DatumTokens.HEX_INK_SECONDARY))
                 gravity = Gravity.CENTER
                 setPadding(dp(8), dp(2), dp(2), dp(2))
                 setOnClickListener { openDistroContextMenu(def, hydrant) }
@@ -1028,7 +1028,7 @@ class LandingActivity : AppCompatActivity() {
                 setPadding(0, dp(8), 0, 0)
             }
             if (isRunning) {
-                actions.addView(miniBtn("Suspend", "#191B1E", "#D4A14A") {
+                actions.addView(miniBtn("Suspend", DatumTokens.HEX_PLATE, DatumTokens.HEX_CAUTION) {
                         startService(Intent(this, EntropicSessionService::class.java).apply {
                                 action = EntropicContracts.ACTION_SUSPEND_NODE
                                 putExtra(EntropicContracts.EXTRA_DISTRO_ID, def.id)
@@ -1040,7 +1040,7 @@ class LandingActivity : AppCompatActivity() {
                         }
                 })
             }
-            actions.addView(miniBtn("Stop", "#0A0B0C", "#C94A4A") {
+            actions.addView(miniBtn("Stop", DatumTokens.HEX_WELL, DatumTokens.HEX_STOP) {
                     /* R15 (audit F-21): confirmed before dispatch */
                     confirmStopSafely("Shut Down Linux") {
                         startService(Intent(this@LandingActivity, EntropicSessionService::class.java).apply {
@@ -1242,30 +1242,30 @@ class LandingActivity : AppCompatActivity() {
         val primary = unbuilt.firstOrNull { it.id == prefs.getGlobalSettings().activeDistroId } ?: unbuilt.first()
         val card = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            background = cardDrawable("#191B1E", "#E05A2B", 2)
+            background = cardDrawable(DatumTokens.HEX_PLATE, DatumTokens.HEX_SIGNAL, 2)
             setPadding(dp(14), dp(12), dp(14), dp(12))
         }
         card.addView(TextView(this).apply {
                 text = "First-launch hardware adapter setup"
                 textSize = 11.5f
                 setTypeface(Typeface.MONOSPACE, Typeface.BOLD)
-                setTextColor(Color.parseColor("#E05A2B"))
+                setTextColor(Color.parseColor(DatumTokens.HEX_SIGNAL))
         })
         val names = unbuilt.joinToString(", ") { it.displayName }
         card.addView(TextView(this).apply {
                 text = "Build a silicon-verified Primary Conduit Adapter for $names to unlock peak GPU speed & Glovebox quirk isolation."
                 textSize = 12f
-                setTextColor(Color.parseColor("#ECEAE4"))
+                setTextColor(Color.parseColor(DatumTokens.HEX_INK))
                 setPadding(0, dp(4), 0, dp(10))
         })
         val row = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.END
         }
-        row.addView(miniBtn("Advanced Build", "#191B1E", "#ECEAE4") {
+        row.addView(miniBtn("Advanced Build", DatumTokens.HEX_PLATE, DatumTokens.HEX_INK) {
                 openAdapterBuilderInConsole(primary.id, "advanced")
         })
-        row.addView(miniBtn("Quick Build", "#E05A2B", "#0A0B0C") {
+        row.addView(miniBtn("Quick Build", DatumTokens.HEX_SIGNAL, DatumTokens.HEX_WELL) {
                 openAdapterBuilderInConsole(primary.id, "first_launch")
         })
         card.addView(row)

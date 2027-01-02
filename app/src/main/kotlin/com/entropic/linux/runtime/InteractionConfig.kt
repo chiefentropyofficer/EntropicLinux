@@ -9,6 +9,7 @@ import android.view.View
 import com.entropic.linux.EntropicContracts
 import org.json.JSONObject
 import java.io.File
+import com.entropic.linux.ui.datum.DatumTokens
 
 enum class MouseMenuPolicy(val wire: String, val label: String) {
     AUTO("auto", "Auto (Mouse Right-Click / Touch Hold)"),
@@ -74,8 +75,8 @@ fun View.setAdaptiveMenuTrigger(
     var lastPointerWasMouse = false
     var lastMenuAtMs = 0L
     val strokePx = (resources.displayMetrics.density).toInt().coerceAtLeast(1)
-    val restBorderColor = Color.parseColor("#2A2D32")
-    val hoverBorderColor = Color.parseColor("#E05A2B")
+    val restBorderColor = Color.parseColor(DatumTokens.HEX_RULE)
+    val hoverBorderColor = Color.parseColor(DatumTokens.HEX_SIGNAL)
 
     fun fireMenuOnce() {
         val now = android.os.SystemClock.uptimeMillis()

@@ -96,6 +96,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.Locale
+import com.entropic.linux.ui.datum.DatumTokens
 
 class ConsoleActivity : AppCompatActivity() {
 
@@ -1270,8 +1271,8 @@ class ConsoleActivity : AppCompatActivity() {
                 )
             )
             val bg = android.graphics.drawable.GradientDrawable().apply {
-                setColor(android.graphics.Color.parseColor(if (active) "#191B1E" else "#191B1E"))
-                setStroke(dp(1), android.graphics.Color.parseColor(if (active) "#E05A2B" else "#2A2D32"))
+                setColor(android.graphics.Color.parseColor(if (active) DatumTokens.HEX_PLATE else DatumTokens.HEX_PLATE))
+                setStroke(dp(1), android.graphics.Color.parseColor(if (active) DatumTokens.HEX_SIGNAL else DatumTokens.HEX_RULE))
                 cornerRadius = dp(2).toFloat()
             }
             background = bg
@@ -1511,11 +1512,11 @@ class ConsoleActivity : AppCompatActivity() {
                 gravity = Gravity.CENTER_VERTICAL
             }
             val dotColor = when {
-                isUninstalling -> "#D4A14A"
-                isLiveNode && !isPausedNode -> "#E05A2B"
-                isPausedNode -> "#D4A14A"
-                deployed -> "#7DA678"
-                else -> "#474C54"
+                isUninstalling -> DatumTokens.HEX_CAUTION
+                isLiveNode && !isPausedNode -> DatumTokens.HEX_SIGNAL
+                isPausedNode -> DatumTokens.HEX_CAUTION
+                deployed -> DatumTokens.HEX_PROVEN
+                else -> DatumTokens.HEX_RULE_ACTIVE
             }
             titleRow.addView(View(this).apply {
                 background = android.graphics.drawable.GradientDrawable().apply {

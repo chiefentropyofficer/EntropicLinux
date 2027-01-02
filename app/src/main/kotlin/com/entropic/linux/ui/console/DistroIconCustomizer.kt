@@ -27,6 +27,7 @@ import okhttp3.Request
 import java.io.File
 import java.io.FileOutputStream
 import java.util.concurrent.TimeUnit
+import com.entropic.linux.ui.datum.DatumTokens
 
 object DistroIconCustomizer {
 
@@ -139,7 +140,7 @@ object DistroIconCustomizer {
         val statusTv = TextView(activity).apply {
             text = "Tap any online icon below to apply it, or paste a direct PNG URL."
             textSize = 11.5f
-            setTextColor(Color.parseColor("#9E9C94"))
+            setTextColor(Color.parseColor(DatumTokens.HEX_INK_SECONDARY))
             setPadding(0, dp(6), 0, dp(6))
         }
         root.addView(statusTv)
@@ -160,7 +161,7 @@ object DistroIconCustomizer {
                 orientation = LinearLayout.VERTICAL
                 gravity = Gravity.CENTER
                 setPadding(dp(8), dp(6), dp(8), dp(6))
-                setBackgroundColor(Color.parseColor("#191B1E"))
+                setBackgroundColor(Color.parseColor(DatumTokens.HEX_PLATE))
                 layoutParams = LinearLayout.LayoutParams(dp(74), dp(80)).apply { marginEnd = dp(8) }
                 setOnClickListener {
                     selectedBitmap = bmp
@@ -179,7 +180,7 @@ object DistroIconCustomizer {
                 text = label.take(10)
                 textSize = 10f
                 maxLines = 1
-                setTextColor(Color.parseColor("#ECEAE4"))
+                setTextColor(Color.parseColor(DatumTokens.HEX_INK))
             })
             resultsRow.addView(tile)
         }

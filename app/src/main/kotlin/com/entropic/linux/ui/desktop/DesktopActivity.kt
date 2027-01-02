@@ -84,6 +84,7 @@ import org.json.JSONObject
 import java.io.File
 import java.net.InetSocketAddress
 import java.net.Socket
+import com.entropic.linux.ui.datum.DatumTokens
 
 class DesktopActivity : AppCompatActivity() {
 
@@ -338,7 +339,7 @@ class DesktopActivity : AppCompatActivity() {
         sawLivePhaseThisLaunch = false
         userExplicitlyPaused = false
         shuttingDownThisDistro = false
-        window.decorView.setBackgroundColor(Color.parseColor("#111214"))
+        window.decorView.setBackgroundColor(Color.parseColor(DatumTokens.HEX_GROUND))
         setContentView(R.layout.activity_desktop)
 
         desktopSurfaceHost = findViewById(R.id.desktopSurfaceHost)
@@ -636,7 +637,7 @@ class DesktopActivity : AppCompatActivity() {
         val label = displayDistroName()
         val customIcon = AliasManager.customIconFile(this, distroId)
         val bmp = cachedTaskIcon(customIcon, def?.iconResId ?: R.drawable.ic_distro_devuan)
-        val bg = Color.parseColor("#111214")
+        val bg = Color.parseColor(DatumTokens.HEX_GROUND)
         @Suppress("DEPRECATION")
         val desc = ActivityManager.TaskDescription(label, bmp, bg)
         setTaskDescription(desc)
@@ -1037,7 +1038,7 @@ class DesktopActivity : AppCompatActivity() {
             var authAttempts = 0
             val wv = WebView(this).apply {
                 setLayerType(View.LAYER_TYPE_HARDWARE, null)
-                setBackgroundColor(Color.parseColor("#111214"))
+                setBackgroundColor(Color.parseColor(DatumTokens.HEX_GROUND))
                 settings.apply {
                     javaScriptEnabled = true
                     domStorageEnabled = true
@@ -1273,13 +1274,13 @@ class DesktopActivity : AppCompatActivity() {
             text = "${displayDistroName()} Suspended"
             textSize = 18f
             setTypeface(null, Typeface.BOLD)
-            setTextColor(Color.parseColor("#ECEAE4"))
+            setTextColor(Color.parseColor(DatumTokens.HEX_INK))
             gravity = Gravity.CENTER
         }
         val pDetail = TextView(this).apply {
             text = "Open apps & RAM state are preserved at 0% CPU."
             textSize = 13f
-            setTextColor(Color.parseColor("#ECEAE4"))
+            setTextColor(Color.parseColor(DatumTokens.HEX_INK))
             gravity = Gravity.CENTER
             setPadding(0, (8 * d).toInt(), 0, (18 * d).toInt())
         }
@@ -1296,16 +1297,16 @@ class DesktopActivity : AppCompatActivity() {
             setPadding((18 * d).toInt(), (8 * d).toInt(), (18 * d).toInt(), (8 * d).toInt())
             setOnClickListener { act() }
         }
-        pBtns.addView(makeOverlayBtn("Continue", "#E05A2B", "#111214") { sendResume() },
+        pBtns.addView(makeOverlayBtn("Continue", DatumTokens.HEX_SIGNAL, DatumTokens.HEX_GROUND) { sendResume() },
             LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { marginEnd = (12 * d).toInt() })
-        pBtns.addView(makeOverlayBtn("Manager", "#22252A", "#ECEAE4") { openManager() },
+        pBtns.addView(makeOverlayBtn("Manager", DatumTokens.HEX_PLATE_HOVER, DatumTokens.HEX_INK) { openManager() },
             LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { marginEnd = (12 * d).toInt() })
         if (EntropicUiCompanion.isInstalled(this)) {
-            pBtns.addView(makeOverlayBtn("EntropicUI", "#191B1E", "#7DA678") {
+            pBtns.addView(makeOverlayBtn("EntropicUI", DatumTokens.HEX_PLATE, DatumTokens.HEX_PROVEN) {
                 EntropicUiCompanion.openEntropicUiDesktop(this)
             }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { marginEnd = (12 * d).toInt() })
         }
-        pBtns.addView(makeOverlayBtn("Shutdown", "#191B1E", "#C94A4A") { confirmShutdown("Shut Down Linux") { sendGracefulShutdown() } })
+        pBtns.addView(makeOverlayBtn("Shutdown", DatumTokens.HEX_PLATE, DatumTokens.HEX_STOP) { confirmShutdown("Shut Down Linux") { sendGracefulShutdown() } })
         pOverlay.addView(pTitle)
         pOverlay.addView(pDetail)
         pOverlay.addView(pBtns)
@@ -1318,7 +1319,7 @@ class DesktopActivity : AppCompatActivity() {
         val modBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setBackgroundColor(Color.parseColor("#191B1E"))
+            setBackgroundColor(Color.parseColor(DatumTokens.HEX_PLATE))
             setPadding((6 * d).toInt(), (4 * d).toInt(), (6 * d).toInt(), (4 * d).toInt())
             visibility = View.GONE
         }
@@ -1328,8 +1329,8 @@ class DesktopActivity : AppCompatActivity() {
             isAllCaps = false
             minWidth = 0
             minimumWidth = 0
-            setTextColor(Color.parseColor("#ECEAE4"))
-            setBackgroundColor(Color.parseColor("#2A2D32"))
+            setTextColor(Color.parseColor(DatumTokens.HEX_INK))
+            setBackgroundColor(Color.parseColor(DatumTokens.HEX_RULE))
             setPadding((10 * d).toInt(), (2 * d).toInt(), (10 * d).toInt(), (2 * d).toInt())
             setOnClickListener { onClick() }
         }
@@ -1480,8 +1481,8 @@ class DesktopActivity : AppCompatActivity() {
     }
 
     private fun refreshModifierColors() {
-        btnModCtrl?.setBackgroundColor(Color.parseColor(if (stickyCtrl) "#E05A2B" else "#2A2D32"))
-        btnModAlt?.setBackgroundColor(Color.parseColor(if (stickyAlt) "#E05A2B" else "#2A2D32"))
+        btnModCtrl?.setBackgroundColor(Color.parseColor(if (stickyCtrl) DatumTokens.HEX_SIGNAL else DatumTokens.HEX_RULE))
+        btnModAlt?.setBackgroundColor(Color.parseColor(if (stickyAlt) DatumTokens.HEX_SIGNAL else DatumTokens.HEX_RULE))
     }
 
     private fun clearStickyModifiers() {
@@ -1538,7 +1539,7 @@ class DesktopActivity : AppCompatActivity() {
         val d = resources.displayMetrics.density
         val pill = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            setBackgroundColor(Color.parseColor("#191B1E"))
+            setBackgroundColor(Color.parseColor(DatumTokens.HEX_PLATE))
             setPadding((8 * d).toInt(), (6 * d).toInt(), (8 * d).toInt(), (6 * d).toInt())
         }
         fun addPillBtn(text: String, act: () -> Unit) {
@@ -1548,8 +1549,8 @@ class DesktopActivity : AppCompatActivity() {
                 isAllCaps = false
                 minWidth = 0
                 minimumWidth = 0
-                setTextColor(Color.parseColor("#ECEAE4"))
-                setBackgroundColor(Color.parseColor("#22252A"))
+                setTextColor(Color.parseColor(DatumTokens.HEX_INK))
+                setBackgroundColor(Color.parseColor(DatumTokens.HEX_PLATE_HOVER))
                 setPadding((10 * d).toInt(), (4 * d).toInt(), (10 * d).toInt(), (4 * d).toInt())
                 setOnClickListener { hideOneHandPill(); act() }
             }
@@ -1973,7 +1974,7 @@ class DesktopActivity : AppCompatActivity() {
         displayBridge.setVramBudgetMb(vramMb)
     }
 
-    private fun flatHudDrawable(fillHex: String, strokeHex: String = "#2A2D32", radiusDp: Int = 2): GradientDrawable {
+    private fun flatHudDrawable(fillHex: String, strokeHex: String = DatumTokens.HEX_RULE, radiusDp: Int = 2): GradientDrawable {
         val d = resources.displayMetrics.density
         return GradientDrawable().apply {
             shape = GradientDrawable.RECTANGLE
@@ -2037,9 +2038,9 @@ class DesktopActivity : AppCompatActivity() {
             val nodePhase = node.optString("phase")
             val isActive = (id == distroId &&
                 (nodePhase == EntropicSessionService.PHASE_RUNNING || nodePhase == EntropicSessionService.PHASE_BOOTING))
-            val fill = "#191B1E"
-            val stroke = if (isActive) "#E05A2B" else "#D4A14A"
-            val txt = if (isActive) "#E05A2B" else "#D4A14A"
+            val fill = DatumTokens.HEX_PLATE
+            val stroke = if (isActive) DatumTokens.HEX_SIGNAL else DatumTokens.HEX_CAUTION
+            val txt = if (isActive) DatumTokens.HEX_SIGNAL else DatumTokens.HEX_CAUTION
             strip.addView(Button(this).apply {
                 text = "${if (isActive) "●" else "◐"} $shortName"
                 textSize = 11f
@@ -2068,8 +2069,8 @@ class DesktopActivity : AppCompatActivity() {
             isAllCaps = false
             minWidth = 0
             minimumWidth = 0
-            setTextColor(Color.parseColor("#9E9C94"))
-            background = flatHudDrawable("#191B1E", "#2A2D32", 2)
+            setTextColor(Color.parseColor(DatumTokens.HEX_INK_SECONDARY))
+            background = flatHudDrawable(DatumTokens.HEX_PLATE, DatumTokens.HEX_RULE, 2)
             setPadding((9 * d).toInt(), 0, (9 * d).toInt(), 0)
             setOnClickListener { openNodeSwitcherDialog() }
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, (32 * d).toInt()).apply {
@@ -2082,16 +2083,16 @@ class DesktopActivity : AppCompatActivity() {
 
     private fun setupHudControls() {
         val d = resources.displayMetrics.density
-        desktopHudBar.background = flatHudDrawable("#111214", "#2A2D32", 2)
-        btnHudDpiCycle.background = flatHudDrawable("#191B1E", "#2A2D32", 2)
-        btnHudSafeReboot.background = flatHudDrawable("#191B1E", "#D4A14A", 2)
-        btnHudConsole.background = flatHudDrawable("#191B1E", "#2A2D32", 2)
-        btnHudShutdown.background = flatHudDrawable("#0A0B0C", "#C94A4A", 2)
+        desktopHudBar.background = flatHudDrawable(DatumTokens.HEX_GROUND, DatumTokens.HEX_RULE, 2)
+        btnHudDpiCycle.background = flatHudDrawable(DatumTokens.HEX_PLATE, DatumTokens.HEX_RULE, 2)
+        btnHudSafeReboot.background = flatHudDrawable(DatumTokens.HEX_PLATE, DatumTokens.HEX_CAUTION, 2)
+        btnHudConsole.background = flatHudDrawable(DatumTokens.HEX_PLATE, DatumTokens.HEX_RULE, 2)
+        btnHudShutdown.background = flatHudDrawable(DatumTokens.HEX_WELL, DatumTokens.HEX_STOP, 2)
 
         fun makeHudBtn(
             label: String,
             colorHex: String,
-            strokeHex: String = "#2A2D32",
+            strokeHex: String = DatumTokens.HEX_RULE,
             onMenu: (() -> Unit)? = null,
             onClick: () -> Unit
         ): Button = Button(this).apply {
@@ -2101,8 +2102,8 @@ class DesktopActivity : AppCompatActivity() {
             minWidth = 0
             minimumWidth = 0
             setTextColor(Color.parseColor(colorHex))
-            val idleBg = flatHudDrawable("#191B1E", strokeHex, 2)
-            val hoverBg = flatHudDrawable("#22252A", "#E05A2B", 2)
+            val idleBg = flatHudDrawable(DatumTokens.HEX_PLATE, strokeHex, 2)
+            val hoverBg = flatHudDrawable(DatumTokens.HEX_PLATE_HOVER, DatumTokens.HEX_SIGNAL, 2)
             if (onMenu != null) {
                 // F17: compose the hover background swap INTO the adaptive menu trigger's hover
                 // listener; attaching a second setOnHoverListener afterwards would clobber its
@@ -2131,33 +2132,33 @@ class DesktopActivity : AppCompatActivity() {
         desktopHudPrimaryRow.addView(nodesStrip)
         refreshHudNodeChips()
 
-        val kbBtn = makeHudBtn("KB", "#ECEAE4") { toggleHud(forceHide = true); toggleSoftKeyboard() }
+        val kbBtn = makeHudBtn("KB", DatumTokens.HEX_INK) { toggleHud(forceHide = true); toggleSoftKeyboard() }
         desktopHudPrimaryRow.addView(kbBtn, hudLp())
         btnHudKb = kbBtn
 
         val inLabel = if (interaction.touchMode == TouchControlMode.TRACKPAD) "Pad" else "Touch"
-        val inBtn = makeHudBtn(inLabel, "#E05A2B", onMenu = { openInteractionDialog() }) { togglePrimaryTouchMode() }
+        val inBtn = makeHudBtn(inLabel, DatumTokens.HEX_SIGNAL, onMenu = { openInteractionDialog() }) { togglePrimaryTouchMode() }
         desktopHudPrimaryRow.addView(inBtn, hudLp())
         btnHudInput = inBtn
 
-        val clipBtn = makeHudBtn("Clip ⇄", "#7DA678", onMenu = { openClipboardDialog() }) { toggleHud(forceHide = true); smartSyncClipboard() }
+        val clipBtn = makeHudBtn("Clip ⇄", DatumTokens.HEX_PROVEN, onMenu = { openClipboardDialog() }) { toggleHud(forceHide = true); smartSyncClipboard() }
         desktopHudPrimaryRow.addView(clipBtn, hudLp())
 
-        val pauseBtn = makeHudBtn("Suspend", "#D4A14A", "#D4A14A") {
+        val pauseBtn = makeHudBtn("Suspend", DatumTokens.HEX_CAUTION, DatumTokens.HEX_CAUTION) {
             if (currentPhase == EntropicSessionService.PHASE_PAUSED) sendResume() else sendPause()
         }
         desktopHudPrimaryRow.addView(pauseBtn, hudLp())
         btnHudPause = pauseBtn
 
         if (EntropicUiCompanion.isInstalled(this)) {
-            val homeBtn = makeHudBtn("Home", "#E05A2B", "#474C54") {
+            val homeBtn = makeHudBtn("Home", DatumTokens.HEX_SIGNAL, DatumTokens.HEX_RULE_ACTIVE) {
                 toggleHud(forceHide = true)
                 EntropicUiCompanion.openEntropicUiDesktop(this)
             }
             desktopHudPrimaryRow.addView(homeBtn, hudLp())
         }
 
-        val moreBtn = makeHudBtn("⋯", "#9E9C94") {
+        val moreBtn = makeHudBtn("⋯", DatumTokens.HEX_INK_SECONDARY) {
             desktopHudSecondaryScroll.visibility =
                 if (desktopHudSecondaryScroll.visibility == View.VISIBLE) View.GONE else View.VISIBLE
         }
@@ -2166,13 +2167,13 @@ class DesktopActivity : AppCompatActivity() {
         // Tier 2: Secondary controls (Res + Orient + Cam inserted before DPI; Shutdown isolated on the right)
         val def0 = catalog.findById(distroId)
         val cfg0 = prefs.getDistroConfig(distroId, def0?.defaultDe ?: DesktopFlavor.XFCE)
-        val resBtn = makeHudBtn("${cfg0.displayWidth}×${cfg0.displayHeight}", "#E05A2B") {
+        val resBtn = makeHudBtn("${cfg0.displayWidth}×${cfg0.displayHeight}", DatumTokens.HEX_SIGNAL) {
             promptResolutionPicker()
         }
-        val orientBtn = makeHudBtn(if (cfg0.displayOrientation == "portrait") "Port" else "Land", "#E05A2B") {
+        val orientBtn = makeHudBtn(if (cfg0.displayOrientation == "portrait") "Port" else "Land", DatumTokens.HEX_SIGNAL) {
             promptOrientationToggle()
         }
-        val camBtn = makeHudBtn(formatCamLabel(interaction.cameraLens), "#9E9C94") { cycleCameraLens() }
+        val camBtn = makeHudBtn(formatCamLabel(interaction.cameraLens), DatumTokens.HEX_INK_SECONDARY) { cycleCameraLens() }
         val dpiIdx = desktopHudSecondaryRow.indexOfChild(btnHudDpiCycle).coerceAtLeast(1)
         desktopHudSecondaryRow.addView(resBtn, dpiIdx, hudLp())
         desktopHudSecondaryRow.addView(orientBtn, dpiIdx + 1, hudLp())

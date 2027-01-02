@@ -32,6 +32,7 @@ import com.entropic.linux.runtime.HardwareProbe
 import com.entropic.linux.runtime.InteractionStore
 import com.entropic.linux.runtime.TouchControlMode
 import java.util.Locale
+import com.entropic.linux.ui.datum.DatumTokens
 
 class OnboardingActivity : AppCompatActivity() {
 
@@ -99,7 +100,7 @@ class OnboardingActivity : AppCompatActivity() {
 
         rootContainer = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setBackgroundColor(Color.parseColor("#111214"))
+            setBackgroundColor(Color.parseColor(DatumTokens.HEX_GROUND))
         }
 
         val topBar = LinearLayout(this).apply {
@@ -111,14 +112,14 @@ class OnboardingActivity : AppCompatActivity() {
             text = "EntropicLinux setup"
             textSize = 14f
             setTypeface(null, Typeface.BOLD)
-            setTextColor(Color.parseColor("#E05A2B"))
+            setTextColor(Color.parseColor(DatumTokens.HEX_SIGNAL))
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         })
         tvStepPill = TextView(this).apply {
             textSize = 11.5f
             setTypeface(null, Typeface.BOLD)
-            setTextColor(Color.parseColor("#ECEAE4"))
-            background = pillBg("#191B1E", "#2A2D32", 2)
+            setTextColor(Color.parseColor(DatumTokens.HEX_INK))
+            background = pillBg(DatumTokens.HEX_PLATE, DatumTokens.HEX_RULE, 2)
             setPadding(dp(10), dp(4), dp(10), dp(4))
         }
         stepDotsRow = LinearLayout(this).apply {
@@ -205,9 +206,9 @@ class OnboardingActivity : AppCompatActivity() {
                     setColor(
                         Color.parseColor(
                             when {
-                                i < activeDot -> "#7DA678"
-                                i == activeDot -> "#E05A2B"
-                                else -> "#2A2D32"
+                                i < activeDot -> DatumTokens.HEX_PROVEN
+                                i == activeDot -> DatumTokens.HEX_SIGNAL
+                                else -> DatumTokens.HEX_RULE
                             }
                         )
                     )
@@ -235,10 +236,10 @@ class OnboardingActivity : AppCompatActivity() {
         addResponsiveCards(listOf(
             choiceCard(
                 badge = "Default",
-                badgeColor = "#7DA678",
+                badgeColor = DatumTokens.HEX_PROVEN,
                 title = "Quick",
                 detail = "Trackpad • Direct HWC • /sdcard",
-                accentHex = "#E05A2B"
+                accentHex = DatumTokens.HEX_SIGNAL
             ) {
                 deepMode = false
                 step = 2
@@ -246,10 +247,10 @@ class OnboardingActivity : AppCompatActivity() {
             },
             choiceCard(
                 badge = "Custom",
-                badgeColor = "#E05A2B",
+                badgeColor = DatumTokens.HEX_SIGNAL,
                 title = "Custom",
                 detail = "Pointer mode • Camera lens",
-                accentHex = "#2A2D32"
+                accentHex = DatumTokens.HEX_RULE
             ) {
                 deepMode = true
                 step = 1
@@ -268,7 +269,7 @@ class OnboardingActivity : AppCompatActivity() {
             val selected = (s.touchMode == mode)
             val row = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
-                background = pillBg(if (selected) "#22252A" else "#111214", if (selected) "#E05A2B" else "#22252A", 2)
+                background = pillBg(if (selected) DatumTokens.HEX_PLATE_HOVER else DatumTokens.HEX_GROUND, if (selected) DatumTokens.HEX_SIGNAL else DatumTokens.HEX_PLATE_HOVER, 2)
                 setPadding(dp(14), dp(10), dp(14), dp(10))
                 layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(8) }
                 setOnClickListener {
@@ -280,12 +281,12 @@ class OnboardingActivity : AppCompatActivity() {
                 text = if (selected) "● ${mode.label}" else mode.label
                 textSize = 14f
                 setTypeface(null, Typeface.BOLD)
-                setTextColor(Color.parseColor(if (selected) "#E05A2B" else "#ECEAE4"))
+                setTextColor(Color.parseColor(if (selected) DatumTokens.HEX_SIGNAL else DatumTokens.HEX_INK))
             })
             row.addView(TextView(this).apply {
                 text = mode.summary
                 textSize = 11.5f
-                setTextColor(Color.parseColor("#9E9C94"))
+                setTextColor(Color.parseColor(DatumTokens.HEX_INK_SECONDARY))
             })
             modeCard.addView(row)
         }
@@ -322,7 +323,7 @@ class OnboardingActivity : AppCompatActivity() {
                 background = GradientDrawable().apply {
                     shape = GradientDrawable.RECTANGLE
                     cornerRadius = dp(1).toFloat()
-                    setColor(Color.parseColor(if (item.granted) "#7DA678" else if (item.required) "#D4A14A" else "#E05A2B"))
+                    setColor(Color.parseColor(if (item.granted) DatumTokens.HEX_PROVEN else if (item.required) DatumTokens.HEX_CAUTION else DatumTokens.HEX_SIGNAL))
                 }
                 layoutParams = LinearLayout.LayoutParams(dp(8), dp(8)).apply { marginEnd = dp(8) }
             })
@@ -330,7 +331,7 @@ class OnboardingActivity : AppCompatActivity() {
                 text = item.title
                 textSize = 13.5f
                 setTypeface(null, Typeface.BOLD)
-                setTextColor(Color.parseColor(if (item.granted) "#7DA678" else "#ECEAE4"))
+                setTextColor(Color.parseColor(if (item.granted) DatumTokens.HEX_PROVEN else DatumTokens.HEX_INK))
                 layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
             })
             if (item.granted) {
@@ -338,7 +339,7 @@ class OnboardingActivity : AppCompatActivity() {
                     text = "OK"
                     textSize = 10.5f
                     typeface = Typeface.MONOSPACE
-                    setTextColor(Color.parseColor("#7DA678"))
+                    setTextColor(Color.parseColor(DatumTokens.HEX_PROVEN))
                 })
             }
             c.addView(hdr)
@@ -382,10 +383,10 @@ class OnboardingActivity : AppCompatActivity() {
 
         stepHost.addView(choiceCard(
             badge = "Export",
-            badgeColor = "#E05A2B",
+            badgeColor = DatumTokens.HEX_SIGNAL,
             title = "Save to Folder",
             detail = "Export session logs to shared storage",
-            accentHex = "#E05A2B"
+            accentHex = DatumTokens.HEX_SIGNAL
         ) {
             runCatching { logFolderLauncher.launch(null) }
                 .onFailure {
@@ -397,10 +398,10 @@ class OnboardingActivity : AppCompatActivity() {
 
         stepHost.addView(choiceCard(
             badge = "Internal",
-            badgeColor = "#9E9C94",
+            badgeColor = DatumTokens.HEX_INK_SECONDARY,
             title = "App Storage Only",
             detail = "Minimal rolling internal log",
-            accentHex = "#474C54"
+            accentHex = DatumTokens.HEX_RULE_ACTIVE
         ) {
             prefs.updateGlobalSettings { it.copy(saveLogsEnabled = false, logFolderUri = "", logFolderPath = "") }
             step = 4
@@ -438,7 +439,7 @@ class OnboardingActivity : AppCompatActivity() {
         stepHost.addView(titleText("Ready"))
 
         val card = cardBox()
-        fun addRow(k: String, v: String, accent: String = "#ECEAE4") {
+        fun addRow(k: String, v: String, accent: String = DatumTokens.HEX_INK) {
             card.addView(TextView(this).apply {
                 text = "$k: $v"
                 textSize = 13f
@@ -447,11 +448,11 @@ class OnboardingActivity : AppCompatActivity() {
             })
         }
         addRow("Device", "${caps.manufacturer} ${caps.model} (Android ${Build.VERSION.RELEASE})")
-        addRow("Graphics", gpuText, "#E05A2B")
+        addRow("Graphics", gpuText, DatumTokens.HEX_SIGNAL)
         addRow("Memory & Storage", String.format(Locale.US, "%.1f GB RAM • %.1f GB free", caps.totalRamGb, caps.freeStorageGb))
         addRow("Perf Cores", caps.perfCoreMask.ifBlank { "Auto" })
         val g = prefs.getGlobalSettings()
-        addRow("Log Saving", if (g.saveLogsEnabled) "On (${g.logFolderPath.ifBlank { "Selected Folder" }})" else "Off (Internal only)", "#7DA678")
+        addRow("Log Saving", if (g.saveLogsEnabled) "On (${g.logFolderPath.ifBlank { "Selected Folder" }})" else "Off (Internal only)", DatumTokens.HEX_PROVEN)
         // (The async split of this renderer previously dropped this attach: the hardware
         // summary card was built but never shown on the final onboarding screen.)
         stepHost.addView(card)
@@ -487,23 +488,23 @@ class OnboardingActivity : AppCompatActivity() {
     }
 
     private fun titleText(t: String) = TextView(this).apply {
-        text = t; textSize = 22f; setTypeface(null, Typeface.BOLD); setTextColor(Color.parseColor("#ECEAE4"))
+        text = t; textSize = 22f; setTypeface(null, Typeface.BOLD); setTextColor(Color.parseColor(DatumTokens.HEX_INK))
         setPadding(0, dp(4), 0, dp(6))
     }
 
     private fun subText(t: String) = TextView(this).apply {
-        text = t; textSize = 13.5f; setTextColor(Color.parseColor("#9E9C94"))
+        text = t; textSize = 13.5f; setTextColor(Color.parseColor(DatumTokens.HEX_INK_SECONDARY))
         setPadding(0, 0, 0, dp(16))
     }
 
     private fun labelText(t: String) = TextView(this).apply {
-        text = t; textSize = 13.5f; setTypeface(null, Typeface.BOLD); setTextColor(Color.parseColor("#E05A2B"))
+        text = t; textSize = 13.5f; setTypeface(null, Typeface.BOLD); setTextColor(Color.parseColor(DatumTokens.HEX_SIGNAL))
         setPadding(0, 0, 0, dp(6))
     }
 
     private fun cardBox() = LinearLayout(this).apply {
         orientation = LinearLayout.VERTICAL
-        background = pillBg("#191B1E", "#22252A", 2)
+        background = pillBg(DatumTokens.HEX_PLATE, DatumTokens.HEX_PLATE_HOVER, 2)
         setPadding(dp(16), dp(14), dp(16), dp(14))
         layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(12) }
     }
@@ -511,7 +512,7 @@ class OnboardingActivity : AppCompatActivity() {
     private fun choiceCard(badge: String, badgeColor: String, title: String, detail: String, accentHex: String, onClick: () -> Unit): LinearLayout {
         return LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            background = pillBg("#191B1E", accentHex, 2)
+            background = pillBg(DatumTokens.HEX_PLATE, accentHex, 2)
             setPadding(dp(18), dp(16), dp(18), dp(16))
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(12) }
             setOnClickListener { onClick() }
@@ -519,11 +520,11 @@ class OnboardingActivity : AppCompatActivity() {
                 text = badge; textSize = 10.5f; setTypeface(null, Typeface.BOLD); setTextColor(Color.parseColor(badgeColor))
             })
             addView(TextView(context).apply {
-                text = title; textSize = 17f; setTypeface(null, Typeface.BOLD); setTextColor(Color.parseColor("#ECEAE4"))
+                text = title; textSize = 17f; setTypeface(null, Typeface.BOLD); setTextColor(Color.parseColor(DatumTokens.HEX_INK))
                 setPadding(0, dp(4), 0, dp(4))
             })
             addView(TextView(context).apply {
-                text = detail; textSize = 12.5f; setTextColor(Color.parseColor("#9E9C94"))
+                text = detail; textSize = 12.5f; setTextColor(Color.parseColor(DatumTokens.HEX_INK_SECONDARY))
             })
         }
     }
@@ -533,8 +534,8 @@ class OnboardingActivity : AppCompatActivity() {
         gravity = Gravity.CENTER
         textSize = 13.5f
         setTypeface(null, Typeface.BOLD)
-        setTextColor(Color.parseColor(if (primary) "#0A0B0C" else "#ECEAE4"))
-        background = pillBg(if (primary) "#E05A2B" else "#22252A", if (primary) "#E05A2B" else "#474C54", 2)
+        setTextColor(Color.parseColor(if (primary) DatumTokens.HEX_WELL else DatumTokens.HEX_INK))
+        background = pillBg(if (primary) DatumTokens.HEX_SIGNAL else DatumTokens.HEX_PLATE_HOVER, if (primary) DatumTokens.HEX_SIGNAL else DatumTokens.HEX_RULE_ACTIVE, 2)
         setPadding(dp(16), dp(8), dp(16), dp(8))
         setOnClickListener { onClick() }
     }

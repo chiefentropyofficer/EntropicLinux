@@ -1483,6 +1483,27 @@ def check_kotlin_and_xml_parity(data: dict) -> List[str]:
             elif got.upper() != want.upper():
                 errors.append(f"{kt_path}: {k} = {got}, expected {want}")
 
+    # R15 (audit F-24): raw token-valued literals in UI code were invisible to the
+    # parity scan above (which only validates the DatumTokens.kt constants themselves)
+    # — a token change would silently desync every hardcoded copy of that color.
+    # Scan every Kotlin source for quoted literals equal to a DATUM token value; they
+    # must reference DatumTokens.HEX_* instead. DatumTokens.kt is the one sanctioned
+    # home of these strings.
+    token_values = {v.upper(): k for k, v in expected_kt_constants.items()}
+    token_values["#E6111214"] = "HEX_GROUND_WASH"  # r14/F-23 composite: ground at 90% alpha
+    ui_literal_re = re.compile(r'"(#[0-9A-Fa-f]{6,8})"')
+    for kt_path in sorted((REPO_ROOT / "app/src/main/kotlin").rglob("*.kt")):
+        if kt_path.name == "DatumTokens.kt":
+            continue
+        kt_text = kt_path.read_text(encoding="utf-8")
+        for m in ui_literal_re.finditer(kt_text):
+            const = token_values.get(m.group(1).upper())
+            if const is not None:
+                errors.append(
+                    f"{kt_path}: raw DATUM literal {m.group(1)} — use DatumTokens.{const} "
+                    f"(raw copies silently desync when the token changes)"
+                )
+
     # Check EntropicLinux colors.xml
     colors_xml = REPO_ROOT / "app/src/main/res/values/colors.xml"
     if colors_xml.is_file():
