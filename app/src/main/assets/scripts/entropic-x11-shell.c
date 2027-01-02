@@ -945,6 +945,22 @@ static uint32_t x_intern_atom(XConn *x, const char *name) {
         if (pkt[0] == 1u && u32(pkt + 4) == 0u) { /* Reply (no extra payload) */
             atom = u32(pkt + 24);
             break;
+        } else if (pkt[0] == 1u && u32(pkt + 4) != 0u) {
+            /* R15 (audit F-49): a stale payload-bearing reply (e.g. a delayed
+             * GetProperty answer from a prior query that hit its 80ms x 16 poll
+             * timeout) landing inside this window. The old code fell through to
+             * the Event branch, buffering the 32-byte header while the payload
+             * stayed on the socket — the main loop's framing walk then re-read
+             * the payload as a fresh unit and the resync dropped the buffer.
+             * Drain the full payload (extra_words * 4 bytes) and keep waiting
+             * for the real InternAtom reply. */
+            size_t extra_bytes = (size_t)u32(pkt + 4) * 4u;
+            uint8_t drain[512];
+            while (extra_bytes > 0) {
+                size_t chunk = extra_bytes < sizeof(drain) ? extra_bytes : sizeof(drain);
+                if (!read_all_poll(x->fd, drain, chunk, 250, NULL)) break; /* misframed: give up */
+                extra_bytes -= chunk;
+            }
         } else if (pkt[0] == 0u) { /* Error */
             break;
         } else { /* Event — buffer it (32 or more bytes; read_all_poll got exactly 32) */
