@@ -30,7 +30,6 @@ detect_pkg_mgr() {
     if command -v dnf >/dev/null 2>&1; then printf 'dnf'; return; fi
     if command -v zypper >/dev/null 2>&1; then printf 'zypper'; return; fi
     if command -v emerge >/dev/null 2>&1; then printf 'portage'; return; fi
-    if command -v nix-env >/dev/null 2>&1; then printf 'nix'; return; fi
     printf 'unknown'
 }
 
@@ -273,20 +272,6 @@ EOFBIN
             x11-apps/xrandr x11-apps/xdpyinfo || \
         emerge --getbinpkgonly --noreplace sys-apps/dbus media-libs/mesa x11-base/xorg-server || true
         ;;
-    nix)
-        mkdir -p /etc/nix 2>/dev/null || true
-        cat << 'EOFNIX' > /etc/nix/nix.conf
-sandbox = false
-filter-syscalls = false
-build-users-group =
-experimental-features = nix-command flakes
-EOFNIX
-        export NIX_REMOTE="local"
-        nix-channel --update 2>/dev/null || true
-        nix-env -iA nixpkgs.xorg.xorgserver nixpkgs.dbus nixpkgs.mesa nixpkgs.gcc \
-            nixpkgs.xorg.libX11 nixpkgs.xorg.libXext nixpkgs.xorg.libXdamage nixpkgs.xorg.libXfixes \
-            nixpkgs.xorg.libXtst nixpkgs.xorg.libXrandr nixpkgs.dejavu_fonts nixpkgs.curl nixpkgs.procps || true
-        ;;
     *)
         log_warn "Unsupported package manager; continuing with preinstalled tools"
         ;;
@@ -399,14 +384,6 @@ case "$PKG_MGR" in
             lxqt) emerge --getbinpkgonly --noreplace lxqt-base/lxqt-meta x11-wm/openbox x11-terms/qterminal || emerge --getbinpkgonly --noreplace xfce-base/xfce4-meta x11-terms/xfce4-terminal || true ;;
             mate) emerge --getbinpkgonly --noreplace mate-base/mate x11-terms/mate-terminal || emerge --getbinpkgonly --noreplace xfce-base/xfce4-meta x11-terms/xfce4-terminal || true ;;
             *)    emerge --getbinpkgonly --noreplace xfce-base/xfce4-meta x11-terms/xfce4-terminal xfce-base/thunar x11-themes/adwaita-icon-theme || true ;;
-        esac
-        ;;
-    nix)
-        export NIX_REMOTE="local"
-        case "$DE_FLAVOR" in
-            lxqt) nix-env -iA nixpkgs.lxqt.lxqt-session nixpkgs.openbox nixpkgs.lxqt.qterminal nixpkgs.lxqt.pcmanfm-qt || nix-env -iA nixpkgs.xfce.xfce4-session nixpkgs.xfce.xfwm4 nixpkgs.xfce.xfce4-panel nixpkgs.xfce.xfce4-terminal || true ;;
-            mate) nix-env -iA nixpkgs.mate.mate-session-manager nixpkgs.mate.marco nixpkgs.mate.mate-panel nixpkgs.mate.mate-terminal || nix-env -iA nixpkgs.xfce.xfce4-session nixpkgs.xfce.xfwm4 nixpkgs.xfce.xfce4-panel nixpkgs.xfce.xfce4-terminal || true ;;
-            *)    nix-env -iA nixpkgs.xfce.xfce4-session nixpkgs.xfce.xfwm4 nixpkgs.xfce.xfce4-panel nixpkgs.xfce.xfdesktop nixpkgs.xfce.xfce4-terminal nixpkgs.xfce.thunar nixpkgs.adwaita-icon-theme || true ;;
         esac
         ;;
 esac
@@ -614,9 +591,6 @@ entropic_install_datum_extras() {
         portage)
             emerge --getbinpkgonly --noreplace gui-apps/foot x11-misc/xdg-utils 2>/dev/null || true
             ;;
-        nix)
-            NIX_REMOTE=local nix-env -iA nixpkgs.foot nixpkgs.xdg-utils 2>/dev/null || true
-            ;;
     esac
 }
 
@@ -734,7 +708,6 @@ case "$PKG_MGR" in
     dnf)     dnf clean all 2>/dev/null || true ;;
     zypper)  zypper clean --all 2>/dev/null || true ;;
     portage) rm -rf /var/cache/binpkgs/* 2>/dev/null || true ;;
-    nix)     nix-collect-garbage 2>/dev/null || true ;;
 esac
 
 printf '\n[ENTROPIC:COMPLETE] Floor initialization finished cleanly for %s (%s/%s via %s)\n' \

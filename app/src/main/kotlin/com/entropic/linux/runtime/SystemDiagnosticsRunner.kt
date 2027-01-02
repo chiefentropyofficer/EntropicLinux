@@ -529,7 +529,6 @@ class SystemDiagnosticsRunner(
             "pacman" -> "if [ -f /var/lib/pacman/db.lck ]; then echo 'stale /var/lib/pacman/db.lck lockfile'; fi"
             "dnf", "zypper" -> "if command -v rpm >/dev/null 2>&1; then rpm -qa >/dev/null 2>&1 || echo 'rpm database needs rebuild'; fi"
             "portage" -> "if ! command -v emerge >/dev/null 2>&1; then echo 'emerge missing from rootfs'; fi"
-            "nix" -> "if ! command -v nix-env >/dev/null 2>&1; then echo 'nix-env missing from rootfs'; fi"
             else -> "if command -v dpkg >/dev/null 2>&1; then dpkg --audit 2>&1 || true; fi"
         }
         val cmd = "echo 'PKG_AUDIT_START'; $pkgAuditSnippet; echo 'PKG_AUDIT_END'; " +

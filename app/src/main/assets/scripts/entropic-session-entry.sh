@@ -470,8 +470,13 @@ if [ "${ENTROPIC_DISPLAY_DRIVER:-}" = "wayland_dmabuf" ] || [ "${ENTROPIC_DISPLA
     else
         # Start session D-Bus
         WL_DBUS_PID=""
+        # R15 (audit F-14): desktop.pid is X11-lane state (written by write_session_pids);
+        # a Wayland relaunch of a distro whose previous session ran X11 left the stale
+        # file behind (this lane's session.pids write bypasses write_session_pids' clear),
+        # and the host's graceful-shutdown flush phase read it. Host-side hydrant
+        # screening made it a no-op, but the stale file never belonged to this lane.
         rm -f /tmp/entropic/dbus-session.sock /tmp/entropic/wayland-0 /tmp/entropic/entropic-display.sock \
-              /tmp/entropic/service.pids 2>/dev/null || true
+              /tmp/entropic/service.pids /tmp/entropic/desktop.pid 2>/dev/null || true
         if command -v dbus-daemon >/dev/null 2>&1; then
             env -u LD_PRELOAD -u LD_LIBRARY_PATH dbus-daemon --session \
                 --address="unix:path=/tmp/entropic/dbus-session.sock" --nofork --nopidfile \
@@ -650,8 +655,6 @@ if [ -f /usr/include/X11/extensions/Xdamage.h ] && [ -f /usr/include/X11/extensi
    && [ -f /usr/include/X11/Xlib.h ]; then
     X11_DEV_OK=1
 fi
-# Nix keeps headers in the store, not /usr/include; trust nix-env's own resolution there.
-if command -v nix-env >/dev/null 2>&1 && ! command -v apt-get >/dev/null 2>&1; then X11_DEV_OK=1; fi
 
 if [ "$NEED_BUILD" = "1" ]; then
     printf '[ENTROPIC:DISPLAY] Preparing headless Xvfb + entropic-presentd v2...\n'
@@ -699,10 +702,6 @@ if [ "$NEED_BUILD" = "1" ]; then
     elif command -v emerge >/dev/null 2>&1; then
         if ! command -v Xvfb >/dev/null 2>&1 || [ -z "$GUEST_CC" ] || [ "$X11_DEV_OK" != "1" ]; then
             emerge --getbinpkgonly --noreplace x11-base/xorg-server x11-libs/libX11 x11-libs/libXext x11-libs/libXdamage x11-libs/libXfixes x11-libs/libXtst x11-libs/libXrandr || true
-        fi
-    elif command -v nix-env >/dev/null 2>&1; then
-        if ! command -v Xvfb >/dev/null 2>&1 || [ -z "$GUEST_CC" ] || [ "$X11_DEV_OK" != "1" ]; then
-            NIX_REMOTE=local nix-env -iA nixpkgs.xorg.xorgserver nixpkgs.gcc nixpkgs.xorg.libX11 nixpkgs.xorg.libXext nixpkgs.xorg.libXdamage nixpkgs.xorg.libXfixes nixpkgs.xorg.libXtst nixpkgs.xorg.libXrandr || true
         fi
     fi
     if [ -z "$GUEST_CC" ]; then
@@ -2014,6 +2013,17 @@ if [ "${ENTROPIC_GUI_TIER:-thin}" = "fat" ] && [ "${ENTROPIC_GUI_WM_SAFE:-1}" = 
                 SESSION_CMD="cinnamon-session-cinnamon2d"
             fi
             ;;
+        gala)
+            # R15 (audit F-15): gala is a WM, not a session manager — exec'ing it bare
+            # skipped XDG autostart (the hook's own entropic-plank.desktop died) and left
+            # the Pantheon shell headless. Prefer the real session wrapper when present;
+            # the guard launch list below gained wingpanel for the bare-WM fallback.
+            if command -v gala-session >/dev/null 2>&1; then
+                SESSION_CMD="gala-session"
+            elif command -v gala >/dev/null 2>&1; then
+                SESSION_CMD="gala"
+            fi
+            ;;
         *)
             if command -v "$ENTROPIC_PREFERRED_WM" >/dev/null 2>&1; then
                 SESSION_CMD="$ENTROPIC_PREFERRED_WM"
@@ -2080,7 +2090,9 @@ entropic_universal_shell_guard() {
         done
     fi
     if ! hydrant_pgrep 'lxqt-panel|xfce4-panel|mate-panel|wingpanel|cinnamon|tint2|fbpanel'; then
-        for _pnl in lxqt-panel xfce4-panel mate-panel tint2 fbpanel; do
+        # R15 (audit F-15): wingpanel was in the DETECTION list but not the launch list —
+        # the bare-gala fallback lane (gala-session absent) ran a WM with no panel at all.
+        for _pnl in lxqt-panel xfce4-panel mate-panel wingpanel tint2 fbpanel; do
             if command -v "$_pnl" >/dev/null 2>&1; then
                 printf '[ENTROPIC:GUARD] No panel live on %s — launching fallback %s\n' "$DISP_STR" "$_pnl"
                 run_clean_gui_proc env DISPLAY="$DISPLAY" DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-}" \

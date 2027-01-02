@@ -249,10 +249,19 @@ case "$CMD" in
     list-units|list-unit-files)
         for pf in "${UNIT_DIR}"/*.pid; do
             [ -f "$pf" ] || continue
-            p="$(cat "$pf" 2>/dev/null || true)"
-            if [ -n "$p" ] && entropic_proc_alive "$p"; then
-                printf '%s.service loaded active running (pid %s)\n' "$(basename "$pf" .pid)" "$p"
-            fi
+            # R15 (audit F-13): the pidfile may hold an M-28 adopted family (one pid per
+            # line) — the old whole-file `cat` fed a multi-line value to kill -0, which
+            # always failed, so an actively RUNNING forking-daemon unit was omitted from
+            # list-units entirely. Same any-live-line rule as is_unit_running.
+            _listed=0
+            while IFS= read -r p; do
+                case "$p" in ''|*[!0-9]*) continue ;; esac
+                if entropic_proc_alive "$p"; then
+                    printf '%s.service loaded active running (pid %s)\n' "$(basename "$pf" .pid)" "$p"
+                    _listed=1
+                    break
+                fi
+            done < "$pf"
         done
         exit 0
         ;;

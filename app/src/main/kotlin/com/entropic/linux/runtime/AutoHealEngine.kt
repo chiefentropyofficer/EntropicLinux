@@ -504,7 +504,6 @@ class AutoHealEngine(
                     "dnf" -> "rpm --rebuilddb && (dnf -y check || dnf -y distro-sync)"
                     "zypper" -> "rpm --rebuilddb && ZYPP_SINGLE_RPMTRANS=0 zypper --non-interactive verify"
                     "portage" -> "emerge --getbinpkgonly --noreplace @system || true"
-                    "nix" -> "nix-store --verify --check-contents --repair || true"
                     else -> "dpkg --configure -a && apt-get -o Dpkg::Options::=--force-unsafe-io -f install -y"
                 }
                 val res = supervisor.runHeadlessCommand(
@@ -530,7 +529,6 @@ class AutoHealEngine(
                     "dnf" -> "dnf -y install ttyd"
                     "zypper" -> "ZYPP_SINGLE_RPMTRANS=0 zypper --non-interactive install --no-recommends ttyd"
                     "portage" -> "emerge --getbinpkgonly --noreplace www-apps/ttyd"
-                    "nix" -> "NIX_REMOTE=local nix-env -iA nixpkgs.ttyd"
                     else -> "apt-get update -y && apt-get -o Dpkg::Options::=--force-unsafe-io install -y --no-install-recommends ttyd"
                 }
                 val res = supervisor.runHeadlessCommand(

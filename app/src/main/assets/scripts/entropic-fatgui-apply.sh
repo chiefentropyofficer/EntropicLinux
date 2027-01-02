@@ -24,7 +24,6 @@ detect_pkg_mgr() {
     if command -v dnf >/dev/null 2>&1; then printf 'dnf'; return; fi
     if command -v zypper >/dev/null 2>&1; then printf 'zypper'; return; fi
     if command -v emerge >/dev/null 2>&1; then printf 'portage'; return; fi
-    if command -v nix-env >/dev/null 2>&1; then printf 'nix'; return; fi
     printf 'unknown'
 }
 
@@ -435,10 +434,6 @@ fat)
             emerge --getbinpkgonly --noreplace x11-themes/arc-theme x11-themes/papirus-icon-theme xfce-extra/xfce4-whiskermenu-plugin 2>/dev/null \
                 || printf '[FATGUI:WARN] portage FatGUI partial\n'
             ;;
-        nix)
-            NIX_REMOTE=local nix-env -iA nixpkgs.arc-theme nixpkgs.papirus-icon-theme nixpkgs.xfce.xfce4-whiskermenu-plugin 2>/dev/null \
-                || printf '[FATGUI:WARN] nix FatGUI partial\n'
-            ;;
     esac
 
     # Reset stale panel/desktop stamps so next boot applies upgraded FatGUI chrome immediately
@@ -505,9 +500,6 @@ entropic)
             ;;
         portage)
             emerge --getbinpkgonly --noreplace gui-apps/foot x11-misc/xdg-utils 2>/dev/null || true
-            ;;
-        nix)
-            NIX_REMOTE=local nix-env -iA nixpkgs.foot nixpkgs.xdg-utils 2>/dev/null || true
             ;;
     esac
 
