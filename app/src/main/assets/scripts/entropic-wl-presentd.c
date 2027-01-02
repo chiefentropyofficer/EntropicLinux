@@ -6656,13 +6656,16 @@ static void wl_dispatch(Comp *g, int ci, uint32_t obj_id, uint16_t op, const uin
             break;
 
         case OBJ_DATA_OFFER:
-            /* R10-2: wl_data_offer requests are receive=0, destroy=1, set_actions=2 —
-             * the old op==1/op==2 labels were shifted by one: real receive(0) was
-             * ignored (its SCM_RIGHTS fd stayed queued and derailed later fd pops —
-             * create_pool then consumed the stale pipe fd and fail-closed *killed* the
-             * client), destroy was dispatched as receive, and set_actions destroyed the
-             * offer outright. */
-            if (op == 0) { /* receive(mime, fd) */
+            /* R15 (audit F-29): R10-2's own "opcode fix" was inverted. Per
+             * wayland.xml the wl_data_offer requests are: accept=0 (serial, mime —
+             * NO fd), receive=1 (mime, fd — carries the SCM_RIGHTS fd), destroy=2,
+             * finish=3, set_actions=4. R10-2 implemented receive=0/destroy=1, so a
+             * normal GTK/Qt paste (receive, op 1) ran wl_del_obj and never popped
+             * the fd — the pipe fd stranded in rx_fds until the client's next
+             * create_pool popped it, fstat gave st_size == 0, and the fail-close
+             * invalid_fd error KILLED the client. Meanwhile accept (op 0) popped a
+             * stale fd and real destroy (op 2) leaked the offer. */
+            if (op == 1) { /* receive(mime, fd) */
                 int rfd = wl_pop_fd(c);
                 if (rfd >= 0) {
                     if (g->host_clip_len > 0) {
@@ -6671,8 +6674,9 @@ static void wl_dispatch(Comp *g, int ci, uint32_t obj_id, uint16_t op, const uin
                     }
                     close(rfd);
                 }
-            } else if (op == 1) wl_del_obj(g, ci, obj_id);
-            /* op == 2 set_actions: accepted, no state to track. */
+            } else if (op == 2) wl_del_obj(g, ci, obj_id);
+            /* op == 0 accept: no fd, no state to track.
+             * op == 3 finish, op == 4 set_actions: accepted, no state to track. */
             break;
 
         case OBJ_XDG_POPUP:
