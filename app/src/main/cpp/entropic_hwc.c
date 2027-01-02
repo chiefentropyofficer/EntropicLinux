@@ -2105,6 +2105,34 @@ static void handle_dmabuf_frame_commit(EntropicHwcCtx *ctx, const PresentPacket 
     }
 
     pthread_mutex_lock(&ctx->surf_mtx);
+    /* R15 (audit F-46): the packet's geometry/stride is GUEST-ATTACKER-CONTROLLED
+     * (the display socket is 0666 in the guest namespace). This cheap validation
+     * used to sit in the NEON fallback BELOW ensure_ahb_slots_locked and the Vulkan
+     * import attempt — a hostile PKT_DMABUF_COMMIT with absurd geometry first tore
+     * down the live desktop slots (transient black frames for the guest) and burned
+     * a full AHB/Vulkan import before being rejected. Validate BEFORE touching any
+     * state: bounds, stride sanity (CD-6: also guards the u32 wrap of width*4 in
+     * the old check), and the F-3/CD-1 fstat span — never trust a stride or
+     * geometry that does not fit inside the object we were handed (mmap past EOF
+     * raises SIGBUS and kills the whole Android app). */
+    if (pkt->width == 0u || pkt->height == 0u || pkt->width > 8192u || pkt->height > 8192u) {
+        pthread_mutex_unlock(&ctx->surf_mtx);
+        close(dmabuf_fd);
+        return;
+    }
+    uint64_t min_stride = (uint64_t)pkt->width * 4u;
+    if ((uint64_t)pkt->stride < min_stride || (uint64_t)pkt->stride > (uint64_t)pkt->width * 4u * 64u) {
+        pthread_mutex_unlock(&ctx->surf_mtx);
+        close(dmabuf_fd);
+        return;
+    }
+    struct stat dma_st;
+    if (fstat(dmabuf_fd, &dma_st) != 0 || dma_st.st_size <= 0 ||
+        (uint64_t)dma_st.st_size < (uint64_t)pkt->stride * (uint64_t)pkt->height) {
+        pthread_mutex_unlock(&ctx->surf_mtx);
+        close(dmabuf_fd);
+        return;
+    }
     if (ctx->fb_w != pkt->width || ctx->fb_h != pkt->height) {
         ctx->fb_w = pkt->width;
         ctx->fb_h = pkt->height;
@@ -2137,31 +2165,11 @@ static void handle_dmabuf_frame_commit(EntropicHwcCtx *ctx, const PresentPacket 
     }
 
     /* Fallback if OEM Vulkan driver lacks VK_EXT_external_memory_dma_buf: direct DMA-BUF mmap + NEON.
-     * R14 (audit F-3/CD-1): the packet's geometry/stride is GUEST-ATTACKER-CONTROLLED
-     * (the display socket is 0666 in the guest namespace) and this fallback previously
-     * mapped stride*height with NO size check — mmap happily maps past EOF and the NEON
-     * copy touching those pages raises SIGBUS, killing the whole Android app (every
-     * activity, the session service, all running distros). The X11 relay fstat-checks
-     * (presentd D18); now the host does too — and never trusts a stride or geometry
-     * that does not fit inside the object it was handed. */
-    if (pkt->width == 0u || pkt->height == 0u || pkt->width > 8192u || pkt->height > 8192u) {
-        pthread_mutex_unlock(&ctx->surf_mtx);
-        close(dmabuf_fd);
-        return;
-    }
-    uint64_t min_stride = (uint64_t)pkt->width * 4u;
-    if ((uint64_t)pkt->stride < min_stride || (uint64_t)pkt->stride > (uint64_t)pkt->width * 4u * 64u) {
-        pthread_mutex_unlock(&ctx->surf_mtx);
-        close(dmabuf_fd);
-        return; /* CD-6: stride also guards the u32 wrap of width*4 in the old check */
-    }
-    struct stat dma_st;
-    if (fstat(dmabuf_fd, &dma_st) != 0 || dma_st.st_size <= 0 ||
-        (uint64_t)dma_st.st_size < (uint64_t)pkt->stride * (uint64_t)pkt->height) {
-        pthread_mutex_unlock(&ctx->surf_mtx);
-        close(dmabuf_fd);
-        return;
-    }
+     * R15 (audit F-46): the geometry/stride/fstat validation this path used to own
+     * (R14 audit F-3/CD-1 — the display socket is 0666 in the guest namespace, so
+     * the packet is GUEST-ATTACKER-CONTROLLED; mmap past EOF raises SIGBUS and
+     * kills the whole Android app) is now hoisted above all slot/AHB/Vulkan work
+     * at the top of this handler, so both import paths share it. */
     uint32_t stride = pkt->stride;
     size_t map_sz = (size_t)stride * (size_t)pkt->height;
     void *dma_map = mmap(NULL, map_sz, PROT_READ, MAP_SHARED, dmabuf_fd, 0);
