@@ -339,10 +339,34 @@ static int send_packet_with_fds(int client_fd, const PresentPacket *pkt, const i
     return 0;
 }
 
+/* R10-8: the dmabuf relay socket is SOCK_STREAM — a 32-byte DmabufClientMsg can
+ * arrive fragmented (or an EAGAIN poll wake fires with nothing readable). The old
+ * any-but-exact-full-read failure closed the client and permanently demoted the
+ * transport to SHM on a benign fragmentation. The D16 partial-read ring pattern
+ * (applied to the display socket long ago) now covers this socket too: bytes and
+ * any SCM_RIGHTS fds received with a first fragment are stashed (single relay
+ * client at a time), and the next poll tops the stash up. Return 1 = incomplete
+ * (caller retries later), 0 = packet complete, -1 = fatal. fds are closed exactly
+ * once on every path (D17 preserved). */
+static struct {
+    DmabufClientMsg msg;
+    size_t have;
+    int fds[2];
+    int fd_cnt;
+} dmx_stash = { {0}, 0, { -1, -1 }, 0 };
+
+static void dmx_stash_reset(void) {
+    for (int i = 0; i < dmx_stash.fd_cnt; i++) {
+        if (dmx_stash.fds[i] >= 0) close(dmx_stash.fds[i]);
+    }
+    dmx_stash.fd_cnt = 0;
+    dmx_stash.have = 0;
+}
+
 static int recv_dmabuf_packet(int fd, DmabufClientMsg *out_hdr, int out_fds[2], int *out_fd_count) {
     struct iovec iov;
-    iov.iov_base = out_hdr;
-    iov.iov_len  = sizeof(*out_hdr);
+    iov.iov_base = &dmx_stash.msg + dmx_stash.have;
+    iov.iov_len  = sizeof(dmx_stash.msg) - dmx_stash.have;
 
     char cbuf[CMSG_SPACE(sizeof(int) * 8)];
     memset(cbuf, 0, sizeof(cbuf));
@@ -369,14 +393,44 @@ static int recv_dmabuf_packet(int fd, DmabufClientMsg *out_hdr, int out_fds[2], 
         }
     }
 
-    if (n != (ssize_t)sizeof(*out_hdr) || got_n > 2) {
-        /* short/long frame or too many fds: close ALL delivered fds and drop the client */
-        for (int i = 0; i < got_n; i++) close(got[i]);
+    if (n < 0) {
+        if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) {
+            return dmx_stash.have > 0 ? 1 : 1; /* nothing readable: keep the stash, try later */
+        }
+        dmx_stash_reset();
         return -1;
     }
+    if (n == 0) { /* orderly EOF from the relay client */ dmx_stash_reset(); return -1; }
 
-    for (int i = 0; i < got_n; i++) out_fds[i] = got[i];
-    *out_fd_count = got_n;
+    if ((size_t)n < iov.iov_len) {
+        /* fragment: accumulate data and any fds that rode along, wait for the tail */
+        size_t kept_fds = 0;
+        for (int i = 0; i < got_n; i++) {
+            if (dmx_stash.fd_cnt + kept_fds < 2) dmx_stash.fds[dmx_stash.fd_cnt + kept_fds++] = got[i];
+            else close(got[i]); /* >2 fds total is fatal but close them all (D17) */
+        }
+        dmx_stash.fd_cnt += (int)kept_fds;
+        dmx_stash.have += (size_t)n;
+        return 1;
+    }
+    /* full read on this call: fill the tail of the stash (or the whole message) */
+    if (dmx_stash.fd_cnt + got_n > 2) {
+        /* too many fds across fragments: close everything, drop the client */
+        for (int i = 0; i < dmx_stash.fd_cnt; i++) if (dmx_stash.fds[i] >= 0) close(dmx_stash.fds[i]);
+        for (int i = 0; i < got_n; i++) close(got[i]);
+        dmx_stash_reset();
+        return -1;
+    }
+    for (int i = 0; i < got_n; i++) dmx_stash.fds[dmx_stash.fd_cnt + i] = got[i];
+    dmx_stash.fd_cnt += got_n;
+    dmx_stash.have = sizeof(dmx_stash.msg);
+
+    *out_hdr = dmx_stash.msg;
+    for (int i = 0; i < dmx_stash.fd_cnt; i++) out_fds[i] = dmx_stash.fds[i];
+    *out_fd_count = dmx_stash.fd_cnt;
+    /* ownership transferred to the caller — clear WITHOUT closing */
+    dmx_stash.fd_cnt = 0;
+    dmx_stash.have = 0;
     return 0;
 }
 
@@ -1044,7 +1098,11 @@ int main(int argc, char **argv) {
             DmabufClientMsg dmsg;
             int dfds[2] = { -1, -1 };
             int dfd_cnt = 0;
-            if (recv_dmabuf_packet(dma_client_fd, &dmsg, dfds, &dfd_cnt) == 0) {
+            int dm_rc = recv_dmabuf_packet(dma_client_fd, &dmsg, dfds, &dfd_cnt);
+            if (dm_rc == 1) {
+                /* R10-8: fragmented DmabufClientMsg — stash holds the head; retry on
+                 * the next poll instead of dropping the transport to SHM. */
+            } else if (dm_rc == 0) {
                 if (dmsg.magic == DMABUF_CLIENT_MAGIC && dfd_cnt >= 1 && client_fd >= 0) {
                     /* D18: validate dimensions against the actual buffer BEFORE the uint16_t
                      * tile casts (65536 would wrap to an empty tile) and before the host

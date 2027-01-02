@@ -85,8 +85,9 @@ class MediaCodecVaServer(private val context: Context) {
         acceptJob = null
         activeClientSockets.forEach { sock -> runCatching { sock.close() } }
         activeClientSockets.clear()
+        /* R9-15: LocalServerSocket(raw.fileDescriptor) aliases listenerSocket's fd —
+         * close exactly one owner (see HostRadioBridge). */
         runCatching { serverSocket?.close() }
-        runCatching { listenerSocket?.close() }
         serverSocket = null
         listenerSocket = null
         runCatching { (activeSockFile ?: File(EntropicContracts.entropicRuntimeDir(context), EntropicContracts.SOCKET_VAAPI)).delete() }

@@ -387,7 +387,7 @@
       "default_de": "xfce",
       "supports_fat_gui": true,
       "fat_gui_class": "B",
-      "fat_de_label": "Pop!_OS / COSMIC Desktop (Wayland-First + Pop Theme)",
+      "fat_de_label": "Pop-Styled Ubuntu XFCE (Yaru + Papirus + Plank)",
       "wayland_ready": true,
       "est_thin_ram_mb": 240,
       "est_fat_ram_mb": 580,

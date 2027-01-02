@@ -123,8 +123,8 @@ class CameraBridgeServer(private val context: Context) {
         activeClientSockets.forEach { sock -> runCatching { sock.close() } }
         activeClientSockets.clear()
         closeCameraHardware()
+        /* R9-15: same adopted-fd alias as HostRadioBridge — close exactly one owner. */
         runCatching { serverSocket?.close() }
-        runCatching { bindSocket?.close() }
         serverSocket = null
         bindSocket = null
         val prev = acceptThread

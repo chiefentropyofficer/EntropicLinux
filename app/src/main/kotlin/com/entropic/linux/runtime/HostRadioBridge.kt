@@ -59,8 +59,11 @@ class HostRadioBridge(private val context: Context) {
 
     fun stop() {
         running.set(false)
+        /* R9-15: LocalServerSocket(fd) adopts the SAME descriptor bindSocket wraps —
+         * closing both was a double close of one fd, and a concurrent fd allocation
+         * (accept thread, another bridge's wake pipe) could be handed the just-freed
+         * number and closed behind its back. One owner closes; the alias is just nulled. */
         runCatching { serverSocket?.close() }
-        runCatching { bindSocket?.close() }
         serverSocket = null
         bindSocket = null
         val prev = acceptThread

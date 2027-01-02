@@ -2133,6 +2133,7 @@ class ConsoleActivity : AppCompatActivity() {
                             }
                         )
                     }.getOrElse { err ->
+                        if (err is kotlinx.coroutines.CancellationException) throw err /* R9-20: navigation is not a failure */
                         com.entropic.linux.deploy.DeployOutcome(
                             success = false, distroId = def.id, summary = "Workstation Suite failed: ${err.message}"
                         )
@@ -2342,6 +2343,7 @@ class ConsoleActivity : AppCompatActivity() {
                     prootNoSeccomp = cfg.prootNoSeccomp
                 ) { line -> runOnUiThread { appendShellLine(line) } }
             }.getOrElse { err ->
+                if (err is kotlinx.coroutines.CancellationException) throw err /* R9-20 */
                 appendShellLine("[ERR] ${err.message}")
                 return@launch
             }
@@ -3965,6 +3967,8 @@ class ConsoleActivity : AppCompatActivity() {
                 ).show()
                 switchTab(NavTab.SETTINGS)
             } catch (err: Throwable) {
+                /* R9-20: leaving the screen cancels the job — that is not a failure. */
+                if (err is kotlinx.coroutines.CancellationException) throw err
                 appendShellLine("[CHAMBER:ERR] ${err.message}")
                 Toast.makeText(this@ConsoleActivity, "Chamber failed: ${err.message}", Toast.LENGTH_LONG).show()
             } finally {
@@ -3993,6 +3997,7 @@ class ConsoleActivity : AppCompatActivity() {
                 Toast.makeText(this@ConsoleActivity, result.headline, Toast.LENGTH_LONG).show()
                 showSelfHealOutcomeDialog(def, result)
             } catch (err: Throwable) {
+                if (err is kotlinx.coroutines.CancellationException) throw err /* R9-20 */
                 appendShellLine("[FORENSICS:ERR] ${err.message}")
                 Toast.makeText(this@ConsoleActivity, "Self-healing failed: ${err.message}", Toast.LENGTH_LONG).show()
             } finally {

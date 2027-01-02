@@ -2369,6 +2369,15 @@ class DesktopActivity : AppCompatActivity() {
     }
 
     private fun isWaylandSelected(targetId: String = distroId): Boolean {
+        /* R9-17: activeDatumDrivers is written by :session — in :display it is always
+         * empty. The node-runtime file is the cross-process source of truth. */
+        File(EntropicContracts.nodeRuntimeDir(this, targetId), "datum_driver")
+            .takeIf { it.isFile }
+            ?.let { f ->
+                runCatching { f.readText().trim() }.getOrNull()
+                    ?.let { com.entropic.linux.data.DisplayDriver.fromWire(it).isWayland }
+                    ?.let { return it }
+            }
         EntropicSessionService.activeDatumDrivers[targetId]?.let { return it.isWayland }
         val def = catalog.findById(targetId)
         val cfg = prefs.getDistroConfig(targetId, def?.defaultDe ?: DesktopFlavor.XFCE)

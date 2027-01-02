@@ -113,6 +113,10 @@ class EntropicSessionService : Service() {
 
     private val nodes = ConcurrentHashMap<String, DistroNode>()
     @Volatile private var attachedDistroId: String? = null
+    /** R9-14: newest startId seen by onStartCommand — stopSelf(lastStartId) only
+     * stops when nothing newer arrived, so a launch dispatched while the final
+     * teardown block runs is no longer silently discarded by a bare stopSelf(). */
+    @Volatile private var lastStartId: Int = 0
     @Volatile private var hosesAttachedDistroId: String? = null
     @Volatile private var wakeLock: PowerManager.WakeLock? = null
     @Volatile private var wakeLockAcquiredAtMs: Long = 0L
@@ -147,6 +151,7 @@ class EntropicSessionService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        lastStartId = startId
         when (intent?.action) {
             EntropicContracts.ACTION_SHUTDOWN_ALL -> {
                 shutdownAllNodes()
@@ -315,7 +320,7 @@ class EntropicSessionService : Service() {
                 if (nodes.isEmpty()) {
                     writeGlobalPhase(PHASE_STOPPED)
                     clearActiveSessionState()
-                    stopSelf()
+                    stopSelf(lastStartId) /* R9-14 */
                     return START_NOT_STICKY
                 }
                 return START_STICKY
@@ -858,7 +863,7 @@ class EntropicSessionService : Service() {
         closeSessionLog()
         broadcastState(PHASE_STOPPED, "")
         stopForeground(STOP_FOREGROUND_REMOVE)
-        stopSelf()
+        stopSelf(lastStartId) /* R9-14: never kill a start that raced the teardown */
     }
 
     private fun launchHydrantNode(
@@ -1007,6 +1012,14 @@ class EntropicSessionService : Service() {
                     onLog = ::logLine
                 )
                 activeDatumDrivers[def.id] = datumBackend
+                // R9-17: the companion map lives in :session — DesktopActivity (:display)
+                // always saw it EMPTY, so its Wayland/X11 status line and log tail
+                // reported the wrong lane. Persist the selection into the node runtime
+                // dir (same pattern as cam.cfg) so the reader process can see it.
+                EntropicContracts.writeTextAtomic(
+                    File(EntropicContracts.nodeRuntimeDir(this@EntropicSessionService, def.id), "datum_driver"),
+                    datumBackend.wireValue + "\n"
+                )
                 // Apply strictly in-memory for this DATUM GUI launch; leave Display Driver settings/picker untouched.
                 cfg = cfg.copy(
                     displayDriver = datumBackend,
@@ -1014,6 +1027,7 @@ class EntropicSessionService : Service() {
                 )
             } else {
                 activeDatumDrivers.remove(def.id)
+                runCatching { File(EntropicContracts.nodeRuntimeDir(this@EntropicSessionService, def.id), "datum_driver").delete() }
             }
 
             if (node.token.get() != myToken || node.shutdownRequested.get()) return@launch

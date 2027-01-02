@@ -306,6 +306,7 @@ typedef struct {
     uint32_t dbus_serial;
     uint8_t dbuf[16384];
     size_t dbuf_n;
+    size_t dbus_skip; /* R10-7: bytes still to discard of an oversized message */
     time_t dbus_retry;
     bool dbus_spawned;
     SurfaceWin ncw;
@@ -614,7 +615,15 @@ static bool x_connect(XConn *x, const char *disp_str) {
 
 static bool x_send_req(XConn *x, const void *buf, size_t len) {
     x->seq++;
-    return write_all(x->fd, buf, len);
+    if (!write_all(x->fd, buf, len)) {
+        /* R10-6: a half-written request permanently poisons the wire — the next
+         * request's bytes land inside the truncated one. The old code returned
+         * false to callers that mostly ignored it and kept drawing. Kill the
+         * connection so the poll loop sees EOF/HUP and tears down instead. */
+        shutdown(x->fd, SHUT_RDWR);
+        return false;
+    }
+    return true;
 }
 
 static void x_create_gc(XConn *x) {
@@ -769,7 +778,7 @@ static bool x_evbuf_has_partial(const XConn *x) {
     size_t pos = 0;
     while (x->ev_len - pos >= 32u) {
         size_t sz = 32u;
-        if ((x->ev_buf[pos] & 0x7Fu) == 1u) {
+        if (x->ev_buf[pos] == 1u) { /* R10-5: exact reply byte — 0x81 is a synthetic event */
             uint32_t extra_words = u32(x->ev_buf + pos + 4);
             sz = 32u + (size_t)extra_words * 4u;
             if (sz > sizeof(x->ev_buf)) return true; /* hostile unit — the main loop's D10 drop clears it */
@@ -1865,12 +1874,30 @@ static void dbus_pump(ShellState *st) {
     ssize_t n = read(st->dbus_fd, _dtmp, _dspace);
     if (n == 0 || (n < 0 && errno != EAGAIN && errno != EINTR)) { close(st->dbus_fd); st->dbus_fd = -1; return; }
     if (n > 0) { memcpy(st->dbuf + st->dbuf_n, _dtmp, (size_t)n); st->dbuf_n += (size_t)n; }
+    /* R10-7: an oversized (but legitimate — D-Bus allows multi-MB notification
+     * payloads) message used to be discarded with dbuf_n=0 and the still-arriving
+     * tail re-parsed from offset 0 as a garbage header. Skip exactly total bytes
+     * (known from the header) before parsing anything new. */
+    if (st->dbus_skip > 0 && n > 0) {
+        size_t eaten = st->dbus_skip < (size_t)n ? st->dbus_skip : (size_t)n;
+        st->dbus_skip -= eaten;
+        if (st->dbus_skip > 0) return; /* rest of the oversized message still in flight */
+        n = (ssize_t)((size_t)n - eaten);
+        memmove(st->dbuf, st->dbuf + eaten, (size_t)n);
+        st->dbuf_n = (size_t)n;
+    }
     while (st->dbuf_n >= 16) {
         const uint8_t *m = st->dbuf;
         uint32_t bl = u32(m + 4), ser = u32(m + 8), fl = u32(m + 12);
         size_t hdr_end = (16 + (size_t)fl + 7) & ~(size_t)7;
         size_t total = hdr_end + bl;
-        if (total > sizeof(st->dbuf)) { st->dbuf_n = 0; break; }
+        if (total > sizeof(st->dbuf)) {
+            /* Track how many bytes to discard across reads: the remainder of the
+             * current buffer plus whatever still arrives. */
+            st->dbus_skip = total - st->dbuf_n;
+            st->dbuf_n = 0;
+            break;
+        }
         if (st->dbuf_n < total) break;
         dbus_handle_msg(st, m, total, hdr_end, fl, m[1], m[2], ser);
         if (st->dbus_fd < 0) { st->dbuf_n = 0; return; }
@@ -4206,7 +4233,12 @@ int main(int argc, char **argv) {
                  * drained too, or every following "event" is misframed (garbage window ids,
                  * phantom input). Replies are never expected in this loop, so just skip them. */
                 size_t ev_size = 32u;
-                if ((st.x.ev_buf[0] & 0x7Fu) == 1u) {
+                /* R10-5: a true Reply carries byte0 == 1 EXACTLY; bit 7 (0x80) is the
+                 * SendEvent "synthetic" marker, so a client-sent event of type 1
+                 * arrives as 0x81. The old (b & 0x7F) == 1 conflated the two, read the
+                 * event's own fields as extra_words, and stalled the whole event
+                 * stream waiting for a reply payload that never comes. */
+                if (st.x.ev_buf[0] == 1u) {
                     uint32_t extra_words = u32(st.x.ev_buf + 4);
                     ev_size = 32u + (size_t)extra_words * 4u;
                     if (ev_size > sizeof(st.x.ev_buf)) {
