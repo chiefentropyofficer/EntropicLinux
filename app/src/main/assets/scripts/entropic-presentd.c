@@ -323,7 +323,13 @@ static int send_packet_with_fds(int client_fd, const PresentPacket *pkt, const i
         if (errno == EINTR) continue;
         if (errno == EAGAIN || errno == EWOULDBLOCK) {
             struct pollfd pfd = { .fd = client_fd, .events = POLLOUT };
-            if (poll(&pfd, 1, 250) <= 0) return -1;
+            /* R15 (audit F-42): poll() itself leaves errno untouched on timeout, so a
+             * 250ms backlog timeout returned -1 with whatever errno held before —
+             * typically the EAGAIN that got us here. Callers gate reconnect/close on
+             * "errno != EAGAIN", so a timed-out flush was misread as a benign hiccup
+             * and a half-written 96-byte frame desynced the host permanently. Report
+             * ETIMEDOUT so every caller takes the fatal path. */
+            if (poll(&pfd, 1, 250) <= 0) { errno = ETIMEDOUT; return -1; }
             continue;
         }
         return -1;
@@ -337,7 +343,9 @@ static int send_packet_with_fds(int client_fd, const PresentPacket *pkt, const i
                 if (errno == EINTR) continue;
                 if (errno == EAGAIN || errno == EWOULDBLOCK) {
                     struct pollfd pfd = { .fd = client_fd, .events = POLLOUT };
-                    if (poll(&pfd, 1, 250) <= 0) return -1;
+                    /* R15 (audit F-42): same as the sendmsg loop above — a timeout in
+                     * the tail flush must surface as ETIMEDOUT, never stale EAGAIN. */
+                    if (poll(&pfd, 1, 250) <= 0) { errno = ETIMEDOUT; return -1; }
                     continue;
                 }
                 return -1;
@@ -1122,7 +1130,15 @@ int main(int argc, char **argv) {
                         cpkt.seq    = hdr->cursor_seq;
                         cpkt.width  = hdr->cursor_w;
                         cpkt.height = hdr->cursor_h;
-                        send_packet_with_fds(client_fd, &cpkt, NULL, 0);
+                        /* R15 (audit F-42): a failed cursor-shape send left the client
+                         * open with a possibly half-written 96-byte frame — the exact
+                         * framing the host relies on. Treat it like a HELLO failure. */
+                        if (send_packet_with_fds(client_fd, &cpkt, NULL, 0) != 0) {
+                            tlog("CLIENT_DROP on cursor shape (post-HELLO) errno=%d(%s)", errno, strerror(errno));
+                            close(client_fd);
+                            client_fd = -1;
+                            in_rx_len = 0;
+                        }
                     }
                     tiles_mark_full(&pending, fb_w, fb_h);
                     damage_signaled = 1;
@@ -1302,7 +1318,14 @@ int main(int argc, char **argv) {
                     cpkt.seq    = hdr->cursor_seq;
                     cpkt.width  = hdr->cursor_w;
                     cpkt.height = hdr->cursor_h;
-                    send_packet_with_fds(client_fd, &cpkt, NULL, 0);
+                    /* R15 (audit F-42): same as the post-HELLO site — a failed send
+                     * must close the client, never leave a desynced half-frame. */
+                    if (send_packet_with_fds(client_fd, &cpkt, NULL, 0) != 0) {
+                        tlog("CLIENT_DROP on cursor shape errno=%d(%s)", errno, strerror(errno));
+                        close(client_fd);
+                        client_fd = -1;
+                        in_rx_len = 0;
+                    }
                 }
             } else if (has_fixes && ev.type == fix_ev + XFixesSelectionNotify) {
                 XFixesSelectionNotifyEvent *sev = (XFixesSelectionNotifyEvent *)&ev;
