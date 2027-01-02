@@ -4280,6 +4280,21 @@ static int find_direct_dmabuf_scanout(Comp *g, int *out_ci, int *out_si) {
     if (!b->in_use || !b->is_dmabuf || b->dmabuf_fd < 0 || b->offset != 0u) return -1;
     if (b->format != DRM_FORMAT_XRGB8888 && b->format != DRM_FORMAT_ARGB8888) return -1;
     if ((uint32_t)b->width != g->fb_w || (uint32_t)b->height != g->fb_h) return -1;
+    /* R15 (audit F-32): F-3's TOCTOU fix validated the fd span at create time and
+     * the CPU-blit path re-fstats before every mmap — but this path forwarded the
+     * fd to the host with no present-time re-check. A guest that passes a memfd,
+     * clears create-time validation, then ftruncates it to 0 before going
+     * fullscreen makes the host mmap stride*height past EOF → SIGBUS kills the
+     * whole app process. Re-validate the span at the handoff (fail closed → the
+     * SHM compose path takes over). */
+    {
+        uint64_t span = (uint64_t)(b->stride < 0 ? 0 : b->stride) * (uint64_t)(uint32_t)b->height + (uint64_t)b->offset;
+        struct stat st;
+        if (b->stride <= 0 || fstat(b->dmabuf_fd, &st) != 0 || st.st_size <= 0 ||
+            span > (uint64_t)st.st_size) {
+            return -1;
+        }
+    }
     *out_ci = aci;
     *out_si = asi;
     return b->dmabuf_fd;
