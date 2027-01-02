@@ -84,6 +84,10 @@ class EntropicSessionService : Service() {
         @Volatile var lastAttachReqMs: Long = System.currentTimeMillis(),
         @Volatile var lastSuspendMs: Long = 0L, /* R14 (audit M-44/UI-5): id-less Continue resumes the most-recently-suspended node */
         @Volatile var suspendPending: Boolean = false,
+        /* R15 (audit F-3): the M-1 attach-grace deferral re-dispatches the auto-suspend
+         * after the window remainder; a NEW attach inside that window must cancel it or
+         * the stale job re-freezes the freshly re-attached RUNNING node. */
+        @Volatile var deferredSuspendJob: Job? = null,
         @Volatile var cachedPidCount: Int = 0,
         @Volatile var cachedRssMb: Long = 0L,
         val token: AtomicLong = AtomicLong(0L),
@@ -486,6 +490,11 @@ class EntropicSessionService : Service() {
             if (canHotAttach && existing != null) {
                 attachedDistroId = distroId
                 existing.suspendPending = false
+                // R15 (audit F-3): this attach wins the grace race — a deferred
+                // auto-suspend still pending from the pre-attach onStop would otherwise
+                // fire after the window and re-freeze the node we are resuming here.
+                existing.deferredSuspendJob?.cancel()
+                existing.deferredSuspendJob = null
                 existing.lastActiveMs = nowMs
                 existing.lastAttachReqMs = nowMs
                 acquireWakeLock()
@@ -519,6 +528,8 @@ class EntropicSessionService : Service() {
                 if (stale != null) {
                     stale.shutdownJob?.cancel()
                     stale.shutdownJob = null
+                    stale.deferredSuspendJob?.cancel() /* R15 (audit F-3) */
+                    stale.deferredSuspendJob = null
                     stale.shutdownRequested.set(false)
                     nodes.remove(distroId)
                 }
@@ -604,8 +615,17 @@ class EntropicSessionService : Service() {
             if (!explicit && !deferred && (System.currentTimeMillis() - node.lastAttachReqMs) < 550L) {
                 val waitMs = (550L - (System.currentTimeMillis() - node.lastAttachReqMs)).coerceIn(1L, 550L)
                 logLine("[VALVE] Auto-suspend for '$distroId' inside attach grace window — deferring ${waitMs}ms instead of dropping it.")
-                valveScope.launch {
+                // R15 (audit F-3): supersede any earlier deferral for THIS node and record
+                // the job so a winning re-attach (openValveAndAttach) can cancel it — the
+                // deferred=true re-entry bypasses the grace check, so an uncancelled stale
+                // job froze a freshly re-attached RUNNING node behind the live activity.
+                // The identity re-check also stops the job from suspending a NEWER node
+                // spawned for the same distro id after this one was torn down.
+                node.deferredSuspendJob?.cancel()
+                node.deferredSuspendJob = valveScope.launch {
                     kotlinx.coroutines.delay(waitMs)
+                    if (nodes[distroId] !== node) return@launch
+                    node.deferredSuspendJob = null
                     closeValveAndSuspend(distroId, keepAttachedSlot, explicit = false, deferred = true)
                 }
                 return
@@ -842,6 +862,8 @@ class EntropicSessionService : Service() {
             }
             myToken = node.token.incrementAndGet()
             node.phase = PHASE_STOPPING
+            node.deferredSuspendJob?.cancel() /* R15 (audit F-3): no stale auto-suspend may fire mid-shutdown */
+            node.deferredSuspendJob = null
             procToStop = node.process
             previouslyPaused = node.pausedPids
             if (attachedDistroId == distroId) {
