@@ -635,23 +635,49 @@ class LandingActivity : AppCompatActivity() {
             })
         }
         card.addView(miniBtn(if (liveHydrants.size > 1) "Stop All" else "Stop", "#0A0B0C", "#C94A4A") {
-                startService(Intent(this, EntropicSessionService::class.java).apply {
-                        if (liveHydrants.size > 1) {
-                            action = EntropicContracts.ACTION_SHUTDOWN_ALL
-                        } else {
-                            action = EntropicContracts.ACTION_GRACEFUL_SHUTDOWN
-                            putExtra(EntropicContracts.EXTRA_DISTRO_ID, primary.distroId)
-                        }
-                })
-                Toast.makeText(this, "Stopping desktop session safely...", Toast.LENGTH_SHORT).show()
-                lifecycleScope.launch(Dispatchers.IO) {
-                    kotlinx.coroutines.delay(450L)
-                    DistroStateHub.refreshNow(this@LandingActivity)
-                    kotlinx.coroutines.delay(1000L)
-                    DistroStateHub.refreshNow(this@LandingActivity)
+                /* R15 (audit F-21): confirmed before dispatch */
+                confirmStopSafely(if (liveHydrants.size > 1) "Shut Down All Systems" else "Shut Down Linux") {
+                    startService(Intent(this@LandingActivity, EntropicSessionService::class.java).apply {
+                            if (liveHydrants.size > 1) {
+                                action = EntropicContracts.ACTION_SHUTDOWN_ALL
+                            } else {
+                                action = EntropicContracts.ACTION_GRACEFUL_SHUTDOWN
+                                putExtra(EntropicContracts.EXTRA_DISTRO_ID, primary.distroId)
+                            }
+                    })
+                    Toast.makeText(this@LandingActivity, "Stopping desktop session safely...", Toast.LENGTH_SHORT).show()
+                    lifecycleScope.launch(Dispatchers.IO) {
+                        kotlinx.coroutines.delay(450L)
+                        DistroStateHub.refreshNow(this@LandingActivity)
+                        kotlinx.coroutines.delay(1000L)
+                        DistroStateHub.refreshNow(this@LandingActivity)
+                    }
                 }
         })
         sessionBarHost.addView(card)
+    }
+
+    /**
+     * R15 (audit F-21): the R7-13 invariant — every lane that stops a live node requires
+     * confirmation — was missing on all three LandingActivity stop lanes (live-session
+     * bar, per-tile Stop, context-menu "Stop Safely"); one tap discarded unsaved guest
+     * work. Same lifecycle-tracked dialog the SystemsQuickSwitcher and DesktopActivity use.
+     */
+    private fun confirmStopSafely(title: String, onConfirmed: () -> Unit) {
+        val dlg = AlertDialog.Builder(this)
+            .setTitle(title)
+            .setMessage("Shutting down syncs the guest filesystem and closes the session — any unsaved work inside Linux is lost. Continue?")
+            .setPositiveButton("Shut Down") { _, _ -> onConfirmed() }
+            .setNegativeButton("Cancel", null)
+            .create()
+        val obs = androidx.lifecycle.LifecycleEventObserver { _, e ->
+            if (e == androidx.lifecycle.Lifecycle.Event.ON_DESTROY) {
+                runCatching { dlg.dismiss() }
+            }
+        }
+        runCatching { lifecycle.addObserver(obs) }
+        dlg.setOnDismissListener { runCatching { lifecycle.removeObserver(obs) } }
+        dlg.show()
     }
 
     private fun buildInstalledDistrosSection(liveHydrants: List<LiveHydrantInfo>): LinearLayout {
@@ -769,11 +795,14 @@ class LandingActivity : AppCompatActivity() {
                 }
             }
             items += "Stop Safely" to {
-                startService(Intent(this, EntropicSessionService::class.java).apply {
-                        action = EntropicContracts.ACTION_GRACEFUL_SHUTDOWN
-                        putExtra(EntropicContracts.EXTRA_DISTRO_ID, def.id)
-                })
-                Toast.makeText(this, "Stopping $label safely...", Toast.LENGTH_SHORT).show()
+                /* R15 (audit F-21): confirmed before dispatch */
+                confirmStopSafely("Shut Down Linux") {
+                    startService(Intent(this@LandingActivity, EntropicSessionService::class.java).apply {
+                            action = EntropicContracts.ACTION_GRACEFUL_SHUTDOWN
+                            putExtra(EntropicContracts.EXTRA_DISTRO_ID, def.id)
+                    })
+                    Toast.makeText(this@LandingActivity, "Stopping $label safely...", Toast.LENGTH_SHORT).show()
+                }
             }
         } else {
             items += "Launch Desktop" to { launchDistroDirect(def) }
@@ -978,16 +1007,19 @@ class LandingActivity : AppCompatActivity() {
                 })
             }
             actions.addView(miniBtn("Stop", "#0A0B0C", "#C94A4A") {
-                    startService(Intent(this, EntropicSessionService::class.java).apply {
-                            action = EntropicContracts.ACTION_GRACEFUL_SHUTDOWN
-                            putExtra(EntropicContracts.EXTRA_DISTRO_ID, def.id)
-                    })
-                    Toast.makeText(this, "Stopping $label safely...", Toast.LENGTH_SHORT).show()
-                    lifecycleScope.launch(Dispatchers.IO) {
-                        kotlinx.coroutines.delay(450L)
-                        DistroStateHub.refreshNow(this@LandingActivity)
-                        kotlinx.coroutines.delay(1000L)
-                        DistroStateHub.refreshNow(this@LandingActivity)
+                    /* R15 (audit F-21): confirmed before dispatch */
+                    confirmStopSafely("Shut Down Linux") {
+                        startService(Intent(this@LandingActivity, EntropicSessionService::class.java).apply {
+                                action = EntropicContracts.ACTION_GRACEFUL_SHUTDOWN
+                                putExtra(EntropicContracts.EXTRA_DISTRO_ID, def.id)
+                        })
+                        Toast.makeText(this@LandingActivity, "Stopping $label safely...", Toast.LENGTH_SHORT).show()
+                        lifecycleScope.launch(Dispatchers.IO) {
+                            kotlinx.coroutines.delay(450L)
+                            DistroStateHub.refreshNow(this@LandingActivity)
+                            kotlinx.coroutines.delay(1000L)
+                            DistroStateHub.refreshNow(this@LandingActivity)
+                        }
                     }
             })
             content.addView(actions)
