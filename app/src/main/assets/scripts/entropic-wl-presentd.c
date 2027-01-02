@@ -6296,7 +6296,18 @@ static void wl_dispatch(Comp *g, int ci, uint32_t obj_id, uint16_t op, const uin
                     }
                     if (s->has_pending_attach) {
                         s->has_pending_attach = false;
-                        if (s->pending_buf_idx >= 0 && s->pending_buf_idx < WL_MAX_BUFFERS) {
+                        /* R15 (audit F-35): attach resolves the buffer id immediately;
+                         * if the client destroyed the wl_buffer between attach and
+                         * commit, the slot's in_use is false and obj_id is stale (or
+                         * the slot already reused by a newer buffer) — and its
+                         * dmabuf_fd was closed at destroy. Committing it emitted
+                         * wl_buffer.release to the stale id (a libwayland client
+                         * aborts on an event for an unknown object). The composite
+                         * path already checks in_use; commit now fails closed too:
+                         * the request matches neither branch below, so the surface
+                         * keeps its previous state (null-commit semantics). */
+                        if (s->pending_buf_idx >= 0 && s->pending_buf_idx < WL_MAX_BUFFERS
+                            && c->buffers[s->pending_buf_idx].in_use) {
                             WlBuffer *b = &c->buffers[s->pending_buf_idx];
                             s->committed_buf_idx = s->pending_buf_idx;
                             s->buf_released = false;
