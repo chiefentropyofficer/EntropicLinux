@@ -191,14 +191,43 @@ open class DistroLaunchTrampolineActivity : Activity() {
         // non-activity contexts (a foreign Service/Receiver blind-starting the exported
         // alias), so they must carry this install's private launch token or they fall
         // through to benign Console routing instead of blind-starting a desktop session.
+        //
+        // R14 (audit F-5): the referrer is an UNTRUSTED HINT. AOSP's getReferrer()
+        // (Activity.java) honors TWO craftable intent extras first — the String
+        // EXTRA_REFERRER_NAME *and* the Uri EXTRA_REFERRER ("returned as-is"; the docs
+        // say outright: "this is not a security feature — applications can spoof it").
+        // The old check only inspected the String extra, and it returned true for
+        // pkg == packageName BEFORE the crafted-extra checks, so both of these
+        // blind-started a desktop session with no user interaction:
+        //   a) EXTRA_REFERRER = android-app://<default-launcher>   (Uri extra, unchecked)
+        //   b) EXTRA_REFERRER_NAME = "android-app://com.entropic.linux" (self short-circuit)
+        // Hardened rules:
+        //   1. An intent that CARRIES either referrer extra is rejected outright — the
+        //      system fills getReferrer() out-of-band for genuine taps and never puts
+        //      these extras into the intent, so their mere presence means spoofing.
+        //   2. The self-package fast path never short-circuits: a referrer claiming
+        //      this package must survive the same crafted-extra and caller checks.
+        //   3. API 34+: corroborate the (now-clean) referrer hint with the
+        //      system-filled, non-spoofable launchedFromPackage; a mismatch rejects.
+        //   4. API <34: with both extra vectors rejected the surviving referrer is
+        //      system-filled, so the self-package and Home-role checks stay trustworthy.
         val ref = referrer ?: return carriesLaunchToken()
         // Activity.getReferrer() already returns a Uri whose host is the calling package.
         val pkg = ref.host ?: return carriesLaunchToken()
-        if (pkg == packageName) return true
+        val craftedReferrerName = intent.getStringExtra(Intent.EXTRA_REFERRER_NAME)
+        if (!craftedReferrerName.isNullOrBlank()) return false
+        // The untyped getParcelableExtra(String) runs on every API level 30-36 (the
+        // Class-typed overload only exists from API 33).
+        @Suppress("DEPRECATION")
+        val craftedReferrerUri = intent.getParcelableExtra(Intent.EXTRA_REFERRER) as? android.net.Uri
+        if (craftedReferrerUri != null) return false
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            val fromPkg = runCatching { launchedFromPackage }.getOrNull()
+            if (fromPkg != null && fromPkg != pkg) return false
+        }
         val caller = callingPackage
         if (caller != null && caller != pkg) return false
-        val craftedReferrerExtra = intent.getStringExtra(Intent.EXTRA_REFERRER_NAME)
-        if (!craftedReferrerExtra.isNullOrBlank()) return false
+        if (pkg == packageName) return true
         return isHomeRoleHolder(pkg)
     }
 

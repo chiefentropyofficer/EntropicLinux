@@ -108,12 +108,17 @@ class DistroCatalog(private val context: Context) {
             val mesaPinnedTag = root.optString("mesa_pinned_tag", "latest")
             val array = root.optJSONArray("distros")
             val list = mutableListOf<DistroDefinition>()
+            // R14 (audit KD-7): a registry listing the same id twice produced two catalog
+            // rows (and two provider rows) for ONE filesystem install; uninstall/wipe key
+            // on id and would only clean once. Keep the first occurrence, skip the rest.
+            val seenIds = HashSet<String>()
 
             if (array != null) {
                 for (i in 0 until array.length()) {
                     val obj = array.optJSONObject(i) ?: continue
                     val id = obj.optString("id").trim()
                     if (id.isEmpty()) continue
+                    if (!seenIds.add(id)) continue
                     // R8-4: the id flows straight into File() path sinks (distroRootDir,
                     // nodeRuntimeDir, AliasManager.customIconFile) — a hostile custom
                     // registry id ("../evil") is traversal-capable, and the bundled
@@ -138,7 +143,14 @@ class DistroCatalog(private val context: Context) {
                         directPanvkSha256 = obj.optString("direct_panvk_sha256").takeIf { it.isNotBlank() },
                         pkgManager = obj.optString("pkg_manager", "apt").ifBlank { "apt" },
                         libc = obj.optString("libc", "glibc").ifBlank { "glibc" },
-                        stabilityTier = obj.optString("stability_tier", if (DistroTier.fromWire(obj.optString("tier")) == DistroTier.CORE) "guaranteed" else "experimental").ifBlank { "guaranteed" },
+                        // R14 (audit M-39/KD-6): a present-but-BLANK stability_tier used to
+                        // resolve to "guaranteed" — the OPPOSITE of the missing-key default —
+                        // so a sloppy remote registry could surface experimental distros under
+                        // the "Guaranteed" filter. Blank now falls back to the tier-derived
+                        // default like a missing key does.
+                        stabilityTier = obj.optString("stability_tier", "").ifBlank {
+                            if (DistroTier.fromWire(obj.optString("tier")) == DistroTier.CORE) "guaranteed" else "experimental"
+                        },
                         initSystem = obj.optString("init_system", "systemd").ifBlank { "systemd" },
                         distroFamily = obj.optString("distro_family", "debian").ifBlank { "debian" },
                         supportsFatGui = obj.optBoolean("supports_fat_gui", true),

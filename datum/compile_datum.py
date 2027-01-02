@@ -184,12 +184,70 @@ def signal_fg_token(data: dict, pal_name: str) -> str:
     return spec[pal_name] if isinstance(spec, dict) else spec
 
 
+def ansi_palette(pal_name: str, pal: dict) -> dict:
+    """Single source of truth for the foot.ini 16-color ANSI mapping (R14, audit F-20).
+
+    Achromatic slots: dark themes map ANSI black -> ground and white -> ink; the LIGHT
+    (paper) theme INVERTS the mapping so ANSI black stays dark and white stays light —
+    the old one-size-fits-all mapping shipped paper ANSI black as the LIGHTEST palette
+    color (1.1:1 on the terminal ground: htop/vim dialog text was invisible).
+
+    Chromatic slots draw from the reduced DATUM palette. ANSI "blue" maps to
+    ink_secondary: the old rule_active gray sat at 2.28:1 (graphite) / 2.2:1 (paper)
+    on the terminal ground — unreadable `ls` directories and htop threads. The reduced
+    palette has no true blue/cyan, so regular blue == regular cyan by design (the
+    mapping already duplicates stop/proven/caution/signal across regular+bright).
+    """
+    if pal_name == "paper":
+        regular0, bright0, regular7, bright7 = "ink", "ink_secondary", "ground", "plate"
+    else:
+        regular0, bright0, regular7, bright7 = "ground", "rule", "ink", "ink"
+    return {
+        "regular0": pal[regular0], "bright0": pal[bright0],
+        "regular1": pal["stop"],     "bright1": pal["stop"],
+        "regular2": pal["proven"],   "bright2": pal["proven"],
+        "regular3": pal["caution"],  "bright3": pal["caution"],
+        "regular4": pal["ink_secondary"], "bright4": pal["ink_secondary"],
+        "regular5": pal["signal"],   "bright5": pal["signal"],
+        "regular6": pal["ink_secondary"], "bright6": pal["ink"],
+        "regular7": pal[regular7],   "bright7": pal[bright7],
+    }
+
+
+# R14 (audit F-19): the contrast thresholds are the LAW, not an attribute of the file
+# being validated. The old gate read its own thresholds out of datum-tokens.json, so a
+# single JSON edit (4.5 -> 4.4) silenced the accessibility gate while every generated
+# artifact header still claimed ">= 4.5:1". The values below are hard-coded; the JSON's
+# declared accessibility.* values must MATCH them or the build fails.
+LAW_MIN_AA = 4.5
+LAW_MIN_GRAPHITE_SIGNAL_ON_FILL = 5.0
+LAW_MIN_PAPER_SIGNAL_ON_FILL = 4.5
+# R14 (audit F-20): foot.ini ANSI achromatic pairs (dialog/box white-on-black fills)
+# must meet AA; chromatic ANSI slots are foreground text on the well ground and must
+# at least clear the WCAG non-text/large-text visibility floor (the reduced DATUM
+# palette cannot give every ANSI hue 4.5:1 without abandoning the palette).
+LAW_MIN_ANSI_ACHROMATIC = 4.5
+LAW_MIN_ANSI_CHROMATIC_ON_WELL = 3.0
+
+
 def check_accessibility(data: dict) -> List[str]:
     errors: List[str] = []
     acc = data["accessibility"]
-    min_aa = float(acc["min_contrast_aa"])
-    min_g_sig = float(acc["min_contrast_graphite_signal_on_fill"])
-    min_p_sig = float(acc["min_contrast_paper_signal_on_fill"])
+    # F-19: the JSON may not disagree with the hard-coded law (both drift directions).
+    for json_key, law_val in (
+        ("min_contrast_aa", LAW_MIN_AA),
+        ("min_contrast_graphite_signal_on_fill", LAW_MIN_GRAPHITE_SIGNAL_ON_FILL),
+        ("min_contrast_paper_signal_on_fill", LAW_MIN_PAPER_SIGNAL_ON_FILL),
+    ):
+        declared = float(acc.get(json_key, -1.0))
+        if declared != law_val:
+            errors.append(
+                f"[law] accessibility.{json_key} = {declared} does not match the hard-coded "
+                f"DATUM law ({law_val}); the JSON may not lower or raise the gate"
+            )
+    min_aa = LAW_MIN_AA
+    min_g_sig = LAW_MIN_GRAPHITE_SIGNAL_ON_FILL
+    min_p_sig = LAW_MIN_PAPER_SIGNAL_ON_FILL
 
     for pal_name, pal in data["palettes"].items():
         sig_fg_key = signal_fg_token(data, pal_name)
@@ -213,6 +271,28 @@ def check_accessibility(data: dict) -> List[str]:
         elif pal_name == "paper":
             if cr_sig_fg < min_p_sig:
                 errors.append(f"[paper] {sig_fg_key} on signal contrast {cr_sig_fg:.2f} < {min_p_sig}")
+
+    # R14 (audit F-20): gate the foot.ini ANSI mapping itself. The old gate never
+    # looked at the mapping, so the paper theme shipped ANSI black as the LIGHTEST
+    # palette color (1.1:1 on the terminal ground) and graphite's ANSI "blue" sat at
+    # 2.28:1 on well. ansi_palette() below is the same function generate_foot_ini
+    # uses, so generator and gate can never diverge again.
+    for pal_name, pal in data["palettes"].items():
+        ansi = ansi_palette(pal_name, pal)
+        bg = pal["well"]
+        if rel_luminance(ansi["regular0"]) >= rel_luminance(ansi["regular7"]):
+            errors.append(f"[{pal_name}] foot ANSI inversion: regular0 (black) must be darker than regular7 (white)")
+        # htop/vim dialog boxes pair a regular0 fill with regular7 text (and bright0/bright7).
+        cr_pair = contrast_ratio(ansi["regular7"], ansi["regular0"])
+        cr_pair_bright = contrast_ratio(ansi["bright7"], ansi["bright0"])
+        if cr_pair < LAW_MIN_ANSI_ACHROMATIC:
+            errors.append(f"[{pal_name}] foot ANSI regular7-on-regular0 box pairing {cr_pair:.2f} < {LAW_MIN_ANSI_ACHROMATIC}")
+        if cr_pair_bright < LAW_MIN_ANSI_ACHROMATIC:
+            errors.append(f"[{pal_name}] foot ANSI bright7-on-bright0 box pairing {cr_pair_bright:.2f} < {LAW_MIN_ANSI_ACHROMATIC}")
+        for slot in ("regular1", "regular2", "regular3", "regular4", "regular5", "regular6"):
+            cr = contrast_ratio(ansi[slot], bg)
+            if cr < LAW_MIN_ANSI_CHROMATIC_ON_WELL:
+                errors.append(f"[{pal_name}] foot ANSI {slot} on well {cr:.2f} < {LAW_MIN_ANSI_CHROMATIC_ON_WELL} (invisible terminal color)")
 
     return errors
 
@@ -817,7 +897,11 @@ switch {{
 }}
 
 switch slider {{
-  background-color: @datum_ink_muted;
+  /* R14 (audit F-21): the enabled-state knob used ink_muted — the token the law
+     reserves strictly for :disabled controls — on every generated GTK theme. The
+     knob is an enabled control component: use ink_secondary (non-text 3.9:1 on the
+     rule track). ink_muted remains on :disabled styling only. */
+  background-color: @datum_ink_secondary;
   border-radius: {r_well};
   min-width: 16px;
   min-height: 16px;
@@ -1130,6 +1214,9 @@ QWidget:disabled {{
 def generate_foot_ini(data: dict, pal_name: str) -> str:
     pal = data["palettes"][pal_name]
     b = {k: hex_rgb_bare(v) for k, v in pal.items()}
+    # R14 (audit F-20): the 16-color ANSI mapping comes from ansi_palette() — the same
+    # function check_accessibility gates, so generator and gate can never diverge.
+    a = {k: hex_rgb_bare(v) for k, v in ansi_palette(pal_name, pal).items()}
     sig_fg = b[signal_fg_token(data, pal_name)]
     t0 = data["typography"]["scale"]["t0_instrument"]["phone_sp"]
     # Part B4: Terminal uses well ground, ink text, tabular mono
@@ -1152,23 +1239,23 @@ selection-background={b["signal"]}
 search-box-no-match={b["ground"]} {b["stop"]}
 search-box-match={b["ground"]} {b["proven"]}
 
-regular0={b["ground"]}
-regular1={b["stop"]}
-regular2={b["proven"]}
-regular3={b["caution"]}
-regular4={b["rule_active"]}
-regular5={b["signal"]}
-regular6={b["ink_secondary"]}
-regular7={b["ink"]}
+regular0={a["regular0"]}
+regular1={a["regular1"]}
+regular2={a["regular2"]}
+regular3={a["regular3"]}
+regular4={a["regular4"]}
+regular5={a["regular5"]}
+regular6={a["regular6"]}
+regular7={a["regular7"]}
 
-bright0={b["rule"]}
-bright1={b["stop"]}
-bright2={b["proven"]}
-bright3={b["caution"]}
-bright4={b["ink_secondary"]}
-bright5={b["signal"]}
-bright6={b["ink"]}
-bright7={b["ink"]}
+bright0={a["bright0"]}
+bright1={a["bright1"]}
+bright2={a["bright2"]}
+bright3={a["bright3"]}
+bright4={a["bright4"]}
+bright5={a["bright5"]}
+bright6={a["bright6"]}
+bright7={a["bright7"]}
 """
 
 
@@ -1253,38 +1340,83 @@ def build_all_outputs(data: dict) -> Dict[Path, str]:
     return outputs
 
 
+def _flat_css_blocks(content: str):
+    """Yield (selector_text, body_text) for each flat top-level CSS/QSS rule.
+
+    The generated stylesheets are machine-written and never nest braces, so splitting
+    on '}' and then on the first '{' recovers exactly one (selector, body) pair per
+    rule. Braceless statements (@define-color ..., @import ...) fall outside any body
+    and are therefore invisible to scope checks that inspect bodies only.
+    """
+    for chunk in content.split("}"):
+        if "{" not in chunk:
+            continue
+        sel, body = chunk.split("{", 1)
+        yield sel, body
+
+
 def audit_generated_laws(outputs: Dict[Path, str], data: dict) -> List[str]:
     errors: List[str] = []
+    # R14 (audit M-45): each pattern below was demonstrated passing through the old
+    # checker. Gradients now cover the Qt-native and conic/repeating spellings.
     banned_css_patterns = [
         (r"box-shadow\s*:", "box-shadow forbidden by DATUM Law 1"),
         (r"text-shadow\s*:", "text-shadow forbidden by DATUM Law 1"),
-        (r"linear-gradient\s*\(|radial-gradient\s*\(", "gradient forbidden by DATUM Law 2"),
+        (r"(?:linear|radial|conic|repeating-linear|repeating-radial|qlineargradient)-gradient\s*\(", "gradient forbidden by DATUM Law 2"),
         (r"backdrop-filter\s*:", "backdrop-filter blur forbidden by DATUM Law 1"),
         (r"text-transform\s*:\s*uppercase", "ALL-CAPS forbidden by DATUM Law 3"),
     ]
     hex8_re = re.compile(r"#[0-9A-Fa-f]{8}\b")
-    radius_re = re.compile(r"border-radius\s*:\s*(\d+)px")
+    # M-45: 3-5 digit hex (#E05B, #E05, #E05B2) previously passed the 8-digit-only ban.
+    hex35_re = re.compile(r"#[0-9A-Fa-f]{3,5}(?![0-9A-Fa-f])")
+    # M-45: multi-value radius ("border-radius: 2px 12px") and -gtk-outline-radius
+    # previously escaped the single-value check.
+    radius_val_re = re.compile(r"(?:-gtk-outline-)?border-radius\s*:\s*([^;}]+)")
+
+    muted_hexes = {hex_argb(pal["ink_muted"]).upper() for pal in data["palettes"].values()}
+    signal_refs = ["@datum_signal"]
 
     for path, content in outputs.items():
-        if path.suffix in (".css", ".qss"):
+        rel = path.relative_to(REPO_ROOT)
+        # M-45: .conf/.ini/.theme outputs were never scanned at all — run the generic
+        # banned-pattern sweep over every generated text artifact.
+        if path.suffix in (".css", ".qss", ".conf", ".ini", ".theme"):
             for pat, msg in banned_css_patterns:
                 if re.search(pat, content, re.IGNORECASE):
-                    errors.append(f"{path.relative_to(REPO_ROOT)}: {msg}")
-            for m in radius_re.finditer(content):
-                if int(m.group(1)) > 4:
-                    errors.append(f"{path.relative_to(REPO_ROOT)}: border-radius {m.group(1)}px > 4px")
+                    errors.append(f"{rel}: {msg}")
+
+        if path.suffix in (".css", ".qss"):
+            for m in radius_val_re.finditer(content):
+                for num in re.findall(r"(\d+)\s*px", m.group(1)):
+                    if int(num) > 4:
+                        errors.append(f"{rel}: border-radius value '{m.group(1).strip()}' has {num}px > 4px")
+                        break
+
+            # M-45/F-21: ink_muted is reserved for :disabled/:insensitive styling. A
+            # block whose body references the token must say so in its selector.
+            # (The switch-slider regression shipped for exactly this reason.)
+            for sel, body in _flat_css_blocks(content):
+                if "@datum_ink_muted" in body or any(h in body.upper() for h in muted_hexes):
+                    if not re.search(r"disabled|insensitive", sel, re.IGNORECASE):
+                        errors.append(f"{rel}: ink_muted used outside :disabled/:insensitive in selector '{sel.strip()[:80]}'")
+                # M-45: the switch ON state must stay strictly neutral (NEVER signal).
+                if re.search(r"switch\s*:\s*checked", sel):
+                    if any(ref in body for ref in signal_refs):
+                        errors.append(f"{rel}: switch:checked block references the signal accent (must stay neutral)")
 
         if path.suffix == ".css":
             if hex8_re.search(content):
-                errors.append(f"{path.relative_to(REPO_ROOT)}: 8-digit hex (#AARRGGBB/#RRGGBBAA) forbidden in CSS; use rgba()")
+                errors.append(f"{rel}: 8-digit hex (#AARRGGBB/#RRGGBBAA) forbidden in CSS; use rgba()")
+            if hex35_re.search(content):
+                errors.append(f"{rel}: short-form hex (#RGB/#RGBA) forbidden in CSS; use #RRGGBB or rgba()")
             if "gtk.css" == path.name:
                 pal_key = "paper" if "DATUM-Paper" in str(path) else "graphite"
                 want_wash = css_color(data["palettes"][pal_key]["signal_wash"])
                 want_scrim = css_color(data["palettes"][pal_key]["scrim"])
                 if want_wash not in content:
-                    errors.append(f"{path.relative_to(REPO_ROOT)}: missing vermilion rgba wash {want_wash}")
+                    errors.append(f"{rel}: missing vermilion rgba wash {want_wash}")
                 if want_scrim not in content:
-                    errors.append(f"{path.relative_to(REPO_ROOT)}: missing rgba scrim {want_scrim}")
+                    errors.append(f"{rel}: missing rgba scrim {want_scrim}")
 
     return errors
 
@@ -1411,12 +1543,77 @@ def check_kotlin_and_xml_parity(data: dict) -> List[str]:
                     f"spatial.{key} is not reflected in the anchor math"
                 )
 
-    # Verify zero raw hex literals in SystemsQuickSwitcher.kt
-    sqs = REPO_ROOT / "app/src/main/kotlin/com/entropic/linux/ui/SystemsQuickSwitcher.kt"
-    if sqs.is_file():
-        raw_hexes = re.findall(r'"#[0-9A-Fa-f]{6,8}"', sqs.read_text(encoding="utf-8"))
-        if raw_hexes:
-            errors.append(f"{sqs}: found {len(raw_hexes)} raw hex literal(s) outside DatumTokens: {raw_hexes[:5]}")
+    # R14 (audit F-23): motion + TV-scale had NO parity check — MOTION_SHEET_MS and
+    # TV_SCALE_MULTIPLIER are the only consumers of their JSON keys, so a JSON change
+    # would silently strand both constants (an unowned drift surface).
+    if kt_tokens.is_file():
+        kt_text_motion = kt_tokens.read_text(encoding="utf-8")
+        for key, const_name in (("motion_sheet_ms", "MOTION_SHEET_MS"), ("tv_scale_multiplier", "TV_SCALE_MULTIPLIER")):
+            val = spatial.get(key)
+            if val is None:
+                continue
+            m = re.search(rf'const\s+val\s+{const_name}\s*=\s*([0-9]+(?:\.[0-9]+)?)f?L?', kt_text_motion)
+            if m is None:
+                errors.append(f"{kt_tokens}: missing constant {const_name} (JSON spatial.{key} = {val})")
+            elif float(m.group(1)) != float(val):
+                errors.append(f"{kt_tokens}: {const_name} = {m.group(1)}, expected {val} (JSON spatial.{key})")
+
+    # R14 (audit F-23): the raw-hex scan covered ONLY SystemsQuickSwitcher.kt while
+    # 266 token-duplicating literals sat invisible across the app — a token change in
+    # this JSON would silently leave every hardcoded copy rendering the old color,
+    # and three genuinely off-token colors shipped (#E6111214, #99000000,
+    # #24D4A14A). Scan every Kotlin/XML source under app/src/main:
+    #   - a literal whose value is in the CURRENT token set passes (in-sync duplicate);
+    #   - DatumTokens.kt (token definitions) and res/drawable*/ vector artwork are exempt;
+    #   - anything else is either an off-token color or a STALE duplicate of a moved
+    #     token, and must become a DatumTokens constant / @color resource.
+    SANCTIONED_NON_TOKEN_HEXES = {
+        # caution (#D4A14A) at the signal_wash alpha 0x24 — Android XML cannot compose
+        # alpha over a @color reference, so entropic_amber_dim is expressed as one literal.
+        "#24D4A14A",
+        # pure-black display-canvas letterbox behind the live HWC surface (video
+        # dead-space convention; deliberately not a surface color token).
+        "#000000",
+    }
+    token_hex_set = set()
+    for pal in list(data["palettes"].values()) + [data["hud"]]:
+        for tok in pal.values():
+            token_hex_set.add(hex_argb(tok).upper())
+            token_hex_set.add(hex_argb8(tok).upper())
+            token_hex_set.add(f"#{tok['r']:02X}{tok['g']:02X}{tok['b']:02X}".upper())
+    kt_hex_re = re.compile(r'"(#[0-9A-Fa-f]{6,8})"')
+    app_root = REPO_ROOT / "app/src/main"
+    for kt_path in sorted(app_root.rglob("*.kt")):
+        if kt_path.name == "DatumTokens.kt":
+            continue
+        bad = [m for m in kt_hex_re.findall(kt_path.read_text(encoding="utf-8")) if m.upper() not in token_hex_set]
+        if bad:
+            errors.append(
+                f"{kt_path.relative_to(REPO_ROOT)}: off-token raw hex literal(s) {sorted(set(bad))[:5]} — "
+                f"use DatumTokens constants"
+            )
+    xml_attr_re = re.compile(r'"(#[0-9A-Fa-f]{6,8})"')
+    xml_val_re = re.compile(r'>(#[0-9A-Fa-f]{6,8})<')
+    for xml_path in sorted(app_root.rglob("*.xml")):
+        rel_parts = xml_path.relative_to(app_root).parts
+        if rel_parts and rel_parts[0] == "res" and len(rel_parts) > 1 and rel_parts[1].startswith("drawable"):
+            continue  # vector icon artwork (distro brand colors) — not DATUM surfaces
+        text = xml_path.read_text(encoding="utf-8")
+        bad = []
+        for m in xml_attr_re.findall(text):
+            if m.upper() not in token_hex_set and m.upper() not in SANCTIONED_NON_TOKEN_HEXES:
+                bad.append(m)
+        if xml_path.name == "colors.xml":
+            # <color> definitions: datum_* entries are parity-checked above; every
+            # other raw-hex value must be a token value or a SANCTIONED composite.
+            for m in xml_val_re.findall(text):
+                if m.upper() not in token_hex_set and m.upper() not in SANCTIONED_NON_TOKEN_HEXES:
+                    bad.append(m)
+        if bad:
+            errors.append(
+                f"{xml_path.relative_to(REPO_ROOT)}: off-token raw hex literal(s) {sorted(set(bad))[:5]} — "
+                f"use @color/datum_* resources"
+            )
 
     return errors
 
@@ -1626,10 +1823,21 @@ def check_presentd_compliance() -> List[str]:
         css_hex = re.findall(r'"#[0-9A-Fa-f]{6,8}"', src_no_comments)
         if css_hex:
             errors.append(f"{src_path}: raw hex color literal(s) found: {css_hex[:5]}")
-        # Disallow 0xFFxxxxxx color literals (excluding Wayland server object ID bases 0xFF000000 / 0xFF100000)
+        # R14 (audit M-46): the old scan only caught 0xFF-prefixed ARGB literals, so a
+        # color written as 0x24E05A2Bu (RGBA order), 0xE05A2B (no alpha) or any
+        # non-0xFF-alpha form passed. Ban EVERY 6/8-digit 0x literal that is not in
+        # the audited allowlist below (Wayland server object-ID bases + wire magics).
+        # Decimal- or shift-built colors remain beyond a static scan by design.
+        HEX_LITERAL_ALLOWLIST = {
+            "0XFF000000",   # Wayland server object ID base
+            "0XFF100000",   # Wayland server object ID base (xdg segment)
+            "0X454E5432",   # wire magic "ENT2"
+            "0X34325258",   # wl-presentd hello magic
+            "0X34325241",   # wl-presentd hello magic
+        }
         bad_u32 = [
-            m for m in re.findall(r"0xFF[0-9A-Fa-f]{6}u?", src_no_comments, flags=re.I)
-            if m.upper().rstrip("U") not in ("0XFF000000", "0XFF100000")
+            m for m in re.findall(r"0x[0-9A-Fa-f]{6,8}u?", src_no_comments, flags=re.I)
+            if m.upper().rstrip("U") not in HEX_LITERAL_ALLOWLIST
         ]
         if bad_u32:
             errors.append(f"{src_path}: raw 32-bit color hex literal(s) found: {bad_u32[:5]}")
@@ -1648,12 +1856,38 @@ def check_presentd_compliance() -> List[str]:
                 e_phoff = int.from_bytes(raw[32:40], "little")
                 e_phentsize = int.from_bytes(raw[54:56], "little")
                 e_phnum = int.from_bytes(raw[56:58], "little")
-                for idx in range(e_phnum):
-                    off = e_phoff + idx * e_phentsize
-                    p_type = int.from_bytes(raw[off:off + 4], "little")
-                    if p_type == 3:  # PT_INTERP
-                        errors.append(f"{bin_path}: dynamically linked (PT_INTERP present); must be static musl")
-                        break
+                # R14 (audit M-46): a truncated/crafted stub could claim any e_phnum
+                # while its phdr table lay past EOF — Python slices past the end
+                # silently return b"" (p_type 0), so the PT_INTERP walk passed
+                # vacuously. Bounds-check the table before trusting it.
+                phdr_end = e_phoff + e_phnum * e_phentsize
+                if e_phentsize < 56 or phdr_end > len(raw) or e_phoff < 64:
+                    errors.append(
+                        f"{bin_path}: malformed ELF phdr table (phoff={e_phoff}, "
+                        f"phentsize={e_phentsize}, phnum={e_phnum}, file={len(raw)} bytes)"
+                    )
+                else:
+                    for idx in range(e_phnum):
+                        off = e_phoff + idx * e_phentsize
+                        p_type = int.from_bytes(raw[off:off + 4], "little")
+                        if p_type == 3:  # PT_INTERP
+                            errors.append(f"{bin_path}: dynamically linked (PT_INTERP present); must be static musl")
+                            break
+
+            # R14 (audit M-46): the srcsum contract covers SOURCES, so a binary whose
+            # bytes were corrupted after build would still pass. The build scripts
+            # already emit a .sha256 sidecar next to every prebuilt — verify the
+            # actual bytes against it here (the guest executes these bytes).
+            sha_sidecar = bin_path.with_name(bin_path.name + ".sha256")
+            if sha_sidecar.is_file():
+                want_line = sha_sidecar.read_text(encoding="utf-8").strip()
+                want_hash = want_line.split()[0] if want_line else ""
+                got_hash = hashlib.sha256(raw).hexdigest()
+                if len(want_hash) == 64 and got_hash != want_hash:
+                    errors.append(
+                        f"{bin_path}: binary sha256 mismatch — committed bytes do not match "
+                        f"{sha_sidecar.name} (want {want_hash[:16]}…, got {got_hash[:16]}…)"
+                    )
 
         # A1 drift gate: the committed srcsum contract must match the CURRENT sources.
         srcsum_path = bin_path.with_name(bin_path.name + ".srcsum")
@@ -1759,20 +1993,49 @@ def build_overlay_tarball(outputs: Dict[Path, str]) -> Tuple[bytes, str, int]:
     return gz_bytes, sha_hex, len(entries)
 
 
+def require_pil() -> None:
+    """R14 (audit M-48): Pillow is a hard dependency of EVERY mode (datum_fonts.h glyph
+    rasterization runs even under --check), but the failure used to surface as a raw
+    ImportError traceback mid-build. Fail fast with a clean, actionable diagnostic."""
+    try:
+        import PIL  # noqa: F401
+    except ImportError as e:
+        print(
+            "[PIL:ERR] Pillow is required to rasterize datum_fonts.h (every mode, including --check). "
+            "Install the CI-pinned version: python3 -m pip install 'Pillow==13.0.0' — it reproduces the "
+            "committed atlas byte-for-byte (see .github/workflows/audit-gates.yml).",
+            file=sys.stderr,
+        )
+        raise SystemExit(2) from e
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="ENTROPIC // DATUM Token & Font Compiler")
     ap.add_argument("--check", action="store_true", help="Verify generated files, overlay tarball, contrast, laws, parity, and C gate without modifying files")
-    ap.add_argument("--render-gate", type=Path, default=None, help="Render visual proof PNG from C headers")
+    ap.add_argument("--render-gate", type=Path, default=None, help="Render visual proof PNG from C headers (read-only: implies --check freshness verification)")
     args = ap.parse_args()
 
+    # R14 (audit M-48): --render-gate looks like a read-only proof mode but used to run
+    # the full write path — all 17 artifacts, the tarball, and both .srcsum re-stamps
+    # over whatever binaries sat in bin/ — another silent trigger of the stale-prebuilt
+    # hazard (F-4). It now implies --check's read-only behavior.
+    read_only = args.check or args.render_gate is not None
+
+    require_pil()
+
     data = json.loads(TOKENS_JSON.read_text(encoding="utf-8"))
+
+    # R14 (audit F-4 remediation): run every gate and report ALL drift categories
+    # before exiting — the old flow returned on the first failing category, so a
+    # contrast error hid overlay drift, or parity drift hid a missing prebuilt.
+    failed = False
 
     # 1. Accessibility & contrast gate
     acc_errors = check_accessibility(data)
     if acc_errors:
         for e in acc_errors:
             print(f"[CONTRAST:ERR] {e}", file=sys.stderr)
-        return 1
+        failed = True
 
     # 2. Generate all outputs in memory
     outputs = build_all_outputs(data)
@@ -1782,7 +2045,7 @@ def main() -> int:
     if law_errors:
         for e in law_errors:
             print(f"[LAW:ERR] {e}", file=sys.stderr)
-        return 1
+        failed = True
 
     # 3b. Build deterministic datum-overlay.tar.gz + sha256 in memory.
     #     The overlay embeds both static aarch64 prebuilts + their A1 srcsum contracts, so it can
@@ -1798,7 +2061,7 @@ def main() -> int:
     if prebuilts_ready:
         overlay_bytes, overlay_sha, overlay_count = build_overlay_tarball(outputs)
         expected_sha_txt = f"{overlay_sha}  datum-overlay.tar.gz\n"
-    elif not args.check:
+    elif not read_only:
         print(
             "[OVERLAY:SKIP] static aarch64 prebuilts missing — generated DATUM headers/themes only. "
             "Run ./native/build-presentd.sh and ./native/build-x11-shell.sh, then re-run "
@@ -1807,7 +2070,7 @@ def main() -> int:
         )
 
     # 4. Write or verify freshness
-    if args.check:
+    if read_only:
         stale: List[str] = []
         for path, expected in outputs.items():
             if not path.is_file() or path.read_text(encoding="utf-8") != expected:
@@ -1819,7 +2082,7 @@ def main() -> int:
                 stale.append(str(OVERLAY_SHA256.relative_to(REPO_ROOT)))
         if stale:
             print(f"[DRIFT:ERR] Generated files out of date (run python3 datum/compile_datum.py): {stale}", file=sys.stderr)
-            return 1
+            failed = True
     else:
         for path, content in outputs.items():
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -1852,20 +2115,23 @@ def main() -> int:
     if parity_errors:
         for e in parity_errors:
             print(f"[PARITY:ERR] {e}", file=sys.stderr)
-        return 1
+        failed = True
 
     # 5b. Part C §7 presentd source law & static aarch64-musl binary check
     presentd_errors = check_presentd_compliance()
     if presentd_errors:
         for e in presentd_errors:
             print(f"[PRESENTD:ERR] {e}", file=sys.stderr)
-        return 1
+        failed = True
 
     # 6. C11 compile & pixel gate (vermilion wash, scrim dim, tabular numerals)
     c_errors = run_c_pixel_gate(args.render_gate)
     if c_errors:
         for e in c_errors:
             print(f"[C-GATE:ERR] {e}", file=sys.stderr)
+        failed = True
+
+    if failed:
         return 1
 
     g = data["palettes"]["graphite"]

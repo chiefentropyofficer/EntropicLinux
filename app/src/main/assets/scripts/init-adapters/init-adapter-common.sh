@@ -1,5 +1,5 @@
 #!/bin/sh
-# EntropicLinux Universal Init Bus & Power Shim (installed on ALL 22 distros)
+# EntropicLinux Universal Init Bus & Power Shim (installed on ALL 18 distros)
 # Lives exclusively in /usr/local/sbin & /usr/local/bin so package manager upgrades never clobber it.
 set -eu
 
@@ -65,10 +65,14 @@ if [ "$ACTION" = "list" ]; then
     for _f in "$UNIT_DIR"/*.pid; do
         [ -f "$_f" ] || continue
         _k="$(basename "$_f" .pid)"
-        _p="$(cat "$_f" 2>/dev/null || true)"
-        if [ -n "$_p" ] && entropic_proc_alive "$_p"; then
-            printf '%s active pid=%s\n' "$_k" "$_p"
-        fi
+        # R14 (audit M-28): multi-pid pidfiles — first live line wins for display.
+        while IFS= read -r _p; do
+            case "$_p" in ''|*[!0-9]*) continue ;; esac
+            if entropic_proc_alive "$_p"; then
+                printf '%s active pid=%s\n' "$_k" "$_p"
+                break
+            fi
+        done < "$_f"
     done
     exit 0
 fi
@@ -90,12 +94,13 @@ case "$KEY" in
 esac
 
 is_running() {
-    if [ -f "$PF" ]; then
-        _p="$(cat "$PF" 2>/dev/null || true)"
-        if [ -n "$_p" ] && entropic_proc_alive "$_p"; then
-            return 0
-        fi
-    fi
+    # R14 (audit M-28): the pidfile may hold several pids (a Type=forking daemon's
+    # adopted family, one per line) — ANY live line means the unit is running.
+    [ -f "$PF" ] || return 1
+    while IFS= read -r _p; do
+        case "$_p" in ''|*[!0-9]*) continue ;; esac
+        entropic_proc_alive "$_p" && return 0
+    done < "$PF"
     return 1
 }
 
@@ -104,19 +109,56 @@ case "$ACTION" in
         is_running && exit 0
         CMD="$*"
         [ -n "$CMD" ] || exit 0
+        # R14 (audit M-28): a Type=forking daemon's wrapper shell (/bin/sh -c) forks the
+        # real daemon and EXITS — recording the wrapper's $! left a dead pid in the
+        # pidfile: status flipped to inactive, stop killed nothing, and the real daemon
+        # lingered past session teardown. Snapshot live pids, launch, give a forking
+        # wrapper ~1s to exit, and adopt whatever NEW pids appeared; a still-alive
+        # wrapper (Type=simple/foreground) keeps its own pid as before.
+        _pre="$(ls /proc 2>/dev/null | grep -E '^[0-9]+$' || true)"
         /bin/sh -c "$CMD" >>"$LF" 2>&1 &
         _pid="$!"
-        printf '%s\n' "$_pid" > "$PF"
-        # Record on the service PID bus: prune dead/stale entries, then append the new PID
+        _i=0
+        while [ "$_i" -lt 20 ]; do
+            entropic_proc_alive "$_pid" || break
+            _i=$((_i + 1))
+            sleep 0.05 2>/dev/null || { sleep 1; _i=20; }
+        done
+        _adopted=""
+        if ! entropic_proc_alive "$_pid"; then
+            for _np in $(ls /proc 2>/dev/null); do
+                case "$_np" in ''|*[!0-9]*) continue ;; esac
+                [ "$_np" = "$$" ] && continue
+                [ "$_np" = "$_pid" ] && continue
+                printf '%s\n' "$_pre" 2>/dev/null | grep -qx "$_np" && continue
+                entropic_proc_alive "$_np" || continue
+                _adopted="$_adopted$_np "
+            done
+        fi
+        if [ -n "$_adopted" ]; then
+            printf '%s\n' $_adopted > "$PF"
+            _first=1
+            for _ap in $_adopted; do
+                [ "$_first" = "1" ] && _pid="$_ap" && _first=0
+            done
+        else
+            printf '%s\n' "$_pid" > "$PF"
+        fi
+        # Record on the service PID bus: prune dead/stale entries, then append the new PID(s)
         # (atomically via tmp+mv so concurrent starts never corrupt the bus).
         {
             if [ -s "$PID_BUS" ]; then
                 while IFS= read -r _old; do
                     case "$_old" in ''|*[!0-9]*) continue ;; esac
+                    case " $_adopted" in *" $_old "*) continue ;; esac
                     entropic_proc_alive "$_old" && printf '%s\n' "$_old"
                 done < "$PID_BUS"
             fi
-            printf '%s\n' "$_pid"
+            if [ -n "$_adopted" ]; then
+                for _ap in $_adopted; do printf '%s\n' "$_ap"; done
+            else
+                printf '%s\n' "$_pid"
+            fi
         } > "${PID_BUS}.tmp.$$" 2>/dev/null \
             && mv -f "${PID_BUS}.tmp.$$" "$PID_BUS" 2>/dev/null \
             || rm -f "${PID_BUS}.tmp.$$" 2>/dev/null || true
@@ -128,7 +170,21 @@ case "$ACTION" in
         _npid="${1:-}"
         case "$_npid" in ''|*[!0-9]*) exit 0 ;; esac
         entropic_proc_alive "$_npid" || exit 0
-        printf '%s\n' "$_npid" > "$PF"
+        # R14 (audit M-28): MERGE into the pidfile instead of replacing it — the
+        # systemd shadow adopts a forking daemon's whole family one pid at a time,
+        # and each replace dropped the previously adopted siblings.
+        {
+            if [ -s "$PF" ]; then
+                while IFS= read -r _old; do
+                    case "$_old" in ''|*[!0-9]*) continue ;; esac
+                    [ "$_old" = "$_npid" ] && continue
+                    entropic_proc_alive "$_old" && printf '%s\n' "$_old"
+                done < "$PF"
+            fi
+            printf '%s\n' "$_npid"
+        } > "${PF}.tmp.$$" 2>/dev/null \
+            && mv -f "${PF}.tmp.$$" "$PF" 2>/dev/null \
+            || rm -f "${PF}.tmp.$$" 2>/dev/null || true
         {
             if [ -s "$PID_BUS" ]; then
                 while IFS= read -r _old; do
@@ -145,10 +201,12 @@ case "$ACTION" in
         ;;
     stop)
         if [ -f "$PF" ]; then
-            _p="$(cat "$PF" 2>/dev/null || true)"
-            if [ -n "$_p" ] && entropic_proc_alive "$_p"; then
-                kill -TERM "$_p" 2>/dev/null || true
-            fi
+            # R14 (audit M-28): TERM every pid the pidfile holds — a forking daemon's
+            # adopted family may be several lines.
+            while IFS= read -r _p; do
+                case "$_p" in ''|*[!0-9]*) continue ;; esac
+                entropic_proc_alive "$_p" && kill -TERM "$_p" 2>/dev/null || true
+            done < "$PF"
             rm -f "$PF" 2>/dev/null || true
         fi
         exit 0
@@ -158,7 +216,7 @@ case "$ACTION" in
         ;;
     status)
         if is_running; then
-            printf '%s: active (pid %s)\n' "$NAME" "$(cat "$PF" 2>/dev/null)"
+            printf '%s: active (pid %s)\n' "$NAME" "$(head -n 1 "$PF" 2>/dev/null)"
             exit 0
         else
             printf '%s: inactive\n' "$NAME"

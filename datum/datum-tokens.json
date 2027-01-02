@@ -30,8 +30,8 @@
       "ink":           { "r": 23,  "g": 24,  "b": 26,  "a": 255, "role": "Primary text (eliminates harsh #000000 glare)" },
       "ink_secondary": { "r": 82,  "g": 80,  "b": 74,  "a": 255, "role": "Secondary labels, placeholders, empty prompts, metadata, idle tray glyphs" },
       "ink_muted":     { "r": 138, "g": 134, "b": 124, "a": 255, "role": "Disabled controls only" },
-      "signal":        { "r": 200, "g": 67,  "b": 26,  "a": 255, "role": "Only live state, active selection, primary execute trigger" },
-      "signal_wash":   { "r": 200, "g": 67,  "b": 26,  "a": 31,  "role": "Flat tint for active row/tab (zero glow; alpha 0x1F = 0.122)" },
+      "signal":        { "r": 196, "g": 62,  "b": 23,  "a": 255, "role": "Only live state, active selection, primary execute trigger (R14/F-19: darkened from 200,67,26 to lift plate-on-signal to 4.72:1 >= 4.5 AA)" },
+      "signal_wash":   { "r": 196, "g": 62,  "b": 23,  "a": 31,  "role": "Flat tint for active row/tab (zero glow; alpha 0x1F = 0.122)" },
       "proven":        { "r": 75,  "g": 117, "b": 70,  "a": 255, "role": "Verified, healthy, confirmed, or sealed state" },
       "caution":       { "r": 158, "g": 110, "b": 26,  "a": 255, "role": "Probing, degraded, or fallback state" },
       "stop":          { "r": 166, "g": 46,  "b": 46,  "a": 255, "role": "Error, fault, blocked, or destructive kill action" },
@@ -92,6 +92,6 @@
     "disabled_only_token": "ink_muted",
     "min_contrast_aa": 4.5,
     "min_contrast_graphite_signal_on_fill": 5.0,
-    "min_contrast_paper_signal_on_fill": 4.4
+    "min_contrast_paper_signal_on_fill": 4.5
   }
 }

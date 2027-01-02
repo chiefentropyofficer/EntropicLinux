@@ -74,6 +74,12 @@
 #define IN_CLIPBOARD_SYNC   8u
 
 #define CLIP_IN_PATH        "/tmp/entropic/clipboard.in"
+/* R14 (audit F-11/KB-3): UTF-8 text typed by the Android IME that has no evdev
+ * mapping (CJK, emoji, accented Latin). The host writes the unmapped run here and
+ * sends IN_TYPE_TEXT; presentd types it via XKB direct-Unicode keysyms. */
+#define TYPE_TEXT_IN_PATH   "/tmp/entropic/typetext.in"
+#define TYPE_TEXT_MAX       4096u
+#define IN_TYPE_TEXT        9u
 #define CLIP_OUT_PATH       "/tmp/entropic/clipboard.out"
 #define CLIP_MAX_BYTES      (256u * 1024u)
 
@@ -151,6 +157,10 @@ typedef struct {
 } TileAccumulator;
 
 static volatile sig_atomic_t g_running = 1;
+/* R14 (audit CD-5): set by x_io_error_handler — once the X connection is dead no
+ * further X calls are issued: every X call site after the flag flips re-checks it
+ * and teardown skips the X destroy calls (process exit reclaims the fd anyway). */
+static volatile sig_atomic_t g_x_io_dead = 0;
 static uint64_t g_boot_ns = 0ull;
 
 static void on_signal(int sig) {
@@ -546,6 +556,109 @@ static void clip_init(Display *dpy, Window root, int has_fixes, ClipboardState *
     }
 }
 
+/* ==================== R14 (audit F-11/KB-3): UTF-8 IME text injection =============
+ * The Android IME sink maps printable ASCII to evdev keycodes only; every other
+ * committed character was silently discarded (zero keystrokes for CJK/emoji/…).
+ * The host now batches unmapped characters into typetext.in and pokes IN_TYPE_TEXT;
+ * each codepoint is typed as an XKB "direct Unicode" keysym (0x01000000 | cp) —
+ * the same technique xdotool uses: if the current keymap already has the keysym,
+ * fake its keycode; otherwise temporarily bind it to a keycode with no keysyms,
+ * fake press/release, restore the map. */
+static int find_spare_keycode(Display *dpy, KeyCode *out) {
+    int min_kc = 8, max_kc = 255, syms_per = 1;
+    XDisplayKeycodes(dpy, &min_kc, &max_kc);
+    if (max_kc <= min_kc) return 0;
+    KeySym *map = XGetKeyboardMapping(dpy, (KeyCode)min_kc, max_kc - min_kc + 1, &syms_per);
+    if (!map || syms_per <= 0) { if (map) XFreeKeymap(map); return 0; }
+    int found = 0;
+    for (int kc = min_kc; kc <= max_kc && !found; kc++) {
+        KeySym *row = map + (size_t)(kc - min_kc) * (size_t)syms_per;
+        int all_none = 1;
+        for (int i = 0; i < syms_per; i++) {
+            if (row[i] != NoSymbol) { all_none = 0; break; }
+        }
+        if (all_none) { *out = (KeyCode)kc; found = 1; }
+    }
+    XFreeKeymap(map);
+    return found;
+}
+
+static void type_unicode_codepoint(Display *dpy, uint32_t cp, KeyCode spare_kc) {
+    if (cp > 0x10FFFFu || (cp >= 0xD800u && cp <= 0xDFFFu)) cp = (uint32_t)'?';
+    KeySym ks = (KeySym)(0x01000000u | cp);
+    KeyCode kc = XKeysymToKeycode(dpy, ks);
+    if (kc != 0) {
+        XTestFakeKeyEvent(dpy, kc, True, CurrentTime);
+        XTestFakeKeyEvent(dpy, kc, False, CurrentTime);
+        XFlush(dpy);
+        return;
+    }
+    if (spare_kc == 0) return; /* no free keycode: skip (logged once by the caller) */
+    /* Temporary binding on the spare keycode (xdotool's unicode technique). */
+    if (XChangeKeyboardMapping(dpy, (int)spare_kc, 1, &ks, 1) != 0) return;
+    XSync(dpy, False);
+    XTestFakeKeyEvent(dpy, spare_kc, True, CurrentTime);
+    XTestFakeKeyEvent(dpy, spare_kc, False, CurrentTime);
+    XSync(dpy, False);
+    KeySym none = NoSymbol;
+    XChangeKeyboardMapping(dpy, (int)spare_kc, 1, &none, 1);
+    XSync(dpy, False);
+}
+
+static void type_text_from_android(Display *dpy, int has_xtest) {
+    int fd = open(TYPE_TEXT_IN_PATH, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || st.st_size <= 0) { close(fd); return; }
+    size_t want = (size_t)st.st_size;
+    if (want > TYPE_TEXT_MAX) want = TYPE_TEXT_MAX;
+    char *buf = (char *)malloc(want + 1u);
+    if (!buf) { close(fd); return; }
+    size_t got = 0;
+    while (got < want) {
+        ssize_t r = read(fd, buf + got, want - got);
+        if (r <= 0) break;
+        got += (size_t)r;
+    }
+    close(fd);
+    unlink(TYPE_TEXT_IN_PATH); /* consume: one poke types exactly one batch */
+    buf[got] = '\0';
+    if (got == 0) { free(buf); return; }
+    if (!has_xtest) { free(buf); return; } /* consumed anyway so it cannot pile up */
+    static KeyCode s_spare_kc = 0;
+    static int s_spare_checked = 0;
+    if (!s_spare_checked) {
+        s_spare_checked = 1;
+        KeyCode sk = 0;
+        if (find_spare_keycode(dpy, &sk)) s_spare_kc = sk;
+        else tlog("TYPE_TEXT: no spare keycode for direct-Unicode keysyms (unmapped chars will be skipped)");
+    }
+    size_t i = 0;
+    while (i < got) {
+        unsigned char c = (unsigned char)buf[i];
+        uint32_t cp;
+        size_t used;
+        if (c < 0x80u) { cp = c; used = 1; }
+        else if ((c & 0xE0u) == 0xC0u && i + 1 < got && ((unsigned char)buf[i+1] & 0xC0u) == 0x80u) {
+            cp = ((uint32_t)(c & 0x1Fu) << 6) | ((uint32_t)((unsigned char)buf[i+1] & 0x3Fu)); used = 2;
+        } else if ((c & 0xF0u) == 0xE0u && i + 2 < got && ((unsigned char)buf[i+1] & 0xC0u) == 0x80u && ((unsigned char)buf[i+2] & 0xC0u) == 0x80u) {
+            cp = ((uint32_t)(c & 0x0Fu) << 12) | ((uint32_t)((unsigned char)buf[i+1] & 0x3Fu) << 6) | ((uint32_t)((unsigned char)buf[i+2] & 0x3Fu)); used = 3;
+        } else if ((c & 0xF8u) == 0xF0u && i + 3 < got && ((unsigned char)buf[i+1] & 0xC0u) == 0x80u && ((unsigned char)buf[i+2] & 0xC0u) == 0x80u && ((unsigned char)buf[i+3] & 0xC0u) == 0x80u) {
+            cp = ((uint32_t)(c & 0x07u) << 18) | ((uint32_t)((unsigned char)buf[i+1] & 0x3Fu) << 12) | ((uint32_t)((unsigned char)buf[i+2] & 0x3Fu) << 6) | ((uint32_t)((unsigned char)buf[i+3] & 0x3Fu)); used = 4;
+        } else {
+            cp = (uint32_t)'?'; used = 1; /* invalid/truncated sequence (host trims whole codepoints) */
+        }
+        if (cp < 0x80u && cp != (uint32_t)'\n' && cp != (uint32_t)'\t') {
+            /* Plain ASCII went through the evdev lane already; typing it here as
+             * well would double characters when a mixed run is committed. */
+        } else {
+            type_unicode_codepoint(dpy, cp, s_spare_kc);
+        }
+        i += used;
+    }
+    free(buf);
+}
+
 static void clip_load_from_android(Display *dpy, ClipboardState *cs) {
     if (cs->win == None) return;
     int fd = open(CLIP_IN_PATH, O_RDONLY | O_CLOEXEC);
@@ -697,10 +810,14 @@ static void clip_handle_notify(Display *dpy, ClipboardState *cs, const XSelectio
  * restart/crash mid-session permanently killed the presenter AND bypassed the
  * cleanup path (dead socket, stale STATE_HDR), despite the design comment below.
  * Install an IO handler that flips the same stop flag the signal path uses so the
- * main loop exits through its normal cleanup path; no X calls happen afterwards. */
+ * main loop exits through its normal cleanup path. R14 (audit CD-5): the handler
+ * also raises g_x_io_dead, and every subsequent X call site (event drain, damage
+ * commit, teardown) re-checks that flag — Xlib tolerates the handler returning,
+ * but each extra call on the dead connection would just re-enter this handler. */
 static int x_io_error_handler(Display *d) {
     (void)d;
     tlog("ERR X11 connection lost (IO error) — stopping presenter for clean exit");
+    g_x_io_dead = 1;
     g_running = 0;
     return 0;
 }
@@ -993,7 +1110,7 @@ int main(int argc, char **argv) {
                     in_rx_len = 0;
                 } else {
                     tlog("CLIENT_ACCEPT fd=%d sent HELLO_FDS (xwd_fd=%d ctrl_fd=%d)", client_fd, xwd_fd, ctrl_fd);
-                    if (has_fixes) {
+                    if (has_fixes && !g_x_io_dead) {
                         update_cursor(dpy, hdr, ctrl_base);
                         PresentPacket cpkt;
                         memset(&cpkt, 0, sizeof(cpkt));
@@ -1034,6 +1151,12 @@ int main(int argc, char **argv) {
                 while (off + sizeof(InputMsg) <= in_rx_len) {
                     InputMsg in_msg;
                     memcpy(&in_msg, in_rx + off, sizeof(in_msg));
+                    if (g_x_io_dead) {
+                        /* R14 (audit CD-5): X connection is dead — drain queued client
+                         * input without issuing further X calls; loop is exiting. */
+                        off += sizeof(InputMsg);
+                        continue;
+                    }
                     if (in_msg.type == IN_MOUSE_MOVE) {
                         if (has_xtest) XTestFakeMotionEvent(dpy, -1, in_msg.a, in_msg.b, CurrentTime);
                         hdr->cursor_x = in_msg.a;
@@ -1075,6 +1198,8 @@ int main(int argc, char **argv) {
                         } else {
                             clip_request_linux_selection(dpy, &clip);
                         }
+                    } else if (in_msg.type == IN_TYPE_TEXT) {
+                        type_text_from_android(dpy, has_xtest); /* R14 (audit F-11/KB-3) */
                     }
                     off += sizeof(InputMsg);
                 }
@@ -1159,7 +1284,7 @@ int main(int argc, char **argv) {
         }
 
         /* 4. Drain X11 Damage, Cursor & Clipboard Selection events */
-        while (XPending(dpy) > 0) {
+        while (!g_x_io_dead && XPending(dpy) > 0) {
             XEvent ev;
             XNextEvent(dpy, &ev);
             if (has_damage && ev.type == dmg_ev + XDamageNotify) {
@@ -1195,7 +1320,7 @@ int main(int argc, char **argv) {
         }
 
         if (client_fd >= 0 && in_flight < MAX_IN_FLIGHT && (t_now - last_emit_ns) >= frame_interval_ns) {
-            if (damage_signaled && damage != None) {
+            if (damage_signaled && damage != None && !g_x_io_dead) {
                 if (dmg_region != None) {
                     XDamageSubtract(dpy, damage, None, dmg_region);
                     int nrects = 0;
@@ -1267,9 +1392,14 @@ int main(int argc, char **argv) {
     close(ctrl_fd);
     close(xwd_fd);
     if (clip.buf) free(clip.buf);
-    if (clip.win != None) XDestroyWindow(dpy, clip.win);
-    if (dmg_region != None) XFixesDestroyRegion(dpy, dmg_region);
-    if (damage != None) XDamageDestroy(dpy, damage);
-    XCloseDisplay(dpy);
+    /* R14 (audit CD-5): once the connection died (IO-error handler fired) the X
+     * teardown calls are skipped — each one would only re-enter the dead-
+     * connection IO handler; process exit reclaims the socket fd regardless. */
+    if (!g_x_io_dead) {
+        if (clip.win != None) XDestroyWindow(dpy, clip.win);
+        if (dmg_region != None) XFixesDestroyRegion(dpy, dmg_region);
+        if (damage != None) XDamageDestroy(dpy, damage);
+        XCloseDisplay(dpy);
+    }
     return 0;
 }

@@ -2,7 +2,7 @@
 QWidget {
   background-color: #FFECE9E2;
   color: #FF17181A;
-  selection-background-color: #1FC8431A;
+  selection-background-color: #1FC43E17;
   selection-color: #FF17181A;
 }
 
@@ -38,9 +38,9 @@ QPushButton:hover, QToolButton:hover {
 }
 
 QPushButton:default {
-  background-color: #FFC8431A;
+  background-color: #FFC43E17;
   color: #FFF6F4EF;
-  border-color: #FFC8431A;
+  border-color: #FFC43E17;
 }
 
 /* Checkboxes & radios remain neutral (rule_active + ink), never vermilion */
@@ -58,9 +58,9 @@ QCheckBox::indicator:checked, QRadioButton::indicator:checked {
 }
 
 QAbstractItemView::item:selected {
-  background-color: #1FC8431A;
+  background-color: #1FC43E17;
   color: #FF17181A;
-  border-left: 2px solid #FFC8431A;
+  border-left: 2px solid #FFC43E17;
 }
 
 QTabBar::tab {
@@ -73,9 +73,9 @@ QTabBar::tab {
 }
 
 QTabBar::tab:selected {
-  background-color: #1FC8431A;
+  background-color: #1FC43E17;
   color: #FF17181A;
-  border-bottom: 2px solid #FFC8431A;
+  border-bottom: 2px solid #FFC43E17;
 }
 
 QMenu {

@@ -59,6 +59,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.File
+import com.entropic.linux.ui.datum.DatumTokens // R14 (audit F-21/DT-3)
 
 class LandingActivity : AppCompatActivity() {
 
@@ -666,7 +667,9 @@ class LandingActivity : AppCompatActivity() {
                 text = "Systems"
                 textSize = 11f
                 setTypeface(Typeface.MONOSPACE, Typeface.BOLD)
-                setTextColor(Color.parseColor("#63615A"))
+                // R14 (audit F-21/DT-3): ink_muted is restricted to :disabled by the
+                // DATUM laws (this is a live section header) — ink_secondary it is.
+                setTextColor(DatumTokens.INK_SECONDARY)
                 layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         })
         // Minimal visual indicator dots only — zero coaching text or hold tooltips
@@ -1109,7 +1112,10 @@ class LandingActivity : AppCompatActivity() {
                 action = EntropicContracts.ACTION_START_SESSION
                 putExtra(EntropicContracts.EXTRA_DISTRO_ID, def.id)
                 putExtra(EntropicContracts.EXTRA_SAFE_GRAPHICS, safe2d)
-                putExtra(EntropicSessionService.EXTRA_LAUNCH_MODE, targetMode.wireValue)
+                // R14 (audit UI-7): the dropdown's "2D" button now carries the full
+                // safe-mode contract (forceProot + DESKTOP) like the dedicated lanes.
+                putExtra(EntropicContracts.EXTRA_FORCE_PROOT, safe2d)
+                putExtra(EntropicSessionService.EXTRA_LAUNCH_MODE, if (safe2d) LaunchMode.DESKTOP.wireValue else targetMode.wireValue)
         })
         openDesktopWindow(def.id, safe2d)
     }

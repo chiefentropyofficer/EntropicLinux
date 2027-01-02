@@ -76,6 +76,28 @@ EOFPP
 entropic_distro_prepare() {
     export ENTROPIC_DISTRO_HOOK="parrot_arm64"
     export NO_AT_BRIDGE=1
+    # R14 (audit F-15): export the hook's identity picks so the session-start
+    # universal theme detector (entropic-session-entry.sh) honors them instead of
+    # re-detecting Arc-Dark/Papirus every boot — this hook installs arc-theme as
+    # its offline fallback, which the detector's -d probes always preferred over
+    # the Echo/Ara conversion performed at deploy time. Only exported when the
+    # converted dirs actually exist, so an offline fallback deploy keeps the
+    # universal detector behavior.
+    if [ -d /usr/share/themes/Echo ]; then
+        export ENTROPIC_DISTRO_THEME="Echo"
+    elif [ -d /usr/share/themes/ARK-Dark ]; then
+        export ENTROPIC_DISTRO_THEME="ARK-Dark"
+    fi
+    if [ -d /usr/share/icons/Ara ]; then
+        export ENTROPIC_DISTRO_ICONS="Ara"
+    elif [ -d /usr/share/icons/ara ]; then
+        export ENTROPIC_DISTRO_ICONS="ara"
+    fi
+    if [ -d /usr/share/backgrounds/parrot ]; then
+        _pw="$(find /usr/share/backgrounds/parrot \( -type f -o -type l \) \( -iname '*.png' -o -iname '*.jpg' \) 2>/dev/null | head -n 1 || true)"
+        [ -n "$_pw" ] && [ -s "$_pw" ] && export ENTROPIC_DISTRO_WALLPAPER="$_pw"
+        unset _pw
+    fi
 }
 
 entropic_datum_deps() {

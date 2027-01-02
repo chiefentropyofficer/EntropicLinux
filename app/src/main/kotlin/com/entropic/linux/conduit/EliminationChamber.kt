@@ -288,7 +288,11 @@ object EliminationChamberStore {
             !hasXvfb -> ChamberEntry(false, "ELIMINATED", reason = "Xvfb not installed in guest")
             !anyHwGpu -> ChamberEntry(false, "ELIMINATED", reason = "No hardware 3D GPU pipe survived on this distro")
             else -> blueprint.drivers[DisplayDriver.X11_ZINK_HWC]
-                ?: ChamberEntry(true, "VERIFIED", reason = "Projected from verified Silicon Blueprint")
+                // R14 (audit M-22/CC-5): fail CLOSED like the Wayland lanes above — a
+                // blueprint chamber JSON missing this entry used to project a free
+                // "VERIFIED" for a lane nobody ever measured (asymmetric with the
+                // Wayland lanes' missing-entry ELIMINATED default).
+                ?: ChamberEntry(false, "ELIMINATED", reason = "X11 Turnip/Zink HWC not verified on device")
         }
         dMap[DisplayDriver.X11_SW_HWC] = when {
             !hwcOk -> ChamberEntry(false, "ELIMINATED", reason = "Native HWC library unavailable")
@@ -469,7 +473,10 @@ class EliminationChamberRunner(
             turnipAlreadyVerified -> ChamberEntry(
                 true, "VERIFIED",
                 renderer = verifiedAdapterRenderer,
-                reason = "Verified by Adapter K5 pixel readback ($verifiedAdapterPct%)"
+                // R14 (audit CC-8): honest reason — a Wayland-lane sealed adapter's WSI
+                // slot ran the K1 shader kernel, never K5 (X11 present); the old string
+                // overclaimed the verification that was performed.
+                reason = "Verified by sealed adapter pixel gate ($verifiedAdapterPct%)"
             )
             isMusl -> ChamberEntry(false, "ELIMINATED", reason = "musl libc incompatible with glibc Turnip vault")
             !caps.kgslExists -> ChamberEntry(false, "ELIMINATED", reason = "No Snapdragon Adreno GPU detected")
@@ -506,13 +513,16 @@ class EliminationChamberRunner(
         }
 
         pipeMap[GpuPipe.VENUS_ZINK] = if (caps.hasVirglServer && caps.hasVulkan11) {
-            ChamberEntry(true, "VERIFIED", renderer = "Venus Vulkan Bridge", reason = "libvirglserver.so present")
+            // R14 (audit M-22/CC-5): this is a static presence gate, not a live test —
+            // reason says so (libvirglserver.so ships in no current release, so this
+            // lane is eliminated in practice).
+            ChamberEntry(true, "VERIFIED", renderer = "Venus Vulkan Bridge", reason = "Presence-gated: libvirglserver.so bundled (not live-tested)")
         } else {
             ChamberEntry(false, "ELIMINATED", reason = if (!caps.hasVirglServer) "libvirglserver.so not bundled in APK" else "Requires Android Vulkan 1.1+")
         }
 
         pipeMap[GpuPipe.VIRGL] = if (caps.hasVirglServer && caps.hasGles30) {
-            ChamberEntry(true, "VERIFIED", renderer = "VirGL OpenGL Bridge", reason = "libvirglserver.so present")
+            ChamberEntry(true, "VERIFIED", renderer = "VirGL OpenGL Bridge", reason = "Presence-gated: libvirglserver.so bundled (not live-tested)") /* R14 (audit M-22/CC-5) */
         } else {
             ChamberEntry(false, "ELIMINATED", reason = if (!caps.hasVirglServer) "libvirglserver.so not bundled in APK" else "Requires OpenGL ES 3.0+")
         }
@@ -551,7 +561,10 @@ class EliminationChamberRunner(
             else -> ChamberEntry(
                 true, "VERIFIED",
                 renderer = pipeMap[GpuPipe.TURNIP_ZINK]?.renderer?.ifBlank { pipeMap[GpuPipe.FREEDRENO]?.renderer } ?: "Turnip+Zink HWC",
-                reason = "Live Xvfb + hardware GPU + HWC-AHB verified"
+                // R14 (audit CC-8): this check ran Xvfb + GPU pixels on the guest and
+                // only asserted the HWC library LOADS — no HWC/AHB present was exercised
+                // here; say what was actually measured.
+                reason = "Live Xvfb + hardware GPU verified (HWC library loadable)"
             )
         }
         drvMap[DisplayDriver.X11_SW_HWC] = when {

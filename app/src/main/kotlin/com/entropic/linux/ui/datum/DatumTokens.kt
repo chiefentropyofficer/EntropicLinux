@@ -32,6 +32,10 @@ object DatumTokens {
     const val HEX_STOP = "#C94A4A"
     const val HEX_SCRIM = "#8A000000"
 
+    // R14 (audit F-23): ground at 90% alpha — the drawer-overlay scrim over the live
+    // desktop. Previously a raw literal in DesktopActivity, invisible to the parity gate.
+    const val HEX_GROUND_WASH = "#E6111214"
+
     // Drafting Paper (optional light) — synced with datum/datum-tokens.json
     const val HEX_PAPER_GROUND = "#ECE9E2"
     const val HEX_PAPER_WELL = "#E1DDD4"
@@ -42,8 +46,8 @@ object DatumTokens {
     const val HEX_PAPER_INK = "#17181A"
     const val HEX_PAPER_INK_SECONDARY = "#52504A"
     const val HEX_PAPER_INK_MUTED = "#8A867C"
-    const val HEX_PAPER_SIGNAL = "#C8431A"
-    const val HEX_PAPER_SIGNAL_WASH = "#1FC8431A"
+    const val HEX_PAPER_SIGNAL = "#C43E17" // R14 (F-19): darkened from #C8431A to lift plate-on-signal to 4.72:1 (>= 4.5 AA)
+    const val HEX_PAPER_SIGNAL_WASH = "#1FC43E17"
     const val HEX_PAPER_PROVEN = "#4B7546"
     const val HEX_PAPER_CAUTION = "#9E6E1A"
     const val HEX_PAPER_STOP = "#A62E2E"
@@ -85,7 +89,7 @@ object DatumTokens {
     val PAPER_INK_MUTED: Int = Color.parseColor(HEX_PAPER_INK_MUTED)
     val PAPER_SIGNAL: Int = Color.parseColor(HEX_PAPER_SIGNAL)
     val PAPER_SIGNAL_WASH: Int = Color.parseColor(HEX_PAPER_SIGNAL_WASH)
-    val PAPER_SIGNAL_FG: Int = PAPER_PLATE // Highest-contrast Paper token on signal (4.47:1)
+    val PAPER_SIGNAL_FG: Int = PAPER_PLATE // Highest-contrast Paper token on signal (4.72:1, R14/F-19)
     val PAPER_PROVEN: Int = Color.parseColor(HEX_PAPER_PROVEN)
     val PAPER_CAUTION: Int = Color.parseColor(HEX_PAPER_CAUTION)
     val PAPER_STOP: Int = Color.parseColor(HEX_PAPER_STOP)

@@ -1619,6 +1619,17 @@ static void run_k4_gl_translator(const char *preview_path, KernelOutcome *out) {
 static void run_k5_wsi_pixel(const char *preview_path, KernelOutcome *out) {
     const char *disp_env = getenv("DISPLAY");
     if (!disp_env || !disp_env[0]) {
+        /* R14 (audit CC-7): the builder exports ENTROPIC_K5_REQUIRE_X11 when it could
+         * not start Xvfb. An X11 WSI recipe must FAIL with the true reason — the old
+         * silent degradation to the offscreen K1 shader test sealed
+         * "pixelGatePassed=true" for a lane that never presented to any server, and
+         * the chamber contradicted the sealed adapter. (Without the flag — a
+         * standalone bench invocation — the legacy K1 fallback stays.) */
+        if (getenv("ENTROPIC_K5_REQUIRE_X11") != NULL) {
+            snprintf(out->reason, sizeof(out->reason), "Xvfb unavailable: WSI present test needs an X server");
+            out->pass = 0;
+            return;
+        }
         /* Fallback when no X11 server is active: verify offscreen K1 passes cleanly */
         run_k1_shader_core(preview_path, 3, out);
         return;

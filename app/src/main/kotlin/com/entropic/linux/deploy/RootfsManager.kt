@@ -434,6 +434,10 @@ class RootfsManager(
             com.entropic.linux.runtime.DistroStateHub.refreshNow(context)
             DeployOutcome(success = true, distroId = distro.id, summary = summary, uprootPromoted = uprootOk)
         } catch (err: Throwable) {
+            // R14 (audit M-37/KD-4): leaving the Console mid-deploy cancels the calling
+            // scope — that is navigation, not an install failure, and must not be
+            // persisted into last_error as "…StandaloneCoroutine was cancelled".
+            if (err is kotlinx.coroutines.CancellationException) throw err
             val msg = "Deployment exception: ${err.message}"
             onLog("[DEPLOY:ERR] $msg")
             recordFailure(distro, msg)
@@ -1342,7 +1346,9 @@ class RootfsManager(
         return originalExitCode
     }
 
-    private fun sha256Hex(file: File): String {
+    /* R14 (audit M-47): package-visible — DatumOverlayManager verifies the overlay's
+     * internal MANIFEST.sha256 against the extracted files. */
+    fun sha256Hex(file: File): String {
         val md = MessageDigest.getInstance("SHA-256")
         FileInputStream(file).use { fis ->
             val buf = ByteArray(65536)

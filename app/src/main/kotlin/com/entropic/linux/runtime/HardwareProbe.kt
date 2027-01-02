@@ -462,7 +462,9 @@ class HardwareProbe(private val context: Context) {
     }
 
     companion object {
-        const val MIN_FREE_STORAGE_BYTES = 4_500_000_000L
+        // R14 (audit M-4/KR-10): unified with StorageGate's 4.5 GiB (the old decimal
+        // 4.5GB was ~4.19 GiB — two different "4.5 GB" thresholds in the same app).
+        const val MIN_FREE_STORAGE_BYTES = (4.5 * 1024 * 1024 * 1024).toLong()
         const val MIN_GUI_USABLE_RAM_BYTES = 2_600_000_000L
         const val CONSTRAINED_RAM_CEILING_BYTES = 4_400_000_000L
         const val PRO_RAM_FLOOR_BYTES = 7_700_000_000L

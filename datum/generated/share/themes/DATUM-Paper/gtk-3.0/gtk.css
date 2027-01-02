@@ -18,8 +18,8 @@
 @define-color datum_ink #17181A;
 @define-color datum_ink_secondary #52504A;
 @define-color datum_ink_muted #8A867C;
-@define-color datum_signal #C8431A;
-@define-color datum_signal_wash rgba(200, 67, 26, 0.122);
+@define-color datum_signal #C43E17;
+@define-color datum_signal_wash rgba(196, 62, 23, 0.122);
 @define-color datum_signal_fg #F6F4EF;
 @define-color datum_proven #4B7546;
 @define-color datum_caution #9E6E1A;
@@ -193,7 +193,11 @@ switch {
 }
 
 switch slider {
-  background-color: @datum_ink_muted;
+  /* R14 (audit F-21): the enabled-state knob used ink_muted — the token the law
+     reserves strictly for :disabled controls — on every generated GTK theme. The
+     knob is an enabled control component: use ink_secondary (non-text 3.9:1 on the
+     rule track). ink_muted remains on :disabled styling only. */
+  background-color: @datum_ink_secondary;
   border-radius: 2px;
   min-width: 16px;
   min-height: 16px;

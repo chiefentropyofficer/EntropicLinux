@@ -79,6 +79,9 @@ class EntropicDisplayBridge(private val context: Context) {
     val clipboardOutFile: File
         get() = File(activeRuntimeDir(), "clipboard.out")
 
+    val typeTextInFile: File
+        get() = File(activeRuntimeDir(), "typetext.in") // R14 (audit F-11/KB-3)
+
     fun isWaylandActive(): Boolean = useWayland
 
     /**
@@ -244,13 +247,49 @@ class EntropicDisplayBridge(private val context: Context) {
                 val target = clipboardInFile
                 target.parentFile?.mkdirs()
                 val tmp = File(target.parentFile, "clipboard.in.tmp")
-                tmp.writeText(text.take(256 * 1024), Charsets.UTF_8)
+                // R14 (audit M-13/KB-7): the guest reads at most CLIP_MAX_BYTES = 256KiB of
+                // BYTES; the old take(256*1024) counted CHARS, so a CJK clipboard could
+                // hand the guest ~3x its cap and the guest's read truncated mid-UTF-8.
+                // Truncate to bytes here, backing off to a codepoint boundary.
+                val bytes = text.toByteArray(Charsets.UTF_8)
+                var n = bytes.size.coerceAtMost(256 * 1024)
+                while (n > 0 && (bytes[n - 1].toInt() and 0xC0) == 0x80) n-- // step over continuation bytes
+                if (n > 0) tmp.writeBytes(bytes.copyOf(n))
                 tmp.renameTo(target)
             }
             handleLock.read {
                 val h = nativeHandle
                 if (h != 0L) {
                     EntropicHwcNative.nativeSendInput(h, EntropicHwcNative.IN_CLIPBOARD_SYNC, 0, 0)
+                }
+            }
+        }
+    }
+
+    /**
+     * R14 (audit F-11/KB-3): type UTF-8 text that has no evdev mapping (CJK, emoji,
+     * accented Latin) into the guest. The guest presentd consumes typetext.in on
+     * IN_TYPE_TEXT and synthesizes XKB direct-Unicode keysyms — the channel the pure
+     * ASCII key-event lane cannot express.
+     */
+    fun typeTextUtf8(text: String) {
+        if (text.isEmpty()) return
+        clipboardIoExecutor.execute {
+            runCatching {
+                val bytes = text.toByteArray(Charsets.UTF_8)
+                var n = bytes.size.coerceAtMost(4095) // presentd reads at most 4096 bytes
+                while (n > 0 && (bytes[n - 1].toInt() and 0xC0) == 0x80) n--
+                if (n <= 0) return@execute
+                val target = typeTextInFile
+                target.parentFile?.mkdirs()
+                val tmp = File(target.parentFile, "typetext.in.tmp")
+                tmp.writeBytes(bytes.copyOf(n))
+                tmp.renameTo(target)
+            }
+            handleLock.read {
+                val h = nativeHandle
+                if (h != 0L) {
+                    EntropicHwcNative.nativeSendInput(h, EntropicHwcNative.IN_TYPE_TEXT, 0, 0)
                 }
             }
         }

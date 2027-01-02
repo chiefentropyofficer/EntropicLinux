@@ -766,7 +766,17 @@ class ConsoleActivity : AppCompatActivity() {
         btnDrawerSettings.setOnClickListener { switchTab(NavTab.SETTINGS); setDrawerOpen(false) }
 
         btnStopActiveSession.text = "Shutdown"
-        btnStopActiveSession.setOnClickListener { sendGracefulShutdownFromConsole() }
+        btnStopActiveSession.setOnClickListener {
+            // R14 (audit F-18/UI-2): confirm + always attach the target id. This lane was
+            // an id-less, unconfirmed one-tap: after a suspend detached the node, the
+            // service's id-less fallback ran shutdownAllNodes() and discarded unsaved
+            // work in EVERY suspended hydrant — the exact R7-13 invariant this dialog
+            // exists to enforce.
+            val targetId = latestSnapshot.liveHydrants
+                .firstOrNull { it.distroId == globalSettingsCached().activeDistroId }?.distroId
+                ?: latestSnapshot.liveHydrants.firstOrNull()?.distroId
+            confirmShutdownFromConsole("Shut Down Linux") { sendGracefulShutdownFromConsole(targetId) }
+        }
         val stopIdx = topTelemetryBar.indexOfChild(btnStopActiveSession).coerceAtLeast(0)
         val pBtn = makeActionButton("Pause", BtnTone.OUTLINED) { togglePauseFromConsole() }.apply {
             minHeight = dp(32)
@@ -940,7 +950,15 @@ class ConsoleActivity : AppCompatActivity() {
                 onLaunch = { id, safe2d ->
                     catalog.findById(id)?.let { def ->
                         val cfg = prefs.getDistroConfig(def.id, def.defaultDe)
-                        launchDistro(def, safeGraphics = safe2d, forceProot = false, mode = cfg.launchMode)
+                        // R14 (audit UI-7): safe2d now forces the proven proot engine and
+                        // DESKTOP mode like every dedicated Safe-2D lane — the old lane
+                        // kept the cfg engine, so a uProot-configured distro launched its
+                        // "safe 2D" session on the fast engine (not what "safe" promises).
+                        if (safe2d) {
+                            launchDistro(def, safeGraphics = true, forceProot = true, mode = LaunchMode.DESKTOP)
+                        } else {
+                            launchDistro(def, safeGraphics = false, forceProot = false, mode = cfg.launchMode)
+                        }
                     }
                 },
                 onSuspend = { id ->
@@ -2222,6 +2240,12 @@ class ConsoleActivity : AppCompatActivity() {
                 DistroStateHub.markUninstalling(this, def.id, true)
                 refreshAllUi()
                 lifecycleScope.launch {
+                    // R14 (audit F-17/UI-1): backing out of the Console mid-wipe cancels
+                    // this coroutine at wipeDistro's suspension boundary — the old code
+                    // only cleared the marker on normal completion, so the id stayed in
+                    // the process-wide uninstalling set for the whole process lifetime
+                    // (card locked at "Uninstalling…", confirmWipe refused to retry).
+                    try {
                     val wiped = rootfsManager.wipeDistro(def) { line -> runOnUiThread { appendShellLine(line) } }
                     val cardView = containerDistros.findViewWithTag<View>("distro_card:${def.id}")
                     if (wiped && cardView != null && activeTab == NavTab.DISTROS) {
@@ -2258,6 +2282,9 @@ class ConsoleActivity : AppCompatActivity() {
                         if (wiped) {
                             Toast.makeText(this@ConsoleActivity, "Uninstalled ${def.displayName}.", Toast.LENGTH_SHORT).show()
                         }
+                    }
+                    } finally {
+                        DistroStateHub.markUninstalling(this@ConsoleActivity, def.id, false) /* R14 (F-17): idempotent clear on cancellation too */
                         refreshAllUi()
                     }
                 }
@@ -2934,7 +2961,7 @@ class ConsoleActivity : AppCompatActivity() {
                             catalog = catalog,
                             prefs = prefs,
                             caps = caps,
-                            overwriteAdvanced = true
+                            overwriteAdvanced = false /* R14 (audit M-43/UI-4): the SAME tap used overwrite=false for the active distro but true for every other installed one — silently destroying per-distro Advanced Workbench overrides the README promises persist. Every automatic lane uses false; a bulk clone must not be the one clobbering path. */
                         ) { line -> runOnUiThread { appendShellLine(line) } }
                     }
                     Toast.makeText(
@@ -3907,6 +3934,8 @@ class ConsoleActivity : AppCompatActivity() {
                         }
                     )
                 }.getOrElse { err ->
+                    if (err is kotlinx.coroutines.CancellationException) throw err // R14 (audit M-42/UI-3): the R9-20 rethrow every sibling lane has — cancellation (user left the Console mid-apply) must not surface as a scary "GUI tier switch failed: … was cancelled" popup
+                    
                     com.entropic.linux.deploy.DeployOutcome(
                         success = false, distroId = def.id, summary = "GUI tier switch failed: ${err.message}"
                     )

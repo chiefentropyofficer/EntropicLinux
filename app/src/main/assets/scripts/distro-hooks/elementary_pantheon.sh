@@ -73,6 +73,16 @@ entropic_distro_prepare() {
     if [ "${ENTROPIC_GUI_TIER:-thin}" = "fat" ] && command -v plank >/dev/null 2>&1; then
         export ENTROPIC_FAT_DOCK="plank"
     fi
+    # R14 (audit M-25/GS-2): wire the WM-override knob — the hook installs gala for
+    # Class B wm-unsafe deployments, but ENTROPIC_PREFERRED_WM was never set by
+    # anything, so the session always launched XFCE and gala sat as ~100 MB of dead
+    # weight. Export it only when the binary actually exists; session-entry's
+    # command -v check plus the universal shell guard keep the advertised
+    # Class A (xfwm4) failover intact if gala is absent or dies.
+    if [ "${ENTROPIC_GUI_TIER:-thin}" = "fat" ] && [ "${ENTROPIC_FAT_CLASS:-A}" = "B" ] \
+        && [ "${ENTROPIC_GUI_WM_SAFE:-1}" = "0" ] && command -v gala >/dev/null 2>&1; then
+        export ENTROPIC_PREFERRED_WM="gala"
+    fi
 }
 
 entropic_datum_deps() {

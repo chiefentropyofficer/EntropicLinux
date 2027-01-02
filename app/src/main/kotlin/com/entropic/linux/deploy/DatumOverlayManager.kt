@@ -126,6 +126,40 @@ class DatumOverlayManager(
             if (syncBin.isFile) {
                 runCatching { Os.chmod(syncBin.absolutePath, 0x1ED) }
             }
+
+            // R14 (audit M-47/DT-8): the tarball ships an internal MANIFEST.sha256 over
+            // every other entry, but NOTHING consumed it — the host verified the outer
+            // asset sha before extraction and then trusted the extracted bytes forever
+            // (the ready-marker fast path checks file EXISTENCE, not content), so
+            // partial extraction or post-extract corruption of any theme/font/binary
+            // was undetectable at runtime. Verify per-file digests now; any mismatch
+            // fails the install loudly so the next attempt re-extracts.
+            val manifest = File(stagingDir, "MANIFEST.sha256")
+            if (manifest.isFile) {
+                val digestOk = runCatching {
+                    val expected = HashMap<String, String>()
+                    manifest.readLines().forEach { line ->
+                        val parts = line.trim().split("  ", limit = 2)
+                        if (parts.size == 2 && parts[0].length == 64) expected[parts[1]] = parts[0].lowercase()
+                    }
+                    expected.all { (rel, want) ->
+                        val f = File(stagingDir, rel)
+                        if (!f.isFile) return@all false
+                        val got = com.entropic.linux.deploy.RootfsManager.sha256Hex(f)
+                        got.equals(want, ignoreCase = true)
+                    }
+                }.getOrDefault(false)
+                if (!digestOk) {
+                    EntropicContracts.deleteTreeSafely(stagingDir, context.filesDir)
+                    return OverlayInstallResult(
+                        ok = false,
+                        versionSha = versionSha,
+                        upgraded = false,
+                        detail = "DATUM overlay internal MANIFEST verification failed (corrupt extraction)"
+                    )
+                }
+            }
+
             File(stagingDir, READY_MARKER).writeText("$expectedShaFull\n", Charsets.UTF_8)
 
             // Promote staging -> datum.d/<sha16> cleanly

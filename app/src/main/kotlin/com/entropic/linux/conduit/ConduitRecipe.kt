@@ -74,7 +74,9 @@ object ConduitRecipeRegistry {
         CtorSlot.ordered.firstNotNullOfOrNull { s -> candidatesForSlot(s, vec).firstOrNull { it.id == id } }
 
     val HW_GPU_RECIPE_IDS = setOf(
-        "ICD_TURNIP_KGSL", "ICD_FREEDRENO_KGSL", "ICD_PANVK_MALI", "ICD_XCLIPSE_VK",
+        // R14 (audit CC-4): removed phantom "ICD_XCLIPSE_VK" — no recipe with that id
+        // exists in the registry (grep-verified); it could never match anything.
+        "ICD_TURNIP_KGSL", "ICD_FREEDRENO_KGSL", "ICD_PANVK_MALI",
         "GMEM_FULL", "GMEM_GLOVEBOX_SPLIT", "SYSMEM_CONTAINED",
         "UBWC_NATIVE", "UBWC_TP_HINT", "UBWC_DISABLED",
         "GL_ZINK_THREADED", "GL_ZINK_SINGLE", "GL_FREEDRENO_DIRECT"

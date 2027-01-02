@@ -30,6 +30,9 @@
     <color name="entropic_cyan">@color/datum_signal</color>
     <color name="entropic_cyan_dim">@color/datum_signal_wash</color>
     <color name="entropic_amber">@color/datum_caution</color>
+    <!-- R14 (audit F-23): caution (#D4A14A) at the signal_wash alpha 0x24. Android XML
+         cannot compose alpha over a @color reference, so this sanctioned derived form
+         is registered in compile_datum.py's parity gate (SANCTIONED_NON_TOKEN_HEXES). -->
     <color name="entropic_amber_dim">#24D4A14A</color>
 
     <color name="entropic_emerald">@color/datum_proven</color>

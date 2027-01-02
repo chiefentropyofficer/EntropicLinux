@@ -193,7 +193,11 @@ switch {
 }
 
 switch slider {
-  background-color: @datum_ink_muted;
+  /* R14 (audit F-21): the enabled-state knob used ink_muted — the token the law
+     reserves strictly for :disabled controls — on every generated GTK theme. The
+     knob is an enabled control component: use ink_secondary (non-text 3.9:1 on the
+     rule track). ink_muted remains on :disabled styling only. */
+  background-color: @datum_ink_secondary;
   border-radius: 2px;
   min-width: 16px;
   min-height: 16px;

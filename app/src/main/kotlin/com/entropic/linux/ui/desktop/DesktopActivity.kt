@@ -1238,7 +1238,7 @@ class DesktopActivity : AppCompatActivity() {
         val pOverlay = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER
-            setBackgroundColor(Color.parseColor("#E6111214"))
+            setBackgroundColor(Color.parseColor(com.entropic.linux.ui.datum.DatumTokens.HEX_GROUND_WASH))
             setPadding((28 * d).toInt(), (24 * d).toInt(), (28 * d).toInt(), (24 * d).toInt())
             visibility = View.GONE
             isClickable = true
@@ -1466,8 +1466,17 @@ class DesktopActivity : AppCompatActivity() {
     }
 
     private fun sendCommittedText(text: String) {
+        // R14 (audit F-11/KB-3): chars with no evdev mapping used to be silently
+        // discarded (`?: continue`) — a Gboard user typing CJK/emoji/accented Latin got
+        // ZERO keystrokes into the guest. Batch them through the typetext.in channel;
+        // the guest presentd types each codepoint via XKB direct-Unicode keysyms.
+        val unmapped = StringBuilder()
         for (ch in text) {
-            val mapped = X11KeyTranslator.charToEvdev(ch) ?: continue
+            val mapped = X11KeyTranslator.charToEvdev(ch)
+            if (mapped == null) {
+                unmapped.append(ch)
+                continue
+            }
             val (needShift, evdev) = mapped
             val useCtrl = stickyCtrl
             val useAlt = stickyAlt
@@ -1480,6 +1489,9 @@ class DesktopActivity : AppCompatActivity() {
             if (useAlt) displayBridge.sendKeyEvent(X11KeyTranslator.EVDEV_ALT_L + 8, false)
             if (useCtrl) displayBridge.sendKeyEvent(X11KeyTranslator.EVDEV_CTRL_L + 8, false)
             if (useCtrl || useAlt) uiHandler.post { clearStickyModifiers() }
+        }
+        if (unmapped.isNotEmpty()) {
+            displayBridge.typeTextUtf8(unmapped.toString())
         }
     }
 
@@ -1730,7 +1742,11 @@ class DesktopActivity : AppCompatActivity() {
         val phase = nodeState?.optString("phase")?.takeIf { it.isNotBlank() }
             ?: activeState?.optString("session_phase")?.takeIf { it.isNotBlank() }
             ?: if (files.phase.isNotBlank()) files.phase else EntropicContracts.readSessionPhase(this)
-        if (phase != currentPhase && (phase == EntropicSessionService.PHASE_PAUSED || phase == EntropicSessionService.PHASE_RUNNING || phase == EntropicSessionService.PHASE_STOPPING)) {
+        // R14 (audit UI-8): never let a stale RUNNING read (pre-shutdown node JSON, up
+        // to ~1s old) un-pause the renderer or clear the "Shutting Down…" overlay while
+        // our own graceful shutdown is in flight.
+        if (!shuttingDownThisDistro &&
+            phase != currentPhase && (phase == EntropicSessionService.PHASE_PAUSED || phase == EntropicSessionService.PHASE_RUNNING || phase == EntropicSessionService.PHASE_STOPPING)) {
             applyPhaseUi(phase)
         } else if ((phase == EntropicSessionService.PHASE_STOPPED || phase == EntropicSessionService.PHASE_BOOTING) &&
             currentPhase == EntropicSessionService.PHASE_BOOTING &&
@@ -1836,7 +1852,10 @@ class DesktopActivity : AppCompatActivity() {
             val rss = node?.optLong("rss_mb", 0L) ?: 0L
             val resTag = if (pids > 0) " • ${pids}p/${rss}MB" else ""
             when {
-                def.id == distroId && node?.optString("phase") != EntropicSessionService.PHASE_PAUSED -> "● $name ($disp)$resTag — Active"
+                // R14 (audit UI-6): require a LIVE node for the "Active" label — when the
+                // node is absent (boot died), `null != PAUSED` is true and a dead distro
+                // was labeled "Active" instead of "Launch".
+                def.id == distroId && node != null && node.optString("phase") == EntropicSessionService.PHASE_RUNNING -> "● $name ($disp)$resTag — Active"
                 node?.optString("phase") == EntropicSessionService.PHASE_PAUSED -> "◐ $name ($disp)$resTag — Suspended (Continue)"
                 node != null -> "● $name ($disp)$resTag — Live"
                 else -> "○ $name ($disp) — Launch"

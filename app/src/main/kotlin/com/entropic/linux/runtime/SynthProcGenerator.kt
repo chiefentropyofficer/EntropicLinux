@@ -382,7 +382,8 @@ class SynthProcGenerator(private val context: Context) {
             context.resources.displayMetrics.density.coerceIn(1.0f, 4.0f)
         )
         val isTv = isTelevisionDevice()
-        // Part B1: Entropic & Thin use DATUM visual tokens; Fat keeps native distro identity unless toggled on.
+        // Part B1: Entropic & Thin use DATUM visual tokens; Fat keeps native distro identity.
+        // R14 (audit M-27/GS-4): the unreachable ENTROPIC_FAT_DATUM_OVERRIDE toggle was removed.
         val datumActive = config.guiTier != GuiTier.FAT
 
         return buildString {

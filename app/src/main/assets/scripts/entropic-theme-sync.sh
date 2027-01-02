@@ -286,7 +286,6 @@ entropic_sync_theme() {
     _st_home="${HOME:-/home/${ENTROPIC_USER:-entropic}}"
     _st_tier="${ENTROPIC_GUI_TIER:-thin}"
     _st_variant="${ENTROPIC_DATUM_THEME:-graphite}"
-    _st_fat_datum="${ENTROPIC_FAT_DATUM_OVERRIDE:-0}"
     _st_de="${ENTROPIC_DE:-xfce}"
     _st_gtk_override=""
     _st_ico_override=""
@@ -298,17 +297,16 @@ entropic_sync_theme() {
         case "$1" in
             # S11: value-taking options must verify a value is present BEFORE `shift 2` —
             # a truncated flag previously spun forever re-processing the same argument.
-            --home|--tier|--variant|--fat-datum|--de|--gtk-theme|--icon-theme|--font|--prefer-dark|--extra-gtk3-css)
+            --home|--tier|--variant|--de|--gtk-theme|--icon-theme|--font|--prefer-dark|--extra-gtk3-css)
                 if [ $# -lt 2 ]; then
                     printf 'entropic-theme-sync: option %s requires a value (truncated command line)\n' "$1" >&2
-                    printf 'usage: entropic-theme-sync.sh --home DIR --tier thin|entropic|fat --de xfce|lxqt|mate [--variant graphite|paper] [--gtk-theme NAME] [--icon-theme NAME] [--font NAME] [--prefer-dark 0|1] [--extra-gtk3-css CSS] [--fat-datum 0|1]\n' >&2
+                    printf 'usage: entropic-theme-sync.sh --home DIR --tier thin|entropic|fat --de xfce|lxqt|mate [--variant graphite|paper] [--gtk-theme NAME] [--icon-theme NAME] [--font NAME] [--prefer-dark 0|1] [--extra-gtk3-css CSS]\n' >&2
                     exit 2
                 fi
                 case "$1" in
                     --home)           _st_home="$2" ;;
                     --tier)           _st_tier="$2" ;;
                     --variant)        _st_variant="$2" ;;
-                    --fat-datum)      _st_fat_datum="$2" ;;
                     --de)             _st_de="$2" ;;
                     --gtk-theme)      _st_gtk_override="$2" ;;
                     --icon-theme)     _st_ico_override="$2" ;;
@@ -322,11 +320,13 @@ entropic_sync_theme() {
         esac
     done
 
-    # Part B1: Entropic & Thin use DATUM visual tokens; Fat keeps native distro identity unless toggled on.
+    # Part B1: Entropic & Thin use DATUM visual tokens; Fat keeps native distro identity.
+    # R14 (audit M-27/GS-4): the old ENTROPIC_FAT_DATUM_OVERRIDE / --fat-datum toggle was
+    # removed — it had no producer anywhere (host, prefs, hooks) and was unreachable dead
+    # code. Fat-tier DATUM theming needs a real host-side feature before it can exist.
     _datum_on=0
     case "$_st_tier" in
         entropic|thin) _datum_on=1 ;;
-        fat)           [ "$_st_fat_datum" = "1" ] && _datum_on=1 ;;
     esac
 
     _datum_theme_dir="DATUM"

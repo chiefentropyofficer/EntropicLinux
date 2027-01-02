@@ -296,10 +296,20 @@ class ConduitCubeCompiler(
             append(buildCompileEglProxyShellSnippet())
             append("; ")
             append("XVFB_PID=\"\"; ")
+            // R14 (audit CC-7): with no Xvfb the K5 WSI kernel must FAIL loudly (the
+            // bench sees this flag) instead of silently degrading to an offscreen K1
+            // shader pass and sealing X11 WSI recipes as "pixel-verified".
+            append("export ENTROPIC_K5_REQUIRE_X11=1; ")
             append("if command -v Xvfb >/dev/null 2>&1; then ")
             append("rm -f /tmp/.X89-lock /tmp/.X11-unix/X89 2>/dev/null || true; ")
             append("env -u LD_LIBRARY_PATH -u LD_PRELOAD Xvfb :89 -screen 0 320x180x24 -ac -nolisten tcp >/dev/null 2>&1 & ")
-            append("XVFB_PID=\$!; sleep 0.25; export DISPLAY=:89; ")
+            // R14 (audit F-12/CC-1): a fixed 250ms sleep with no readiness check — on a
+            // loaded/low-RAM phone a cold Xvfb start under proot can exceed it, and every
+            // K5 WSI child then died on XOpenDisplay(:89), eliminating ALL X11 WSI recipes
+            // on healthy hardware ("No valid constructor combination passed mandatory
+            // pixel verification"). The EliminationChamber polls its own Xvfb for up to
+            // 2.5s; the builder now uses the same contract.
+            append("XVFB_PID=\$!; XVFB_OK=0; XVFB_TRIES=0; while [ \$XVFB_TRIES -lt 25 ]; do if [ -S /tmp/.X11-unix/X89 ]; then XVFB_OK=1; break; fi; if ! kill -0 \$XVFB_PID 2>/dev/null; then break; fi; sleep 0.1; XVFB_TRIES=\$((XVFB_TRIES+1)); done; if [ \$XVFB_OK = 1 ]; then export DISPLAY=:89; unset ENTROPIC_K5_REQUIRE_X11; fi; ")
             append("fi; ")
             append("trap '[ -n \"\$XVFB_PID\" ] && kill -TERM \"\$XVFB_PID\" 2>/dev/null || true' EXIT INT TERM; ")
             // Scrub inherited host/synth GPU tuning env so every micro-kernel child tests ONLY its exact recipe IR
@@ -588,8 +598,14 @@ class ConduitCubeCompiler(
                 gbMap[e.commName] = if (cur == null) e else cur.copy(policyMask = cur.policyMask or e.policyMask)
             }
         }
+        // R14 (audit M-19): workbench entries must OR into the recipe-validated records,
+        // not REPLACE them — a replacing workbench entry could drop the SYSMEM quarantine
+        // a probe kernel validated (the sealed shm would silently un-quarantine a comm).
         extraGloveboxEntries.forEach { e ->
-            if (e.commName.isNotBlank()) gbMap[e.commName] = e
+            if (e.commName.isNotBlank()) {
+                val cur = gbMap[e.commName]
+                gbMap[e.commName] = if (cur == null) e else cur.copy(policyMask = cur.policyMask or e.policyMask)
+            }
         }
         val gbEntries = gbMap.values.toList()
 
@@ -755,9 +771,16 @@ class ConduitCubeCompiler(
             // the recipe's requires() is not satisfied by the silicon vector plus the
             // tokens the earlier slots actually provide, substitute the first candidate
             // that IS satisfiable instead of sealing a broken combination.
-            val validated = if (picked != null && !picked.requires(adaptedVec, accumulatedCaps)) {
+            // R14 (audit M-21/CC-4): solve() also enforces conflictsWith bidirectionally;
+            // the clone validated only the requires() contract, so a future recipe pair
+            // that conflicts on non-token grounds could seal an unsatisfiable combination
+            // through the clone path (every CURRENT pair is mirrored by token requires,
+            // so this is latent hardening — and the comment above no longer overclaims).
+            fun conflictsAny(candidate: CtorRecipe): Boolean =
+                resolvedRecipes.any { r -> r.conflictsWith.contains(candidate.id) || candidate.conflictsWith.contains(r.id) }
+            val validated = if (picked != null && (!picked.requires(adaptedVec, accumulatedCaps) || conflictsAny(picked))) {
                 ConduitRecipeRegistry.candidatesForSlot(slot, adaptedVec)
-                    .firstOrNull { it.requires(adaptedVec, accumulatedCaps) }
+                    .firstOrNull { it.requires(adaptedVec, accumulatedCaps) && !conflictsAny(it) }
             } else {
                 picked
             }

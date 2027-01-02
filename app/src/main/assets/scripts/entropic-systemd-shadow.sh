@@ -76,11 +76,15 @@ parse_unit_user() {
 is_unit_running() {
     k="$(unit_key "$1")"
     pf="${UNIT_DIR}/${k}.pid"
+    # R14 (audit M-28): pidfiles may hold several pids (a Type=forking daemon's adopted
+    # family, one per line) — ANY live line means the unit is running.
     if [ -f "$pf" ]; then
-        p="$(cat "$pf" 2>/dev/null || true)"
-        if [ -n "$p" ] && entropic_proc_alive "$p"; then
-            return 0
-        fi
+        while IFS= read -r p; do
+            case "$p" in ''|*[!0-9]*) continue ;; esac
+            if [ -n "$p" ] && entropic_proc_alive "$p"; then
+                return 0
+            fi
+        done < "$pf"
     fi
     return 1
 }
@@ -95,17 +99,55 @@ start_unit() {
     run_user="$(parse_unit_user "$uf")"
     k="$(unit_key "$u")"
     logf="${UNIT_DIR}/${k}.log"
+    # R14 (audit M-28): a Type=forking daemon's wrapper shell forks the real daemon and
+    # EXITS — recording the wrapper's $! left a dead pid in the pidfile (status flipped
+    # inactive, stop killed nothing, the daemon lingered past session teardown). Snapshot
+    # live pids, launch, give a forking wrapper ~1s to exit, adopt the NEW pids; a
+    # still-alive wrapper (Type=simple/foreground) keeps its own pid as before.
+    pre_pids="$(ls /proc 2>/dev/null | grep -E '^[0-9]+$' || true)"
     if [ -n "$run_user" ] && [ "$run_user" != "root" ] && id "$run_user" >/dev/null 2>&1; then
         su -s /bin/sh "$run_user" -c "$cmd_line" >>"$logf" 2>&1 &
     else
         /bin/sh -c "$cmd_line" >>"$logf" 2>&1 &
     fi
-    printf '%s\n' "$!" > "${UNIT_DIR}/${k}.pid"
+    wpid="$!"
+    i=0
+    while [ "$i" -lt 20 ]; do
+        entropic_proc_alive "$wpid" || break
+        i=$((i + 1))
+        sleep 0.05 2>/dev/null || { sleep 1; i=20; }
+    done
+    adopted=""
+    if ! entropic_proc_alive "$wpid"; then
+        for np in $(ls /proc 2>/dev/null); do
+            case "$np" in ''|*[!0-9]*) continue ;; esac
+            [ "$np" = "$$" ] && continue
+            [ "$np" = "$wpid" ] && continue
+            printf '%s\n' "$pre_pids" 2>/dev/null | grep -qx "$np" && continue
+            entropic_proc_alive "$np" || continue
+            adopted="$adopted$np "
+        done
+    fi
+    if [ -n "$adopted" ]; then
+        printf '%s\n' $adopted > "${UNIT_DIR}/${k}.pid"
+        first=1
+        for ap in $adopted; do
+            [ "$first" = "1" ] && wpid="$ap" && first=0
+        done
+    else
+        printf '%s\n' "$wpid" > "${UNIT_DIR}/${k}.pid"
+    fi
     # C4: shadow-started services were invisible to session teardown — the Android-side
     # orphan sweep reads only the S10 service PID bus (/tmp/entropic/service.pids via
-    # session.pids). Adopt the spawned pid there (namespaced key, no adapter collision).
+    # session.pids). Adopt every spawned pid there (namespaced key, no adapter collision).
     if [ -x /usr/local/sbin/entropic-svc-ctl ]; then
-        /usr/local/sbin/entropic-svc-ctl adopt-pid "systemd-${k}" "$!" 2>/dev/null || true
+        if [ -n "$adopted" ]; then
+            for ap in $adopted; do
+                /usr/local/sbin/entropic-svc-ctl adopt-pid "systemd-${k}" "$ap" 2>/dev/null || true
+            done
+        else
+            /usr/local/sbin/entropic-svc-ctl adopt-pid "systemd-${k}" "$wpid" 2>/dev/null || true
+        fi
     fi
     return 0
 }
@@ -115,10 +157,13 @@ stop_unit() {
     k="$(unit_key "$u")"
     pf="${UNIT_DIR}/${k}.pid"
     if [ -f "$pf" ]; then
-        p="$(cat "$pf" 2>/dev/null || true)"
-        if [ -n "$p" ] && entropic_proc_alive "$p"; then
-            kill -TERM "$p" 2>/dev/null || true
-        fi
+        # R14 (audit M-28): TERM every pid the pidfile holds (adopted forking family).
+        while IFS= read -r p; do
+            case "$p" in ''|*[!0-9]*) continue ;; esac
+            if [ -n "$p" ] && entropic_proc_alive "$p"; then
+                kill -TERM "$p" 2>/dev/null || true
+            fi
+        done < "$pf"
         rm -f "$pf" 2>/dev/null || true
     fi
     return 0

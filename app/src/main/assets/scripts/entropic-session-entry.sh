@@ -1139,7 +1139,7 @@ rm -f "/tmp/.X${DISP_NUM}-lock" "/tmp/.X11-unix/X${DISP_NUM}" \
       /tmp/entropic/entropic-fb.ring /tmp/entropic/entropic-display.sock \
       /tmp/entropic/entropic-dmabuf.sock /tmp/entropic/entropic-display.hdr \
       /tmp/entropic/presentd.log /tmp/entropic/xvfb.log \
-      /tmp/entropic/session.pids /tmp/entropic/service.pids /tmp/entropic/shutdown.flag \
+      /tmp/entropic/session.pids /tmp/entropic/desktop.pid /tmp/entropic/service.pids /tmp/entropic/shutdown.flag \
       /dev/shm/.entropic_sysv_v2 /dev/shm/.entropic_sysv_v3 /dev/shm/entropic_seg_* 2>/dev/null || true
 # C6: the four build locks are DIRECTORIES (mkdir-based, atomic) — rm -f silently cannot
 # remove them, so a SIGKILLed build leaked its lock dir and the next boot spun the full
@@ -1221,6 +1221,15 @@ write_session_pids() {
         # wholesale session.pids rewrite never drops them on desktop relaunch.
         entropic_emit_service_pids
     } > /tmp/entropic/session.pids 2>/dev/null || true
+    # R14 (audit M-2/KR-5): the DESKTOP session manager (xfce4-session & co) RESPAWNS
+    # crashed clients — the host's graceful shutdown must TERM it in the flush phase
+    # together with the apps, or it re-launches just-TERMed apps during the 750ms flush
+    # window. session.pids is unlabeled, so expose the session manager on its own line.
+    if [ -n "${DESKTOP_PID:-}" ]; then
+        printf '%s\n' "$DESKTOP_PID" > /tmp/entropic/desktop.pid 2>/dev/null || true
+    else
+        rm -f /tmp/entropic/desktop.pid 2>/dev/null || true
+    fi
 }
 write_session_pids
 
@@ -1519,6 +1528,16 @@ EFATPNG
         [ -d /usr/share/icons/Papirus-Dark ] && _ico_t="Papirus-Dark"
         [ -d /usr/share/icons/Yaru ] && _ico_t="Yaru"
 
+        # R14 (audit F-15): a bespoke distro hook owns its distro's identity. If the
+        # hook (sourced above, whose entropic_distro_prepare already ran) exported a
+        # preferred theme/icon set and those dirs actually exist in the rootfs, they
+        # win over the universal detector pick. Without this the parrot hook's
+        # Echo/Ara conversion was clobbered back to Arc-Dark/Papirus at every session
+        # start — the hook itself installs arc-theme as its offline fallback, so the
+        # detector's -d probes guaranteed the wrong pick forever.
+        [ -n "${ENTROPIC_DISTRO_THEME:-}" ] && [ -d "/usr/share/themes/${ENTROPIC_DISTRO_THEME}" ] && _gtk_t="${ENTROPIC_DISTRO_THEME}"
+        [ -n "${ENTROPIC_DISTRO_ICONS:-}" ] && [ -d "/usr/share/icons/${ENTROPIC_DISTRO_ICONS}" ] && _ico_t="${ENTROPIC_DISTRO_ICONS}"
+
         _font_n="DejaVu Sans 10"
         if fc-list : family 2>/dev/null | grep -qi '^Ubuntu$'; then _font_n="Ubuntu 11"
         elif fc-list : family 2>/dev/null | grep -qi '^Inter$'; then _font_n="Inter 10"
@@ -1542,6 +1561,9 @@ EFATPNG
             _found_wall="$(find /usr/share/backgrounds \( -type f -o -type l \) \( -iname '*.jpg' -o -iname '*.png' \) ! -name 'entropic-*' 2>/dev/null | head -n 1 || true)"
         fi
         [ -n "$_found_wall" ] && [ -s "$_found_wall" ] && _wall="$_found_wall"
+        # R14 (audit F-15): same hook-ownership rule for the wallpaper — the parrot
+        # stack's wallpaper dir matches none of the distro name probes above.
+        [ -n "${ENTROPIC_DISTRO_WALLPAPER:-}" ] && [ -s "${ENTROPIC_DISTRO_WALLPAPER}" ] && _wall="${ENTROPIC_DISTRO_WALLPAPER}"
 
         _extra_gtk3_css="${ENTROPIC_EXTRA_GTK3_CSS:-}"
 
