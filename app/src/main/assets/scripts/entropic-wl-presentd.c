@@ -4433,6 +4433,21 @@ static void send_host_clipboard_to_client(Comp *g, int ci) {
     WlClient *c = &g->clients[ci];
     if (!c->active || c->data_dev_id == 0) return;
 
+    /* R15 (audit F-37): every Android->Linux clipboard copy minted a fresh
+     * 0xFF100000+ offer and overwrote srv_offer_id — a client that never sends
+     * wl_data_offer.destroy (opcode 2) filled its 768-entry object table and
+     * self-wedged (wl_add_obj fails for all new objects). Retire the previous
+     * server-minted offer first (if the client already destroyed it, the sweep
+     * finds nothing and we mint fresh as before): at most one live server offer
+     * per client, so repeated copies can never accumulate. */
+    if (c->srv_offer_id != 0u) {
+        for (int i = 0; i < WL_MAX_OBJECTS; i++) {
+            if (c->objs[i].kind == OBJ_DATA_OFFER && c->objs[i].id == c->srv_offer_id) {
+                wl_del_obj(g, ci, c->srv_offer_id);
+                break;
+            }
+        }
+    }
     uint32_t oid = 0xFF100000u + (++c->next_srv_id);
     if (!wl_add_obj_server(c, oid, OBJ_DATA_OFFER, 0)) return;
     c->srv_offer_id = oid;
