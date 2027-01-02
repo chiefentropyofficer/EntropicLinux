@@ -589,6 +589,18 @@ if [ "${ENTROPIC_DISPLAY_DRIVER:-}" = "wayland_dmabuf" ] || [ "${ENTROPIC_DISPLA
     fi
 fi
 
+# C6 (R15, audit F-9): the four build locks are DIRECTORIES (mkdir-based, atomic) — a
+# SIGKILLed build leaked its lock dir and the next boot spun the full lock-wait timeout
+# (up to ~90s across all four sections) before force-breaking. This flush used to sit at
+# the END of the script (after every acquire), where it could only delete locks the same
+# session had already released — a no-op for its stated purpose on every affected boot.
+# It now runs BEFORE section 1 so a stale lock never costs a spin. Safe by construction:
+# /tmp/entropic is the per-hydrant node tmp (isolated per distro), only session-entry
+# takes these locks (bench/chamber compiles are lock-free; deploy-time runs live in the
+# shared runtime dir), and one session per distro means any lock dir found at entry was
+# left by a previous, now-dead entry.
+rm -rf /tmp/entropic/.presentd-build.lock /tmp/entropic/.shm-build.lock /tmp/entropic/.v4l2-build.lock /tmp/entropic/.egl-present-build.lock 2>/dev/null || true
+
 # 1. Lazy idempotent bootstrap for Xvfb + entropic-presentd v2 (multi-distro: apt/apk/xbps/pacman/dnf/zypper)
 PRESENTD_BIN="/usr/local/bin/entropic-presentd"
 PRESENTD_SRC="/tmp/entropic/entropic-presentd.c"
@@ -728,11 +740,16 @@ if [ -f "$SHM_SRC" ] && [ -n "$GUEST_CC" ]; then
     SHM_HASH="$(cksum "$SHM_SRC" | awk '{print $1"-"$2}')"
     if [ ! -f "$SHM_SO" ] || [ "$(cat "$SHM_VER" 2>/dev/null || true)" != "$SHM_HASH" ]; then
         SLOCK="/tmp/entropic/.shm-build.lock"
+        shm_release_build_lock() { rmdir "$SLOCK" 2>/dev/null || true; }
         SW=0
         while ! mkdir "$SLOCK" 2>/dev/null; do
             sleep 0.2; SW=$((SW + 1))
             [ "$SW" -ge 100 ] && { rmdir "$SLOCK" 2>/dev/null || true; break; }
         done
+        # R15 (audit F-8): the r14 S3 trap covered ONLY the presentd section — a TERM or
+        # set -e abort during this section's tens-of-seconds compile leaked .shm-build.lock
+        # and the next boot spun the full 20s force-break wait. Same install/disarm pair.
+        trap shm_release_build_lock EXIT INT TERM
         if [ ! -f "$SHM_SO" ] || [ "$(cat "$SHM_VER" 2>/dev/null || true)" != "$SHM_HASH" ]; then
             mkdir -p /usr/local/lib /usr/local/share
             if env -u LD_LIBRARY_PATH -u LD_PRELOAD "$GUEST_CC" -O2 -shared -fPIC -Wall -Wextra "$SHM_SRC" -o "${SHM_SO}.tmp.$$" -ldl -lpthread 2>/tmp/entropic/shm-build.log; then
@@ -747,6 +764,7 @@ if [ -f "$SHM_SRC" ] && [ -n "$GUEST_CC" ]; then
             fi
         fi
         rmdir "$SLOCK" 2>/dev/null || true
+        trap - EXIT INT TERM
     fi
 fi
 
@@ -758,11 +776,14 @@ if [ -f "$V4L2_SRC" ] && [ -n "$GUEST_CC" ]; then
     V4L2_HASH="$(cksum "$V4L2_SRC" | awk '{print $1"-"$2}')"
     if [ ! -f "$V4L2_SO" ] || [ "$(cat "$V4L2_VER" 2>/dev/null || true)" != "$V4L2_HASH" ]; then
         VLOCK="/tmp/entropic/.v4l2-build.lock"
+        v4l2_release_build_lock() { rmdir "$VLOCK" 2>/dev/null || true; }
         VW=0
         while ! mkdir "$VLOCK" 2>/dev/null; do
             sleep 0.2; VW=$((VW + 1))
             [ "$VW" -ge 100 ] && { rmdir "$VLOCK" 2>/dev/null || true; break; }
         done
+        # R15 (audit F-8): same trap coverage as the presentd/shm sections.
+        trap v4l2_release_build_lock EXIT INT TERM
         if [ ! -f "$V4L2_SO" ] || [ "$(cat "$V4L2_VER" 2>/dev/null || true)" != "$V4L2_HASH" ]; then
             mkdir -p /usr/local/lib /usr/local/share
             if env -u LD_LIBRARY_PATH -u LD_PRELOAD "$GUEST_CC" -O2 -shared -fPIC -Wall -Wextra "$V4L2_SRC" -o "${V4L2_SO}.tmp.$$" -ldl -lpthread 2>/tmp/entropic/v4l2-build.log; then
@@ -777,6 +798,7 @@ if [ -f "$V4L2_SRC" ] && [ -n "$GUEST_CC" ]; then
             fi
         fi
         rmdir "$VLOCK" 2>/dev/null || true
+        trap - EXIT INT TERM
     fi
 fi
 
@@ -789,11 +811,14 @@ if [ -f "$EGL_PRESENT_SRC" ] && [ -n "$GUEST_CC" ]; then
     EGL_HASH="$(cksum "$EGL_PRESENT_SRC" | awk '{print $1"-"$2}')"
     if [ ! -f "$EGL_PRESENT_SO" ] || [ "$(cat "$EGL_PRESENT_VER" 2>/dev/null || true)" != "$EGL_HASH" ]; then
         ELOCK="/tmp/entropic/.egl-present-build.lock"
+        egl_release_build_lock() { rmdir "$ELOCK" 2>/dev/null || true; }
         EW=0
         while ! mkdir "$ELOCK" 2>/dev/null; do
             sleep 0.2; EW=$((EW + 1))
             [ "$EW" -ge 100 ] && { rmdir "$ELOCK" 2>/dev/null || true; break; }
         done
+        # R15 (audit F-8): same trap coverage as the presentd/shm/v4l2 sections.
+        trap egl_release_build_lock EXIT INT TERM
         if [ ! -f "$EGL_PRESENT_SO" ] || [ "$(cat "$EGL_PRESENT_VER" 2>/dev/null || true)" != "$EGL_HASH" ]; then
             mkdir -p /usr/local/lib /usr/local/share
             if env -u LD_LIBRARY_PATH -u LD_PRELOAD "$GUEST_CC" -O2 -shared -fPIC -Wall -Wextra "$EGL_PRESENT_SRC" -o "${EGL_PRESENT_SO}.tmp.$$" -ldl -lpthread 2>/tmp/entropic/egl-present-build.log; then
@@ -808,6 +833,7 @@ if [ -f "$EGL_PRESENT_SRC" ] && [ -n "$GUEST_CC" ]; then
             fi
         fi
         rmdir "$ELOCK" 2>/dev/null || true
+        trap - EXIT INT TERM
     fi
 fi
 rm -rf /tmp/entropic/egl_vendor.d 2>/dev/null || true
@@ -1141,10 +1167,9 @@ rm -f "/tmp/.X${DISP_NUM}-lock" "/tmp/.X11-unix/X${DISP_NUM}" \
       /tmp/entropic/presentd.log /tmp/entropic/xvfb.log \
       /tmp/entropic/session.pids /tmp/entropic/desktop.pid /tmp/entropic/service.pids /tmp/entropic/shutdown.flag \
       /dev/shm/.entropic_sysv_v2 /dev/shm/.entropic_sysv_v3 /dev/shm/entropic_seg_* 2>/dev/null || true
-# C6: the four build locks are DIRECTORIES (mkdir-based, atomic) — rm -f silently cannot
-# remove them, so a SIGKILLed build leaked its lock dir and the next boot spun the full
-# lock-wait timeout (up to ~90s across all four sections) before force-breaking.
-rm -rf /tmp/entropic/.presentd-build.lock /tmp/entropic/.shm-build.lock /tmp/entropic/.v4l2-build.lock /tmp/entropic/.egl-present-build.lock 2>/dev/null || true
+# C6 (R15, audit F-9): the stale-lock flush moved to the TOP of the script (before
+# section 1) — see the C6 comment there; at this depth it only ever deleted locks this
+# same session had already released or force-broken.
 
 FB_DIR="/dev/shm"
 if [ ! -d "$FB_DIR" ] || [ ! -w "$FB_DIR" ]; then
