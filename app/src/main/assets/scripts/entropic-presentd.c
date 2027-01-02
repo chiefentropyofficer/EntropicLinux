@@ -871,8 +871,17 @@ int main(int argc, char **argv) {
     if (refresh_hz > 240u) refresh_hz = 240u;
 
     signal(SIGPIPE, SIG_IGN);
-    signal(SIGTERM, on_signal);
-    signal(SIGINT, on_signal);
+    /* R15 (audit F-43): glibc signal() installs BSD semantics (SA_RESTART) — the main
+     * poll runs with timeout −1 whenever the desktop is idle (the 0%-CPU design goal),
+     * so a session-shutdown SIGTERM was swallowed by an auto-restarted poll and the
+     * process hung until the supervisor escalated. CW-10 fixed this in wl-presentd
+     * with sigaction/ no SA_RESTART; apply the same here so EINTR breaks the poll. */
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = on_signal;
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGTERM, &sa, NULL);
+    sigaction(SIGINT, &sa, NULL);
 
     tlog("BOOT pid=%d disp=%s xwd=%s sock=%s hz=%u", (int)getpid(), disp_name, xwd_path, sock_path, refresh_hz);
 
