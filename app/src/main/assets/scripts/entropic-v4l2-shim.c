@@ -216,16 +216,36 @@ static inline int is_vfd(int fd) {
 static uint32_t align4k(uint32_t n) { return (n + 4095u) & ~4095u; }
 
 static int connect_ctrl_sock(void) {
-    int s = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    /* R10-38: connect() on a BLOCKING socket ran under g_lock — a wedged
+     * CameraBridgeServer with a full accept backlog froze every camera op AND
+     * the whole poll loop forever. Non-blocking connect with a bounded poll
+     * (the caller holds g_lock; it must never block unbounded), restored to
+     * blocking mode on success so send() semantics stay as before. */
+    int s = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
     if (s < 0) return -1;
     struct sockaddr_un addr;
     memset(&addr, 0, sizeof(addr));
     addr.sun_family = AF_UNIX;
     strncpy(addr.sun_path, CAM_SOCK_PATH, sizeof(addr.sun_path) - 1);
     if (connect(s, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
-        real_close(s);
-        return -1;
+        if (errno != EINPROGRESS) {
+            real_close(s);
+            return -1;
+        }
+        struct pollfd pfd = { s, POLLOUT, 0 };
+        if (poll(&pfd, 1, 100) <= 0) {
+            real_close(s);
+            return -1;
+        }
+        int soerr = 0;
+        socklen_t sol = sizeof(soerr);
+        if (getsockopt(s, SOL_SOCKET, SO_ERROR, &soerr, &sol) != 0 || soerr != 0) {
+            real_close(s);
+            return -1;
+        }
     }
+    int fl = fcntl(s, F_GETFL, 0);
+    if (fl >= 0) fcntl(s, F_SETFL, fl & ~O_NONBLOCK);
     return s;
 }
 
@@ -1052,15 +1072,36 @@ static int vfd_ioctl_locked(VirtualVideoFd *v, unsigned long req, void *arg) {
         }
         case VIDIOC_STREAMON: {
             v->streaming = 1;
+            /* R10-38: send_ctrl (socket send, possibly a bounded connect) and the
+             * 60ms settle sleep ran under g_lock — a wedged host froze the whole
+             * process event loop for the duration. Drop the lock for the
+             * network+sleep window: the slot is fixed-size memory, a concurrent
+             * close() at worst zeroes it (the re-check below fails closed EBADF,
+             * and a stale ctrl_fd send fails EBADF harmlessly). */
+            pthread_mutex_unlock(&g_lock);
             send_ctrl(v, CMD_START);
             usleep(60000);
+            pthread_mutex_lock(&g_lock);
+            if (!v->in_use) {
+                pthread_mutex_unlock(&g_lock);
+                errno = EBADF;
+                return -1;
+            }
             remap_ring_if_needed(v);
             return 0;
         }
         case VIDIOC_STREAMOFF: {
             v->streaming = 0;
             v->q_head = v->q_tail = v->q_len = 0;
+            /* R10-38: same lock-drop as STREAMON — never block the process loop. */
+            pthread_mutex_unlock(&g_lock);
             send_ctrl(v, CMD_STOP);
+            pthread_mutex_lock(&g_lock);
+            if (!v->in_use) {
+                pthread_mutex_unlock(&g_lock);
+                errno = EBADF;
+                return -1;
+            }
             return 0;
         }
         case VIDIOC_DQBUF: {

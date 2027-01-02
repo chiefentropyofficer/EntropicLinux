@@ -606,6 +606,47 @@ int shmctl(int shmid, int cmd, struct shmid_ds *buf) {
     }
     flock(g_reg_fd, LOCK_EX);
 
+    /* R10-41: IPC_INFO and SHM_INFO are id-LESS info commands — the kernel fills
+     * the caller's shminfo/shm_info regardless of shmid and returns the highest
+     * index in use. The old code ran them through the id lookup (EINVAL for any
+     * non-id value) or fell into default: rc=0 with the caller's buffer entirely
+     * untouched. Handle them BEFORE the id lookup so ipcs-style diagnostics see
+     * real limits instead of garbage zeros. */
+    if (cmd == IPC_INFO || cmd == SHM_INFO) {
+        if (!buf) {
+            flock(g_reg_fd, LOCK_UN);
+            pthread_mutex_unlock(&g_local_mtx);
+            errno = EFAULT;
+            return -1;
+        }
+        if (cmd == IPC_INFO) {
+            struct shminfo *si = (struct shminfo *)buf;
+            memset(si, 0, sizeof(*si));
+            si->shmmax = (size_t)4ull * 1024ull * 1024ull * 1024ull * 1024ull; /* arena cap (guest sees 4TB) */
+            si->shmmin = 1u;
+            si->shmmni = (unsigned long)MAX_SEGS;
+            si->shmseg = (unsigned long)MAX_SEGS;
+            si->shmall = (unsigned long)MAX_SEGS * 16u;
+        } else { /* SHM_INFO */
+            struct shm_info *inf = (struct shm_info *)buf;
+            memset(inf, 0, sizeof(*inf));
+            int used = 0, max_idx = 0;
+            for (int i = 0; i < MAX_SEGS; i++) {
+                if (reg->slots[i].in_use) {
+                    used++;
+                    if (i + 1 > max_idx) max_idx = i + 1;
+                }
+            }
+            inf->used_ids = used;
+            inf->shm_tot = used;
+            inf->shm_rss = used;
+        }
+        int ret = (cmd == IPC_INFO) ? (int)MAX_SEGS : 0;
+        flock(g_reg_fd, LOCK_UN);
+        pthread_mutex_unlock(&g_local_mtx);
+        return ret;
+    }
+
     ShmSlot *slot = find_by_id(reg, shmid);
     if (!slot) {
         flock(g_reg_fd, LOCK_UN);

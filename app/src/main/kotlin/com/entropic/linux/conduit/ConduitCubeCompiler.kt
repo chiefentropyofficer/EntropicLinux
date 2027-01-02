@@ -802,8 +802,23 @@ class ConduitCubeCompiler(
             compiledEnvSet = compiledSet,
             compiledEnvUnset = compiledUnset,
             compiledDriconf = compiledDri,
-            gloveboxGlobalMask = if (needSoftwareFloor) 0 else blueprint.gloveboxGlobalMask,
-            gloveboxEntries = if (needSoftwareFloor) emptyList() else blueprint.gloveboxEntries,
+            /* R9-22: derive the Glovebox policy from the recipes THIS clone actually
+             * resolved (the primary build's exact merge), not from the blueprint's —
+             * a WSI/ICD lane switch or a validated substitution can pick recipes with
+             * a different quarantined mask, and the sealed cube_glovebox.shm must agree
+             * with the chosen recipes (README §3: quarantines are scoped, never global
+             * downgrades). */
+            gloveboxGlobalMask = if (needSoftwareFloor) 0 else resolvedRecipes.fold(0) { acc, r -> acc or r.gloveboxGlobalMask },
+            gloveboxEntries = if (needSoftwareFloor) emptyList() else run {
+                val gbMap = LinkedHashMap<String, GloveboxEntryRecord>()
+                resolvedRecipes.forEach { r ->
+                    r.gloveboxScopedEntries.forEach { e ->
+                        val cur = gbMap[e.commName]
+                        gbMap[e.commName] = if (cur == null) e else cur.copy(policyMask = cur.policyMask or e.policyMask)
+                    }
+                }
+                gbMap.values.toList()
+            },
             resolvedGpuPipe = resolvedPipe,
             resolvedDisplayDriver = resolvedDriver,
             verifiedRenderer = verifiedRenderer,

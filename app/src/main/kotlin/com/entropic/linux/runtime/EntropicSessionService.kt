@@ -101,6 +101,22 @@ class EntropicSessionService : Service() {
             }
     )
 
+    /**
+     * R9-12: serial valve dispatcher. Every Stop-Valve command (START/RESUME/
+     * SUSPEND/PAUSE and the sticky-restart orphan sweep) runs here, in arrival
+     * order, OFF the :session main thread. The old synchronous lanes ran /proc
+     * walks, SIGSTOP sweeps and bridge joins (up to ~700ms) inside onStartCommand
+     * — the D1/R6-8 ANR class the cold-boot lane already escaped in R8-5.
+     * limitedParallelism(1) preserves strict FIFO ordering between valve
+     * commands, so suspend/resume/start sequences cannot interleave.
+     */
+    private val valveScope = CoroutineScope(
+        SupervisorJob() + Dispatchers.IO.limitedParallelism(1) +
+            kotlinx.coroutines.CoroutineExceptionHandler { _, t ->
+                logLine("[SESSION:ERR] Valve lane failure: ${t.stackTraceToString().take(400)}")
+            }
+    )
+
     private lateinit var prefs: PrefsStore
     private lateinit var catalog: DistroCatalog
     private lateinit var synthGenerator: SynthProcGenerator
@@ -176,11 +192,15 @@ class EntropicSessionService : Service() {
                     ?: attachedDistroId
                 val explicit = intent.getBooleanExtra(EXTRA_EXPLICIT_SUSPEND, intent.action == EntropicContracts.ACTION_PAUSE_SESSION)
                 if (!targetId.isNullOrBlank()) {
-                    closeValveAndSuspend(
-                        distroId = targetId,
-                        keepAttachedSlot = (intent.action == EntropicContracts.ACTION_PAUSE_SESSION),
-                        explicit = explicit
-                    )
+                    // R9-12: the suspend lane's /proc walks, SIGSTOP sweep and bridge
+                    // joins no longer block :session's main thread; FIFO on valveScope.
+                    valveScope.launch {
+                        closeValveAndSuspend(
+                            distroId = targetId,
+                            keepAttachedSlot = (intent.action == EntropicContracts.ACTION_PAUSE_SESSION),
+                            explicit = explicit
+                        )
+                    }
                 }
                 return START_STICKY
             }
@@ -190,7 +210,9 @@ class EntropicSessionService : Service() {
                     ?: attachedDistroId
                     ?: nodes.keys.firstOrNull()
                 if (!targetId.isNullOrBlank()) {
-                    openValveAndAttach(targetId, safeGraphics = false, forceProot = false, modeOverride = null)
+                    valveScope.launch { /* R9-12: off MAIN, FIFO with other valve commands */
+                        openValveAndAttach(targetId, safeGraphics = false, forceProot = false, modeOverride = null)
+                    }
                 }
                 return START_STICKY
             }
@@ -296,7 +318,9 @@ class EntropicSessionService : Service() {
                         defaultDe = def.defaultDe
                     )
                 }
-                openValveAndAttach(distroId, safeGraphics = true, forceProot = true, modeOverride = LaunchMode.DESKTOP)
+                valveScope.launch { /* R9-12: off MAIN, FIFO with other valve commands */
+                    openValveAndAttach(distroId, safeGraphics = true, forceProot = true, modeOverride = LaunchMode.DESKTOP)
+                }
                 return START_STICKY
             }
             EntropicContracts.ACTION_START_SESSION -> {
@@ -307,7 +331,9 @@ class EntropicSessionService : Service() {
                 val modeOverride = intent.getStringExtra(EXTRA_LAUNCH_MODE)
                     ?.takeIf { it.isNotBlank() }
                     ?.let { LaunchMode.fromWire(it) }
-                openValveAndAttach(distroId, safeGraphics, forceProot, modeOverride)
+                valveScope.launch { /* R9-12: off MAIN, FIFO with other valve commands */
+                    openValveAndAttach(distroId, safeGraphics, forceProot, modeOverride)
+                }
                 return START_STICKY
             }
             null -> {
@@ -316,14 +342,18 @@ class EntropicSessionService : Service() {
                 // SURVIVED its death (children of a killed process are reparented, not killed),
                 // so before declaring the world STOPPED, sweep every recorded guest pid and any
                 // same-UID non-app orphan, then scrub their hydrant locks.
-                sweepOrphanedGuestTreesOnRestart()
-                if (nodes.isEmpty()) {
-                    writeGlobalPhase(PHASE_STOPPED)
-                    clearActiveSessionState()
-                    stopSelf(lastStartId) /* R9-14 */
-                    return START_NOT_STICKY
+                // R9-12: the OOM-restart reconciliation sweep (thousands of /proc
+                // stat + cmdline reads) ran synchronously on MAIN right when the
+                // user was reopening the app. Serial on valveScope like the lanes above.
+                valveScope.launch {
+                    sweepOrphanedGuestTreesOnRestart()
+                    if (nodes.isEmpty()) {
+                        writeGlobalPhase(PHASE_STOPPED)
+                        clearActiveSessionState()
+                        stopSelf(lastStartId) /* R9-14 */
+                    }
                 }
-                return START_STICKY
+                return if (nodes.isEmpty()) START_NOT_STICKY else START_STICKY
             }
             else -> return START_NOT_STICKY
         }
