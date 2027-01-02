@@ -386,7 +386,11 @@ class RootfsManager(
             prefs.updateDistroConfig(distro.id, distro.defaultDe) {
                 it.copy(
                     isDeployed = true,
-                    aliasEnabled = false,
+                    // R15 (audit F-17): a re-deploy (in-place upgrade path) silently
+                    // unpinned a drawer alias the user had deliberately pinned — preserve
+                    // the pin when this distro was already deployed; fresh deploys still
+                    // start unpinned (deployed-in-app-first, pin on request).
+                    aliasEnabled = if (it.isDeployed) it.aliasEnabled else false,
                     deFlavor = effectiveDe,
                     runtimeEngine = chosenEngine,
                     uprootVerified = uprootOk,
