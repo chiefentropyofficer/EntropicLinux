@@ -2040,6 +2040,17 @@ static void handle_shm_frame_commit(EntropicHwcCtx *ctx, const PresentPacket *pk
 
     TileSet damage;
     build_slot_damage_locked(ctx, pkt->seq, ctx->slots[slot].last_seq, &damage);
+    if (damage.count == 0) {
+        /* R15 (audit F-47): defense in depth for the >= 65536 wrap (now rejected
+         * at HELLO) — tiles[0] was read from an uninitialized stack TileSet,
+         * feeding a garbage ARect into AHardwareBuffer_lock. Fall back to a
+         * clamped full-damage rect so the copy covers the whole frame. */
+        damage.count = 1;
+        damage.tiles[0].x1 = 0;
+        damage.tiles[0].y1 = 0;
+        damage.tiles[0].x2 = (uint16_t)(ctx->fb_w > 65535u ? 65535u : ctx->fb_w);
+        damage.tiles[0].y2 = (uint16_t)(ctx->fb_h > 65535u ? 65535u : ctx->fb_h);
+    }
 
     TileRect lock_bounds = damage.tiles[0];
     for (uint32_t i = 1; i < damage.count; i++) {
@@ -2317,6 +2328,17 @@ static uint8_t *mmap_fd_readonly(int fd, size_t max_len, size_t *out_len, int *o
 }
 
 static bool map_hello_fds(EntropicHwcCtx *ctx, const PresentPacket *pkt, int fds[2], int fd_cnt) {
+    /* R15 (audit F-47): fb_w/fb_h >= 65536 wrap the uint16 full-damage rect
+     * ({0,0,(uint16_t)fb_w,(uint16_t)fb_h} collapses to empty; 65540 wraps to 4),
+     * tileset_add then skips it, build_slot_damage_locked returns count == 0, and
+     * handle_shm_frame_commit initialized lock_bounds from an uninitialized stack
+     * TileSet — a garbage ARect into AHardwareBuffer_lock. The width/height are
+     * guest-controlled (0666 socket); reject them at the door. */
+    if (pkt->width == 0u || pkt->height == 0u || pkt->width >= 65536u || pkt->height >= 65536u) {
+        hwc_trace(ctx, "HELLO_BAD_GEOMETRY %ux%u stride=%u", pkt->width, pkt->height, pkt->stride);
+        for (int i = 0; i < fd_cnt; i++) if (fds[i] >= 0) close(fds[i]);
+        return false;
+    }
     /* W3: this head unmap is the remap path (a second HELLO_FDS on a live
      * connection — only a misbehaving presentd sends one). It must run under
      * surf_mtx exactly like the publish below and the teardown unmap: a JNI
