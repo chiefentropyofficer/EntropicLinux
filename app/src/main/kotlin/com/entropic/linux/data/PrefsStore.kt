@@ -387,11 +387,17 @@ class PrefsStore(private val context: Context) {
         writeRootUnlocked(root)
     }
 
-    fun clearAttemptedHealRules(distroId: String) = withCrossProcessLock {
-        val root = readRootUnlocked()
-        val d = root.optJSONObject("distros")?.optJSONObject(distroId) ?: return
-        d.put("heal_attempted_rules", JSONArray())
-        writeRootUnlocked(root)
+    fun clearAttemptedHealRules(distroId: String) {
+        // R15 (audit F-18): block body — writeRootUnlocked now returns the landed
+        // (time, inode) stamp; with an expression body this function's inferred
+        // return type would become Pair<Long, Long>? and the non-local ?: return
+        // below would no longer type-check.
+        withCrossProcessLock {
+            val root = readRootUnlocked()
+            val d = root.optJSONObject("distros")?.optJSONObject(distroId) ?: return
+            d.put("heal_attempted_rules", JSONArray())
+            writeRootUnlocked(root)
+        }
     }
 
     fun latchResolvedPipe(
@@ -466,11 +472,14 @@ class PrefsStore(private val context: Context) {
         count
     }
 
-    fun clearRecentSigkills(distroId: String) = withCrossProcessLock {
-        val root = readRootUnlocked()
-        val d = root.optJSONObject("distros")?.optJSONObject(distroId) ?: return
-        d.put("sigkill_timestamps", JSONArray())
-        writeRootUnlocked(root)
+    fun clearRecentSigkills(distroId: String) {
+        // R15 (audit F-18): block body, same reason as clearAttemptedHealRules.
+        withCrossProcessLock {
+            val root = readRootUnlocked()
+            val d = root.optJSONObject("distros")?.optJSONObject(distroId) ?: return
+            d.put("sigkill_timestamps", JSONArray())
+            writeRootUnlocked(root)
+        }
     }
 
     fun recordCrashTombstone(distroId: String, engine: RuntimeEngine, exitCode: Int, stderrTail: String) {
