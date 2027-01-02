@@ -6641,7 +6641,21 @@ static void wl_dispatch(Comp *g, int ci, uint32_t obj_id, uint16_t op, const uin
                     else s->y = m.spine_bottom;
                 }
                 else if (op == 2 && nwords >= 1) { s->layer_excl = (int32_t)args[0]; }
-                else if (op == 5) { /* R10-2: zwlr_layer_surface_v1.destroy is opcode 5 (opcode 7 does not exist) */
+                /* R15 (audit F-31): per wlr-layer-shell-unstable-v1.xml the requests
+                 * are set_size=0, set_anchor=1, set_exclusive_zone=2, set_margin=3,
+                 * set_keyboard_interactivity=4, get_popup=5, ack_configure=6,
+                 * destroy=7 (set_layer=8 since v2; we advertise v4). R10-2's comment
+                 * asserted "destroy is opcode 5 (opcode 7 does not exist)" and mapped
+                 * op 5 to the destroy path — so a real client's get_popup destroyed
+                 * its layer surface (later use = invalid_object kill), and a real
+                 * destroy (op 7) was unhandled, leaking the slot and object while
+                 * the surface stayed mapped forever (ghost panel; cycles exhaust the
+                 * 96-surface/768-object tables). */
+                else if (op == 5 && nwords >= 1) { /* get_popup(popup) — track the popup object */
+                    wl_add_obj(c, args[0], OBJ_XDG_POPUP, o->aux);
+                } else if (op == 6) { /* ack_configure(serial) — mark configured */
+                    s->configured = true;
+                } else if (op == 7) { /* destroy */
                     s->layer_surf_id = 0;
                     s->mapped = false;
                     wl_del_obj(g, ci, obj_id);
