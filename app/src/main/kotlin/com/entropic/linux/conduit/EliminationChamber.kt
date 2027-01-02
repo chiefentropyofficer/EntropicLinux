@@ -764,7 +764,19 @@ if [ "${'$'}XVFB_OK" = "1" ] && [ -x "${'$'}PROBE_BIN" ] && ( [ "${if (testTurni
     env -u LD_LIBRARY_PATH -u LD_PRELOAD LIBGL_ALWAYS_SOFTWARE=1 \
         Xvfb :86 -screen 0 320x180x24+32 -ac -nolisten tcp >/dev/null 2>&1 &
     GP=${'$'}!
-    sleep 0.35
+    # R15 (audit F-10): the r14 F-12/CC-1 readiness poll was applied to the builder's
+    # :89 Xvfb and the chamber's :87 native-res Xvfb but THIS one kept a fixed
+    # sleep 0.35 — a cold Xvfb start under proot on a loaded/low-RAM phone exceeded
+    # it, every GPU probe died on XOpenDisplay(:86), and healthy hardware was
+    # falsely eliminated. Same 25x0.1s socket-poll contract as the :87 block.
+    GP_OK=0; GP_TRIES=0
+    while [ "${'$'}GP_TRIES" -lt 25 ]; do
+        if [ -S /tmp/.X11-unix/X86 ]; then GP_OK=1; break; fi
+        kill -0 "${'$'}GP" 2>/dev/null || break
+        sleep 0.1
+        GP_TRIES=${'$'}((GP_TRIES + 1))
+    done
+    if [ "${'$'}GP_OK" = "1" ]; then
     if [ "${if (testTurnip) "1" else "0"}" = "1" ]; then
         OUT="${'$'}(timeout 5 env DISPLAY=:86 ${'$'}{EGL_VDIR:+__EGL_VENDOR_LIBRARY_DIRS="${'$'}EGL_VDIR"} ENTROPIC_EGL_PRESENT=1 LD_LIBRARY_PATH='${kgslLib.replace("'", "'\"'\"'")}' LIBGL_DRIVERS_PATH='${kgslDri.replace("'", "'\"'\"'")}' VK_ICD_FILENAMES='${kgslIcd.replace("'", "'\"'\"'")}' VK_DRIVER_FILES='${kgslIcd.replace("'", "'\"'\"'")}' MESA_LOADER_DRIVER_OVERRIDE=zink GALLIUM_DRIVER=zink TU_DEBUG=noconform LIBGL_DRI3_DISABLE=1 "${'$'}PROBE_BIN" --egl 2>&1 || true)"
         REND="${'$'}(printf '%s\n' "${'$'}OUT" | sed -n 's/.*GL_RENDERER=\[\([^]]*\)\].*/\1/p' | head -n 1)"
@@ -793,6 +805,20 @@ if [ "${'$'}XVFB_OK" = "1" ] && [ -x "${'$'}PROBE_BIN" ] && ( [ "${if (testTurni
             echo "CHAMBER|PIPE|panvk_zink|1|${'$'}REND;;Live EGL PanVK+Zink pixel readback verified"
         else
             echo "CHAMBER|PIPE|panvk_zink|0|${'$'}{REND:-none};;PanVK+Zink failed pixel/HW check (px=${'$'}PX_OK, rend=${'$'}{REND:-none})"
+        fi
+    fi
+    else
+        # R15 (audit F-10): Xvfb :86 never became ready — emit an explicit, honest
+        # elimination for every requested probe instead of letting them die on
+        # XOpenDisplay one by one with a misleading renderer-less reason.
+        if [ "${if (testTurnip) "1" else "0"}" = "1" ]; then
+            echo "CHAMBER|PIPE|turnip_zink|0|none;;Xvfb :86 did not become ready in 2.5s — pixel probe not run"
+        fi
+        if [ "${if (testFreedreno) "1" else "0"}" = "1" ]; then
+            echo "CHAMBER|PIPE|freedreno|0|none;;Xvfb :86 did not become ready in 2.5s — pixel probe not run"
+        fi
+        if [ "${if (testPanvk) "1" else "0"}" = "1" ]; then
+            echo "CHAMBER|PIPE|panvk_zink|0|none;;Xvfb :86 did not become ready in 2.5s — pixel probe not run"
         fi
     fi
     kill -TERM "${'$'}GP" 2>/dev/null || true
