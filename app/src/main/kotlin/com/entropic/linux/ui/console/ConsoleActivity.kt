@@ -1801,33 +1801,46 @@ class ConsoleActivity : AppCompatActivity() {
         appendShellLine("[INSTALL] Setting up ${def.displayName}...")
 
         lifecycleScope.launch {
-            val outcome = rootfsManager.deployDistro(
-                distro = def,
-                onLog = { line -> runOnUiThread { appendShellLine(line) } },
-                onStageProgress = { cur, total, label ->
-                    runOnUiThread {
-                        pbDeployStage.max = total
-                        pbDeployStage.progress = cur
-                        tvShellStage.text = "Step $cur of $total — $label"
+            try {
+                val outcome = rootfsManager.deployDistro(
+                    distro = def,
+                    onLog = { line -> runOnUiThread { appendShellLine(line) } },
+                    onStageProgress = { cur, total, label ->
+                        runOnUiThread {
+                            pbDeployStage.max = total
+                            pbDeployStage.progress = cur
+                            tvShellStage.text = "Step $cur of $total — $label"
+                        }
                     }
-                }
-            )
-            deployInProgress = false
-            DistroStateHub.markDeploying(this@ConsoleActivity, def.id, false)
-            tvShellStage.text = if (outcome.success) "Installed — ${def.displayName} is ready" else "Install stopped — see details below"
-            refreshAllUi()
-            if (outcome.success) {
-                runGuidedSystemCheck(def, DiagScope.FULL_ALL)
-            } else {
-                showVerboseSystemPopup(
-                    severity = "fatal",
-                    title = "Install Interrupted — ${def.displayName}",
-                    message = outcome.summary,
-                    actionTaken = "Check your network connection or free storage, then tap Retry Install to resume cleanly from cache.",
-                    logTail = "",
-                    exitCode = 1,
-                    retryDef = def
                 )
+                deployInProgress = false
+                DistroStateHub.markDeploying(this@ConsoleActivity, def.id, false)
+                tvShellStage.text = if (outcome.success) "Installed — ${def.displayName} is ready" else "Install stopped — see details below"
+                refreshAllUi()
+                if (outcome.success) {
+                    runGuidedSystemCheck(def, DiagScope.FULL_ALL)
+                } else {
+                    showVerboseSystemPopup(
+                        severity = "fatal",
+                        title = "Install Interrupted — ${def.displayName}",
+                        message = outcome.summary,
+                        actionTaken = "Check your network connection or free storage, then tap Retry Install to resume cleanly from cache.",
+                        logTail = "",
+                        exitCode = 1,
+                        retryDef = def
+                    )
+                }
+            } finally {
+                // R15 (audit F-23): r14's M-37 made RootfsManager.deployDistro RETHROW
+                // CancellationException — backing out of the Console mid-deploy (rotation,
+                // back -> lifecycleScope cancelled) unwound past the old bare completion
+                // line, leaving deployInProgress latched true and the process-wide
+                // DistroStateHub.activeDeployingId pinned for the whole process lifetime.
+                // The uninstall site got its finally in r14 (F-17/UI-1); this one did not.
+                if (deployInProgress) {
+                    deployInProgress = false
+                    DistroStateHub.markDeploying(this@ConsoleActivity, def.id, false)
+                }
             }
         }
     }
