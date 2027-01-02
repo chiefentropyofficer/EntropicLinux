@@ -6761,8 +6761,21 @@ static void wl_dispatch(Comp *g, int ci, uint32_t obj_id, uint16_t op, const uin
 
         case OBJ_DATA_DEVICE:
             if (op == 1 && nwords >= 2) { /* set_selection(source, serial) */
-                c->data_src_id = args[0];
-                g->sel_ci = (args[0] != 0) ? ci : -1;
+                /* R15 (audit F-38): the source id was stored unvalidated — a later
+                 * host-initiated clipboard sync emitted wl_data_source.send onto an
+                 * id the client never created, and a libwayland client aborts on an
+                 * event for an unknown object. Fail closed: only accept a live
+                 * OBJ_DATA_SOURCE (0 = unset the selection). */
+                if (args[0] == 0u) {
+                    c->data_src_id = 0u;
+                    g->sel_ci = -1;
+                } else {
+                    WlObj *src = wl_find_obj(c, args[0]);
+                    if (src && src->kind == OBJ_DATA_SOURCE) {
+                        c->data_src_id = args[0];
+                        g->sel_ci = ci;
+                    }
+                }
             } else if (op == 2) { /* destroy */
                 /* R14 (audit CW-5): same fix pattern as wl_seat.release (R10-12) —
                  * destroying the data device left c->data_dev_id dangling, so the
