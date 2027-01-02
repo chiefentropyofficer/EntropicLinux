@@ -229,7 +229,9 @@ class EntropicSessionService : Service() {
                     // With several suspended-and-detached hydrants, Pause+Continue could
                     // round-trip to a DIFFERENT distro than was paused. Resume the most
                     // recently suspended node instead.
-                    ?: nodes.maxByOrNull { it.value.lastSuspendMs }.key
+                    // R15 (audit F-1): maxByOrNull returns a nullable entry — the bare
+                    // `.key` was a compile error (the module has not built since a95738b).
+                    ?: nodes.maxByOrNull { it.value.lastSuspendMs }?.key
                 if (!targetId.isNullOrBlank()) {
                     valveScope.launch { /* R9-12: off MAIN, FIFO with other valve commands */
                         openValveAndAttach(targetId, safeGraphics = false, forceProot = false, modeOverride = null)

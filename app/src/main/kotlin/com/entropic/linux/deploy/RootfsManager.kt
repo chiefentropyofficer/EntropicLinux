@@ -1346,20 +1346,6 @@ class RootfsManager(
         return originalExitCode
     }
 
-    /* R14 (audit M-47): package-visible — DatumOverlayManager verifies the overlay's
-     * internal MANIFEST.sha256 against the extracted files. */
-    fun sha256Hex(file: File): String {
-        val md = MessageDigest.getInstance("SHA-256")
-        FileInputStream(file).use { fis ->
-            val buf = ByteArray(65536)
-            var n: Int
-            while (fis.read(buf).also { n = it } != -1) {
-                md.update(buf, 0, n)
-            }
-        }
-        return md.digest().joinToString("") { "%02x".format(it) }
-    }
-
     private fun parseStageMarker(line: String): Triple<Int, Int, String>? {
         val match = STAGE_REGEX.find(line) ?: return null
         val cur = match.groupValues[1].toIntOrNull() ?: return null
@@ -1378,5 +1364,23 @@ class RootfsManager(
         private val CANT_CREATE_DENIED_REGEX = Regex("Can't create '([^']+)':[ ]*(Permission denied|Operation not permitted)")
 
         private val STAGE_REGEX = Regex("\\[ENTROPIC:STAGE\\s+(\\d+)/(\\d+)]\\s*(.*)")
+
+        /* R14 (audit M-47): package-visible — DatumOverlayManager verifies the overlay's
+         * internal MANIFEST.sha256 against the extracted files.
+         * R15 (audit F-1): moved into the companion — the r14 call site
+         * (DatumOverlayManager) invokes it as RootfsManager.sha256Hex(f), a static call
+         * a member function cannot satisfy (unresolved reference; the module has not
+         * compiled since a95738b). */
+        fun sha256Hex(file: File): String {
+            val md = MessageDigest.getInstance("SHA-256")
+            FileInputStream(file).use { fis ->
+                val buf = ByteArray(65536)
+                var n: Int
+                while (fis.read(buf).also { n = it } != -1) {
+                    md.update(buf, 0, n)
+                }
+            }
+            return md.digest().joinToString("") { "%02x".format(it) }
+        }
     }
 }
