@@ -7285,6 +7285,19 @@ int main(int argc, char **argv) {
                      * (stale fd popped for a later create_pool etc.). The message
                      * framing is untrustworthy from here — close the connection
                      * (fails closed; the kernel already closed the truncated fds). */
+                    /* R15 (audit F-33): the kernel still COPIES as many fds as fit
+                     * (<= 8) into cbuf and closes only the surplus — those delivered
+                     * fds were never queued into rx_fds, and wl_close_client drains
+                     * only the rx ring, so they leaked (8 per cycle; ~120 malicious
+                     * connect+9-fd cycles wedge the whole compositor at the fd
+                     * limit). Close every delivered fd before dropping the client. */
+                    for (struct cmsghdr *cm = CMSG_FIRSTHDR(&msg); cm; cm = CMSG_NXTHDR(&msg, cm)) {
+                        if (cm->cmsg_level == SOL_SOCKET && cm->cmsg_type == SCM_RIGHTS) {
+                            int nfd = (int)((cm->cmsg_len - CMSG_LEN(0)) / sizeof(int));
+                            const int *cfds = (const int *)CMSG_DATA(cm);
+                            for (int fi = 0; fi < nfd; fi++) close(cfds[fi]);
+                        }
+                    }
                     wl_close_client(g, ci);
                 } else {
                     c->rx_len += (size_t)n;
