@@ -2615,6 +2615,13 @@ class ConsoleActivity : AppCompatActivity() {
 
     private fun renderSettingsPane(caps: DeviceCaps) {
         val container = containerSettings
+        // R15 (audit F-22): snapshot any unsaved typed input BEFORE the rebuild — the
+        // R7-9 focus guards only cover the automatic refresh paths while an EditText
+        // HOLDS focus; tapping an in-pane control (checkbox, pointer-mode button, pipe
+        // card, driver row) moves focus away, the guard stops matching, and the
+        // removeAllViews() below destroyed a partially typed registry URL / archive
+        // path. Drafts are restored after the rebuild.
+        snapshotSettingsInputDrafts(container)
         container.removeAllViews()
 
         val global = globalSettingsCached()
@@ -3310,6 +3317,8 @@ class ConsoleActivity : AppCompatActivity() {
             setTextColor(ContextCompat.getColor(context, R.color.entropic_text_primary))
             setHintTextColor(ContextCompat.getColor(context, R.color.entropic_text_muted))
             textSize = 12f
+            tag = SK_REG_URL /* R15 (audit F-22) */
+            settingsInputSeeds[SK_REG_URL] = global.customRegistryUrl
         }
         val localRootfsInput = EditText(this).apply {
             hint = "Offline system archive path (optional)"
@@ -3317,6 +3326,8 @@ class ConsoleActivity : AppCompatActivity() {
             setTextColor(ContextCompat.getColor(context, R.color.entropic_text_primary))
             setHintTextColor(ContextCompat.getColor(context, R.color.entropic_text_muted))
             textSize = 12f
+            tag = SK_LOCAL_ROOTFS /* R15 (audit F-22) */
+            settingsInputSeeds[SK_LOCAL_ROOTFS] = activeCfg.localRootfsPath
         }
         val localMesaInput = EditText(this).apply {
             hint = "Offline Adreno driver archive path (optional)"
@@ -3324,6 +3335,8 @@ class ConsoleActivity : AppCompatActivity() {
             setTextColor(ContextCompat.getColor(context, R.color.entropic_text_primary))
             setHintTextColor(ContextCompat.getColor(context, R.color.entropic_text_muted))
             textSize = 12f
+            tag = SK_LOCAL_MESA /* R15 (audit F-22) */
+            settingsInputSeeds[SK_LOCAL_MESA] = activeCfg.localMesaPath
         }
         val localPanvkInput = EditText(this).apply {
             hint = "Offline Mali driver archive path (optional)"
@@ -3331,6 +3344,8 @@ class ConsoleActivity : AppCompatActivity() {
             setTextColor(ContextCompat.getColor(context, R.color.entropic_text_primary))
             setHintTextColor(ContextCompat.getColor(context, R.color.entropic_text_muted))
             textSize = 12f
+            tag = SK_LOCAL_PANVK /* R15 (audit F-22) */
+            settingsInputSeeds[SK_LOCAL_PANVK] = activeCfg.localPanvkPath
         }
         catalogCard.addView(regInput)
         catalogCard.addView(localRootfsInput)
@@ -3362,6 +3377,55 @@ class ConsoleActivity : AppCompatActivity() {
             }
         )))
         addCollapsibleSettingsSection(container, "catalog", "Catalog & updates", "Distro registry, mirror sync, app updates", catalogCard)
+
+        // R15 (audit F-22): restore the drafts snapshotted above the rebuild.
+        restoreSettingsInputDrafts(container)
+    }
+
+    /**
+     * R15 (audit F-22): unsaved-draft preservation for the Settings pane's tagged text
+     * inputs. Every "sk:"-tagged EditText registers its seed (the prefs value it was
+     * created with) at creation time; a rebuild snapshots inputs whose text drifted from
+     * the seed and re-applies them after the pane is re-rendered. A draft whose text now
+     * equals the fresh seed (the user pressed Save in between) is consumed.
+     */
+    private val settingsInputSeeds = HashMap<String, String>()
+    private val settingsInputDrafts = HashMap<String, String>()
+
+    private fun snapshotSettingsInputDrafts(container: ViewGroup) {
+        for (i in 0 until container.childCount) {
+            val c = container.getChildAt(i) ?: continue
+            when (c) {
+                is EditText -> {
+                    val key = c.tag as? String ?: continue
+                    if (!key.startsWith("sk:")) continue
+                    val seed = settingsInputSeeds[key] ?: continue
+                    if (c.text.toString() != seed) settingsInputDrafts[key] = c.text.toString()
+                    else settingsInputDrafts.remove(key)
+                }
+                is ViewGroup -> snapshotSettingsInputDrafts(c)
+            }
+        }
+    }
+
+    private fun restoreSettingsInputDrafts(container: ViewGroup) {
+        for (i in 0 until container.childCount) {
+            val c = container.getChildAt(i) ?: continue
+            when (c) {
+                is EditText -> {
+                    val key = c.tag as? String ?: continue
+                    if (!key.startsWith("sk:")) continue
+                    val draft = settingsInputDrafts[key] ?: continue
+                    if (c.text.toString() != draft) {
+                        c.setText(draft)
+                        c.setSelection(draft.length)
+                    } else {
+                        settingsInputDrafts.remove(key)
+                    }
+                }
+                is ViewGroup -> restoreSettingsInputDrafts(c)
+            }
+        }
     }
 
     private fun checkCrashTombstone() {
@@ -4293,6 +4357,11 @@ class ConsoleActivity : AppCompatActivity() {
         const val EXTRA_OPEN_ADAPTER_BUILDER = "com.entropic.linux.EXTRA_OPEN_ADAPTER_BUILDER"
         const val EXTRA_APPLY_GUI_TIER = "com.entropic.linux.EXTRA_APPLY_GUI_TIER"
         private const val CAPS_CACHE_TTL_MS = 3000L
+        /* R15 (audit F-22): stable keys for the Settings pane's draft-preserved inputs. */
+        private const val SK_REG_URL = "sk:registry_url"
+        private const val SK_LOCAL_ROOTFS = "sk:local_rootfs"
+        private const val SK_LOCAL_MESA = "sk:local_mesa"
+        private const val SK_LOCAL_PANVK = "sk:local_panvk"
         @Volatile
         private var firstLaunchAdapterPrompted: Boolean = false
     }
