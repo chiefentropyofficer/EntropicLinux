@@ -1046,12 +1046,18 @@ static bool x_query_wm_protocols_has(XConn *x, uint32_t wid, uint32_t protocols_
 static void request_close_client(ShellState *st, ClientWin *cw) {
     if (!cw) return;
     if (cw->has_delete && st->atom_wm_protocols != 0u && st->atom_wm_delete != 0u) {
-        uint32_t req[12];
+        /* R15 (audit F-40): xSendEventReq is 11 words / 44 bytes per Xproto.h —
+         * opcode (1 byte), propagate (1 byte at offset 1), length (bytes 2-3),
+         * destination (bytes 4-7), event-mask (bytes 8-9), 2 pad bytes, and the
+         * 32-byte event at byte offset 12 (req+3). The r14 code emitted 12 words
+         * with the event at req+4; ProcSendEvent's REQUEST_SIZE_MATCH rejected it
+         * with BadLength (swallowed by the error handler), so the close button was
+         * a silent no-op wherever has_delete was set. */
+        uint32_t req[11];
         memset(req, 0, sizeof(req));
-        req[0] = 25u | (12u << 16); /* SendEvent, 12 words = 4 hdr + 32-byte event (F-23b) */
+        req[0] = 25u | (11u << 16); /* SendEvent; propagate byte (offset 1) = 0 = false */
         req[1] = cw->wid;           /* destination */
-        req[2] = 0u;                /* propagate = false */
-        req[3] = 0u;                /* event-mask = 0 (delivered regardless) */
+        req[2] = 0u;                /* event-mask = 0 (delivered regardless) + 2 pad bytes */
         uint8_t ev[32];
         memset(ev, 0, sizeof(ev));
         ev[0] = 33u;                       /* ClientMessage */
@@ -1065,7 +1071,7 @@ static void request_close_client(ShellState *st, ClientWin *cw) {
         uint32_t dput = st->atom_wm_delete;
         ev[12] = (uint8_t)(dput & 0xFFu); ev[13] = (uint8_t)((dput >> 8) & 0xFFu);
         ev[14] = (uint8_t)((dput >> 16) & 0xFFu); ev[15] = (uint8_t)((dput >> 24) & 0xFFu);
-        memcpy(req + 4, ev, sizeof(ev));
+        memcpy(req + 3, ev, sizeof(ev));
         if (x_send_req(&st->x, req, sizeof(req))) return;
         /* send failed (connection dying) — fall through to the hard path */
     }
@@ -3598,6 +3604,13 @@ static ClientWin *frame_client_window(ShellState *st, uint32_t wid, int32_t req_
         memset(cw, 0, sizeof(*cw));
         cw->wid = wid;
         snprintf(cw->title, sizeof(cw->title), "App %u", wid & 0xFFu);
+        /* R15 (audit F-39): M-34's has_delete query ran only in add_or_update_win —
+         * but in the WM-owner flow (the primary mode) a new client window reaches
+         * frame_client_window first (MAP_REQUEST), so the record was created here
+         * with has_delete == false and the later MAP_NOTIFY found it already
+         * existing, never re-querying. Every titlebar close on the main path fell
+         * back to KillClient — killing the whole client process. Query here too. */
+        cw->has_delete = x_query_wm_protocols_has(&st->x, wid, st->atom_wm_protocols, st->atom_wm_delete);
     }
 
     int32_t b = st->frame_border;
