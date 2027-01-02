@@ -1046,9 +1046,9 @@ static bool x_query_wm_protocols_has(XConn *x, uint32_t wid, uint32_t protocols_
 static void request_close_client(ShellState *st, ClientWin *cw) {
     if (!cw) return;
     if (cw->has_delete && st->atom_wm_protocols != 0u && st->atom_wm_delete != 0u) {
-        uint32_t req[11];
+        uint32_t req[12];
         memset(req, 0, sizeof(req));
-        req[0] = 25u | (11u << 16); /* SendEvent, 11 words */
+        req[0] = 25u | (12u << 16); /* SendEvent, 12 words = 4 hdr + 32-byte event (F-23b) */
         req[1] = cw->wid;           /* destination */
         req[2] = 0u;                /* propagate = false */
         req[3] = 0u;                /* event-mask = 0 (delivered regardless) */

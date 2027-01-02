@@ -64,8 +64,8 @@ static const DatumPalette k_datum_paper = {
     .ink            = 0xFF17181Au, /* #FF17181A r=23 g=24 b=26 a=255 */
     .ink_secondary  = 0xFF52504Au, /* #FF52504A r=82 g=80 b=74 a=255 */
     .ink_muted      = 0xFF8A867Cu, /* #FF8A867C r=138 g=134 b=124 a=255 */
-    .signal         = 0xFFC8431Au, /* #FFC8431A r=200 g=67 b=26 a=255 */
-    .signal_wash    = 0x1FC8431Au, /* #1FC8431A r=200 g=67 b=26 a=31 */
+    .signal         = 0xFFC43E17u, /* #FFC43E17 r=196 g=62 b=23 a=255 */
+    .signal_wash    = 0x1FC43E17u, /* #1FC43E17 r=196 g=62 b=23 a=31 */
     .proven         = 0xFF4B7546u, /* #FF4B7546 r=75 g=117 b=70 a=255 */
     .caution        = 0xFF9E6E1Au, /* #FF9E6E1A r=158 g=110 b=26 a=255 */
     .stop           = 0xFFA62E2Eu, /* #FFA62E2E r=166 g=46 b=46 a=255 */

@@ -157,6 +157,10 @@ typedef struct {
 } TileAccumulator;
 
 static volatile sig_atomic_t g_running = 1;
+/* R14 (audit CD-5): set by x_io_error_handler — once the X connection is dead no
+ * further X calls are issued: every X call site after the flag flips re-checks it
+ * and teardown skips the X destroy calls (process exit reclaims the fd anyway). */
+static volatile sig_atomic_t g_x_io_dead = 0;
 static uint64_t g_boot_ns = 0ull;
 
 static void on_signal(int sig) {
@@ -806,10 +810,14 @@ static void clip_handle_notify(Display *dpy, ClipboardState *cs, const XSelectio
  * restart/crash mid-session permanently killed the presenter AND bypassed the
  * cleanup path (dead socket, stale STATE_HDR), despite the design comment below.
  * Install an IO handler that flips the same stop flag the signal path uses so the
- * main loop exits through its normal cleanup path; no X calls happen afterwards. */
+ * main loop exits through its normal cleanup path. R14 (audit CD-5): the handler
+ * also raises g_x_io_dead, and every subsequent X call site (event drain, damage
+ * commit, teardown) re-checks that flag — Xlib tolerates the handler returning,
+ * but each extra call on the dead connection would just re-enter this handler. */
 static int x_io_error_handler(Display *d) {
     (void)d;
     tlog("ERR X11 connection lost (IO error) — stopping presenter for clean exit");
+    g_x_io_dead = 1;
     g_running = 0;
     return 0;
 }
@@ -1102,7 +1110,7 @@ int main(int argc, char **argv) {
                     in_rx_len = 0;
                 } else {
                     tlog("CLIENT_ACCEPT fd=%d sent HELLO_FDS (xwd_fd=%d ctrl_fd=%d)", client_fd, xwd_fd, ctrl_fd);
-                    if (has_fixes) {
+                    if (has_fixes && !g_x_io_dead) {
                         update_cursor(dpy, hdr, ctrl_base);
                         PresentPacket cpkt;
                         memset(&cpkt, 0, sizeof(cpkt));
@@ -1143,6 +1151,12 @@ int main(int argc, char **argv) {
                 while (off + sizeof(InputMsg) <= in_rx_len) {
                     InputMsg in_msg;
                     memcpy(&in_msg, in_rx + off, sizeof(in_msg));
+                    if (g_x_io_dead) {
+                        /* R14 (audit CD-5): X connection is dead — drain queued client
+                         * input without issuing further X calls; loop is exiting. */
+                        off += sizeof(InputMsg);
+                        continue;
+                    }
                     if (in_msg.type == IN_MOUSE_MOVE) {
                         if (has_xtest) XTestFakeMotionEvent(dpy, -1, in_msg.a, in_msg.b, CurrentTime);
                         hdr->cursor_x = in_msg.a;
@@ -1270,7 +1284,7 @@ int main(int argc, char **argv) {
         }
 
         /* 4. Drain X11 Damage, Cursor & Clipboard Selection events */
-        while (XPending(dpy) > 0) {
+        while (!g_x_io_dead && XPending(dpy) > 0) {
             XEvent ev;
             XNextEvent(dpy, &ev);
             if (has_damage && ev.type == dmg_ev + XDamageNotify) {
@@ -1306,7 +1320,7 @@ int main(int argc, char **argv) {
         }
 
         if (client_fd >= 0 && in_flight < MAX_IN_FLIGHT && (t_now - last_emit_ns) >= frame_interval_ns) {
-            if (damage_signaled && damage != None) {
+            if (damage_signaled && damage != None && !g_x_io_dead) {
                 if (dmg_region != None) {
                     XDamageSubtract(dpy, damage, None, dmg_region);
                     int nrects = 0;
@@ -1378,9 +1392,14 @@ int main(int argc, char **argv) {
     close(ctrl_fd);
     close(xwd_fd);
     if (clip.buf) free(clip.buf);
-    if (clip.win != None) XDestroyWindow(dpy, clip.win);
-    if (dmg_region != None) XFixesDestroyRegion(dpy, dmg_region);
-    if (damage != None) XDamageDestroy(dpy, damage);
-    XCloseDisplay(dpy);
+    /* R14 (audit CD-5): once the connection died (IO-error handler fired) the X
+     * teardown calls are skipped — each one would only re-enter the dead-
+     * connection IO handler; process exit reclaims the socket fd regardless. */
+    if (!g_x_io_dead) {
+        if (clip.win != None) XDestroyWindow(dpy, clip.win);
+        if (dmg_region != None) XFixesDestroyRegion(dpy, dmg_region);
+        if (damage != None) XDamageDestroy(dpy, damage);
+        XCloseDisplay(dpy);
+    }
     return 0;
 }

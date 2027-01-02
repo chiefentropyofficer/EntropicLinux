@@ -38,6 +38,14 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # R14 (audit F-22): the "byte-identical regeneration" gate is producer-pinned, not
+      # machine-independent — datum_fonts.h (49% of the tarball) is rasterized by
+      # Pillow/FreeType, and the runner image's stock Pillow can change under us. Pin the
+      # exact version that reproduces the committed atlas byte-for-byte so a runner-image
+      # bump can never turn the determinism gate red with zero source changes.
+      - name: Pin Pillow for the DATUM determinism gate
+        run: python3 -m pip install --disable-pip-version-check "Pillow==13.0.0"
+
       - name: Audit regression gates (C units, shell contracts, catalog parity, Kotlin lifecycle lint)
         run: tools/audit-gates/run_gates.sh "$GITHUB_WORKSPACE"
 
