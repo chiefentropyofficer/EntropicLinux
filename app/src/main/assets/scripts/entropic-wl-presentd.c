@@ -1526,6 +1526,18 @@ static void ship_cursor_shape_packet(Comp *g) {
     pkt.seq = hdr->cursor_seq;
     if (send_hwc_packet(g->hwc_fd, &pkt, NULL, 0) == 0) {
         g->cursor_sent_seq = hdr->cursor_seq;
+    } else if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+        /* R15 (audit F-30): F-2's close-on-failure was applied to the frame commit
+         * path only. This caller ignored −1, which can occur after N ∈ (0,96) bytes
+         * of the shape packet hit the wire — hwc_fd stayed open and the next
+         * PKT_FRAME_COMMIT spliced onto the orphaned tail, permanently desyncing
+         * the host's exact-96-byte framing (session-wide frozen display). Close
+         * exactly like the frame path; the accept path resets cursor_sent_seq on
+         * reconnect. */
+        wlog("HWC cursor-shape send failed (errno=%d); waiting for reconnect", errno);
+        close(g->hwc_fd);
+        g->hwc_fd = -1;
+        g->hwc_rx_len = 0;
     }
 }
 
@@ -4335,6 +4347,20 @@ static void present_frame_if_ready(Comp *g, bool force) {
             fire_pending_frame_callbacks(g);
             return;
         }
+        /* R15 (audit F-30): a failed direct-scanout send must NOT fall through to
+         * the SHM path on the same fd — send_hwc_packet never escapes with EAGAIN
+         * (a poll timeout is surfaced as ETIMEDOUT), so any −1 here means fatal or
+         * timed-out-mid-flush, possibly with N of the 96 bytes already on the wire.
+         * The SHM PKT_FRAME_COMMIT would splice onto that orphaned tail and desync
+         * the host's framing permanently. Close and return; the reconnect path does
+         * mark_dirty_full + a forced present, so nothing is lost. */
+        if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+            wlog("HWC direct-scanout send failed (errno=%d); waiting for reconnect", errno);
+            close(g->hwc_fd);
+            g->hwc_fd = -1;
+            g->hwc_rx_len = 0;
+            return;
+        }
     }
 
     compose_desktop_scene(g);
@@ -7128,6 +7154,16 @@ int main(int argc, char **argv) {
                     wlog("HWC_CONNECTED fd=%d -> sent HELLO_FDS (%ux%u + cursor_sc)", nfd, g->fb_w, g->fb_h);
                     mark_dirty_full(g);
                     present_frame_if_ready(g, true);
+                } else if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+                    /* R15 (audit F-30): a failed HELLO_FDS left the freshly accepted
+                     * connection open with possibly N of the 96 bytes on the wire —
+                     * the host's first frame commit then spliced onto the orphaned
+                     * tail and desynced the exact-96-byte framing permanently. Drop
+                     * the connection now; the host retries on its reconnect timer. */
+                    wlog("HWC HELLO_FDS send failed (errno=%d); dropping connection", errno);
+                    close(g->hwc_fd);
+                    g->hwc_fd = -1;
+                    g->hwc_rx_len = 0;
                 }
             }
         }
