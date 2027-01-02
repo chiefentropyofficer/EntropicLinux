@@ -59,7 +59,19 @@ class PrefsStore(private val context: Context) {
 
     private fun readRoot(): JSONObject = withCrossProcessLock { readRootUnlocked() }
 
-    private fun writeRootUnlocked(root: JSONObject) {
+    /**
+     * Writes the state JSON durably and returns the file stamp (mtime, length) of the
+     * LANDED write, captured while the cross-process flock is still held.
+     *
+     * R15 (audit F-18): updateDistroConfig used to re-stat the file AFTER
+     * writeRootUnlocked returned; a cross-process write landing in that gap stamped
+     * the OTHER writer's file with THIS writer's cached config object — a stale cache
+     * hit until the next file change. Capturing the stamp inside the lock (callers of
+     * this function run under withCrossProcessLock, so no other respecting writer can
+     * interleave) makes the seed stamp provably ours. Null means the write failed
+     * outright (last-resort direct write also failed).
+     */
+    private fun writeRootUnlocked(root: JSONObject): Pair<Long, Long>? {
         val parent = stateFile.parentFile ?: EntropicContracts.configDir(context)
         val payload = root.toString(2).toByteArray(Charsets.UTF_8)
         val tmp = File(parent, "${EntropicContracts.FILE_STATE_JSON}.tmp.${android.os.Process.myPid()}.${Thread.currentThread().id}")
@@ -73,7 +85,7 @@ class PrefsStore(private val context: Context) {
         if (!tmp.renameTo(stateFile)) {
             val bakTmp = File(parent, "${EntropicContracts.FILE_STATE_JSON}.retry.${android.os.Process.myPid()}")
             if (tmp.renameTo(bakTmp) && bakTmp.renameTo(stateFile)) {
-                return
+                return stampOfLandedWrite()
             }
             // Last-resort direct write: the old flow deleted the tmp and returned normally,
             // so callers believed the state had persisted while the previous file resurfaced
@@ -89,9 +101,14 @@ class PrefsStore(private val context: Context) {
             runCatching { bakTmp.delete() }
             if (!directOk) {
                 android.util.Log.e("EntropicPrefs", "State write failed for ${stateFile.absolutePath}")
+                return null
             }
         }
+        return stampOfLandedWrite()
     }
+
+    private fun stampOfLandedWrite(): Pair<Long, Long> =
+        if (stateFile.isFile) Pair(stateFile.lastModified(), stateFile.length()) else Pair(0L, 0L)
 
     private fun writeRoot(root: JSONObject) = withCrossProcessLock { writeRootUnlocked(root) }
 
@@ -309,13 +326,17 @@ class PrefsStore(private val context: Context) {
             put("heal_fingerprint", preservedHealFp)
         }
         distrosObj.put(distroId, d)
-        writeRootUnlocked(root)
+        val landedStamp = writeRootUnlocked(root)
         // F8b: write-through — the transform result is exactly what the file now holds, so
         // seed the cache with the fresh stamp instead of forcing the next read to re-parse.
-        val stateF = stateFile
-        synchronized(LOCK) {
-            distroConfigCache["$distroId|${defaultDe.wireValue}"] =
-                CachedDistroConfig(stateF.lastModified(), stateF.length(), updated)
+        // R15 (audit F-18): the stamp comes from INSIDE the locked write (see
+        // writeRootUnlocked) — a re-stat here could observe a racing cross-process
+        // writer's file and pin this writer's config object to the wrong stamp.
+        if (landedStamp != null) {
+            synchronized(LOCK) {
+                distroConfigCache["$distroId|${defaultDe.wireValue}"] =
+                    CachedDistroConfig(landedStamp.first, landedStamp.second, updated)
+            }
         }
         updated
     }
