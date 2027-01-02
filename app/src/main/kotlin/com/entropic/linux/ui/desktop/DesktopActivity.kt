@@ -572,6 +572,13 @@ class DesktopActivity : AppCompatActivity() {
                     action = EntropicContracts.ACTION_START_SESSION
                     putExtra(EntropicContracts.EXTRA_DISTRO_ID, distroId)
                     putExtra(EntropicContracts.EXTRA_SAFE_GRAPHICS, true)
+                    // R15 (audit F-20): UI-7's Safe-2D contract — the Console and Landing
+                    // lanes pass forceProot + DESKTOP; this recovery lane (and the HUD
+                    // quick-switcher below) stamped neither, so a UPROOT-configured or
+                    // HEADLESS_WEB distro "retried safely" into the fast engine / browser
+                    // lane instead of a Safe 2D desktop.
+                    putExtra(EntropicContracts.EXTRA_FORCE_PROOT, true)
+                    putExtra(EntropicSessionService.EXTRA_LAUNCH_MODE, LaunchMode.DESKTOP.wireValue)
                 })
             }
             if (exitCode == 137) {
@@ -689,9 +696,21 @@ class DesktopActivity : AppCompatActivity() {
             } else {
                 EntropicContracts.liveNodeLaunchModeWire(this@DesktopActivity, distroId)
             }
-            val modeToStamp = modeWire?.let { LaunchMode.fromWire(it) } ?: activeLaunchMode
+            val modeToStamp = if (pendingSafeGraphics) {
+                // R15 (audit F-20): UI-7's Safe-2D contract — "safe" always means the
+                // DESKTOP lane; stamping a live node's HEADLESS_WEB mode (or the cfg mode)
+                // cold-booted "safe" into the browser lane instead of a 2D desktop.
+                LaunchMode.DESKTOP
+            } else {
+                modeWire?.let { LaunchMode.fromWire(it) } ?: activeLaunchMode
+            }
             putExtra(EntropicSessionService.EXTRA_LAUNCH_MODE, modeToStamp.wireValue)
-            if (pendingSafeGraphics) putExtra(EntropicContracts.EXTRA_SAFE_GRAPHICS, true)
+            if (pendingSafeGraphics) {
+                putExtra(EntropicContracts.EXTRA_SAFE_GRAPHICS, true)
+                // R15 (audit F-20): same contract as the Console/Landing UI-7 lanes — the
+                // standard engine (PRoot), never a cfg-pinned fast engine.
+                putExtra(EntropicContracts.EXTRA_FORCE_PROOT, true)
+            }
         })
         pendingSafeGraphics = false
     }
