@@ -175,7 +175,15 @@ class EntropicSessionService : Service() {
         lastStartId = startId
         when (intent?.action) {
             EntropicContracts.ACTION_SHUTDOWN_ALL -> {
-                shutdownAllNodes()
+                // R15 (audit F-4): the STOP lanes ran shutdownNode() synchronously on the
+                // :session MAIN thread, and shutdownNode held valveLock across an
+                // updateNotification() binder call — the exact M-5 ANR class the r14 fix
+                // closed on every OTHER lane. Serialize on the FIFO valve dispatcher like
+                // START/RESUME/SUSPEND; the sticky decision stays node-population-based
+                // (state only reaches empty after the async shutdown completes, and
+                // finalizeServiceStopped* then stopSelf(lastStartId) — R9-14 keeps that
+                // race-safe).
+                valveScope.launch { shutdownAllNodes() }
                 // R14 (audit F-7/KR-1): restart-after-kill follows the MOST RECENT
                 // onStartCommand return; stay sticky while any node remains.
                 return if (nodes.isEmpty()) START_NOT_STICKY else START_STICKY
@@ -185,10 +193,11 @@ class EntropicSessionService : Service() {
                 val targetId = intent.getStringExtra(EntropicContracts.EXTRA_DISTRO_ID)
                     ?.takeIf { it.isNotBlank() }
                     ?: attachedDistroId
+                // R15 (audit F-4): off MAIN, FIFO with the other valve commands.
                 if (!targetId.isNullOrBlank()) {
-                    shutdownNode(targetId)
+                    valveScope.launch { shutdownNode(targetId) }
                 } else {
-                    shutdownAllNodes()
+                    valveScope.launch { shutdownAllNodes() }
                 }
                 // R14 (audit F-7/KR-1): returning NOT_STICKY after stopping ONE distro
                 // while siblings stayed RUNNING made an LMKD kill permanent: the sticky
@@ -848,6 +857,7 @@ class EntropicSessionService : Service() {
         val myToken: Long
         val procToStop: Process?
         val previouslyPaused: Set<Int>
+        var pendingStopNotif = false
         synchronized(valveLock) {
             if (!node.shutdownRequested.compareAndSet(false, true)) {
                 if (node.shutdownJob?.isActive != true) {
@@ -868,10 +878,13 @@ class EntropicSessionService : Service() {
             previouslyPaused = node.pausedPids
             if (attachedDistroId == distroId) {
                 writeGlobalPhase(PHASE_STOPPING)
-                updateNotification(distroId, "Shutting down ${node.displayLabel}...")
+                // R15 (audit F-4): binder tail — NotificationManager transactions never
+                // run under valveLock (the M-5 rule the r14 fix missed on this lane).
+                pendingStopNotif = true
             }
             writeAllStateFiles()
         }
+        if (pendingStopNotif) updateNotification(distroId, "Shutting down ${node.displayLabel}...")
         broadcastState(PHASE_STOPPING, distroId)
         logLine("[SESSION] Graceful shutdown requested for hydrant '$distroId' — flushing apps before display teardown...")
 
