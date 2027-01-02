@@ -419,11 +419,20 @@ class ContainerSupervisor(private val context: Context) {
 
         val dispNum = EntropicContracts.displaySlotFor(context, distroId)
         val effectivePipe = if (safeGraphics) GpuPipe.SOFTWARE else activePipe
+        // R15 (audit F-6): the fat CLASS was only ever exported into deploy-time
+        // processes (floor-init / fatgui-apply env in RootfsManager) — at session
+        // runtime the elementary hook always saw the :-A default, so the M-25
+        // ENTROPIC_PREFERRED_WM=gala failover could never engage. The class is a
+        // static per-distro registry property; stamp it into every session.
+        val fatClass = runCatching {
+            com.entropic.linux.data.DistroCatalog(context).findById(distroId)?.fatGuiClass
+        }.getOrNull().orEmpty().ifBlank { "A" }
         val env = mapOf(
             "ENTROPIC_DISTRO_ID" to distroId,
             "ENTROPIC_DE" to config.deFlavor.wireValue,
             "ENTROPIC_GUI_TIER" to config.guiTier.wireValue,
             "ENTROPIC_GUI_WM_SAFE" to if (config.guiWmSafe) "1" else "0",
+            "ENTROPIC_FAT_CLASS" to fatClass,
             "ENTROPIC_VRAM_ENFORCEMENT" to config.vramEnforcement.wireValue,
             "ENTROPIC_USER" to "entropic",
             "ENTROPIC_LAUNCH_MODE" to launchMode.wireValue,
