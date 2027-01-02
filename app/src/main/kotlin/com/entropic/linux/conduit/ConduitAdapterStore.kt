@@ -227,7 +227,10 @@ object ConduitAdapterStore {
         return runCatching {
             val obj = JSONObject(f.readText(Charsets.UTF_8))
             val sig = obj.optString("hardware_signature", "")
-            if (!expectedHardwareSignature.isNullOrBlank() && sig.isNotBlank() && sig != expectedHardwareSignature) {
+            // R9-24: a blank signature must fail CLOSED — the old isNotBlank() conjunct
+            // let an unsigned/corrupted blueprint pass the device-fingerprint gate on
+            // ANY device and then be cloned onto it with the wrong silicon vector.
+            if (!expectedHardwareSignature.isNullOrBlank() && sig != expectedHardwareSignature) {
                 return@runCatching null
             }
             val ad = ResolvedConduitAdapter.fromJson(obj) ?: return@runCatching null
@@ -274,7 +277,7 @@ object ConduitAdapterStore {
         if (primary.isFile && primary.length() >= 16L) {
             primary.copyTo(prev, overwrite = true)
         }
-        val tmp = File(primary.parentFile, "${primary.name}.tmp")
+        val tmp = File(primary.parentFile, "${primary.name}.tmp.${android.os.Process.myPid()}.${Thread.currentThread().id}")
         tmp.writeText(adapter.toJson().toString(2), Charsets.UTF_8)
         tmp.renameTo(primary)
     }.getOrDefault(false)
@@ -287,7 +290,7 @@ object ConduitAdapterStore {
             ResolvedConduitAdapter.fromJson(JSONObject(prev.readText(Charsets.UTF_8)))
         }.getOrNull() ?: return null
         val ok = runCatching {
-            val tmp = File(primary.parentFile, "${primary.name}.tmp")
+            val tmp = File(primary.parentFile, "${primary.name}.tmp.${android.os.Process.myPid()}.${Thread.currentThread().id}")
             prev.copyTo(tmp, overwrite = true)
             if (!tmp.renameTo(primary)) {
                 tmp.delete()

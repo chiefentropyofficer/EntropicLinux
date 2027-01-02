@@ -2007,9 +2007,19 @@ static int run_server_loop(const char *self_exe, const char *preview_path) {
            (int)getpid(), PREVIEW_W, PREVIEW_H);
     fflush(stdout);
 
-    char line[4096];
+    /* R10-39: a RUN line longer than the old 4095-byte buffer was processed as a
+     * complete command with the SET value cut mid-token and every trailing token
+     * silently dropped — no guard, no diagnostic. Grow to 64KB and drain+skip (with a
+     * loud stderr line) anything that still overflows. */
+    static char line[65536];
     while (fgets(line, sizeof(line), stdin) != NULL) {
         size_t len = strlen(line);
+        if (len == sizeof(line) - 1 && line[len - 1] != '\n') {
+            int ch;
+            while ((ch = getchar()) != EOF && ch != '\n') { /* drain */ }
+            fprintf(stderr, "[BENCH] line over %zu bytes dropped\n", sizeof(line) - 1);
+            continue;
+        }
         while (len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r')) line[--len] = '\0';
         if (len == 0) continue;
         if (strcmp(line, "QUIT") == 0) break;

@@ -362,7 +362,10 @@ class ConduitCubeCompiler(
         }
         readyWd.interrupt()
         if (!ready && !noCompilerOffline) {
-            runCatching { proc.destroyForcibly() }
+            // R9-21: destroyForcibly kills only the sh wrapper — the bench script's
+            // `exec` bypasses the EXIT trap, so Xvfb :89 is orphaned on every failed
+            // ready handshake. Kill the whole tree.
+            runCatching { com.entropic.linux.runtime.HostProcessTree.killTreeForcibly(proc) }
             noCompilerOffline = true
             log("[BENCH:WARN] Live micro-kernel worker unavailable; falling back to Tier-P1 static solver.")
         }
@@ -561,7 +564,9 @@ class ConduitCubeCompiler(
             writer.flush()
             proc.waitFor(800L, java.util.concurrent.TimeUnit.MILLISECONDS)
         }
-        runCatching { proc.destroyForcibly() }
+        // R9-21: same tree-kill on clean teardown — the exec'd bench server leaves
+        // Xvfb :89 reparented to init otherwise.
+        runCatching { com.entropic.linux.runtime.HostProcessTree.killTreeForcibly(proc) }
 
         if (!solved) {
             val msg = "No valid constructor combination passed mandatory pixel verification."

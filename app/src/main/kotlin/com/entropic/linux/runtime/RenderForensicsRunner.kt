@@ -470,7 +470,14 @@ fi
 
 # 6. Synthetic Windowed Desktop-GL / GLES / GLX Pixel-Readback Matrix (replaces Kdenlive trace)
 OWN_XVFB_PID=""
-if [ "$wantDispNum" = "88" ] || [ ! -S "/tmp/.X11-unix/X$wantDispNum" ]; then
+# R9-13: when the hydrant is LIVE its slot is owned even if the X11 socket is not
+# up yet (BOOTING) — spawning our own Xvfb on it made the hydrant's own Xvfb fail
+# to bind against the stolen lock, and the survival cascade then demoted the
+# display driver for a distro whose only fault was the collision. Only the
+# dedicated diagnostics slot 88 (or a genuinely absent non-live slot) may be
+# (re)claimed.
+LIVE=${if (isLive) 1 else 0}
+if [ "${'$'}wantDispNum" = "88" ] || { [ "${'$'}LIVE" -eq 0 ] && [ ! -S "/tmp/.X11-unix/X${'$'}wantDispNum" ]; }; then
     rm -f "/tmp/.X$wantDispNum-lock" "/tmp/.X11-unix/X$wantDispNum" 2>/dev/null || true
     env -u LD_LIBRARY_PATH -u LD_PRELOAD LIBGL_ALWAYS_SOFTWARE=1 \
         Xvfb "$wantDisp" -screen 0 640x360x24+32 -ac -nolisten tcp -noreset \

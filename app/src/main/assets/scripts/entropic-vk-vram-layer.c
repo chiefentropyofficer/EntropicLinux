@@ -23,6 +23,7 @@
 #include <sys/file.h>
 #include <signal.h>
 #include <stdatomic.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -565,10 +566,20 @@ static VkResult hook_vkAllocateMemory(
 
     uint64_t req = pInfo ? (uint64_t)pInfo->allocationSize : 0ull;
     EntropicVramLedger *l = get_ledger();
+    /* R10-35: the strict wall used to be check-then-account with no serialization —
+     * N racing vkAllocateMemory calls each read a stale usage and collectively
+     * over-committed past hard_cap_bytes, defeating the wall's whole purpose. Reserve
+     * the bytes on the (atomic, shared) ledger BEFORE the driver call and hand the
+     * reservation back only when the allocation fails: in-flight reservations are
+     * visible to every other contender's wall check, in-process and cross-process. */
+    bool reserved = false;
     if (g_strict_wall && l && req > 0) {
         uint64_t hard = l->hard_cap_bytes ? l->hard_cap_bytes : g_fallback_cap_bytes;
+        add_vk_live_bytes(l, req);
+        reserved = true;
         uint64_t used = current_usage(l);
-        if (used + req > hard) {
+        if (used > hard) {
+            sub_vk_live_bytes(l, req);
             static _Atomic int wall_logs = 0;
             if (atomic_fetch_add_explicit(&wall_logs, 1, memory_order_relaxed) < 3) {
                 fprintf(stderr, "[ENTROPIC:VRAM] Strict wall blocked %lluB (used=%lluMB / cap=%lluMB)\n",
@@ -588,9 +599,14 @@ static VkResult hook_vkAllocateMemory(
         pthread_mutex_lock(&g_mtx);
         int tracked = track_alloc_locked(dev, *pMem, req);
         pthread_mutex_unlock(&g_mtx);
-        if (tracked && l) {
+        if (tracked && l && !reserved) {
             add_vk_live_bytes(l, req);
         }
+        /* reserved && tracked: bytes were pre-added above. !tracked: the reservation
+         * stays (conservative overcount of a rare bookkeeping failure) so the wall
+         * never undercounts. */
+    } else if (reserved) {
+        sub_vk_live_bytes(l, req);
     }
     return res;
 }

@@ -276,6 +276,14 @@ class MediaCodecVaServer(private val context: Context) {
         while (running.get()) {
             val packetLen = input.readInt()
             if (packetLen < 0) break
+            // R9-16: the guest controls this length — a desynced/corrupt client could
+            // demand an Int.MAX_VALUE allocation on the :session heap before any
+            // validation. 32MB bounds a 4096x2160 keyframe comfortably; anything
+            // larger is framing corruption, so drop the session instead of OOMing.
+            if (packetLen > MAX_PACKET_BYTES) {
+                android.util.Log.e("EntropicVa", "Dropping VA session: packet length $packetLen > ${MAX_PACKET_BYTES}")
+                break
+            }
             val ptsUs = input.readLong()
             val payload = ByteArray(packetLen)
             if (packetLen > 0) input.readFully(payload)
@@ -378,6 +386,10 @@ class MediaCodecVaServer(private val context: Context) {
         while (running.get()) {
             val frameLen = input.readInt()
             if (frameLen < 0) break
+            if (frameLen > MAX_PACKET_BYTES) { /* R9-16: same bound as the encode loop */
+                android.util.Log.e("EntropicVa", "Dropping VA session: frame length $frameLen > ${MAX_PACKET_BYTES}")
+                break
+            }
             val ptsUs = input.readLong()
             val payload = ByteArray(frameLen)
             if (frameLen > 0) input.readFully(payload)
@@ -484,6 +496,7 @@ class MediaCodecVaServer(private val context: Context) {
         private const val CODEC_AV1 = 3
 
         private const val TIMEOUT_US = 15_000L
+        private const val MAX_PACKET_BYTES = 32 * 1024 * 1024
 
         /** Bounded window a codec input stall is retried (while draining output) before a packet is dropped. */
         private const val INPUT_STALL_LIMIT_MS = 1_500L

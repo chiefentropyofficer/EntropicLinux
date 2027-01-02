@@ -20,6 +20,7 @@
 #include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
+#include <sys/resource.h>
 
 #define CAM_RING_PATH  "/tmp/entropic/cam.ring"
 #define CAM_SOCK_PATH  "/tmp/entropic/cam.sock"
@@ -78,8 +79,34 @@ typedef struct {
 } VirtualVideoFd;
 
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
-static VirtualVideoFd g_vfds[MAX_VFDS];
 static _Atomic int g_vfd_active = 0;
+/* R10-34: apps that raise RLIMIT_NOFILE past 1024 (Chromium, Electron) could get a
+ * camera fd numbered >= MAX_VFDS — init_vfd silently refused to register it and every
+ * ioctl then passed through to the raw bind-mounted file (ENOTTY): the camera was
+ * "unsupported" with no diagnostic anywhere. The table is now sized once at library
+ * load from the process's soft fd limit (clamped to 64K entries; calloc'd pages are
+ * lazily mapped, so the physical cost is only the touched slots). Pointer and cap are
+ * immutable after the constructor, so the lock-free is_vfd() hot path stays race-free. */
+static VirtualVideoFd *g_vfds = NULL;
+static int g_vfds_cap = 0;
+static VirtualVideoFd g_vfds_static[MAX_VFDS]; /* fallback if calloc fails */
+
+__attribute__((constructor))
+static void vfd_table_init(void) {
+    struct rlimit rl;
+    long cap = MAX_VFDS;
+    if (getrlimit(RLIMIT_NOFILE, &rl) == 0 && rl.rlim_cur > (rlim_t)MAX_VFDS) {
+        cap = (rl.rlim_cur > (rlim_t)65536) ? 65536 : (long)rl.rlim_cur;
+    }
+    VirtualVideoFd *t = calloc((size_t)cap, sizeof(VirtualVideoFd));
+    if (t != NULL) {
+        g_vfds = t;
+        g_vfds_cap = (int)cap;
+    } else {
+        g_vfds = g_vfds_static;
+        g_vfds_cap = MAX_VFDS;
+    }
+}
 
 static int (*real_open)(const char *, int, ...) = NULL;
 #ifdef __GLIBC__
@@ -125,14 +152,14 @@ static void v4l2_on_child_fork(void) {
     /* B10: release inherited per-vfd ring mappings and descriptors before clearing the
      * table — a surviving child (e.g. Chromium sandbox) held every cam.ring mapping
      * until exit when the memset silently dropped the pointers. */
-    for (int i = 0; i < MAX_VFDS; i++) {
+    for (int i = 0; i < g_vfds_cap; i++) {
         VirtualVideoFd *v = &g_vfds[i];
         if (!v->in_use) continue;
         if (v->ring_map != NULL && v->ring_map != MAP_FAILED) real_munmap(v->ring_map, v->ring_size);
         if (v->ring_fd >= 0) real_close(v->ring_fd);
         if (v->ctrl_fd >= 0) real_close(v->ctrl_fd);
     }
-    memset(g_vfds, 0, sizeof(g_vfds));
+    memset(g_vfds, 0, sizeof(VirtualVideoFd) * (size_t)g_vfds_cap);
     atomic_store_explicit(&g_vfd_active, 0, memory_order_relaxed);
     /* N2: the watcher thread did not survive fork; drop its eventfd and
      * ring mapping and force lazy re-init on the child's first poll(). */
@@ -183,7 +210,7 @@ static inline int is_video0_path(const char *p) {
 
 static inline int is_vfd(int fd) {
     if (atomic_load_explicit(&g_vfd_active, memory_order_relaxed) <= 0) return 0;
-    return fd >= 0 && fd < MAX_VFDS && g_vfds[fd].in_use;
+    return fd >= 0 && fd < g_vfds_cap && g_vfds[fd].in_use;
 }
 
 static uint32_t align4k(uint32_t n) { return (n + 4095u) & ~4095u; }
@@ -235,7 +262,7 @@ static void remap_ring_if_needed(VirtualVideoFd *v) {
 }
 
 static void init_vfd(int fd, int flags) {
-    if (fd < 0 || fd >= MAX_VFDS) return;
+    if (fd < 0 || fd >= g_vfds_cap) return;
     VirtualVideoFd *v = &g_vfds[fd];
     int was_in_use = v->in_use;
     memset(v, 0, sizeof(*v));
@@ -429,6 +456,11 @@ static void *vfd_mmap(void *addr, size_t length, int prot, int flags, int fd, in
     (void)prot; (void)flags;
     pthread_mutex_lock(&g_lock);
     VirtualVideoFd *v = &g_vfds[fd];
+    if (!v->in_use) { /* R10-36: same close-race guard as ioctl() */
+        pthread_mutex_unlock(&g_lock);
+        errno = EBADF;
+        return MAP_FAILED;
+    }
     uint32_t idx = (v->slot_stride > 0u) ? (uint32_t)(offset / (int64_t)v->slot_stride) : 0u;
     void *mem = real_mmap(addr, length, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (mem != MAP_FAILED && idx < MAX_BUFS) {
@@ -458,7 +490,7 @@ int munmap(void *addr, size_t length) {
     resolve_syms();
     if (atomic_load_explicit(&g_vfd_active, memory_order_relaxed) > 0) {
         pthread_mutex_lock(&g_lock);
-        for (int f = 0; f < MAX_VFDS; f++) {
+        for (int f = 0; f < g_vfds_cap; f++) {
             if (!g_vfds[f].in_use) continue;
             for (int i = 0; i < MAX_BUFS; i++) {
                 if (g_vfds[f].buf_ptrs[i] == addr) {
@@ -486,7 +518,15 @@ static int copy_latest_frame_locked(VirtualVideoFd *v, void *dst, size_t dst_cap
                 uint32_t slot = h->active_slot % h->slot_count;
                 size_t src_off = (size_t)CAM_DATA_OFF + (size_t)slot * (size_t)h->slot_bytes;
                 uint32_t bytes = h->width * h->height * 2u;
-                if (bytes > dst_cap) bytes = (uint32_t)dst_cap;
+                if (bytes > dst_cap) {
+                    /* R10-37: the host re-published a LARGER geometry than the guest
+                     * negotiated — the old clamp copied a truncated image and flagged
+                     * it MAPPED|DONE (a garbled partial frame reported as complete).
+                     * Fail with EOVERFLOW (the V4L2 "buffer too small" errno) so the
+                     * app re-negotiates instead of rendering garbage. */
+                    errno = EOVERFLOW;
+                    return -1;
+                }
                 if (src_off + bytes <= v->ring_size) {
                     memcpy(dst, v->ring_map + src_off, bytes);
                     v->last_seq = seq;
@@ -1092,7 +1132,16 @@ int ioctl(int fd, int request, ...) {
     if (!is_vfd(fd)) return real_ioctl(fd, req, arg);
 
     pthread_mutex_lock(&g_lock);
-    int r = vfd_ioctl_locked(&g_vfds[fd], req, arg);
+    VirtualVideoFd *v = &g_vfds[fd];
+    /* R10-36: a concurrent close() can wipe the slot between the unlocked is_vfd()
+     * read and the lock — read() already re-checks in_use under g_lock; ioctl/mmap
+     * did not, operating on a zeroed (or fd-recycled) slot. */
+    if (!v->in_use) {
+        pthread_mutex_unlock(&g_lock);
+        errno = EBADF;
+        return -1;
+    }
+    int r = vfd_ioctl_locked(v, req, arg);
     pthread_mutex_unlock(&g_lock);
     return r;
 }

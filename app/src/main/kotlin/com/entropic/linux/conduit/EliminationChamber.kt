@@ -172,7 +172,7 @@ object EliminationChamberStore {
         if (!f.isFile || f.length() < 16L) return null
         return runCatching {
             val rep = EliminationChamberReport.fromJson(JSONObject(f.readText(Charsets.UTF_8))) ?: return@runCatching null
-            if (!expectedHwSig.isNullOrBlank() && rep.hardwareSignature.isNotBlank() && rep.hardwareSignature != expectedHwSig) {
+            if (!expectedHwSig.isNullOrBlank() && rep.hardwareSignature != expectedHwSig) { /* R9-24: blank fails closed */
                 return@runCatching null
             }
             rep
@@ -182,13 +182,13 @@ object EliminationChamberStore {
     fun save(context: Context, report: EliminationChamberReport, saveAsBlueprint: Boolean = true): Boolean = runCatching {
         val dst = distroFile(context, report.distroId)
         dst.parentFile?.mkdirs()
-        val tmp = File(dst.parentFile, "${dst.name}.tmp")
+        val tmp = File(dst.parentFile, "${dst.name}.tmp.${android.os.Process.myPid()}.${Thread.currentThread().id}")
         tmp.writeText(report.toJson().toString(2), Charsets.UTF_8)
         val ok = tmp.renameTo(dst)
         if (ok && saveAsBlueprint) {
             val bp = blueprintFile(context)
             bp.parentFile?.mkdirs()
-            val bpTmp = File(bp.parentFile, "${bp.name}.tmp")
+            val bpTmp = File(bp.parentFile, "${bp.name}.tmp.${android.os.Process.myPid()}.${Thread.currentThread().id}")
             bpTmp.writeText(report.toJson().toString(2), Charsets.UTF_8)
             bpTmp.renameTo(bp)
         }

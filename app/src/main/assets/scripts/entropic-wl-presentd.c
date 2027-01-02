@@ -2267,7 +2267,16 @@ static WlObj *wl_find_obj(WlClient *c, uint32_t id) {
     return NULL;
 }
 
-static bool wl_add_obj(WlClient *c, uint32_t id, WlObjKind kind, int32_t aux) {
+static bool wl_add_obj_int(WlClient *c, uint32_t id, WlObjKind kind, int32_t aux, bool server_minted) {
+    /* R10-10: ids >= 0xFF000000 are the SERVER namespace (data offers, dmabuf
+     * buffers). A client-chosen new-id in that range aliases server objects —
+     * wl_find_obj/wl_del_obj first-match on the wrong kind. Reject it (the object
+     * stays untracked; any later use of the id hits wl_post_error and kills only
+     * the offending client). Duplicate live ids are rejected for the same reason. */
+    if (!server_minted && id >= 0xFF000000u) return false;
+    for (int i = 0; i < WL_MAX_OBJECTS; i++) {
+        if (c->objs[i].kind != OBJ_NONE && c->objs[i].id == id) return false;
+    }
     for (int i = 0; i < WL_MAX_OBJECTS; i++) {
         if (c->objs[i].kind == OBJ_NONE) {
             c->objs[i].id = id;
@@ -2277,6 +2286,14 @@ static bool wl_add_obj(WlClient *c, uint32_t id, WlObjKind kind, int32_t aux) {
         }
     }
     return false;
+}
+
+static bool wl_add_obj(WlClient *c, uint32_t id, WlObjKind kind, int32_t aux) {
+    return wl_add_obj_int(c, id, kind, aux, false);
+}
+
+static bool wl_add_obj_server(WlClient *c, uint32_t id, WlObjKind kind, int32_t aux) {
+    return wl_add_obj_int(c, id, kind, aux, true);
 }
 
 static void wl_del_obj(Comp *g, int ci, uint32_t id) {
@@ -4337,7 +4354,7 @@ static void send_host_clipboard_to_client(Comp *g, int ci) {
     if (!c->active || c->data_dev_id == 0) return;
 
     uint32_t oid = 0xFF100000u + (++c->next_srv_id);
-    if (!wl_add_obj(c, oid, OBJ_DATA_OFFER, 0)) return;
+    if (!wl_add_obj_server(c, oid, OBJ_DATA_OFFER, 0)) return;
     c->srv_offer_id = oid;
 
     uint32_t dp[1] = { oid };
@@ -6013,7 +6030,7 @@ static void wl_dispatch(Comp *g, int ci, uint32_t obj_id, uint16_t op, const uin
                     b->offset = (uint32_t)c->dmabuf_params[o->aux].offset;
                     b->stride = c->dmabuf_params[o->aux].stride;
                     b->width = (int32_t)args[0]; b->height = (int32_t)args[1]; b->format = args[2];
-                    if (wl_add_obj(c, nid, OBJ_BUFFER, bidx)) {
+                    if (wl_add_obj_server(c, nid, OBJ_BUFFER, bidx)) {
                         uint32_t cp[1] = { nid };
                         wl_send_msg(g, ci, obj_id, 0 /* created */, cp, 1, -1);
                     } else {
@@ -6415,7 +6432,16 @@ static void wl_dispatch(Comp *g, int ci, uint32_t obj_id, uint16_t op, const uin
             } else if (op == 2 && nwords >= 1) {
                 c->touch_id = args[0];
                 wl_add_obj(c, args[0], OBJ_TOUCH, 0);
-            } else if (op == 3) wl_del_obj(g, ci, obj_id);
+            } else if (op == 3) { /* release */
+                /* R10-12: releasing the seat left pointer_id/keyboard_id/touch_id
+                 * live, so enter/leave/motion/key events kept targeting objects the
+                 * client had already destroyed (client-side invalid-object kill).
+                 * Zero them like the pointer/keyboard release handlers do. */
+                c->pointer_id = 0;
+                c->keyboard_id = 0;
+                c->touch_id = 0;
+                wl_del_obj(g, ci, obj_id);
+            }
             break;
 
         case OBJ_POINTER:
