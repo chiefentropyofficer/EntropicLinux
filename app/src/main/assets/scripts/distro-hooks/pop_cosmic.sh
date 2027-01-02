@@ -1,10 +1,14 @@
 #!/bin/sh
-# Bespoke Hook: Pop!_OS / COSMIC ARM64 (Ubuntu 24.04 base + Pop/COSMIC Wayland-first with Class A failover)
+# Bespoke Hook: pop_cosmic ARM64 (Ubuntu 24.04 base re-styled with Pop-look Yaru/Papirus
+# theming on an XFCE session — the COSMIC desktop itself is NOT installed).
+# R14 (audit D-4): the old header/log announced "Pop!_OS / COSMIC" while the r12
+# registry label correctly retreated to "Pop-Styled Ubuntu XFCE" — keep the hook
+# honest about delivering Pop styling, not the COSMIC desktop.
 
 distro_post_deploy_beautify() {
     entropic_datum_deps
     [ "${ENTROPIC_GUI_TIER:-thin}" = "fat" ] || return 0
-    printf '[HOOK:pop_cosmic] Applying Pop!_OS / COSMIC Fat GUI (class=%s)...\n' "${ENTROPIC_FAT_CLASS:-A}"
+    printf '[HOOK:pop_cosmic] Applying Pop-Styled Ubuntu XFCE Fat GUI (class=%s)...\n' "${ENTROPIC_FAT_CLASS:-A}"
     export DEBIAN_FRONTEND=noninteractive
     [ -z "$(ls -A /var/lib/apt/lists 2>/dev/null || true)" ] && apt-get update -y 2>/dev/null || true
     apt-get -o Dpkg::Options::=--force-unsafe-io install -y --no-install-recommends \

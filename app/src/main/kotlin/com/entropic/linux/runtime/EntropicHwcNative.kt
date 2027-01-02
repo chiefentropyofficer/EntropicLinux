@@ -24,6 +24,7 @@ object EntropicHwcNative {
     const val IN_SET_REFRESH_HZ = 6
     const val IN_FRAME_ACK = 7
     const val IN_CLIPBOARD_SYNC = 8
+    const val IN_TYPE_TEXT = 9 // R14 (audit F-11/KB-3): guest presentd reads typetext.in and types it via XKB direct-Unicode keysyms
 
     @Volatile
     private var loaded: Boolean = false

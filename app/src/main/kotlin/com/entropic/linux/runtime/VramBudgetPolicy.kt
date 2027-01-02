@@ -125,7 +125,14 @@ object VramBudgetPolicy {
 
     fun stepDownOneRung(currentMb: Int): Int {
         val idx = RUNGS_MB.indexOfFirst { it >= currentMb }
-        return if (idx <= 0) RUNGS_MB.first() else RUNGS_MB[idx - 1]
+        // R14 (audit M-12/KB-6): out-of-range input wrapped to the SMALLEST rung (a 64x
+        // step-down); clamp to the largest instead. Unreachable today (all producers
+        // snap into range) — this is the defensive direction any future caller needs.
+        return when {
+            idx < 0 -> RUNGS_MB.last()
+            idx == 0 -> RUNGS_MB.first()
+            else -> RUNGS_MB[idx - 1]
+        }
     }
 
     private fun snapDownToRung(mb: Int): Int =

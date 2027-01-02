@@ -867,7 +867,7 @@ class SystemDiagnosticsRunner(
         val isWaylandHydrant = File(nodeRt, "wayland-0").exists()
         if (rootfsDir != null && EntropicContracts.isDistroLive(context, distro.id) && !isWaylandHydrant) {
             val res = runProotCmd(distro.id, rootfsDir, synth, null, false, cfg.prootNoSeccomp, emptyMap(),
-                "DISPLAY=${EntropicContracts.nodeDisplayString(distro.id)} xrandr 2>&1 | head -n 8", 2500L)
+                "DISPLAY=:${EntropicContracts.displaySlotFor(context, distro.id)} xrandr 2>&1 | head -n 8", 2500L) /* R14 (audit M-35/KD-1): the real persisted slot, not the label-hash — non-catalog distros booted on displaySlotFor's slot but were probed on the hash */
             dumpExecOut(sink, "xrandr", res, maxLiveLines = 4)
         }
     }

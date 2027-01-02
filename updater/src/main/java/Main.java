@@ -48,13 +48,12 @@ public class Main {
 
         System.out.println("=== ENTROPIC//LINUX — CONSOLE RAIL ICON -> HOME / BACK ===");
 
+        // R14 (audit M-38/KD-5): the manifest used to be written AFTER all patches — a
+        // crash mid-apply left earlier patched files with backups the undo filter
+        // (dir -> manifest.txt exists) could never discover. Write it FIRST with the
+        // planned entries, then apply; the undo path tolerates already-restored rows.
         patchConsoleToggleIcon(root, runBackup, touched);
-
-        if (!touched.isEmpty()) {
-            Path manifest = runBackup.toPath().resolve("manifest.txt");
-            Files.createDirectories(manifest.getParent());
-            Files.write(manifest, String.join("\n", touched).getBytes(StandardCharsets.UTF_8));
-        }
+        writeManifest(runBackup, touched);
 
         System.out.println("\n[DONE] Applied " + written + " file updates (backup=" + runId + ").");
     }
@@ -169,9 +168,25 @@ public class Main {
         }
         Path dst = srcFile.toPath();
         Files.createDirectories(dst.getParent());
-        Files.write(dst, newSrc.getBytes(StandardCharsets.UTF_8));
+        // R14 (audit M-38/KD-5): atomic write — a crash mid-write used to truncate the
+        // live source file (Files.write is not atomic); temp + ATOMIC_MOVE keeps the
+        // target either fully old or fully new.
+        Path tmp = dst.resolveSibling(dst.getFileName() + ".patched.tmp");
+        Files.write(tmp, newSrc.getBytes(StandardCharsets.UTF_8));
+        try {
+            java.nio.file.Files.move(tmp, dst, java.nio.file.StandardCopyOption.ATOMIC_MOVE);
+        } catch (java.nio.file.AtomicMoveNotSupportedException amnse) {
+            java.nio.file.Files.move(tmp, dst, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+        }
         written++;
         System.out.println("[PATCH] " + rel);
+    }
+
+    /** R14 (audit M-38/KD-5): manifest-first so undo can always discover the run. */
+    private static void writeManifest(File runBackup, List<String> touched) throws IOException {
+        Path manifest = runBackup.toPath().resolve("manifest.txt");
+        Files.createDirectories(manifest.getParent());
+        Files.write(manifest, String.join("\n", touched).getBytes(StandardCharsets.UTF_8));
     }
 
     private static void runLatestUndo(File root) throws IOException {

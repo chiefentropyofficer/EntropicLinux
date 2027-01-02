@@ -82,6 +82,7 @@ class EntropicSessionService : Service() {
         @Volatile var vaapiEnabled: Boolean = true,
         @Volatile var lastActiveMs: Long = System.currentTimeMillis(),
         @Volatile var lastAttachReqMs: Long = System.currentTimeMillis(),
+        @Volatile var lastSuspendMs: Long = 0L, /* R14 (audit M-44/UI-5): id-less Continue resumes the most-recently-suspended node */
         @Volatile var suspendPending: Boolean = false,
         @Volatile var cachedPidCount: Int = 0,
         @Volatile var cachedRssMb: Long = 0L,
@@ -171,7 +172,9 @@ class EntropicSessionService : Service() {
         when (intent?.action) {
             EntropicContracts.ACTION_SHUTDOWN_ALL -> {
                 shutdownAllNodes()
-                return START_NOT_STICKY
+                // R14 (audit F-7/KR-1): restart-after-kill follows the MOST RECENT
+                // onStartCommand return; stay sticky while any node remains.
+                return if (nodes.isEmpty()) START_NOT_STICKY else START_STICKY
             }
             EntropicContracts.ACTION_STOP_SESSION,
             EntropicContracts.ACTION_GRACEFUL_SHUTDOWN -> {
@@ -183,7 +186,14 @@ class EntropicSessionService : Service() {
                 } else {
                     shutdownAllNodes()
                 }
-                return START_NOT_STICKY
+                // R14 (audit F-7/KR-1): returning NOT_STICKY after stopping ONE distro
+                // while siblings stayed RUNNING made an LMKD kill permanent: the sticky
+                // restart (and with it the null-intent orphan reconciliation sweep —
+                // orphan guest trees, lock scrub, state-file truth) never ran, and the
+                // next START cold-booted against an orphaned Xvfb still holding the
+                // node's abstract display socket (bind failure -> wrongful demotion
+                // cascade). Sticky exactly while nodes remain.
+                return if (nodes.isEmpty()) START_NOT_STICKY else START_STICKY
             }
             EntropicContracts.ACTION_SUSPEND_NODE,
             EntropicContracts.ACTION_PAUSE_SESSION -> {
@@ -201,6 +211,12 @@ class EntropicSessionService : Service() {
                             explicit = explicit
                         )
                     }
+                } else if (nodes.isEmpty()) {
+                    // R14 (audit M-8/KR-8): a no-op SUSPEND with zero live nodes used to
+                    // return START_STICKY and idle the :session process in the
+                    // background until the system killed it. Nothing to do -> stop.
+                    stopSelf(lastStartId)
+                    return START_NOT_STICKY
                 }
                 return START_STICKY
             }
@@ -208,11 +224,19 @@ class EntropicSessionService : Service() {
                 val targetId = intent.getStringExtra(EntropicContracts.EXTRA_DISTRO_ID)
                     ?.takeIf { it.isNotBlank() }
                     ?: attachedDistroId
-                    ?: nodes.keys.firstOrNull()
+                    // R14 (audit M-44/UI-5): id-less Continue used to resume
+                    // nodes.keys.firstOrNull() — a ConcurrentHashMap hash-bucket pick.
+                    // With several suspended-and-detached hydrants, Pause+Continue could
+                    // round-trip to a DIFFERENT distro than was paused. Resume the most
+                    // recently suspended node instead.
+                    ?: nodes.maxByOrNull { it.value.lastSuspendMs }.key
                 if (!targetId.isNullOrBlank()) {
                     valveScope.launch { /* R9-12: off MAIN, FIFO with other valve commands */
                         openValveAndAttach(targetId, safeGraphics = false, forceProot = false, modeOverride = null)
                     }
+                } else if (nodes.isEmpty()) {
+                    stopSelf(lastStartId) /* R14 (audit M-8/KR-8): idle no-op lane */
+                    return START_NOT_STICKY
                 }
                 return START_STICKY
             }
@@ -280,7 +304,13 @@ class EntropicSessionService : Service() {
                         // destroy-wait loop plus /proc walks in scrubHydrantLocks — running
                         // that under onStartCommand blocked the MAIN thread (ANR risk on the
                         // in-place display-restart path). Orchestrate off the main thread.
-                        serviceScope.launch {
+                        // R14 (audit F-9/KR-3): valveScope, NOT serviceScope — every other
+                        // valve command (START/RESUME/SUSPEND/…) is serialized on the FIFO
+                        // dispatcher; this lane running on a free scope meant a START
+                        // dispatched in the same window interleaved with the restart's
+                        // teardown, and the stale teardown's pid-file sweep could SIGKILL
+                        // the freshly spawned tree via the shared session.pids.
+                        valveScope.launch {
                             synchronized(valveLock) {
                                 // R6-8: only act on the SAME node observed at intent time,
                                 // and never while a shutdown is in flight — a STOP/START
@@ -342,6 +372,11 @@ class EntropicSessionService : Service() {
                 // SURVIVED its death (children of a killed process are reparented, not killed),
                 // so before declaring the world STOPPED, sweep every recorded guest pid and any
                 // same-UID non-app orphan, then scrub their hydrant locks.
+                // R14 (audit M-7/KR-7): promote to a standby notification FIRST — several
+                // Android 12+ OEM builds enforce the FGS promotion deadline even on sticky
+                // restarts of services that were foreground before the kill. The sweep's
+                // stopSelf below clears the notification when it finds nothing to keep.
+                runCatching { bootForeground("session", "Restoring Linux session state…") }
                 // R9-12: the OOM-restart reconciliation sweep (thousands of /proc
                 // stat + cmdline reads) ran synchronously on MAIN right when the
                 // user was reopening the app. Serial on valveScope like the lanes above.
@@ -382,6 +417,31 @@ class EntropicSessionService : Service() {
         val requestedMode = modeOverride ?: LaunchMode.DESKTOP
         val nowMs = System.currentTimeMillis()
 
+        // R14 (audit F-10/KB-2): the virgl/vtest daemon is a process-global singleton
+        // shared by every hydrant. While THIS node sat suspended, a sibling's ladder
+        // could stop it (SOFTWARE latch) or restart it in the other mode (Venus vs
+        // classic) — and the hot-attach resume path never re-ensured it, so the
+        // resumed hydrant woke with open GL contexts pointed at a dead/wrong-mode
+        // unix socket (silent hangs / ECONNRESET with nothing pointing at the daemon).
+        // Peek the node (lock-free ConcurrentHashMap read) and re-ensure BEFORE the
+        // valve lock — ensureVirglDaemonReady blocks up to ~1.2s on the socket.
+        runCatching {
+            nodes[distroId]?.let { peek ->
+                if (peek.phase == PHASE_PAUSED && peek.pipe.requiresVirglDaemon) {
+                    val ok = supervisor.ladderResolver.ensureVirglDaemonReady(
+                        venusMode = (peek.pipe == GpuPipe.VENUS_ZINK),
+                        timeoutMs = 1200L,
+                        onLog = ::logLine
+                    )
+                    if (!ok) logLine("[VALVE:WARN] virgl daemon unavailable for resume of '$distroId' (${peek.pipe.displayLabel}).")
+                }
+            }
+        }
+
+        // R14 (audit M-5): the hot-attach lane used to call bootForeground() (binder +
+        // notification build) and broadcastState() from INSIDE the synchronized block;
+        // the state mutations stay under the lock, the binder work moves after it.
+        var hotAttachPhase: String? = null
         val staleNode: DistroNode? = synchronized(valveLock) {
             // 1. Suspend outgoing hydrant cleanly so Android hardware hoses are freed
             val outgoingId = attachedDistroId
@@ -444,25 +504,32 @@ class EntropicSessionService : Service() {
                 }
                 writeGlobalPhase(existing.phase)
                 writeAllStateFiles()
-                bootForeground(distroId, buildCurrentNotifText())
-                broadcastState(existing.phase, distroId)
-                return
+                hotAttachPhase = existing.phase
+                null
+            } else {
+                // 3. Cold hydrant boot: cancel any lingering shutdown/dead instance of this distro.
+                // R8-5: the node is DETACHED from `nodes` here (under the lock); its process
+                // teardown (up to 600ms of destroy-wait plus the R7-29 kill re-sweeps and /proc
+                // walks) is deferred to the IO scope below — running it under valveLock inside
+                // onStartCommand blocked the :session MAIN thread, the R6-8/D1 ANR class in
+                // the cold-boot lane R6-8 did not cover.
+                val stale = nodes[distroId]
+                if (stale != null) {
+                    stale.shutdownJob?.cancel()
+                    stale.shutdownJob = null
+                    stale.shutdownRequested.set(false)
+                    nodes.remove(distroId)
+                }
+                stale
             }
+        }
 
-            // 3. Cold hydrant boot: cancel any lingering shutdown/dead instance of this distro.
-            // R8-5: the node is DETACHED from `nodes` here (under the lock); its process
-            // teardown (up to 600ms of destroy-wait plus the R7-29 kill re-sweeps and /proc
-            // walks) is deferred to the IO scope below — running it under valveLock inside
-            // onStartCommand blocked the :session MAIN thread, the R6-8/D1 ANR class in
-            // the cold-boot lane R6-8 did not cover.
-            val stale = nodes[distroId]
-            if (stale != null) {
-                stale.shutdownJob?.cancel()
-                stale.shutdownJob = null
-                stale.shutdownRequested.set(false)
-                nodes.remove(distroId)
-            }
-            stale
+        // R14 (audit M-5): the hot-attach lane's binder + notification work runs AFTER
+        // the valve lock is released (state mutations stayed under the lock above).
+        if (hotAttachPhase != null) {
+            bootForeground(distroId, buildCurrentNotifText())
+            broadcastState(hotAttachPhase!!, distroId)
+            return
         }
 
         // R8-5: the cold boot continues on the IO scope. Ordering is preserved exactly as
@@ -518,19 +585,38 @@ class EntropicSessionService : Service() {
         }
     }
 
-    private fun closeValveAndSuspend(distroId: String, keepAttachedSlot: Boolean, explicit: Boolean = false) {
+    private fun closeValveAndSuspend(distroId: String, keepAttachedSlot: Boolean, explicit: Boolean = false, deferred: Boolean = false) {
+        // R14 (audit M-5): notification build + binder calls (NotificationManager /
+        // broadcast) moved OUTSIDE valveLock — this lane is reachable from MAIN-thread
+        // callers and used to hold the lock across BitmapFactory + binder transactions.
+        var pendingNotifDistro: String? = null
+        var pendingPhase: String? = null
         synchronized(valveLock) {
             val node = nodes[distroId] ?: return
-            // Ignore late/stale automatic onStop() suspend intents that race immediately behind an attach
-            if (!explicit && (System.currentTimeMillis() - node.lastAttachReqMs) < 550L) {
-                logLine("[VALVE] Ignored stale auto-suspend for '$distroId' within attach grace window.")
+            // Late/stale automatic onStop() suspend intents that race immediately behind an
+            // attach are not DROPped (R14, audit M-1/KR-4): a user who enters the desktop and
+            // leaves within the window (Home button, incoming call) had their suspend
+            // silently discarded — the node kept RUNNING headless with a forever-renewed
+            // wakelock. Defer by the window remainder (once; a re-defer needs a genuinely
+            // NEW attach) and re-enter the valve lane after it.
+            if (!explicit && !deferred && (System.currentTimeMillis() - node.lastAttachReqMs) < 550L) {
+                val waitMs = (550L - (System.currentTimeMillis() - node.lastAttachReqMs)).coerceIn(1L, 550L)
+                logLine("[VALVE] Auto-suspend for '$distroId' inside attach grace window — deferring ${waitMs}ms instead of dropping it.")
+                valveScope.launch {
+                    kotlinx.coroutines.delay(waitMs)
+                    closeValveAndSuspend(distroId, keepAttachedSlot, explicit = false, deferred = true)
+                }
                 return
             }
             closeValveAndSuspendLocked(node, keepAttachedSlot)
             writeAllStateFiles()
-            val notifDistro = attachedDistroId ?: distroId
-            updateNotification(notifDistro, buildCurrentNotifText())
-            broadcastState(if (keepAttachedSlot) PHASE_PAUSED else computeGlobalPhase(), notifDistro)
+            pendingNotifDistro = attachedDistroId ?: distroId
+            pendingPhase = if (keepAttachedSlot) PHASE_PAUSED else computeGlobalPhase()
+        }
+        pendingNotifDistro?.let { nd ->
+            val text = buildCurrentNotifText()
+            updateNotification(nd, text)
+            broadcastState(pendingPhase ?: PHASE_PAUSED, nd)
         }
     }
 
@@ -558,6 +644,7 @@ class EntropicSessionService : Service() {
         }
         node.suspendPending = false
         node.phase = PHASE_PAUSED
+        node.lastSuspendMs = System.currentTimeMillis() /* R14 (audit M-44/UI-5) */
 
         // Sever Android hardware hoses first (Camera2, Audio, VA-API, Radio)
         if (attachedDistroId == node.distroId) {
@@ -573,7 +660,8 @@ class EntropicSessionService : Service() {
         // Freeze guest leaf processes first, then PRoot tracer last (0% CPU, 0% GPU, RAM intact)
         val prootPid = extractProcessPid(proc)
         val children = collectDescendantPids(prootPid)
-        val guestFilePids = readGuestPidFile(node.runtimeDir)
+        // R14 (audit F-8/KR-2): file-derived pids are hydrant-screened (see helper).
+        val guestFilePids = readGuestPidFile(node.runtimeDir).filterTo(LinkedHashSet()) { isLikelyHydrantGuestPid(it, node) }
         val allTargets = LinkedHashSet<Int>()
         allTargets.addAll(children)
         allTargets.addAll(guestFilePids)
@@ -634,7 +722,7 @@ class EntropicSessionService : Service() {
         val prootPid = proc?.let { extractProcessPid(it) }
         val myPid = android.os.Process.myPid()
         val saved = LinkedHashSet<Int>(node.pausedPids)
-        saved.addAll(readGuestPidFile(node.runtimeDir))
+        saved.addAll(readGuestPidFile(node.runtimeDir).filter { isLikelyHydrantGuestPid(it, node) }) /* R14 (audit F-8) */
         saved.remove(myPid)
 
         // Wake PRoot tracer first, then guest child processes
@@ -690,7 +778,18 @@ class EntropicSessionService : Service() {
         val memInfo = ActivityManager.MemoryInfo()
         am?.getMemoryInfo(memInfo)
         val availMb = if (am != null) memInfo.availMem / (1024L * 1024L) else 2048L
-        val childCount = collectDescendantPids(android.os.Process.myPid(), excludeDefunct = true).size
+        // R14 (audit M-6/KR-13): count descendants of EVERY app process, not only
+        // :session — deploy trees (proot + dpkg/pacman) are children of the MAIN
+        // process and Android's 32-phantom cap counts them identically (same UID).
+        // The old guard undercounted exactly when a deploy coincided with a launch.
+        val ourPids = runCatching {
+            (getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager)
+                ?.runningAppProcesses
+                .orEmpty()
+                .filter { it.processName == packageName || it.processName.startsWith("$packageName:") }
+                .map { it.pid }
+        }.getOrDefault(emptyList()) + android.os.Process.myPid()
+        val childCount = ourPids.toSet().sumOf { collectDescendantPids(it, excludeDefunct = true).size }
         val phantomDisabled = isPhantomProcessMonitorDisabled()
         val childCap = if (phantomDisabled) MAX_UNRESTRICTED_CHILDREN else MAX_PHANTOM_SAFE_CHILDREN
 
@@ -735,7 +834,7 @@ class EntropicSessionService : Service() {
                         unplugHosesLocked()
                         attachedDistroId = null
                     }
-                    if (nodes.isEmpty()) finalizeServiceStoppedLocked()
+                    if (nodes.isEmpty()) finalizeServiceStoppedFromLocked()
                 }
                 return
             }
@@ -773,9 +872,20 @@ class EntropicSessionService : Service() {
 
             // Phase 1: Signal user GUI applications FIRST while Xvfb & D-Bus remain alive so
             // editors/browsers/office apps flush recovery & autosave buffers instead of crashing on XIOError.
-            val infraPids = readGuestPidFile(node.runtimeDir).toSet()
+            // R14 (audit F-8/KR-2): file-derived pids are hydrant-screened — a recycled
+            // pid from a SIBLING distro's tree must never receive this node's signals.
+            val infraPids = readGuestPidFile(node.runtimeDir).filterTo(LinkedHashSet()) { isLikelyHydrantGuestPid(it, node) }
             val allDescendants = collectDescendantPids(prootPid)
-            val appPids = allDescendants.filter { it != myPid && it !in infraPids }
+            // R14 (audit M-2/KR-5): the DESKTOP session manager (xfce4-session & co)
+            // RESPAWNS crashed clients — leaving it in the infra set meant Phase 1
+            // fought it for the whole flush window while it re-launched the apps we
+            // had just TERMed. The entry script exposes it in desktop.pid; TERM it
+            // together with the apps.
+            val desktopPid = runCatching {
+                File(node.runtimeDir, "desktop.pid").readText().trim().toIntOrNull()
+            }.getOrNull()
+            val appPids = allDescendants.filter { it != myPid && it !in infraPids }.toMutableSet()
+            if (desktopPid != null && desktopPid > 1 && desktopPid != myPid) appPids.add(desktopPid)
             if (appPids.isNotEmpty()) {
                 for (pid in appPids) sendPosixSignal(pid, OsConstants.SIGTERM)
                 val appDeadline = System.currentTimeMillis() + 750L
@@ -807,7 +917,7 @@ class EntropicSessionService : Service() {
             }
             if (procToStop != null && procToStop.isAlive) {
                 logLine("[SESSION:WARN] Hydrant '$distroId' did not exit within 2.0s; escalating to SIGKILL.")
-                killProcessTreeForcibly(procToStop, node.runtimeDir)
+                killProcessTreeForcibly(procToStop, node)
             } else {
                 logLine("[SESSION] Hydrant '$distroId' exited cleanly after app flush & filesystem sync.")
             }
@@ -821,7 +931,7 @@ class EntropicSessionService : Service() {
                 val lateProc = node.process
                 node.process = null
                 if (lateProc != null && lateProc !== procToStop && lateProc.isAlive) {
-                    killProcessTreeForcibly(lateProc, node.runtimeDir)
+                    killProcessTreeForcibly(lateProc, node)
                 }
                 node.pausedPids = emptySet()
                 node.shutdownRequested.set(false)
@@ -836,7 +946,7 @@ class EntropicSessionService : Service() {
 
                 if (nodes.isEmpty()) {
                     supervisor.ladderResolver.stopVirglDaemon()
-                    finalizeServiceStoppedLocked()
+                    finalizeServiceStoppedFromLocked()
                 } else {
                     // Other hydrants remain. Only stand down to the low-power suspended state
                     // when NONE of them is actively running — the attached desktop (e.g. while
@@ -878,9 +988,37 @@ class EntropicSessionService : Service() {
     }
 
     private fun finalizeServiceStopped() {
+        // R14 (audit M-5): only the guarded-state mutations hold valveLock here. The
+        // binder calls (broadcastState / stopForeground / stopSelf) and the log-file
+        // close moved OUT of the lock — this lane is reachable from the :session MAIN
+        // thread, which must never hold valveLock across an AMS/NotificationManager
+        // transaction.
         synchronized(valveLock) { finalizeServiceStoppedLocked() }
+        finalizeStoppedBinderTail()
     }
 
+    /**
+     * Full finalize for callers that ALREADY hold valveLock: mutations under the current
+     * hold, binder tail deferred to the IO scope (R14, audit M-5). The tail re-checks
+     * that no new hydrant won the lock in between — stopSelf(lastStartId) is race-safe
+     * by R9-14 regardless, but a stale STOPPED broadcast after a fresh attach is avoided.
+     */
+    private fun finalizeServiceStoppedFromLocked() {
+        finalizeServiceStoppedLocked()
+        serviceScope.launch { finalizeStoppedBinderTail() }
+    }
+
+    private fun finalizeStoppedBinderTail() {
+        synchronized(valveLock) {
+            if (nodes.isNotEmpty()) return
+        }
+        closeSessionLog()
+        broadcastState(PHASE_STOPPED, "")
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        stopSelf(lastStartId) /* R9-14: never kill a start that raced the teardown */
+    }
+
+    /** State mutations only — callers must already hold valveLock; no binder calls here (M-5). */
     private fun finalizeServiceStoppedLocked() {
         telemetryJob?.cancel()
         telemetryJob = null
@@ -890,10 +1028,6 @@ class EntropicSessionService : Service() {
         writeNodesStateJson()
         writeGlobalPhase(PHASE_STOPPED)
         releaseWakeLock()
-        closeSessionLog()
-        broadcastState(PHASE_STOPPED, "")
-        stopForeground(STOP_FOREGROUND_REMOVE)
-        stopSelf(lastStartId) /* R9-14: never kill a start that raced the teardown */
     }
 
     private fun launchHydrantNode(
@@ -1160,7 +1294,7 @@ class EntropicSessionService : Service() {
                     }
                     if (orphanedOnSpawn) {
                         logLine("[SESSION] Hydrant '${def.id}' stopped or superseded during spawn — terminating orphaned process immediately.")
-                        killProcessTreeForcibly(proc, node.runtimeDir)
+                        killProcessTreeForcibly(proc, node)
                         break
                     }
 
@@ -1190,7 +1324,7 @@ class EntropicSessionService : Service() {
                         node.shutdownJob?.isActive != true &&
                         (node.token.get() != myToken || node.shutdownRequested.get() || nodes[def.id] !== node)
                     ) {
-                        killProcessTreeForcibly(p, node.runtimeDir)
+                        killProcessTreeForcibly(p, node)
                     }
                 }
 
@@ -1513,7 +1647,7 @@ class EntropicSessionService : Service() {
                 attachedDistroId = null
             }
             if (nodes.isEmpty()) {
-                finalizeServiceStoppedLocked()
+                finalizeServiceStoppedFromLocked()
             } else {
                 // Same rule as shutdownNode: only genuinely-live nodes (RUNNING, or
                 // BOOTING with an active sessionJob) keep the wake lock and global phase.
@@ -1761,9 +1895,25 @@ class EntropicSessionService : Service() {
             val cmd = runCatching { reqFile.readText().trim().lowercase() }.getOrNull().orEmpty()
             runCatching { reqFile.delete() }
             when (cmd) {
-                "poweroff", "halt", "shutdown", "reboot" -> {
+                "poweroff", "halt", "shutdown" -> {
                     logLine("[POWER] Guest '${node.distroId}' requested '$cmd' via systemd shadow -> shutting down hydrant.")
                     shutdownNode(node.distroId)
+                }
+                "reboot" -> {
+                    logLine("[POWER] Guest '${node.distroId}' requested reboot via systemd shadow -> graceful stop, then relaunch.")
+                    shutdownNode(node.distroId)
+                    // R14 (audit M-9/KR-11): 'reboot' was implemented as a plain shutdown
+                    // (systemctl reboot inside the guest silently became stop-forever).
+                    // Relaunch the same hydrant in its previous launch mode once the
+                    // graceful stop job completes. Serialized on the FIFO valve lane.
+                    val mode = node.launchMode
+                    val stopJob = node.shutdownJob
+                    valveScope.launch {
+                        stopJob?.join()
+                        if (nodes[node.distroId] == null) {
+                            openValveAndAttach(node.distroId, safeGraphics = false, forceProot = false, modeOverride = mode)
+                        }
+                    }
                 }
                 "suspend", "hibernate", "hybrid-sleep", "suspend-then-hibernate" -> {
                     logLine("[POWER] Guest '${node.distroId}' requested '$cmd' via systemd shadow -> closing valve & suspending hydrant.")
@@ -2050,11 +2200,12 @@ class EntropicSessionService : Service() {
         }
     }
 
-    private fun killProcessTreeForcibly(proc: Process, runtimeDir: File) {
+    private fun killProcessTreeForcibly(proc: Process, node: DistroNode) {
         val prootPid = extractProcessPid(proc)
         val myPid = android.os.Process.myPid()
         val remaining = LinkedHashSet<Int>()
-        remaining.addAll(readGuestPidFile(runtimeDir))
+        // R14 (audit F-8/KR-2): hydrant-screened file pids (see isLikelyHydrantGuestPid).
+        remaining.addAll(readGuestPidFile(node.runtimeDir).filter { isLikelyHydrantGuestPid(it, node) })
         remaining.addAll(collectDescendantPids(prootPid))
         remaining.remove(myPid)
         remaining.forEach { pid -> sendPosixSignal(pid, OsConstants.SIGKILL) }
@@ -2176,7 +2327,7 @@ class EntropicSessionService : Service() {
             if (p.isAlive) {
                 // SIGKILL of the wrapper alone leaves the guest tree (Xvfb, dbus, WMs, apps)
                 // reparented and running headless forever — always take the whole tree down.
-                killProcessTreeForcibly(p, node.runtimeDir)
+                killProcessTreeForcibly(p, node)
             } else {
                 // Wrapper exited on SIGTERM, but guest children that outlived the tracer are
                 // reparented orphans now: sweep everything the node recorded.
@@ -2296,6 +2447,33 @@ class EntropicSessionService : Service() {
     }
 
     /** Ownership check for a pid before signaling it: our UID, not one of our app processes. */
+    /**
+     * R14 (audit F-8/KR-2): the uid+cmdline screen above cannot tell two sibling
+     * hydrants apart — every guest process shares our UID and a non-app cmdline — so a
+     * pid that died inside distro A and was recycled by distro B's live tree was still
+     * on A's stale pid-file list, and A's shutdown/suspend then TERM/STOP/KILL-ed B's
+     * processes. Bind file-derived pids to THIS hydrant before signaling them:
+     * (1) the pid's environ still carries this node's unique DISPLAY slot, or
+     * (2) its working directory resolves under this node's runtime dir / rootfs
+     *     (proot keeps guest cwd inside the bound tree).
+     * Fails CLOSED — an unreadable pid is skipped (the descendant sweep still reaps
+     * the real tree); never signal across hydrants on a guess.
+     */
+    private fun isLikelyHydrantGuestPid(pid: Int, node: DistroNode): Boolean {
+        if (!isLikelyGuestPid(pid)) return false
+        runCatching {
+            val env = File("/proc/$pid/environ").readBytes().toString(Charsets.ISO_8859_1)
+            if (env.contains("DISPLAY=:${node.displayNum}\u0000")) return true
+        }
+        return runCatching {
+            val cwd = File("/proc/$pid/cwd").canonicalPath
+            val rt = node.runtimeDir.canonicalPath
+            if (cwd == rt || cwd.startsWith("$rt/")) return@runCatching true
+            val base = EntropicContracts.distroBaseDir(this, node.distroId).canonicalPath
+            cwd == base || cwd.startsWith("$base/")
+        }.getOrDefault(false)
+    }
+
     private fun isLikelyGuestPid(pid: Int): Boolean {
         if (pid <= 1 || pid == android.os.Process.myPid()) return false
         return runCatching {

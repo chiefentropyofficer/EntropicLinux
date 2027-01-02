@@ -131,7 +131,13 @@ class AudioBridgeServer(
                         if (playing) {
                             synchronized(trackLock) {
                                 if (generation.get() == myGen) {
-                                    runCatching { audioTrack?.pause(); audioTrack?.flush() }
+                                    // R14 (audit M-10/KB-4): pause ONLY. The old unconditional
+                                    // flush() discarded up to bufferMs of PCM the guest had
+                                    // already handed over and considers played — a >500ms
+                                    // guest stall (GC pause, track gap) punched an audible
+                                    // hole into the stream on resume. flush() is reserved
+                                    // for the real stream-restart path.
+                                    runCatching { audioTrack?.pause() }
                                 }
                             }
                             playing = false

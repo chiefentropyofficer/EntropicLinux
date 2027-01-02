@@ -262,11 +262,14 @@ object ConduitAdapterStore {
      * Automatically triggers first-launch Adapter Setup both for brand-new installs AND existing
      * users updating the APK onto an already-installed distro.
      */
-    fun needsBuild(context: Context, distroId: String, expectedFingerprint: String? = null): Boolean {
+    fun needsBuild(context: Context, distroId: String): Boolean {
         val adapter = loadPrimary(context, distroId) ?: return true
         if (adapter.schemaVersion < ResolvedConduitAdapter.CURRENT_SCHEMA_VERSION) return true
         if (!adapter.scorecard.pixelGatePassed) return true
-        if (!expectedFingerprint.isNullOrBlank() && adapter.fingerprint != expectedFingerprint) return true
+        // R14 (audit CC-6): removed the dead expectedFingerprint parameter — no caller
+        // ever passed one and nothing else reads adapter.fingerprint, so the "expected
+        // fingerprint" check was write-only dead code. Vault-state changes are handled
+        // by RootfsManager.recordVaultUpdate re-cloning the blueprint.
         return false
     }
 
@@ -274,11 +277,17 @@ object ConduitAdapterStore {
         val primary = primaryFile(context, adapter.distroId)
         val prev = previousFile(context, adapter.distroId)
         primary.parentFile?.mkdirs()
+        // R14 (audit M-20/CC-3): write the NEW generation to a temp file FIRST, and only
+        // once it is fully durable rotate .prev and the primary. The old order copied the
+        // current primary over .prev BEFORE the new adapter was written — a crash between
+        // the copy and the rename destroyed the genuine previous generation, and the
+        // automatic boot-failure rollback (EntropicSessionService attempt-1 recovery)
+        // then "rolled back" to the exact broken adapter it was trying to escape.
+        val tmp = File(primary.parentFile, "${primary.name}.tmp.${android.os.Process.myPid()}.${Thread.currentThread().id}")
+        tmp.writeText(adapter.toJson().toString(2), Charsets.UTF_8)
         if (primary.isFile && primary.length() >= 16L) {
             primary.copyTo(prev, overwrite = true)
         }
-        val tmp = File(primary.parentFile, "${primary.name}.tmp.${android.os.Process.myPid()}.${Thread.currentThread().id}")
-        tmp.writeText(adapter.toJson().toString(2), Charsets.UTF_8)
         tmp.renameTo(primary)
     }.getOrDefault(false)
 

@@ -322,7 +322,13 @@ class MediaCodecVaServer(private val context: Context) {
             } else if (packetLen > 0) {
                 onLog("[VAAPI:WARN] Decoder input stalled ${INPUT_STALL_LIMIT_MS}ms — dropping one packet (${packetLen}B)")
             } else {
-                onLog("[VAAPI:WARN] Decoder input stalled ${INPUT_STALL_LIMIT_MS}ms — EOS packet dropped (stream will not signal end-of-stream)")
+                // R14 (audit M-11/KB-5): the EOS packet could not be queued within the
+                // bounded stall window. A synthetic empty reply already unblocks the
+                // request (below), but the codec kept its mid-stream state and the NEXT
+                // session on this socket wedged against buffers that would never drain.
+                // Reset the codec session so the connection can serve a fresh stream.
+                runCatching { codec.flush() }
+                onLog("[VAAPI:WARN] Decoder input stalled ${INPUT_STALL_LIMIT_MS}ms — EOS packet dropped; synthetic empty reply sent, codec session reset")
             }
 
             if (!replyEmitted) {
@@ -425,7 +431,10 @@ class MediaCodecVaServer(private val context: Context) {
             } else if (frameLen > 0) {
                 onLog("[VAAPI:WARN] Encoder input stalled ${INPUT_STALL_LIMIT_MS}ms — dropping one frame (${frameLen}B)")
             } else {
-                onLog("[VAAPI:WARN] Encoder input stalled ${INPUT_STALL_LIMIT_MS}ms — EOS packet dropped (stream will not signal end-of-stream)")
+                // R14 (audit M-11/KB-5): mirror of the decoder fix — reset the encoder
+                // session after a dropped EOS so the socket can serve a fresh stream.
+                runCatching { codec.flush() }
+                onLog("[VAAPI:WARN] Encoder input stalled ${INPUT_STALL_LIMIT_MS}ms — EOS packet dropped; synthetic reply path continues, codec session reset")
             }
 
             if (!replyEmitted) {

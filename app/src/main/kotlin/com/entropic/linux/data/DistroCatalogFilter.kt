@@ -89,7 +89,11 @@ data class DistroCatalogFilterState(
             val guiOk = when (guiFilter) {
                 GuiFilter.ALL -> true
                 GuiFilter.FAT_READY -> d.supportsFatGui
-                GuiFilter.THIN_ONLY -> !d.supportsFatGui
+                // R14 (audit M-36/KD-2): all 18 shipped distros declare supports_fat_gui,
+                // so the old !supportsFatGui predicate was permanently empty — the chip
+                // never produced a result. "Thin Only" means lightweight/minimal-RAM
+                // systems: filter on the lightweight/specialized capability tiers.
+                GuiFilter.THIN_ONLY -> d.capabilityTier in setOf(CapabilityTier.LIGHTWEIGHT, CapabilityTier.SPECIALIZED)
             }
             val famOk = when (familyFilter) {
                 FamilyFilter.ALL -> true

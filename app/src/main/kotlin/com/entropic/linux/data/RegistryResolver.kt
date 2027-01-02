@@ -319,12 +319,24 @@ class RegistryResolver(
                         val it = products.keys()
                         while (it.hasNext()) add(it.next())
                     }
+                    // R14 (audit F-16/KD-3): the old fallback picked the lexicographically
+                    // LARGEST same-OS key — for debian: that is 'debian:sid' ('s' > 'f'), so
+                    // when the pinned trixie key is eventually retired upstream, the
+                    // "Debian 13" card (and parrot, which shares the key) would silently
+                    // deploy a Debian SID rootfs, SHA-verified, flagged only by one log
+                    // line. Never roll over onto unstable-class suites; prefer the
+                    // smallest (oldest still-published stable) release of the same family.
+                    val unstable = setOf("sid", "unstable", "testing", "experimental")
+                    val isSafe = { k: String ->
+                        val suite = k.split(':').getOrNull(1).orEmpty().lowercase()
+                        suite !in unstable
+                    }
                     val exactVariantMatches = allKeys.filter {
-                        it.startsWith("$osPrefix:") && it.endsWith(":arm64:$wantVariant")
-                    }.sortedDescending()
+                        it.startsWith("$osPrefix:") && it.endsWith(":arm64:$wantVariant") && isSafe(it)
+                    }.sorted()
                     val anyArm64Matches = allKeys.filter {
-                        it.startsWith("$osPrefix:") && it.contains(":arm64:")
-                    }.sortedDescending()
+                        it.startsWith("$osPrefix:") && it.contains(":arm64:") && isSafe(it)
+                    }.sorted()
                     val fallbackKey = exactVariantMatches.firstOrNull() ?: anyArm64Matches.firstOrNull()
                     if (fallbackKey != null) {
                         matchedKey = fallbackKey

@@ -427,22 +427,9 @@ class CameraBridgeServer(private val context: Context) {
         }
     }
 
-    fun releaseForPause() {
-        synchronized(camLock) {
-            if (cameraDevice != null || captureSession != null || imageReader != null) {
-                closeCameraHardwareLocked()
-                logger?.invoke("[CAM] Released camera hardware while session is paused.")
-            }
-        }
-    }
-
-    fun resumeFromPause() {
-        synchronized(camLock) {
-            if (running.get() && activeClients.get() > 0 && preferredLens != "off" && cameraDevice == null) {
-                openCameraHardwareLocked(reqWidth, reqHeight)
-            }
-        }
-    }
+    // R14 (audit M-14/KB-8): releaseForPause()/resumeFromPause() removed — dead code
+    // with zero callers; camera release-on-suspend is owned by unplugHosesLocked()
+    // in the session service (stops the bridge before SIGSTOP).
 
     private fun closeCameraHardware() {
         synchronized(camLock) {

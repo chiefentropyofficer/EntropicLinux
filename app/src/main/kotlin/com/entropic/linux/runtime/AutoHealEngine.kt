@@ -438,18 +438,37 @@ class AutoHealEngine(
         val cfg = prefs.getDistroConfig(distro.id, distro.defaultDe)
         val rootfsDir = EntropicContracts.distroBaseDir(context, distro.id)
 
+        // R14 (audit M-3/KR-6): a SIGSTOPed hydrant KEEPS its kernel flock()s (e.g.
+        // /var/lib/dpkg/lock) while frozen, and isDistroLive() reports PAUSED nodes as
+        // live — a heal's fresh proot then blocked on the frozen holder until the
+        // 45-MINUTE command watchdog, with the UI showing "Applying…" the whole time.
+        // Refuse package-mutating / headless-command heals on a paused hydrant and say
+        // so; pure host-side actions (cache clear, settings writes) stay allowed.
+        val headlessAction = action in setOf(
+            HealActionId.REPAIR_BROKEN_PACKAGES,
+            HealActionId.INSTALL_BROWSER_TERMINAL
+        )
+        if (headlessAction &&
+            runCatching { File(context.filesDir, "nodes").isDirectory }.getOrDefault(false)
+        ) {
+            val paused = DistroStateHub.refreshNow(context).liveHydrants
+                .any { it.distroId == distro.id && it.phase == EntropicSessionService.PHASE_PAUSED }
+            if (paused) {
+                onLog("[AUTO-FIX] '${distro.displayName}' is suspended — resume it first (a frozen guest holds its package locks; the heal would block for the 45-minute watchdog).")
+                return false
+            }
+        }
+
         return when (action) {
             HealActionId.CLEAR_TEMP_CACHE -> {
-                var freed = 0L
-                EntropicContracts.cacheDirRoot(context).listFiles()?.forEach { f ->
-                    if (f.isFile) {
-                        freed += f.length()
-                        f.delete()
-                    }
-                }
-                val staging = EntropicContracts.distroStagingDir(context, distro.id)
-                EntropicContracts.deleteTreeSafely(staging, context.filesDir)
-                onLog("[AUTO-FIX] Cleared ${freed / (1024 * 1024)} MB of temporary files.")
+                // R14 (audit M-4/KR-10): the heal used to delete only files directly
+                // under cache/ plus THIS distro's staging dir, while the storage audit
+                // that proposed the heal (StorageGate.measureReclaimableBytes) measures
+                // the whole cache tree + every distro's .staging + all 8 package-cache
+                // paths — the "Reclaim X GB" promise then delivered a fraction of X.
+                // Delegate to the reclaimer that owns exactly the measured set.
+                val freed = StorageGate.reclaimInternalCaches(context)
+                onLog("[AUTO-FIX] Cleared ${freed / (1024 * 1024)} MB of temporary/cache files.")
                 true
             }
             HealActionId.LOCK_STANDARD_ENGINE -> {
@@ -674,8 +693,11 @@ class AutoHealEngine(
     }
 
     private fun hasClearableCache(): Boolean {
-        val files = EntropicContracts.cacheDirRoot(context).listFiles() ?: return false
-        return files.any { it.isFile && it.length() > 1024L * 1024L }
+        // R14 (audit M-4/KR-10): the proposal gate only counted >1MB files DIRECTLY
+        // under cache/, so a full package-cache/staging reclaim could be available
+        // while HOST_LOW_STORAGE skipped proposing the auto-fix. Gate on the same
+        // measured set the action will actually reclaim.
+        return StorageGate.measureReclaimableBytes(context) > 1024L * 1024L
     }
 
     companion object {
