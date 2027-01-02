@@ -2248,6 +2248,23 @@ static int recv_packet_and_fds(int sock_fd, PresentPacket *out_pkt, int out_fds[
             return -1;
         }
         if (got == 0) {
+            if (msg.msg_flags & MSG_CTRUNC) {
+                /* R15 (audit F-45): the ancillary buffer holds 2 fds; a guest
+                 * attaching more got the surplus closed by the kernel, and the
+                 * delivered count was silently smaller — the surviving fd then
+                 * paired with the wrong request. The kernel still COPIES up to 2
+                 * fds into cbuf, so close them before dropping (the host is the
+                 * process that must not crash or leak). CW-6 fixed this class in
+                 * wl-presentd; the host side never got the sibling check. */
+                for (struct cmsghdr *cmsg = CMSG_FIRSTHDR(&msg); cmsg != NULL; cmsg = CMSG_NXTHDR(&msg, cmsg)) {
+                    if (cmsg->cmsg_level == SOL_SOCKET && cmsg->cmsg_type == SCM_RIGHTS) {
+                        int cnt = (int)((cmsg->cmsg_len - CMSG_LEN(0)) / sizeof(int));
+                        const int *dfds = (const int *)CMSG_DATA(cmsg);
+                        for (int i = 0; i < cnt; i++) close(dfds[i]);
+                    }
+                }
+                return -1;
+            }
             for (struct cmsghdr *cmsg = CMSG_FIRSTHDR(&msg); cmsg != NULL; cmsg = CMSG_NXTHDR(&msg, cmsg)) {
                 if (cmsg->cmsg_level == SOL_SOCKET && cmsg->cmsg_type == SCM_RIGHTS) {
                     size_t payload = cmsg->cmsg_len - CMSG_LEN(0);
