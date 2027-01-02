@@ -696,6 +696,15 @@ typedef struct {
     int32_t   drag_orig_y;
     int32_t   drag_orig_w;
     int32_t   drag_orig_h;
+    /* R15 (audit F-34): implicit-grab tracking for xdg_toplevel.move/resize.
+     * ptr_btn_down mirrors the host pointer button state; grab_serial is the
+     * serial of the button PRESS currently held. move/resize are honored only
+     * while the button is down AND the request echoes grabSerial — a background
+     * client cannot know the serial of a press delivered to another surface, so
+     * forged move/resize (input theft: next motion drags ITS window, the click
+     * never reaches the foreground client) is rejected. */
+    bool      ptr_btn_down;
+    uint32_t  grab_serial;
 
     /* Context menu & launcher catalog */
     bool        ctx_menu_open;
@@ -5547,9 +5556,13 @@ static void handle_hwc_input(Comp *g, const InputMsg *m) {
             }
         } else {
             uint32_t evbtn = (btn == 3) ? 0x111u : (btn == 2) ? 0x112u : 0x110u;
-            uint32_t bp[4] = { ++c->next_serial, ts, evbtn, down ? 1u : 0u };
+            uint32_t bser = ++c->next_serial;
+            uint32_t bp[4] = { bser, ts, evbtn, down ? 1u : 0u };
             wl_send_msg(g, pci, c->pointer_id, 3 /* button */, bp, 4, -1);
             wl_send_msg(g, pci, c->pointer_id, 5 /* frame */, NULL, 0, -1);
+            /* R15 (audit F-34): record the implicit grab for move/resize validation */
+            g->ptr_btn_down = down;
+            if (down) g->grab_serial = bser;
         }
         return;
     }
@@ -6471,14 +6484,23 @@ static void wl_dispatch(Comp *g, int ci, uint32_t obj_id, uint16_t op, const uin
                 else if (op == 2) { read_wl_str(args, nwords, s->title, sizeof(s->title)); mark_dirty_full(g); }
                 else if (op == 3) { read_wl_str(args, nwords, s->app_id, sizeof(s->app_id)); mark_dirty_full(g); }
                 else if (op == 5) { /* move (CSD drag!) */
-                    if (!s->is_maximized && !s->is_fullscreen) {
+                    /* R15 (audit F-34): per xdg-shell the serial must match an
+                     * input event the compositor sent for an implicit grab on this
+                     * surface. The old code ignored the serial entirely, so any
+                     * background client could arm DRAG_MOVE and steal the user's
+                     * next pointer interaction. Require the button to be currently
+                     * held AND the serial to echo the press's serial. */
+                    if (!s->is_maximized && !s->is_fullscreen &&
+                        g->ptr_btn_down && nwords >= 2 && args[1] != 0u && args[1] == g->grab_serial) {
                         g->drag_mode = DRAG_MOVE;
                         g->drag_ci = ci; g->drag_si = si;
                         g->drag_start_px = g->ptr_x; g->drag_start_py = g->ptr_y;
                         g->drag_orig_x = s->x; g->drag_orig_y = s->y;
                     }
                 } else if (op == 6) { /* resize (CSD resize!) */
-                    if (!s->is_maximized && !s->is_fullscreen) {
+                    /* R15 (audit F-34): same implicit-grab validation as move. */
+                    if (!s->is_maximized && !s->is_fullscreen &&
+                        g->ptr_btn_down && nwords >= 2 && args[1] != 0u && args[1] == g->grab_serial) {
                         g->drag_mode = DRAG_RESIZE;
                         g->drag_ci = ci; g->drag_si = si;
                         g->drag_start_px = g->ptr_x; g->drag_start_py = g->ptr_y;
