@@ -100,7 +100,14 @@ class LandingActivity : AppCompatActivity() {
         }
 
         buildShell()
-        handleIncomingShareIntent(intent)
+        // R15 (audit F-28): after process death, Recents recreates the activity from the
+        // ORIGINAL ACTION_SEND base intent (the in-memory srcIntent.action = ACTION_MAIN
+        // neutralization at the end of the share handler never persisted) and the same
+        // files were copied into ~/Inbox a second time (name_1.ext duplicates). Skip the
+        // replay when the restored state says this exact intent was already ingested.
+        if (savedInstanceState?.getString(STATE_LAST_SHARE_KEY) != shareIntentKey(intent)) {
+            handleIncomingShareIntent(intent)
+        }
         DistroStateHub.observeLive(this, this, pollIntervalMs = 1500L) { snap ->
             latestSnapshot = snap
             renderLaunchpad()
@@ -146,9 +153,36 @@ class LandingActivity : AppCompatActivity() {
         return candidate
     }
 
+    /** R15 (audit F-28): stable identity of a share intent (action + payload refs). */
+    private fun shareIntentKey(srcIntent: Intent?): String? {
+        val action = srcIntent?.action ?: return null
+        if (action != Intent.ACTION_SEND && action != Intent.ACTION_SEND_MULTIPLE) return null
+        val sb = StringBuilder(action)
+        srcIntent.getStringExtra(Intent.EXTRA_TEXT)?.let { sb.append("|t:").append(it) }
+        if (action == Intent.ACTION_SEND) {
+            @Suppress("DEPRECATION")
+            srcIntent.getParcelableExtra<Uri>(Intent.EXTRA_STREAM)?.let { sb.append("|s:").append(it) }
+        } else {
+            @Suppress("DEPRECATION")
+            srcIntent.getParcelableArrayListExtra<Uri>(Intent.EXTRA_STREAM)?.forEach { sb.append("|s:").append(it) }
+        }
+        return sb.toString()
+    }
+
+    private var lastIngestedShareKey: String? = null
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        // R15 (audit F-28): survives process death — Recents replays the original
+        // ACTION_SEND base intent on recreation; the key lets onCreate recognize and
+        // skip the already-ingested share instead of duplicating the files.
+        lastIngestedShareKey?.let { outState.putString(STATE_LAST_SHARE_KEY, it) }
+    }
+
     private fun handleIncomingShareIntent(srcIntent: Intent?) {
         val action = srcIntent?.action ?: return
         if (action != Intent.ACTION_SEND && action != Intent.ACTION_SEND_MULTIPLE) return
+        lastIngestedShareKey = shareIntentKey(srcIntent) /* R15 (audit F-28) */
 
         val uris = mutableListOf<Uri>()
         if (action == Intent.ACTION_SEND) {
@@ -1319,6 +1353,8 @@ class LandingActivity : AppCompatActivity() {
     private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
 
     companion object {
+        /* R15 (audit F-28) */
+        private const val STATE_LAST_SHARE_KEY = "entropic.last_share_key"
         @Volatile
         private var firstLaunchAdapterPromptShown: Boolean = false
         @Volatile
